@@ -174,6 +174,9 @@ export function createClient(url, key, options) {
     const builder = {
       select() { return builder; },
       eq(_column, value) { selectedKey = value; return builder; },
+      // The receipt of the account is read in ONE query over both of its
+      // account columns, so the filter that reaches both of them is an "or".
+      or() { return builder; },
       order() { return builder; },
       limit() { return builder; },
       async maybeSingle() {
@@ -556,9 +559,9 @@ Deno.test("an account with no capability record is repaired and the enqueue is r
   // The repair read the account row and the server-owned records with the
   // service client, never with the caller's bearer. The commit receipt
   // states the login kind, so the binding is never read. Both receipt
-  // columns are read, because the newest receipt across both of them is the
-  // one that describes the account now.
-  assertEquals(probe.settingReads.length, 6);
+  // columns are read in ONE query, because the newest receipt across both
+  // of them is the one that describes the account now.
+  assertEquals(probe.settingReads.length, 5);
   for (const read of probe.settingReads) {
     assertEquals(read.clientKey, SERVICE_ROLE_KEY);
   }

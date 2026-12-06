@@ -57,10 +57,17 @@
  *     RPC refuses an owner target without a capability row, so the commit
  *     always comes first.
  *  6. The write is fenced by the state the writer observed. A legacy writer
- *     captures the capability fences of the owner's accounts BEFORE it talks
- *     to Meta, and the commit is conditioned on that capture. A writer that
- *     resumed after a newer commit is refused instead of advancing the newer
+ *     captures the Instagram baseline of the owner BEFORE it talks to Meta,
+ *     and the commit is conditioned on that capture. A writer that resumed
+ *     after a newer commit is refused instead of advancing the newer
  *     generation with its own stale token or permission read.
+ *  7. The token is never written before the fence is checked. The capability
+ *     record is committed first, and the account row is written under the
+ *     guard of the baseline, so a refused callback never overwrites the token
+ *     of a newer one.
+ *  8. The permission evidence is written against the generation that is bound
+ *     now. The credential binding advances the generation, so the evidence is
+ *     rewritten after the binding and before the enqueue.
  */
 
 import {
@@ -68,7 +75,19 @@ import {
   type InstagramAccountCapability,
   type ServiceRpcCaller,
 } from "./facebookUserCredentialStore.ts";
+import {
+  baselineAccountFor,
+  captureOwnerAccountBaseline,
+  writeFencedInstagramAccount,
+  type InstagramAccountBaseline,
+} from "./instagramAccountFence.ts";
 import { readServiceEnvelope } from "./metaOAuthProtectedBoundary.ts";
+import {
+  isRecord,
+  readServiceRow,
+  readServiceRows,
+  type ServiceTableClient,
+} from "./serviceTableRead.ts";
 
 /** The two login kinds the capability record accepts. */
 export type InstagramLoginKind = "direct" | "page_linked";
@@ -101,6 +120,21 @@ export interface InstagramCapabilityBaseline {
 export type InstagramCapabilityFences = ReadonlyMap<string, InstagramCapabilityBaseline>;
 
 /**
+ * The Instagram state of one owner, captured at one moment.
+ *
+ * The capture happens before the provider is called. It holds the capability
+ * generation of every account that had one AND the account rows themselves,
+ * because both are written by the same callback: the generation fences the
+ * capability record, the row fences the token.
+ */
+export interface OwnerInstagramBaseline {
+  /** The capability fence of every account that had one, keyed by account id. */
+  fences: InstagramCapabilityFences;
+  /** The Instagram account rows of the owner at the time of the capture. */
+  accounts: InstagramAccountBaseline;
+}
+
+/**
  * The fence of one account inside a captured fence map.
  *
  * An account that is not in the map had no capability row at the time of the
@@ -122,140 +156,6 @@ export function capabilityFenceFor(
   if (fences === null) return null;
   if (fences === undefined) return undefined;
   return fences.get(socialAccountId) ?? { present: false, credentialGeneration: 0 };
-}
-
-/**
- * The smallest surface of a Supabase client the service reads need. The Edge
- * Function owns the client, so this module never constructs one and stays
- * testable without a database.
- *
- * The query builder stays `unknown` on purpose: the driver envelope is
- * validated here and not by the type system. A typed builder port would make
- * the compiler walk the whole generic query builder of every caller.
- */
-export interface ServiceTableClient {
-  from(table: string): unknown;
-}
-
-/**
- * The rows of a service-only table.
- *
- * `failed` is a failed read and never an empty list: the two are different
- * facts and only one of them may be used.
- */
-async function readServiceRows(
-  client: ServiceTableClient,
-  read: ServiceRowRead,
-): Promise<{ rows: unknown[]; failed: boolean }> {
-  const from = client.from(read.table);
-  if (!isRecord(from)) return { rows: [], failed: true };
-  const select = from.select;
-  if (typeof select !== "function") return { rows: [], failed: true };
-  const selected = (select as (columns: string) => unknown).call(from, read.columns);
-  if (!isRecord(selected)) return { rows: [], failed: true };
-
-  let filtered: unknown = selected;
-  for (const [column, value] of read.filters) {
-    const eq = (filtered as { eq?: unknown }).eq;
-    if (typeof eq !== "function") return { rows: [], failed: true };
-    filtered = (eq as (column: string, value: string) => unknown).call(filtered, column, value);
-    if (!isRecord(filtered)) return { rows: [], failed: true };
-  }
-
-  const limit = (filtered as { limit?: unknown }).limit;
-  if (typeof limit !== "function") return { rows: [], failed: true };
-  filtered = (limit as (count: number) => unknown).call(filtered, read.limit ?? SERVICE_ROW_LIMIT);
-  if (!isRecord(filtered)) return { rows: [], failed: true };
-
-  const answer = await (filtered as unknown as PromiseLike<unknown>);
-  if (!isRecord(answer)) return { rows: [], failed: true };
-  if (answer.error !== null && answer.error !== undefined) return { rows: [], failed: true };
-  const data = answer.data;
-  if (!Array.isArray(data)) return { rows: [], failed: true };
-  // A list that reached the limit is a list that may have more rows than the
-  // caller saw, so it is a failed read and not a short list.
-  if (data.length >= (read.limit ?? SERVICE_ROW_LIMIT)) return { rows: [], failed: true };
-  return { rows: data, failed: false };
-}
-
-/**
- * One row of a service-only table.
- *
- * `failed` is a failed read and never an absent row: the two are different
- * facts and only one of them may be used.
- */
-interface ServiceRowRead {
-  /** The table the row is read from. */
-  table: string;
-  /** The columns the row answers with. */
-  columns: string;
-  /** The exact-match filters the row has to satisfy. */
-  filters: ReadonlyArray<readonly [string, string]>;
-  /**
-   * The column the newest matching row is picked by.
-   *
-   * A table whose key is the account alone answers exactly one row. A table
-   * that holds one row per CONNECTION answers one row per connection, and a
-   * single-row read of it fails for the accounts that were connected more
-   * than once. The newest row is the one that describes the account now, so
-   * the read is bounded to it.
-   */
-  orderBy?: string;
-  /**
-   * The most rows the read accepts.
-   *
-   * A list that reaches the limit is treated as a failed read, because the
-   * caller cannot know what it did not see.
-   */
-  limit?: number;
-}
-
-/**
- * The most rows one service read accepts.
- *
- * It is the row limit of the API itself, so a read that hits it is a read
- * that the API would have cut short.
- */
-const SERVICE_ROW_LIMIT = 1000;
-
-async function readServiceRow(
-  client: ServiceTableClient,
-  read: ServiceRowRead,
-): Promise<{ row: unknown; failed: boolean }> {
-  const from = client.from(read.table);
-  if (!isRecord(from)) return { row: null, failed: true };
-  const select = from.select;
-  if (typeof select !== "function") return { row: null, failed: true };
-  const selected = (select as (columns: string) => unknown).call(from, read.columns);
-  if (!isRecord(selected)) return { row: null, failed: true };
-
-  let filtered: unknown = selected;
-  for (const [column, value] of read.filters) {
-    const eq = (filtered as { eq?: unknown }).eq;
-    if (typeof eq !== "function") return { row: null, failed: true };
-    filtered = (eq as (column: string, value: string) => unknown).call(filtered, column, value);
-    if (!isRecord(filtered)) return { row: null, failed: true };
-  }
-
-  if (read.orderBy) {
-    const order = (filtered as { order?: unknown }).order;
-    if (typeof order !== "function") return { row: null, failed: true };
-    filtered = (order as (column: string, options: { ascending: boolean }) => unknown)
-      .call(filtered, read.orderBy, { ascending: false });
-    if (!isRecord(filtered)) return { row: null, failed: true };
-
-    const limit = (filtered as { limit?: unknown }).limit;
-    if (typeof limit !== "function") return { row: null, failed: true };
-    filtered = (limit as (count: number) => unknown).call(filtered, 1);
-    if (!isRecord(filtered)) return { row: null, failed: true };
-  }
-
-  const maybeSingle = (filtered as { maybeSingle?: unknown }).maybeSingle;
-  if (typeof maybeSingle !== "function") return { row: null, failed: true };
-  const answer = await (maybeSingle as () => PromiseLike<unknown>).call(filtered);
-  if (!isRecord(answer)) return { row: null, failed: true };
-  if (answer.error !== null && answer.error !== undefined) return { row: null, failed: true };
-  return { row: answer.data, failed: false };
 }
 
 /**
@@ -314,7 +214,9 @@ export function createCapabilityFenceReader(client: ServiceTableClient): Capabil
  *
  * An account that none of them knows is an account the server never
  * described, and the caller certifies nothing for it: the owner reconnects,
- * and the OAuth writer records the login kind with the connection.
+ * and the OAuth writer records the login kind with the connection. That fresh
+ * OAuth is the explicit rollout step for the legacy connections that predate
+ * these records; the deployment alone does not activate them.
  *
  * A failed read is a refusal and never an absent kind: the two are different
  * facts and only one of them may be repaired.
@@ -369,6 +271,13 @@ export async function readServerOwnedLoginKind(input: {
  * companion of a newer Page link describes itself with the newer receipt,
  * not with the older one.
  *
+ * Both columns are read in ONE database query and the order is made by the
+ * database. `committed_at` is a `timestamptz` with microsecond precision, and
+ * the edge process only sees milliseconds: two receipts that differ below the
+ * millisecond would compare equal here, and the newer companion receipt would
+ * lose against the older direct one. The tie-breaker keeps the order
+ * reproducible when the stamps are identical.
+ *
  * A failed read is a refusal and never an absent kind.
  */
 async function newestReceiptLoginKind(
@@ -376,26 +285,22 @@ async function newestReceiptLoginKind(
   userId: string,
   socialAccountId: string,
 ): Promise<{ loginKind: InstagramLoginKind | null; refusal: InstagramCapabilityRefusal | null }> {
-  let newest: { loginKind: InstagramLoginKind; committedAt: number } | null = null;
-  for (const column of ["social_account_id", "companion_social_account_id"]) {
-    const receipt = await readServiceRow(client, {
-      table: "meta_oauth_attempt_receipts",
-      columns: "login_kind, committed_at",
-      filters: [["user_id", userId], [column, socialAccountId]],
-      // One row per connection, so the newest one is the one that describes
-      // the account now.
-      orderBy: "committed_at",
-    });
-    if (receipt.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
-    const receiptKind = loginKindOfRow(receipt.row);
-    if (!receiptKind) continue;
-    const committedAt = committedAtOfRow(receipt.row);
-    if (committedAt === null) continue;
-    if (!newest || committedAt > newest.committedAt) {
-      newest = { loginKind: receiptKind, committedAt };
-    }
-  }
-  return { loginKind: newest?.loginKind ?? null, refusal: null };
+  const receipt = await readServiceRow(client, {
+    table: "meta_oauth_attempt_receipts",
+    columns: "login_kind, committed_at, attempt_id",
+    filters: [["user_id", userId]],
+    // One read reaches both columns of the receipt.
+    or: `social_account_id.eq.${socialAccountId},companion_social_account_id.eq.${socialAccountId}`,
+    // One row per connection, so the newest one is the one that describes
+    // the account now.
+    orderBy: "committed_at",
+    orderByTieBreak: "attempt_id",
+  });
+  if (receipt.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
+  const receiptKind = loginKindOfRow(receipt.row);
+  if (!receiptKind) return { loginKind: null, refusal: null };
+  if (committedAtOfRow(receipt.row) === null) return { loginKind: null, refusal: null };
+  return { loginKind: receiptKind, refusal: null };
 }
 
 /**
@@ -408,10 +313,12 @@ function loginKindOfRow(row: unknown): InstagramLoginKind | null {
 }
 
 /**
- * The moment a server-owned row was committed, in milliseconds.
+ * The commit time a server-owned row carries, when it carries one.
  *
- * The commit time of the database is the only clock both the writer and the
- * reader trust, so it decides which of two records describes the account now.
+ * The ORDER of the receipts is made by the database, which keeps the full
+ * precision of `committed_at`. The value here is only read to prove that the
+ * receipt is a committed one: a receipt without a commit time describes
+ * nothing, so it certifies nothing.
  */
 function committedAtOfRow(row: unknown): number | null {
   if (!isRecord(row)) return null;
@@ -422,30 +329,42 @@ function committedAtOfRow(row: unknown): number | null {
 }
 
 /**
- * The capability fences of one owner, captured through the service role.
+ * The Instagram baseline of one owner, captured through the service role.
  *
- * A legacy writer calls this BEFORE it talks to Meta and before it
- * overwrites the account row, because it does not know which of the owner's
- * accounts it is about to write until the provider answers.
+ * A legacy writer calls this BEFORE it talks to Meta and before it writes
+ * anything, because until the provider answers the writer does not know which
+ * of the owner's accounts it is about to write.
  *
- * A failed read is NOT an empty fence: it is a refusal, and the caller keeps
- * the fallback of the module, which conditions the write on the live
- * generation. That is the protection the project had before the fences
- * existed.
+ * The baseline holds two fences of the same moment:
+ *
+ *  - the capability generation of every account that has a capability row, so
+ *    the commit can be conditioned on the generation the writer saw;
+ *  - the account rows themselves, so the write of the row can be guarded
+ *    against a callback that moved it in the meantime.
+ *
+ * A failed read is NOT an empty baseline: it is a refusal, and the caller
+ * refuses the connection instead of writing against a state it never saw.
  */
-export async function captureOwnerCapabilityFences(
+export async function captureOwnerInstagramBaseline(
   client: ServiceTableClient,
   userId: string,
-): Promise<InstagramCapabilityFences | null> {
+): Promise<OwnerInstagramBaseline | null> {
   const captured = await captureCapabilityFences(createCapabilityFenceReader(client), userId);
-  if (captured.refusal) {
+  if (captured.refusal || !captured.fences) {
     console.error("instagram capability fence refused:", {
       event: "instagram_capability_fence_refused",
-      reason: captured.refusal.reason,
+      reason: captured.refusal?.reason ?? "read_failed",
     });
     return null;
   }
-  return captured.fences;
+  const accounts = await captureOwnerAccountBaseline(client, userId);
+  if (!accounts) {
+    console.error("instagram account fence refused:", {
+      event: "instagram_account_fence_refused",
+    });
+    return null;
+  }
+  return { fences: captured.fences, accounts };
 }
 
 /**
@@ -574,10 +493,42 @@ export interface InstagramCredentialBinding {
   refusal: InstagramCapabilityRefusal | null;
 }
 
-export interface CommitAndEnqueueOwnerCollectionInput {
+/**
+ * The whole write of one Instagram connection.
+ *
+ * The order is fixed and it is not negotiable:
+ *
+ *  1. the capability row, because a Facebook user credential may only be
+ *     bound to an account whose capability says `page_linked`, and because the
+ *     capability row is the fence of the generation. It is committed BEFORE
+ *     the token is written, so a callback that resumed after a newer commit is
+ *     refused while the newer token is still intact;
+ *  2. the account row, under the fence of the baseline. A row that moved in
+ *     the meantime is refused instead of overwritten;
+ *  3. the credential binding, because it advances the credential generation;
+ *  4. the permission evidence, against the generation the binding left
+ *     behind. The binding replaces the credential and moves the generation,
+ *     so evidence that describes the previous generation no longer describes
+ *     the credential that is bound now;
+ *  5. the enqueue, because the collection RPC refuses an owner target
+ *     without a capability row and without current permission evidence, and
+ *     because the job captures the credential generation that the binding left
+ *     behind.
+ *
+ * A refusal here never fails the connection: the account is connected, the
+ * owner can ask for a sync again, and the reason is logged.
+ */
+export interface FencedInstagramConnectionInput {
   rpc: ServiceRpcCaller;
+  /** The service client the account row is written with. */
+  client: ServiceTableClient;
   userId: string;
-  socialAccountId: string;
+  /** The baseline captured before the provider was called. */
+  baseline: OwnerInstagramBaseline;
+  /** The account the flow writes. */
+  target: { platformUserId: string; normalizedUsername: string };
+  /** The complete row the flow writes. */
+  accountData: Record<string, unknown>;
   loginKind: InstagramLoginKind;
   evidence: InstagramPermissionEvidence;
   /**
@@ -586,19 +537,50 @@ export interface CommitAndEnqueueOwnerCollectionInput {
    */
   facebookUserToken?: string | null;
   facebookUserTokenExpiresAt?: string | null;
-  /**
-   * The capability state the caller observed BEFORE it talked to Meta and
-   * before it overwrote the account row. See `InstagramCapabilityBaseline`.
-   */
-  baseline?: InstagramCapabilityBaseline | null;
+  /** The reason the capability record carries. */
   reason: string;
   now?: () => Date;
+  /**
+   * Rewrites the permission evidence against the generation the binding left
+   * behind.
+   *
+   * It is REQUIRED when the flow binds a Facebook user credential: without it
+   * the account would carry the permission evidence of a generation that is
+   * no longer bound, and the collection fence would refuse the job.
+   */
+  refreshEvidence?: (input: {
+    generation: number;
+    socialAccountId: string;
+  }) => Promise<InstagramEvidenceRefresh>;
 }
 
-export interface OwnerCollectionOutcome {
-  capability: InstagramCapabilityCommit;
+/** The outcome of one permission evidence rewrite. */
+export interface InstagramEvidenceRefresh {
+  /** True when the evidence was written against the generation. */
+  refreshed: boolean;
+  /** The refusal, when the write did not land. */
+  refusal: InstagramCapabilityRefusal | null;
+}
+
+/**
+ * The outcome of one fenced connection write.
+ */
+export interface FencedInstagramConnectionOutcome {
+  /**
+   * `committed` - the account row and the capability record are written.
+   * `superseded` - another callback moved the account first, so this one
+   * wrote nothing.
+   * `refused` - the database refused a step, so nothing is claimed.
+   */
+  status: "committed" | "superseded" | "refused";
+  /** The account id the flow wrote, when it wrote one. */
+  socialAccountId: string | null;
+  capability: InstagramCapabilityCommit | null;
   binding: InstagramCredentialBinding | null;
+  evidence: InstagramEvidenceRefresh | null;
   enqueue: InstagramCollectionEnqueue | null;
+  /** The refusal that stopped the write, when one did. */
+  refusal: InstagramCapabilityRefusal | null;
 }
 
 export interface BootstrapInstagramCapabilityInput {
@@ -712,59 +694,205 @@ export async function bootstrapInstagramCapability(
 
 /**
  * The whole write of one Instagram connection: the capability record, the
- * Facebook user credential binding when the flow holds a user token, and the
- * first owner collection job.
+ * account row, the Facebook user credential binding when the flow holds a user
+ * token, the permission evidence of the bound generation, and the first owner
+ * collection job.
  *
- * The order is fixed and it is not negotiable:
- *
- *  1. the capability row, because a Facebook user credential may only be
- *     bound to an account whose capability says `page_linked`;
- *  2. the credential binding, because it advances the credential generation;
- *  3. the enqueue, because the collection RPC refuses an owner target
- *     without a capability row, and because the job captures the credential
- *     generation that the binding left behind.
- *
- * A refusal here never fails the connection: the account is connected, the
- * owner can ask for a sync again, and the reason is logged.
+ * The order is fixed and it is not negotiable. It is documented on
+ * `FencedInstagramConnectionInput`.
  */
-export async function commitAndEnqueueOwnerCollection(
-  input: CommitAndEnqueueOwnerCollectionInput,
-): Promise<OwnerCollectionOutcome> {
-  const capability = await commitInstagramCapability({
-    rpc: input.rpc,
-    userId: input.userId,
-    socialAccountId: input.socialAccountId,
-    loginKind: input.loginKind,
-    evidence: input.evidence,
-    baseline: input.baseline,
-    reason: input.reason,
-    now: input.now,
+export async function commitFencedInstagramConnection(
+  input: FencedInstagramConnectionInput,
+): Promise<FencedInstagramConnectionOutcome> {
+  const existing = baselineAccountFor(input.baseline.accounts, input.target);
+
+  // 1. The capability record. It is committed BEFORE the token is written, so
+  //    a callback that resumed after a newer commit is refused while the
+  //    newer token is still intact.
+  let capability: InstagramCapabilityCommit | null = null;
+  if (existing) {
+    capability = await commitCapabilityOfAccount(input, existing.socialAccountId);
+    if (!capability.committed) {
+      console.error("instagram capability commit refused before the account write:", {
+        event: "instagram_capability_commit_refused",
+        reason: capability.refusal?.reason ?? "contract_unproven",
+      });
+      return refusedOutcome("refused", capability.refusal, null, capability);
+    }
+  }
+
+  // 2. The account row, under the fence of the baseline.
+  const write = await writeFencedInstagramAccount({
+    client: input.client,
+    baseline: input.baseline.accounts,
+    target: input.target,
+    data: input.accountData,
   });
-
-  if (!capability.committed || capability.generation === null) {
-    return { capability, binding: null, enqueue: null };
-  }
-
-  let binding: InstagramCredentialBinding | null = null;
-  if (input.loginKind === "page_linked" && input.facebookUserToken) {
-    binding = await bindFacebookUserCredential({
-      rpc: input.rpc,
-      userId: input.userId,
-      socialAccountId: input.socialAccountId,
-      token: input.facebookUserToken,
-      tokenExpiresAt: input.facebookUserTokenExpiresAt ?? null,
-      expectedCredentialGeneration: capability.generation,
+  if (write.status === "superseded") {
+    console.error("instagram account write superseded:", {
+      event: "instagram_account_write_superseded",
     });
+    return refusedOutcome("superseded", null, null, capability);
+  }
+  if (write.status === "failed") {
+    console.error("instagram account write failed:", {
+      event: "instagram_account_write_failed",
+    });
+    return refusedOutcome("refused", { code: null, reason: "read_failed" }, null, capability);
+  }
+  const socialAccountId = write.socialAccountId;
+
+  // 3. The capability record of an account that did not exist at the
+  //    baseline. It can only be written after the row exists, because the
+  //    record references the row.
+  if (!existing) {
+    capability = await commitCapabilityOfAccount(input, socialAccountId);
+    if (!capability.committed) {
+      console.error("instagram capability commit refused:", {
+        event: "instagram_capability_commit_refused",
+        reason: capability.refusal?.reason ?? "contract_unproven",
+      });
+      return refusedOutcome("refused", capability.refusal, socialAccountId, capability);
+    }
   }
 
+  if (!capability || capability.generation === null) {
+    return refusedOutcome("refused", { code: null, reason: "contract_unproven" }, socialAccountId, capability);
+  }
+
+  // 4. The credential binding. It advances the generation, so the evidence
+  //    that was written against the previous generation is rewritten after
+  //    it, against the generation that is bound now.
+  const bound = await bindCredentialAndRefreshEvidence(input, capability.generation, socialAccountId);
+  if (bound.refusal) {
+    return {
+      status: "refused",
+      socialAccountId,
+      capability,
+      binding: bound.binding,
+      evidence: bound.evidence,
+      enqueue: null,
+      refusal: bound.refusal,
+    };
+  }
+
+  // 5. The first owner collection job.
   const enqueue = await enqueueOwnerCollection({
     rpc: input.rpc,
     userId: input.userId,
-    socialAccountId: input.socialAccountId,
+    socialAccountId,
+    // The forced enqueue is the one of a RECONNECT, and the reconnect is the
+    // decision of the database: only the callback that opened the generation
+    // commits, and the callback that lost it is refused before it reaches
+    // this point. Two callbacks can therefore never force the same day.
     mode: capability.reconnect ? "force" : "normal",
   });
 
-  return { capability, binding, enqueue };
+  return {
+    status: "committed",
+    socialAccountId,
+    capability,
+    binding: bound.binding,
+    evidence: bound.evidence,
+    enqueue,
+    refusal: null,
+  };
+}
+
+/**
+ * The outcome of a connection that was refused.
+ */
+function refusedOutcome(
+  status: "superseded" | "refused",
+  refusal: InstagramCapabilityRefusal | null,
+  socialAccountId: string | null,
+  capability: InstagramCapabilityCommit | null = null,
+): FencedInstagramConnectionOutcome {
+  return {
+    status,
+    socialAccountId,
+    capability,
+    binding: null,
+    evidence: null,
+    enqueue: null,
+    refusal,
+  };
+}
+
+/**
+ * The capability record of one account, committed under the fence of the
+ * baseline.
+ *
+ * The fence of the account is the generation the caller observed, so a
+ * callback that resumed after a newer commit is refused by the database.
+ */
+async function commitCapabilityOfAccount(
+  input: FencedInstagramConnectionInput,
+  socialAccountId: string,
+): Promise<InstagramCapabilityCommit> {
+  return await commitInstagramCapability({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId,
+    loginKind: input.loginKind,
+    evidence: input.evidence,
+    baseline: capabilityFenceFor(input.baseline.fences, socialAccountId),
+    reason: input.reason,
+    now: input.now,
+  });
+}
+
+/**
+ * The Facebook user credential of a page-linked account, and the permission
+ * evidence of the generation it leaves behind.
+ *
+ * The binding replaces the credential and advances the generation, so the
+ * evidence that was written against the previous generation is rewritten
+ * against the generation that is bound now. A flow without a refresh cannot
+ * write it, and it is refused instead.
+ */
+async function bindCredentialAndRefreshEvidence(
+  input: FencedInstagramConnectionInput,
+  generation: number,
+  socialAccountId: string,
+): Promise<{
+  binding: InstagramCredentialBinding | null;
+  evidence: InstagramEvidenceRefresh | null;
+  refusal: InstagramCapabilityRefusal | null;
+}> {
+  if (input.loginKind !== "page_linked" || !input.facebookUserToken) {
+    return { binding: null, evidence: null, refusal: null };
+  }
+
+  const binding = await bindFacebookUserCredential({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId,
+    token: input.facebookUserToken,
+    tokenExpiresAt: input.facebookUserTokenExpiresAt ?? null,
+    expectedCredentialGeneration: generation,
+  });
+  if (!binding.bound || binding.generation === null || binding.generation === generation) {
+    // The credential was not replaced, so the generation did not move and the
+    // evidence of the committed generation still describes it.
+    return { binding, evidence: null, refusal: null };
+  }
+  if (!input.refreshEvidence) {
+    console.error("instagram permission evidence was not refreshed:", {
+      event: "instagram_permission_evidence_not_refreshed",
+    });
+    return { binding: null, evidence: null, refusal: { code: null, reason: "contract_unproven" } };
+  }
+
+  const evidence = await input.refreshEvidence({ generation: binding.generation, socialAccountId });
+  if (!evidence.refreshed) {
+    console.error("instagram permission evidence refresh refused:", {
+      event: "instagram_permission_evidence_refresh_refused",
+      reason: evidence.refusal?.reason ?? "contract_unproven",
+    });
+    return { binding, evidence, refusal: evidence.refusal };
+  }
+  return { binding, evidence, refusal: null };
 }
 
 const READ_RPC = "read_instagram_account_capability";
@@ -772,9 +900,6 @@ const WRITE_RPC = "write_instagram_account_capability";
 const RECONNECT_RPC = "record_instagram_account_reconnect";
 const ENQUEUE_RPC = "enqueue_instagram_collection_job_for_user";
 const REPLACE_CREDENTIAL_RPC = "replace_instagram_account_credential";
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 
 /**
  * The SQLSTATE the database raised, when the driver reported one. The driver
@@ -852,14 +977,20 @@ async function readCapability(
 
 /**
  * The moment the evidence is stamped. The database refuses evidence that is
- * not newer than the credential generation, so the stamp never predates the
- * generation that the commit just opened.
+ * not newer than the credential generation, and evidence that is not newer
+ * than the read that is already stored, so the stamp never predates either of
+ * them.
  */
 function evidenceStamp(capability: InstagramAccountCapability | null, now: () => Date): string {
   const current = now().getTime();
-  const floor = capability?.credentialUpdatedAt
-    ? Date.parse(capability.credentialUpdatedAt)
-    : Number.NaN;
+  const floors = [
+    capability?.credentialUpdatedAt,
+    capability?.scopesReadAt,
+    capability?.lastReadFailedAt,
+  ]
+    .map((value) => (value ? Date.parse(value) : Number.NaN))
+    .filter((value) => Number.isFinite(value));
+  const floor = floors.length > 0 ? Math.max(...floors) : Number.NaN;
   const stamp = Number.isFinite(floor) && floor >= current ? floor + 1 : current;
   return new Date(stamp).toISOString();
 }
@@ -1073,6 +1204,52 @@ async function writePermissionEvidence(input: {
       expected_credential_generation: input.generation,
     };
   return await writeCapability(input.rpc, input.userId, input.socialAccountId, payload);
+}
+
+/**
+ * Rewrites the permission evidence against a generation that is already bound.
+ *
+ * WHY THIS EXISTS
+ *
+ * The credential binding replaces the credential of the account and advances
+ * the credential generation. Permission evidence that was read before the
+ * binding describes the credential that was replaced, so the collection fence
+ * - which asks for the permission evidence of the generation that is bound now
+ * - refuses the account. The evidence is therefore written again AFTER the
+ * binding, against the generation the binding left behind.
+ *
+ * The generation is read back first. A generation that moved again in the
+ * meantime means that another callback is writing the same account, and the
+ * evidence of this callback is not written at all.
+ */
+export async function refreshPermissionEvidenceAtGeneration(input: {
+  rpc: ServiceRpcCaller;
+  userId: string;
+  socialAccountId: string;
+  /** The generation the credential binding left behind. */
+  generation: number;
+  evidence: InstagramPermissionEvidence;
+  now?: () => Date;
+}): Promise<InstagramEvidenceRefresh> {
+  const current = await readCapability(input.rpc, input.userId, input.socialAccountId);
+  if (current.refusal) return { refreshed: false, refusal: current.refusal };
+  if (!current.capability) {
+    return { refreshed: false, refusal: { code: null, reason: "contract_unproven" } };
+  }
+  if (current.capability.credentialGeneration !== input.generation) {
+    return { refreshed: false, refusal: { code: null, reason: "stale_generation" } };
+  }
+
+  const written = await writePermissionEvidence({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    generation: input.generation,
+    evidence: input.evidence,
+    stamp: evidenceStamp(current.capability, input.now ?? (() => new Date())),
+  });
+  if (written.refusal) return { refreshed: false, refusal: written.refusal };
+  return { refreshed: true, refusal: null };
 }
 
 /**

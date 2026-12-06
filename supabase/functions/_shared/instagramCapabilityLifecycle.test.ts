@@ -6,11 +6,13 @@ import {
   bootstrapInstagramCapability,
   capabilityFenceFor,
   captureCapabilityFences,
-  captureOwnerCapabilityFences,
-  commitAndEnqueueOwnerCollection,
+  captureOwnerInstagramBaseline,
+  commitFencedInstagramConnection,
   commitInstagramCapability,
   enqueueOwnerCollection,
   readServerOwnedLoginKind,
+  refreshPermissionEvidenceAtGeneration,
+  type OwnerInstagramBaseline,
 } from "./instagramCapabilityLifecycle.ts";
 
 /**
@@ -83,6 +85,15 @@ function projectionOf(payload: Record<string, unknown>, overrides: Record<string
 type Call = { name: string; args: Record<string, unknown> };
 
 /**
+ * The order of the writes of one connection.
+ *
+ * The order is the contract of the fenced write: the capability record is
+ * committed before the token is written, and the permission evidence of the
+ * bound generation is written before the collection job is queued.
+ */
+type Event = string;
+
+/**
  * A database that answers the capability RPCs the way the deployed SQL does:
  * the create writes generation zero, the reconnect opens the generation and
  * the evidence write records the permission read.
@@ -91,11 +102,14 @@ function database(options: {
   present?: boolean;
   generation?: number;
   writeError?: { code: string } | null;
+  events?: Event[];
 } = {}) {
   const calls: Call[] = [];
+  const events = options.events ?? [];
   let generation = options.generation ?? 0;
   const rpc = (name: string, args: Record<string, unknown>) => {
     calls.push({ name, args });
+    events.push(`rpc:${name}`);
     const payload = (args.p_payload ?? {}) as Record<string, unknown>;
     if (name === "read_instagram_account_capability") {
       return Promise.resolve({
@@ -128,28 +142,121 @@ function database(options: {
     }
     return Promise.resolve({ data: null, error: { code: "42883", message: "unknown function" } });
   };
-  return { rpc, calls };
+  return { rpc, calls, events };
+}
+
+/**
+ * The service client the fenced account write goes through.
+ *
+ * The writer either updates the row that existed at the baseline or inserts a
+ * row that did not exist. The stub answers the same way the database does: an
+ * update that matched no row answers with no row, and an insert that collided
+ * with the unique key answers with the violation.
+ */
+function accountWriter(options: {
+  /** The rows the guarded update may match. */
+  rows?: Record<string, unknown>[];
+  /** The violation an insert answers with, when it collides. */
+  insertError?: { code?: string } | null;
+  events?: Event[];
+} = {}) {
+  const writes: {
+    operation: "update" | "insert";
+    values: Record<string, unknown>;
+    filters: [string, string][];
+  }[] = [];
+  const events = options.events ?? [];
+  const client = {
+    from(_table: string) {
+      let write: (typeof writes)[number] | null = null;
+      const builder = {
+        update(values: Record<string, unknown>) {
+          write = { operation: "update", values, filters: [] };
+          writes.push(write);
+          events.push("write:update");
+          return builder;
+        },
+        insert(values: Record<string, unknown>) {
+          write = { operation: "insert", values, filters: [] };
+          writes.push(write);
+          events.push("write:insert");
+          return builder;
+        },
+        select() { return builder; },
+        eq(column: string, value: string) {
+          write?.filters.push([column, value]);
+          return builder;
+        },
+        async maybeSingle() {
+          if (!write) return { data: null, error: null };
+          if (write.operation === "insert") {
+            if (options.insertError) {
+              return { data: null, error: { code: options.insertError.code ?? "23505", message: "conflict" } };
+            }
+            return { data: { id: ACCOUNT_ID }, error: null };
+          }
+          const row = (options.rows ?? []).find((candidate) =>
+            (write as (typeof writes)[number]).filters.every(([column, value]) =>
+              String((candidate as Record<string, unknown>)[column]) === value
+            )
+          );
+          return { data: row ?? null, error: null };
+        },
+      };
+      return builder;
+    },
+  };
+  return { client, writes };
+}
+
+/** The baseline of an owner whose account row already existed. */
+function baselineOf(rows: OwnerInstagramBaseline["accounts"]["rows"]): OwnerInstagramBaseline {
+  return {
+    fences: new Map(rows.map((row) => [
+      row.socialAccountId,
+      { present: true, credentialGeneration: 2 },
+    ])),
+    accounts: { rows },
+  };
+}
+
+/** The baseline of an owner whose account does not exist yet. */
+function emptyBaseline(): OwnerInstagramBaseline {
+  return { fences: new Map(), accounts: { rows: [] } };
 }
 
 Deno.test("a new direct account gets its capability record and a first owner collection job", async () => {
   const db = database();
-  const outcome = await commitAndEnqueueOwnerCollection({
+  const writer = accountWriter();
+  const outcome = await commitFencedInstagramConnection({
     rpc: db.rpc,
+    client: writer.client,
     userId: USER_ID,
-    socialAccountId: ACCOUNT_ID,
+    baseline: emptyBaseline(),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: {
+      user_id: USER_ID,
+      platform: "instagram",
+      platform_user_id: "igid-1",
+      platform_username: "brand",
+      access_token: FIXTURE_VALUE,
+    },
     loginKind: "direct",
     evidence: { state: "ok", grantedScopes: ["instagram_business_basic"] },
     reason: "instagram_direct_oauth",
     now: () => READ_AT,
   });
 
-  assertEquals(outcome.capability.committed, true);
-  assertEquals(outcome.capability.loginKind, "direct");
+  assertEquals(outcome.status, "committed");
+  assertEquals(outcome.capability?.committed, true);
+  assertEquals(outcome.capability?.loginKind, "direct");
   assertEquals(outcome.enqueue?.accepted, true);
+  assertEquals(outcome.socialAccountId, ACCOUNT_ID);
 
   const names = db.calls.map((call) => call.name);
+  // The record did not exist at the baseline, so it may only be created
+  // while no record exists. The live row is never read for it.
   assertEquals(names, [
-    "read_instagram_account_capability",
     "write_instagram_account_capability",
     "record_instagram_account_reconnect",
     "write_instagram_account_capability",
@@ -157,15 +264,328 @@ Deno.test("a new direct account gets its capability record and a first owner col
   ]);
 
   // The create carries the login kind and the generation it expects.
-  const create = db.calls[1].args.p_payload as Record<string, unknown>;
+  const create = db.calls[0].args.p_payload as Record<string, unknown>;
   assertEquals(create.login_kind, "direct");
   assertEquals(create.expected_credential_generation, 0);
 
   // The enqueue carries the owner and the account together.
-  const enqueue = db.calls[4].args;
+  const enqueue = db.calls[3].args;
   assertEquals(enqueue.p_user_id, USER_ID);
   assertEquals(enqueue.p_target_kind, "owner");
   assertEquals(enqueue.p_target_id, ACCOUNT_ID);
+});
+
+Deno.test("the capability record is committed before the token is written", async () => {
+  const events: Event[] = [];
+  const db = database({ present: true, generation: 2, events });
+  const writer = accountWriter({
+    rows: [{ id: ACCOUNT_ID, updated_at: "2026-12-06T03:41:44.419696+00:00" }],
+    events,
+  });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc: db.rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: baselineOf([{
+      socialAccountId: ACCOUNT_ID,
+      platformUserId: "igid-1",
+      normalizedUsername: "brand",
+      updatedAt: "2026-12-06T03:41:44.419696+00:00",
+    }]),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: {
+      user_id: USER_ID,
+      platform: "instagram",
+      platform_user_id: "igid-1",
+      platform_username: "brand",
+      access_token: FIXTURE_VALUE,
+    },
+    loginKind: "direct",
+    evidence: { state: "ok", grantedScopes: [] },
+    reason: "instagram_direct_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "committed");
+  // The token of a stale callback must never reach the row while the
+  // generation of a newer callback is still the live one.
+  assertEquals(events.indexOf("rpc:write_instagram_account_capability") < events.indexOf("write:update"), true);
+  // The row is written under the guard of the baseline.
+  const write = writer.writes[0];
+  assertEquals(write.operation, "update");
+  assertEquals(write.filters, [
+    ["id", ACCOUNT_ID],
+    ["updated_at", "2026-12-06T03:41:44.419696+00:00"],
+  ]);
+});
+
+Deno.test("a stale generation refuses the connection before the token is written", async () => {
+  const events: Event[] = [];
+  const db = database({ present: true, generation: 4, writeError: { code: "ICG01" }, events });
+  const writer = accountWriter({ rows: [{ id: ACCOUNT_ID }], events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc: db.rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: baselineOf([{
+      socialAccountId: ACCOUNT_ID,
+      platformUserId: "igid-1",
+      normalizedUsername: "brand",
+      updatedAt: null,
+    }]),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: { user_id: USER_ID, platform: "instagram", platform_user_id: "igid-1" },
+    loginKind: "direct",
+    evidence: { state: "ok", grantedScopes: [] },
+    reason: "instagram_direct_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "refused");
+  assertEquals(outcome.refusal?.reason, "stale_generation");
+  // The account row was never touched.
+  assertEquals(writer.writes.length, 0);
+  assertEquals(events.includes("write:update"), false);
+});
+
+Deno.test("an account that another callback moved is refused instead of overwritten", async () => {
+  const events: Event[] = [];
+  const db = database({ present: true, generation: 2, events });
+  // The guard does not match any row: another callback moved it.
+  const writer = accountWriter({ rows: [], events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc: db.rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: baselineOf([{
+      socialAccountId: ACCOUNT_ID,
+      platformUserId: "igid-1",
+      normalizedUsername: "brand",
+      updatedAt: "2026-12-06T03:41:44.419696+00:00",
+    }]),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: { user_id: USER_ID, platform: "instagram", platform_user_id: "igid-1" },
+    loginKind: "direct",
+    evidence: { state: "ok", grantedScopes: [] },
+    reason: "instagram_direct_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "superseded");
+  assertEquals(outcome.socialAccountId, null);
+  assertEquals(outcome.enqueue, null);
+});
+
+Deno.test("an account that does not exist yet is inserted and never upserted", async () => {
+  const events: Event[] = [];
+  const db = database({ events });
+  const writer = accountWriter({ events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc: db.rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: emptyBaseline(),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: {
+      user_id: USER_ID,
+      platform: "instagram",
+      platform_user_id: "igid-1",
+      platform_username: "brand",
+      access_token: FIXTURE_VALUE,
+    },
+    loginKind: "direct",
+    evidence: { state: "ok", grantedScopes: [] },
+    reason: "instagram_direct_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "committed");
+  assertEquals(writer.writes[0].operation, "insert");
+  // The capability record of a new account is written after the row, because
+  // the record references the row.
+  assertEquals(events.indexOf("write:insert") < events.indexOf("rpc:write_instagram_account_capability"), true);
+});
+
+Deno.test("an account a concurrent callback created is refused instead of overwritten", async () => {
+  const events: Event[] = [];
+  const db = database({ events });
+  const writer = accountWriter({ insertError: { code: "23505" }, events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc: db.rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: emptyBaseline(),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: {
+      user_id: USER_ID,
+      platform: "instagram",
+      platform_user_id: "igid-1",
+      platform_username: "brand",
+      access_token: FIXTURE_VALUE,
+    },
+    loginKind: "direct",
+    evidence: { state: "ok", grantedScopes: [] },
+    reason: "instagram_direct_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "superseded");
+  assertEquals(outcome.socialAccountId, null);
+  // The capability record of the account of the other callback was never
+  // touched.
+  assertEquals(db.calls.length, 0);
+});
+
+Deno.test("the permission evidence is written against the generation the binding left behind", async () => {
+  const events: Event[] = [];
+  const calls: Call[] = [];
+  let generation = 2;
+  const rpc = (name: string, args: Record<string, unknown>) => {
+    calls.push({ name, args });
+    events.push(`rpc:${name}`);
+    const payload = (args.p_payload ?? {}) as Record<string, unknown>;
+    if (name === "read_instagram_account_capability") {
+      return Promise.resolve({
+        data: projectionOf({ expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "record_instagram_account_reconnect") {
+      generation += 1;
+      return Promise.resolve({
+        data: projectionOf({ ...payload, expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "replace_instagram_account_credential") {
+      generation += 1;
+      return Promise.resolve({
+        data: projectionOf({ expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "write_instagram_account_capability") {
+      return Promise.resolve({ data: projectionOf(payload), error: null });
+    }
+    if (name === "enqueue_instagram_collection_job_for_user") {
+      return Promise.resolve({
+        data: { accepted: true, reason: "enqueued", reason_code: null, job_id: "job-1" },
+        error: null,
+      });
+    }
+    return Promise.resolve({ data: null, error: { code: "42883", message: "unknown function" } });
+  };
+  const writer = accountWriter({ rows: [{ id: ACCOUNT_ID }], events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: baselineOf([{
+      socialAccountId: ACCOUNT_ID,
+      platformUserId: "igid-1",
+      normalizedUsername: "brand",
+      updatedAt: null,
+    }]),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: { user_id: USER_ID, platform: "instagram", platform_user_id: "igid-1" },
+    loginKind: "page_linked",
+    evidence: { state: "unknown" },
+    facebookUserToken: FIXTURE_VALUE,
+    reason: "facebook_page_oauth",
+    now: () => READ_AT,
+    refreshEvidence: async ({ generation: bound }) => await refreshPermissionEvidenceAtGeneration({
+      rpc,
+      userId: USER_ID,
+      socialAccountId: ACCOUNT_ID,
+      generation: bound,
+      evidence: { state: "ok", grantedScopes: ["instagram_manage_insights"] },
+      now: () => READ_AT,
+    }),
+  });
+
+  assertEquals(outcome.status, "committed");
+  assertEquals(outcome.binding?.bound, true);
+  // The binding opened the next generation, and the evidence was written
+  // against THAT generation and before the collection job was queued.
+  const evidenceWrite = calls.filter((call) => call.name === "write_instagram_account_capability").at(-1);
+  const payload = evidenceWrite?.args.p_payload as Record<string, unknown>;
+  assertEquals(payload.expected_credential_generation, outcome.binding?.generation);
+  assertEquals(payload.permission_read_state, "ok");
+  assertEquals(events.indexOf("rpc:replace_instagram_account_credential") <
+    events.lastIndexOf("rpc:write_instagram_account_capability"), true);
+  assertEquals(events.lastIndexOf("rpc:write_instagram_account_capability") <
+    events.indexOf("rpc:enqueue_instagram_collection_job_for_user"), true);
+});
+
+Deno.test("a binding without a permission refresh refuses the collection job", async () => {
+  const events: Event[] = [];
+  const calls: Call[] = [];
+  let generation = 2;
+  const rpc = (name: string, args: Record<string, unknown>) => {
+    calls.push({ name, args });
+    events.push(`rpc:${name}`);
+    const payload = (args.p_payload ?? {}) as Record<string, unknown>;
+    if (name === "read_instagram_account_capability") {
+      return Promise.resolve({
+        data: projectionOf({ expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "record_instagram_account_reconnect") {
+      generation += 1;
+      return Promise.resolve({
+        data: projectionOf({ ...payload, expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "replace_instagram_account_credential") {
+      generation += 1;
+      return Promise.resolve({
+        data: projectionOf({ expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "write_instagram_account_capability") {
+      return Promise.resolve({ data: projectionOf(payload), error: null });
+    }
+    if (name === "enqueue_instagram_collection_job_for_user") {
+      return Promise.resolve({
+        data: { accepted: true, reason: "enqueued", reason_code: null, job_id: "job-1" },
+        error: null,
+      });
+    }
+    return Promise.resolve({ data: null, error: { code: "42883", message: "unknown function" } });
+  };
+  const writer = accountWriter({ rows: [{ id: ACCOUNT_ID }], events });
+
+  const outcome = await commitFencedInstagramConnection({
+    rpc,
+    client: writer.client,
+    userId: USER_ID,
+    baseline: baselineOf([{
+      socialAccountId: ACCOUNT_ID,
+      platformUserId: "igid-1",
+      normalizedUsername: "brand",
+      updatedAt: null,
+    }]),
+    target: { platformUserId: "igid-1", normalizedUsername: "brand" },
+    accountData: { user_id: USER_ID, platform: "instagram", platform_user_id: "igid-1" },
+    loginKind: "page_linked",
+    evidence: { state: "unknown" },
+    facebookUserToken: FIXTURE_VALUE,
+    reason: "facebook_page_oauth",
+    now: () => READ_AT,
+  });
+
+  assertEquals(outcome.status, "refused");
+  assertEquals(outcome.enqueue, null);
+  assertEquals(events.includes("rpc:enqueue_instagram_collection_job_for_user"), false);
 });
 
 Deno.test("the granted scopes are written only when Meta answered with them", async () => {
@@ -431,23 +851,24 @@ function tableClient(options: {
   return {
     from(table: string) {
       let orderedBy: string | null = null;
-      let filteredBy: string | null = null;
+      let tieBreakBy: string | null = null;
+      const filters: [string, string][] = [];
+      let orFilter: string | null = null;
       const builder = {
         select() { return builder; },
-        eq(column: string) { filteredBy = column; return builder; },
-        order(column: string) { orderedBy = column; return builder; },
+        eq(column: string, value: string) { filters.push([column, value]); return builder; },
+        or(filter: string) { orFilter = filter; return builder; },
+        order(column: string) {
+          if (orderedBy === null) orderedBy = column;
+          else tieBreakBy = column;
+          return builder;
+        },
         limit() { return builder; },
         async maybeSingle() {
           if (failed.includes(table)) {
             return { data: null, error: { code: "57014", message: "read failed" } };
           }
-          const all = rowsOf(table, filteredBy).slice();
-          if (orderedBy === "committed_at") {
-            all.sort((left, right) =>
-              String((right as { committed_at?: string }).committed_at)
-                .localeCompare(String((left as { committed_at?: string }).committed_at))
-            );
-          }
+          const all = sortedRows(rowsFor(table, filters, orFilter), orderedBy, tieBreakBy);
           return { data: all[0] ?? null, error: null };
         },
         then(resolve: (value: unknown) => void) {
@@ -455,7 +876,7 @@ function tableClient(options: {
             resolve({ data: null, error: { code: "57014", message: "read failed" } });
             return;
           }
-          resolve({ data: rowsOf(table, filteredBy).slice(), error: null });
+          resolve({ data: rowsFor(table, filters, orFilter).slice(), error: null });
         },
       };
       return builder;
@@ -467,14 +888,56 @@ function tableClient(options: {
    *
    * A table that holds one row per column of the same account answers
    * differently per column, so the key of the column wins over the key of
-   * the table.
+   * the table. A read that names two columns at once answers with the rows
+   * of both.
    */
-  function rowsOf(table: string, filteredBy: string | null): unknown[] {
-    if (filteredBy) {
-      const columnRows = rows[`${table}.${filteredBy}`];
+  function rowsFor(
+    table: string,
+    filters: [string, string][],
+    orFilter: string | null,
+  ): unknown[] {
+    if (orFilter) {
+      const union: unknown[] = [];
+      for (const part of orFilter.split(",")) {
+        const column = part.split(".")[0];
+        const columnRows = rows[`${table}.${column}`] ?? rows[table] ?? [];
+        for (const row of columnRows) union.push(row);
+      }
+      return union;
+    }
+    const last = filters.length > 0 ? filters[filters.length - 1][0] : null;
+    if (last) {
+      const columnRows = rows[`${table}.${last}`];
       if (columnRows) return columnRows;
     }
     return rows[table] ?? [];
+  }
+
+  /**
+   * The rows in the order the database would answer them.
+   *
+   * The newest row comes first, and the tie-breaker keeps the order
+   * reproducible when two rows share a timestamp.
+   */
+  function sortedRows(
+    all: unknown[],
+    orderedBy: string | null,
+    tieBreakBy: string | null,
+  ): unknown[] {
+    const sorted = all.slice();
+    if (orderedBy === "committed_at") {
+      sorted.sort((left, right) =>
+        String((right as { committed_at?: string }).committed_at)
+          .localeCompare(String((left as { committed_at?: string }).committed_at))
+      );
+      if (tieBreakBy === "attempt_id") {
+        sorted.sort((left, right) =>
+          String((right as { attempt_id?: string }).attempt_id)
+            .localeCompare(String((left as { attempt_id?: string }).attempt_id))
+        );
+      }
+    }
+    return sorted;
   }
 }
 
@@ -485,18 +948,44 @@ Deno.test("the fence of every capability row of the owner is captured", async ()
         { social_account_id: ACCOUNT_ID, credential_generation: 3 },
         { social_account_id: SECOND_ACCOUNT_ID, credential_generation: 1 },
       ],
+      social_accounts: [],
     },
   });
 
-  const captured = await captureOwnerCapabilityFences(client, USER_ID);
+  const captured = await captureOwnerInstagramBaseline(client, USER_ID);
 
-  assertEquals(captured?.get(ACCOUNT_ID), { present: true, credentialGeneration: 3 });
-  assertEquals(captured?.get(SECOND_ACCOUNT_ID), { present: true, credentialGeneration: 1 });
+  assertEquals(captured?.fences.get(ACCOUNT_ID), { present: true, credentialGeneration: 3 });
+  assertEquals(captured?.fences.get(SECOND_ACCOUNT_ID), { present: true, credentialGeneration: 1 });
   // An account the owner has no record for is the expected absence.
-  assertEquals(capabilityFenceFor(captured, THIRD_ACCOUNT_ID), {
+  assertEquals(capabilityFenceFor(captured?.fences ?? null, THIRD_ACCOUNT_ID), {
     present: false,
     credentialGeneration: 0,
   });
+});
+
+Deno.test("the account rows of the owner are captured with the fences", async () => {
+  const client = tableClient({
+    rows: {
+      instagram_account_capabilities: [],
+      social_accounts: [
+        {
+          id: ACCOUNT_ID,
+          platform_user_id: "igid-1",
+          platform_username: "@Brand",
+          updated_at: "2026-12-06T03:41:44.419696+00:00",
+        },
+      ],
+    },
+  });
+
+  const captured = await captureOwnerInstagramBaseline(client, USER_ID);
+
+  assertEquals(captured?.accounts.rows, [{
+    socialAccountId: ACCOUNT_ID,
+    platformUserId: "igid-1",
+    normalizedUsername: "brand",
+    updatedAt: "2026-12-06T03:41:44.419696+00:00",
+  }]);
 });
 
 Deno.test("a failed fence read is a refusal and not an empty fence map", async () => {
@@ -506,11 +995,18 @@ Deno.test("a failed fence read is a refusal and not an empty fence map", async (
   assertEquals(captured.refusal?.reason, "read_failed");
   // The caller keeps the fallback that conditions the write on the live
   // generation, so a failed read never opens the generation.
-  const failed = await captureOwnerCapabilityFences(
+  const failed = await captureOwnerInstagramBaseline(
     tableClient({ failed: ["instagram_account_capabilities"] }),
     USER_ID,
   );
   assertEquals(failed, null);
+  // A failed ACCOUNT read is a refusal too: the write of the row cannot be
+  // conditioned on a state that was never read.
+  const failedAccount = await captureOwnerInstagramBaseline(
+    tableClient({ failed: ["social_accounts"] }),
+    USER_ID,
+  );
+  assertEquals(failedAccount, null);
 });
 
 Deno.test("the login kind comes from the capability row the server wrote", async () => {
@@ -537,6 +1033,33 @@ Deno.test("the newest commit receipt states the login kind of a connected accoun
           { login_kind: "direct", committed_at: "2026-10-01T00:00:00+00:00" },
           { login_kind: "page_linked", committed_at: "2026-12-01T00:00:00+00:00" },
         ],
+      },
+    }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, "page_linked");
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("the newest commit receipt wins, even below the millisecond", async () => {
+  // The two receipts differ below the millisecond, so the edge process could
+  // not tell them apart. The database orders them at full precision.
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({
+      rows: {
+        instagram_account_capabilities: [],
+        "meta_oauth_attempt_receipts.social_account_id": [{
+          login_kind: "direct",
+          committed_at: "2026-12-01T00:00:00.000123+00:00",
+          attempt_id: "00000000-0000-4000-8000-000000000001",
+        }],
+        "meta_oauth_attempt_receipts.companion_social_account_id": [{
+          login_kind: "page_linked",
+          committed_at: "2026-12-01T00:00:00.000456+00:00",
+          attempt_id: "00000000-0000-4000-8000-000000000002",
+        }],
       },
     }),
     userId: USER_ID,
@@ -612,7 +1135,7 @@ Deno.test("the newest receipt wins across the primary and the companion column",
 Deno.test("a fence that could not be captured refuses the commit", async () => {
   const db = database();
 
-  const outcome = await commitAndEnqueueOwnerCollection({
+  const outcome = await commitInstagramCapability({
     rpc: db.rpc,
     userId: USER_ID,
     socialAccountId: ACCOUNT_ID,
@@ -623,8 +1146,8 @@ Deno.test("a fence that could not be captured refuses the commit", async () => {
     reason: "test",
   });
 
-  assertEquals(outcome.capability.committed, false);
-  assertEquals(outcome.capability.refusal?.reason, "read_failed");
+  assertEquals(outcome.committed, false);
+  assertEquals(outcome.refusal?.reason, "read_failed");
   // Nothing was written and no job was queued.
   assertEquals(db.calls.length, 0);
 });

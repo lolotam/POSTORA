@@ -1,5 +1,5 @@
 import { compareBrandMetric, matchesMediaTypeFilter } from "@/lib/brandMetrics";
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
@@ -24,6 +24,13 @@ import type { BrandPost, BrandScrapeFilters } from "@/types/brand-intelligence";
 import { Icon3D, GradientHeading, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { InstagramPerformanceScreen } from "@/features/instagram-insights";
 import { CompetitorTrackingScreen, TrackCompetitorControl } from "@/features/competitor-tracking";
+import { useToast } from "@/hooks/use-toast";
+import { ToastAction } from "@/components/ui/toast";
+import {
+  clearPendingCompetitorSearch,
+  readPendingCompetitorSearch,
+  savePendingCompetitorSearch,
+} from "./pendingCompetitorSearch";
 
 const DEFAULT_FILTERS: BrandScrapeFilters = {
   sortBy: "engagement",
@@ -118,6 +125,27 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
   const { data: socialAccounts = [] } = useSocialAccounts();
   const [linkingFacebookPage, setLinkingFacebookPage] = useState(false);
   const [pageSearchQuery, setPageSearchQuery] = useState("");
+  const { toast } = useToast();
+
+  /**
+   * The handle of the last search the owner asked for.
+   *
+   * The Page link is started from the refusal of a search, so the handle of
+   * that search is what has to be asked again when the link completed.
+   */
+  const lastSearchedHandle = useRef<string | null>(null);
+
+  /**
+   * The answer of the Facebook Page link, as it was on the first render.
+   *
+   * The return of the link is read from the URL, and the redirect handler
+   * clears the query as soon as it handled it. The value is therefore taken
+   * while the page renders, before any effect of the page ran.
+   */
+  const oauthReturn = useRef({
+    connected: searchParams.get("connected"),
+    selection: searchParams.get("select"),
+  });
 
   /**
    * The profile the new Facebook Page link belongs to.
@@ -158,50 +186,111 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
     queryClient.invalidateQueries({ queryKey: ["brand-scrape"] });
   }, [queryClient]);
 
+  /**
+   * The search the Page link interrupted is asked again.
+   *
+   * The Page link leaves the SPA, so the search the owner typed is gone when
+   * the browser comes back. The handle was parked before the redirect, and it
+   * is asked again here, once, as soon as the link completed.
+   */
+  const repeatPendingCompetitorSearch = useCallback(() => {
+    const ownerId = session?.user?.id;
+    if (!ownerId) return;
+    const pending = readPendingCompetitorSearch(ownerId);
+    if (!pending) return;
+    clearPendingCompetitorSearch(ownerId);
+    search(pending, "instagram");
+  }, [search, session?.user?.id]);
+
+  /**
+   * The parked search is asked again when the link completed on its own.
+   *
+   * A link that returns with a selection shows the picker, and the search is
+   * asked again after the owner confirms it. A link that returns without a
+   * selection was completed by the server, so the search is asked again here.
+   */
+  useEffect(() => {
+    if (oauthReturn.current.connected !== "facebook") return;
+    if (oauthReturn.current.selection) return;
+    repeatPendingCompetitorSearch();
+  }, [repeatPendingCompetitorSearch]);
+
   const onSelectPage = useCallback(
     async (pageId: string, selectionKey?: string) => {
       await handleSelectPage(pageId, selectionKey);
       refreshAfterSelection();
+      repeatPendingCompetitorSearch();
     },
-    [handleSelectPage, refreshAfterSelection],
+    [handleSelectPage, refreshAfterSelection, repeatPendingCompetitorSearch],
   );
 
   const onSelectStandaloneInstagram = useCallback(
     async (igAccount: Parameters<typeof handleSelectStandaloneInstagram>[0]) => {
       await handleSelectStandaloneInstagram(igAccount);
       refreshAfterSelection();
+      repeatPendingCompetitorSearch();
     },
-    [handleSelectStandaloneInstagram, refreshAfterSelection],
+    [handleSelectStandaloneInstagram, refreshAfterSelection, repeatPendingCompetitorSearch],
   );
 
   const onSelectIgAccount = useCallback(
     async (igUserId: string, selectionKey?: string) => {
       await handleSelectIgAccount(igUserId, selectionKey);
       refreshAfterSelection();
+      repeatPendingCompetitorSearch();
     },
-    [handleSelectIgAccount, refreshAfterSelection],
+    [handleSelectIgAccount, refreshAfterSelection, repeatPendingCompetitorSearch],
   );
 
   /**
    * The official Meta competitor data reads through `business_discovery`,
    * which a direct Instagram login cannot reach: it needs a Facebook Page
    * link. This starts that flow and brings the owner back to this tab.
+   *
+   * The handle of the search that asked for the link is parked before the
+   * redirect, because the browser leaves the app and the search is gone when
+   * it comes back.
    */
-  const startFacebookPageLink = async () => {
+  const startFacebookPageLink = useCallback(async () => {
     if (!targetSocialProfileId) {
       navigate("/profiles");
       return;
     }
     setLinkingFacebookPage(true);
+    const ownerId = session?.user?.id;
     try {
+      if (ownerId && lastSearchedHandle.current) {
+        savePendingCompetitorSearch(ownerId, lastSearchedHandle.current);
+      }
       await handleFacebookConnect("instagram", targetSocialProfileId, {
         returnTo: `${window.location.origin}/analytics/instagram?tab=analyze`,
       });
     } catch (linkError) {
       setLinkingFacebookPage(false);
       console.error("Facebook Page link failed:", linkError);
+      // The link never left the app, so the search the owner typed is still
+      // there. The parked copy would be replayed by a later return of the
+      // link, so it is cleared here.
+      if (ownerId) clearPendingCompetitorSearch(ownerId);
+      // The owner sees a localized failure, never the raw error of the
+      // request: the message of the driver can carry provider detail.
+      toast({
+        title: t("errors.actionFailed", "The action failed"),
+        description: t("competitors.error.generic", "Something went wrong."),
+        variant: "destructive",
+        action: (
+          <ToastAction
+            altText={t("common:retry", "Retry")}
+            onClick={() => {
+              void startFacebookPageLink();
+            }}
+          >
+            {t("common:retry", "Retry")}
+          </ToastAction>
+        ),
+      });
     }
-  };
+  }, [handleFacebookConnect, navigate, session?.user?.id, t, targetSocialProfileId, toast]);
 
   const { data: contentPostIds = new Set<string>() } = useQuery({
     queryKey: ["bi-content-post-ids", session?.user?.id],
@@ -213,7 +302,10 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
     enabled: !!session?.user?.id,
   });
 
-  const handleSearch = (username: string) => search(username, "instagram");
+  const handleSearch = (username: string) => {
+    lastSearchedHandle.current = username;
+    return search(username, "instagram");
+  };
 
   const handlePostClick = (post: BrandPost) => {
     if (post.mediaType === "VIDEO" || post.mediaType === "REEL") {

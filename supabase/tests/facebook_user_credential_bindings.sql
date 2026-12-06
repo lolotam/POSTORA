@@ -1928,5 +1928,97 @@ END $$;
 
 RESET ROLE;
 
+-- ---------------------------------------------------------------------------
+-- S19. The permission evidence belongs to the credential generation.
+--
+-- A credential replacement opens the next generation, so the evidence of the
+-- previous generation describes a credential that is no longer bound. The
+-- database refuses to write it against the new generation, and the edge
+-- writer therefore has to read the Meta permissions again AFTER the binding
+-- and write them against the generation that the binding left behind.
+-- ---------------------------------------------------------------------------
+INSERT INTO public.social_accounts
+  (id, user_id, platform, platform_user_id, platform_username, access_token, ig_auth_type)
+VALUES
+  ('f11c0010-0000-4000-8000-000000000020', 'f11a0001-0000-4000-8000-000000000001',
+   'instagram', 'ig-evidence', 'ig_evidence', 'ig-evidence-token', 'facebook_page');
+
+SET LOCAL ROLE service_role;
+
+DO $$
+DECLARE
+  u_a uuid := 'f11a0001-0000-4000-8000-000000000001';
+  ig uuid := 'f11c0010-0000-4000-8000-000000000020';
+  v jsonb;
+  v_gen bigint;
+BEGIN
+  PERFORM public.write_instagram_account_capability(
+    ig, u_a, '{"login_kind":"page_linked"}'::jsonb);
+  v_gen := (public.read_instagram_account_capability(ig, u_a)->>'credential_generation')::bigint;
+
+  -- The binding of the Facebook user credential opens the generation.
+  PERFORM public.bind_facebook_user_credential(u_a, jsonb_build_object(
+    'expected_absent', true,
+    'token', 'synthetic-evidence-token',
+    'token_expires_at', '2027-09-01T00:00:00Z',
+    'provenance_source', 'oauth_exchange',
+    'provenance_captured_at', '2026-10-27T13:00:00Z',
+    'social_account_id', ig,
+    'expected_capability_generation', v_gen,
+    'verified_provider_identity', jsonb_build_object(
+      'facebook_user_id', 'fb-user-evidence',
+      'instagram_user_id', 'ig-evidence'
+    )
+  ));
+  v_gen := (public.read_instagram_account_capability(ig, u_a)->>'credential_generation')::bigint;
+
+  -- The evidence of the generation that is bound now.
+  PERFORM public.write_instagram_account_capability(ig, u_a, jsonb_build_object(
+    'permission_read_state', 'ok',
+    'expected_credential_generation', v_gen,
+    'granted_scopes', jsonb_build_array('instagram_manage_insights'),
+    'scopes_read_at', '2099-05-01T00:00:00Z'
+  ));
+  ASSERT (public.read_instagram_account_capability(ig, u_a)->>'permission_read_state') = 'ok',
+    'S19 the evidence of the bound generation is stored';
+
+  -- The credential replacement opens the next generation.
+  v := public.replace_instagram_account_credential(ig, u_a, jsonb_build_object(
+    'credential_kind', 'facebook_user',
+    'token', 'synthetic-evidence-token-2',
+    'token_expires_at', '2027-09-01T00:00:00Z',
+    'expected_credential_generation', v_gen
+  ));
+  v_gen := (public.read_instagram_account_capability(ig, u_a)->>'credential_generation')::bigint;
+  ASSERT v_gen = (v->>'credential_generation')::bigint,
+    'S19 the replacement opens the next generation';
+
+  -- The evidence of the previous generation is no longer writable.
+  BEGIN
+    PERFORM public.write_instagram_account_capability(ig, u_a, jsonb_build_object(
+      'permission_read_state', 'failed',
+      'expected_credential_generation', v_gen - 1,
+      'read_failed_at', '2099-05-02T00:00:00+0000',
+      'read_error_code', 'META_TIMEOUT'
+    ));
+    RAISE EXCEPTION 'S19 failed: the evidence of the previous generation was accepted'
+      USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN SQLSTATE 'ICG01' THEN
+    NULL;
+  END;
+
+  -- The evidence of the generation that is bound now is accepted.
+  PERFORM public.write_instagram_account_capability(ig, u_a, jsonb_build_object(
+    'permission_read_state', 'ok',
+    'expected_credential_generation', v_gen,
+    'granted_scopes', jsonb_build_array('instagram_manage_insights'),
+    'scopes_read_at', '2099-05-03T00:00:00Z'
+  ));
+  ASSERT (public.read_instagram_account_capability(ig, u_a)->>'permission_read_state') = 'ok',
+    'S19 the evidence of the generation the binding left behind is stored';
+END $$;
+
+RESET ROLE;
+
 ROLLBACK;
 \echo '=== facebook_user_credential_bindings: ALL CHECKS PASSED ==='

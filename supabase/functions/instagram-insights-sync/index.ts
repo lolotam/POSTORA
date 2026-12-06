@@ -169,9 +169,32 @@ async function bootstrapCapabilityForAccount(input: {
     // The server never described this account, so it certifies nothing for
     // it. The owner reconnects, and the OAuth writer records the login kind
     // with the connection.
+    //
+    // THE ROLLOUT STEP FOR A LEGACY CONNECTION
+    //
+    // An account that was connected BEFORE the server-owned records existed
+    // (before `instagram_account_capabilities`, before the commit receipts of
+    // `meta_oauth_attempt_receipts` and before the credential bindings of
+    // `facebook_user_credential_bindings`) has no server-owned proof of its
+    // login kind. The only rows that know it are the ones the owner can edit
+    // (`social_accounts.ig_auth_type` and `account_metadata`), so they are
+    // not read here.
+    //
+    // Such an account stays uncollectable until the owner reconnects it. That
+    // is the explicit rollout step of this change: a FRESH OAUTH, one account
+    // at a time. The writer of the OAuth flow records the capability row,
+    // the login kind and the credential binding with the connection, and the
+    // daily sweep of this function finds the server-owned proof from then on.
+    //
+    // The deployment alone does NOT activate a pre-receipt account, and this
+    // function never certifies one on its own: a backfill that guessed the
+    // login kind from the editable metadata would let an owner label a
+    // direct login as a Page link and read through a credential the grant
+    // never carried.
     console.error("[instagram-insights-sync] capability bootstrap has no server-owned login kind", {
       event: "instagram_capability_bootstrap_no_provenance",
       social_account_id: input.socialAccountId,
+      rollout_step: "fresh_oauth_reconnect_required",
     });
     return;
   }
