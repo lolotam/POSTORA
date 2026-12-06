@@ -244,7 +244,33 @@ describe('AiProvidersCard', () => {
     })));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
+
+  it('offers the model sync on the AtlasCloud card', async () => {
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-atlas', provider_code: 'atlascloud', name: 'AtlasCloud' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'AtlasCloud' });
+    const tile = screen.getByRole('heading', { name: 'AtlasCloud' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ai-config', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync-models', provider_code: 'atlascloud' }),
+    })));
+  });
+
+  it('syncs the Higgsfield catalogue through its own OAuth action, not the model sync', async () => {
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-hf', provider_code: 'higgsfield', name: 'Higgsfield Hub' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'Higgsfield Hub' });
+    const tile = screen.getByRole('heading', { name: 'Higgsfield Hub' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('higgsfield-oauth', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync_models', scope_kind: 'platform' }),
+    })));
+    expect(invoke).not.toHaveBeenCalledWith('ai-config', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync-models', provider_code: 'higgsfield' }),
+    }));
+  });
 });
+
 
 it('round5 configuration read failure offers retry without migration advice', async () => {
   tables.ai_providers = [claudeProvider];
