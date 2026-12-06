@@ -6,6 +6,7 @@ import { SubscriptionPlan } from "@/hooks/useSubscriptionPlans";
 import { FREE_TIER_FALLBACK } from "@/hooks/useQuotas";
 import { GradientRingCard, Icon3D, type GradientKey } from "@/components/fx";
 import { CouponInput } from "@/components/pricing/CouponInput";
+import { planFeatureLabel } from "@/lib/planFeatureLabel";
 import { PRO_FIRST_MONTH_PRICE_USD, PRO_REGULAR_MONTHLY_PRICE_LABEL } from "@/lib/stripePricing";
 
 const planIcons: Record<string, typeof Zap> = {
@@ -146,7 +147,7 @@ export function PlanCard({
         {plan.features.map((feature, index) => (
           <li key={index} className="flex items-start gap-2">
             <Check className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-            <span className="text-sm">{feature}</span>
+            <span className="text-sm">{planFeatureLabel(feature, t)}</span>
           </li>
         ))}
       </ul>
