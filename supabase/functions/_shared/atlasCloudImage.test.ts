@@ -21,7 +21,7 @@ function fakeAtlas(submit: () => Response | Promise<Response>, polls: Array<() =
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const submitted = () => json({ code: 200, data: { id: "pred-1" } });
 const pending = () => json({ data: { status: "processing" } });
-const completed = (output: unknown = "https://cdn.example/out.png") => () => json({ data: { status: "completed", outputs: [output] } });
+const completed = (output: unknown = "https://cdn.atlascloud.ai/out.png") => () => json({ data: { status: "completed", outputs: [output] } });
 
 const base = { apiKey: "test-key" };
 
@@ -85,44 +85,87 @@ Deno.test("submit: a balance message stays a definite rejection", async () => {
   }
 });
 
-Deno.test("submit: a timeout is a 504, an unreachable provider a 502", async () => {
+Deno.test("submit: our own deadline is a 504", async () => {
   const timedOut = ["Request timed out", "The signal has been aborted"].map((message) => (() => Promise.reject(new Error(message))) as typeof fetch);
   for (const fetchFn of timedOut) {
     const result = await submitAtlasJob({ ...base, body: {}, fetchFn });
     assertEquals(result.ok === false && [result.kind, result.httpStatus], ["timeout", 504]);
   }
   const abort = (() => Promise.reject(new DOMException("aborted", "AbortError"))) as typeof fetch;
-  assertEquals((await submitAtlasJob({ ...base, body: {}, fetchFn: abort })).ok === false && "timeout", "timeout");
+  const aborted = await submitAtlasJob({ ...base, body: {}, fetchFn: abort });
+  assertEquals(aborted.ok === false && [aborted.kind, aborted.httpStatus], ["timeout", 504]);
+});
 
-  const down = (() => Promise.reject(new Error("connection refused"))) as typeof fetch;
-  const result = await submitAtlasJob({ ...base, body: {}, fetchFn: down });
-  assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unreachable", 502]);
+Deno.test("submit: a connection that broke after the request was sent is unconfirmed, not a failure", async () => {
+  // The provider may have accepted and billed the job before the connection
+  // broke, so the caller must not fall through to another provider.
+  for (const message of ["connection refused", "connection reset by peer", "socket hang up"]) {
+    const down = (() => Promise.reject(new Error(message))) as typeof fetch;
+    const result = await submitAtlasJob({ ...base, body: {}, fetchFn: down });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], message);
+  }
+});
+
+Deno.test("submit: a 5xx and a 408 are unconfirmed, because neither says the job was not started", async () => {
+  for (const status of [500, 502, 503, 504]) {
+    const result = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => new Response("oops", { status })).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(status));
+  }
+  const timedOut = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => new Response("too slow", { status: 408 })).fetchFn });
+  assertEquals(timedOut.ok === false && [timedOut.kind, timedOut.httpStatus], ["unconfirmed", 502]);
 });
 
 Deno.test("check: pending, done, and a failed prediction (the reason stays in the detail)", async () => {
   const check = (answer: () => Response) => checkAtlasJob({ ...base, predictionId: "pred-1", fetchFn: fakeAtlas(submitted, [answer]).fetchFn });
   assertEquals(await check(pending), { ok: true, state: "pending" });
-  assertEquals(await check(completed()), { ok: true, state: "done", outputUrl: "https://cdn.example/out.png" });
+  assertEquals(await check(completed()), { ok: true, state: "done", outputUrl: "https://cdn.atlascloud.ai/out.png" });
   const failed = await check(() => json({ data: { status: "failed", error: "unsupported image" } }));
   assertEquals(failed.ok === false && [failed.kind, failed.httpStatus, failed.detail.includes("unsupported image")], ["failed", 502, true]);
 });
 
-Deno.test("check: an output that is not a well-formed https URL is a bad_response", async () => {
-  for (const output of ["http://internal.example/out.png", "https://", "not a url", "/relative/out.png", 42, null]) {
+Deno.test("check: an output that may not be used is unconfirmed, never a definite failure", async () => {
+  // The job finished, so it was billed: an output we may not fetch or hand
+  // over must not read as a definite failure.
+  for (const output of [
+    "http://cdn.atlascloud.ai/out.png",
+    "https://",
+    "not a url",
+    "/relative/out.png",
+    42,
+    null,
+    "https://elsewhere.example/out.png",
+    "https://127.0.0.1/out.png",
+    "https://[::1]/out.png",
+    "https://localhost/out.png",
+    "https://10.0.0.5/out.png",
+  ]) {
     const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
-    assertEquals(result.ok === false && result.kind, "bad_response", String(output));
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(output));
   }
 });
 
-Deno.test("check: a refused key is final at once; a missing prediction is a failure", async () => {
+Deno.test("check: an output on an Atlas host is used", async () => {
+  for (const output of [
+    "https://cdn.atlascloud.ai/out.png",
+    "https://atlascloud.ai/out.png",
+    "https://images.cdn.atlascloud.ai/a/b.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === true && result.state === "done" && result.outputUrl, output, String(output));
+  }
+});
+
+Deno.test("check: a refused key is final at once; a missing prediction is an unknown outcome", async () => {
   const check = (status: number) =>
     checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [() => new Response("no", { status })]).fetchFn });
   for (const status of [401, 402, 403]) {
     const result = await check(status);
     assertEquals(result.ok === false && [result.kind, result.httpStatus], ["provider_rejected", 503], String(status));
   }
+  // A 404 says the prediction is gone: the job may still be running and
+  // billing, so it is not a definite failure.
   const missing = await check(404);
-  assertEquals(missing.ok === false && missing.kind, "failed");
+  assertEquals(missing.ok === false && [missing.kind, missing.httpStatus], ["unconfirmed", 502]);
 });
 
 Deno.test("check: a server error or a network failure is transient, so it reads as pending", async () => {
@@ -150,12 +193,12 @@ Deno.test("check: a 5xx stays transient even when its page mentions a balance (l
   assertEquals(credit.ok === false && credit.kind, "provider_rejected");
 });
 
-Deno.test("submit: a 5xx page that mentions a load balancer is a plain failure, not an operator rejection", async () => {
+Deno.test("submit: a 5xx page that mentions a load balancer is unconfirmed, not an operator rejection", async () => {
   const result = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => new Response("load balancer error", { status: 502 })).fetchFn });
-  assertEquals(result.ok === false && [result.kind, result.httpStatus], ["failed", 502]);
+  assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502]);
 });
 
-Deno.test("check: a 200 that is not a prediction (bad JSON, no data, no string status) is a bad_response; an unknown status stays pending", async () => {
+Deno.test("check: a 200 that is not a prediction (bad JSON, no data, no string status) is unconfirmed; an unknown status stays pending", async () => {
   const answers: Array<() => Response> = [
     () => new Response("<html>not json</html>", { status: 200 }),
     () => json({}),
@@ -166,7 +209,7 @@ Deno.test("check: a 200 that is not a prediction (bad JSON, no data, no string s
   ];
   for (const answer of answers) {
     const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [answer]).fetchFn });
-    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["bad_response", 502]);
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502]);
   }
   const unknown = () => json({ data: { status: "warming_up" } });
   assertEquals(await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [unknown]).fetchFn }), { ok: true, state: "pending" });
@@ -195,7 +238,7 @@ Deno.test("poll: keeps checking until the prediction is done", async () => {
   const clock = fakeClock();
   const { fetchFn, calls } = fakeAtlas(submitted, [pending, pending, completed()]);
   const result = await pollAtlasJob({ ...base, predictionId: "pred-1", fetchFn, deadline: clock.now() + 30_000, now: clock.now, sleep: clock.sleep });
-  assertEquals(result, { ok: true, state: "done", outputUrl: "https://cdn.example/out.png" });
+  assertEquals(result, { ok: true, state: "done", outputUrl: "https://cdn.atlascloud.ai/out.png" });
   assertEquals(calls.length, 3);
   assertEquals(calls[0].url, "https://api.atlascloud.ai/api/v1/model/prediction/pred-1");
 });

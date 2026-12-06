@@ -28,6 +28,15 @@ interface FakeOptions {
   higgsfieldUnknown?: boolean;
   /** The Higgsfield tool call answers with a finished image instead of timing out. */
   higgsfieldSucceed?: boolean;
+  /**
+   * The jobs the fake queue created, by request id.
+   *
+   * It stands in for the partial unique index of Migration E: the first
+   * request id gets a job, a replay of the same one gets that job back.
+   */
+  byoJobs?: Map<string, string>;
+  /** A job that already exists for the user, as the sync replay would find. */
+  existingJobId?: string;
 }
 
 function fakeClient(opts: FakeOptions) {
@@ -63,6 +72,9 @@ function fakeClient(opts: FakeOptions) {
       fetched_at: new Date().toISOString(),
     },
   };
+  if (opts.existingJobId) {
+    tableData.ai_generation_jobs = { id: opts.existingJobId };
+  }
   if (opts.higgsfieldUnknown) {
     Object.assign(tableData, {
       system_settings: { value: { provider_code: "higgsfield", model_id: "nano_banana_2" } },
@@ -107,6 +119,17 @@ function fakeClient(opts: FakeOptions) {
       }
       if (name === "settle_ai_image_admission") return Promise.resolve({ data: true, error: null });
       if (name === "enqueue_ai_image_job") return Promise.resolve({ data: "job-1", error: null });
+      if (name === "enqueue_ai_image_job_by_request") {
+        const rpcArgs = args as { p_request_id?: string | null } | undefined;
+        const requestId = rpcArgs?.p_request_id ?? null;
+        if (!requestId) return Promise.resolve({ data: { outcome: "queued", job_id: "job-1" }, error: null });
+        const jobs = opts.byoJobs ?? new Map<string, string>();
+        const existing = jobs.get(requestId);
+        if (existing) return Promise.resolve({ data: { outcome: "replayed", job_id: existing }, error: null });
+        const jobId = `job-${jobs.size + 1}`;
+        jobs.set(requestId, jobId);
+        return Promise.resolve({ data: { outcome: "queued", job_id: jobId }, error: null });
+      }
       return Promise.resolve({ data: null, error: null });
     },
     auth: {
@@ -227,6 +250,18 @@ Deno.test("an untagged request paid by the user's own account refunds the trial 
   assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: true });
 });
 
+Deno.test("an untagged request paid by the user's own account with an unknown outcome refunds the trial unit", async () => {
+  // The provider may have billed the USER, but Postora paid nothing for that
+  // image, so no trial unit may be spent on it.
+  const { res, json, calls } = await run({ prompt: "a cat" }, {
+    higgsfieldUnknown: true,
+    byoConnected: true,
+  });
+  assertEquals(res.status, 200);
+  assertEquals(json.error_code, "ai_outcome_unknown");
+  assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: true });
+});
+
 Deno.test("an explicit platform request that succeeds does not refund the trial unit", async () => {
   const { res, json, calls } = await run({ prompt: "a cat", source: "platform" }, {
     higgsfieldUnknown: true,
@@ -326,7 +361,7 @@ Deno.test("invalid body: 400 before any admission", async () => {
 });
 
 Deno.test("an own-account request skips the admission and the plan windows", async () => {
-  const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", async: true }, {
+  const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", async: true, request_id: "req-abcdefgh" }, {
     byoConnected: true,
     byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
   });
@@ -335,8 +370,59 @@ Deno.test("an own-account request skips the admission and the plan windows", asy
   assertEquals(calls.rpcs.filter(([name]) => name === "admit_ai_image_request").length, 0);
   assertEquals(calls.rpcs.filter(([name]) => name === "settle_ai_image_admission").length, 0);
   assertEquals(calls.inserts.filter(([table]) => table === "api_logs").length, 0);
-  const enqueue = rpcArgs(calls, "enqueue_ai_image_job");
+  const enqueue = rpcArgs(calls, "enqueue_ai_image_job_by_request");
   assertEquals((enqueue?.p_params as Record<string, unknown>).image_source, "byo");
+  assertEquals(enqueue?.p_request_id, "req-abcdefgh");
+});
+
+// The own account is paid by the user, so a retry must not start a second
+// generation on it: the request id is the key that says "this attempt exists".
+
+Deno.test("an own-account request replayed answers the same job and queues nothing new", async () => {
+  const byoJobs = new Map<string, string>();
+  const options = {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+    byoJobs,
+  };
+  const body = { prompt: "a cat", source: "byo", model: "my-model", async: true, request_id: "req-abcdefgh" };
+
+  const first = await run(body, options);
+  assertEquals(first.res.status, 202);
+  assertEquals(first.json.success, true);
+  const jobId = first.json.jobId;
+  assert(jobId, "the first attempt queues a job");
+
+  const replay = await run(body, options);
+  assertEquals(replay.res.status, 202);
+  assertEquals(replay.json.jobId, jobId);
+  assertEquals(replay.json.replayed, true);
+  // The replay created no second job.
+  assertEquals(byoJobs.size, 1);
+});
+
+Deno.test("a synchronous own-account replay answers a duplicate request and runs nothing", async () => {
+  const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", request_id: "req-abcdefgh" }, {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+    existingJobId: "job-existing",
+  });
+  assertEquals(res.status, 409);
+  assertEquals(json.error_code, "ai_duplicate_request");
+  // No provider was called and no job row was written.
+  assertEquals(calls.fetches, []);
+  assertEquals(calls.inserts.filter(([table]) => table === "ai_generation_jobs").length, 0);
+});
+
+Deno.test("a synchronous own-account success records the request id on the job row", async () => {
+  const { res, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", request_id: "req-abcdefgh" }, {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+    higgsfieldSucceed: true,
+  });
+  assertEquals(res.status, 200);
+  const job = calls.inserts.find(([table]) => table === "ai_generation_jobs")?.[1] as { request_id?: string };
+  assertEquals(job?.request_id, "req-abcdefgh");
 });
 
 Deno.test("an own-account request without a connection answers 409 and queues nothing", async () => {

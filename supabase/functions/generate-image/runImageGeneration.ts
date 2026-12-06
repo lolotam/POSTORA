@@ -12,6 +12,7 @@ import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTi
 import { pollAtlasJob, submitAtlasJob, type AtlasFailureKind } from "../_shared/atlasCloudImage.ts";
 import { fetchOutputImage, MAX_OUTPUT_BYTES } from "../_shared/aiImageIo.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
+import { redactProviderError } from "../_shared/ai-routing-errors.ts";
 import type { RowReader } from "../_shared/providerEndpoint.ts";
 
 export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000, atlascloud: 30_000 };
@@ -500,15 +501,34 @@ function atlasAspectRatio(ratio: string | undefined): string | undefined {
  * The markers are stable, because describeImageFailure maps them to the codes
  * the UI shows: a refused key is a configuration problem, an empty balance is a
  * credits problem, and a throttled provider is a rate limit.
+ *
+ * The provider's own words are NOT in this text. This text ends up in a
+ * client-facing message, and a provider body can carry anything at all; the
+ * detail goes to the log instead (logAtlasFailure).
  */
 function atlasFailureText(kind: AtlasFailureKind, detail: string): string {
   if (kind === "provider_rejected") {
     return /HTTP 402|balance|credit/i.test(detail)
-      ? `AtlasCloud credits exhausted: ${detail}`
-      : `AtlasCloud key refused: ${detail}`;
+      ? "AtlasCloud credits exhausted"
+      : "AtlasCloud key refused";
   }
-  if (kind === "rate_limited") return `AtlasCloud rate limited: ${detail}`;
-  return `AtlasCloud ${kind}: ${detail}`;
+  if (kind === "rate_limited") return "AtlasCloud rate limited";
+  return `AtlasCloud ${kind}`;
+}
+
+/**
+ * The provider's own words about a failure: the log, never the client.
+ *
+ * The detail is redacted first, because a provider body can echo a key or a
+ * token back.
+ */
+function logAtlasFailure(kind: AtlasFailureKind, detail: string, context: { userId?: string }): void {
+  console.error(JSON.stringify({
+    event: "atlas_failure",
+    kind,
+    detail: redactProviderError(detail, ""),
+    user_id: context.userId ?? null,
+  }));
 }
 
 export interface AtlasCallOptions {
@@ -554,11 +574,14 @@ export async function generateWithAtlasCloud(
   };
   const submitted = await submitAtlasJob({ ...call, body });
   if (!submitted.ok) {
+    // The provider's own words go to the log; the message the caller sees
+    // carries no provider text at all.
+    logAtlasFailure(submitted.kind, submitted.detail, context);
     // A submit that timed out, or one the provider never confirmed, may have
     // been accepted and billed upstream. The chain stops here: a fallback model
     // would bill a second image for the same request.
     if (submitted.kind === "timeout" || submitted.kind === "unconfirmed") {
-      throw new ProviderOutcomeUnknownError(`AtlasCloud did not confirm the image job: ${submitted.detail}`);
+      throw new ProviderOutcomeUnknownError("AtlasCloud did not confirm the image job");
     }
     throw new Error(atlasFailureText(submitted.kind, submitted.detail));
   }
@@ -591,8 +614,11 @@ export async function generateWithAtlasCloud(
     const encoded = base64Encode(new Uint8Array(image.bytes).buffer as ArrayBuffer);
     return { imageUrl: `data:${image.mime};base64,${encoded}`, description: `Generated with AtlasCloud ${m.model_id}` };
   }
+  if (!checked.ok) logAtlasFailure(checked.kind, checked.detail, context);
   if (!checked.ok && checked.kind === "failed") {
     // The provider reported a failed job: nothing was produced, so the chain may continue.
+    // It is the only definite failure: every other answer may describe a job
+    // that is still running and billing.
     throw new Error(atlasFailureText(checked.kind, checked.detail));
   }
   // Accepted but never confirmed: the job may still be running and billing.
