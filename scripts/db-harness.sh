@@ -757,6 +757,11 @@ SQL
 # is running right now. It is written to a temporary file and renamed, so a
 # reader never sees a half-written record.
 #
+# AN EMPTY PID IS MEANINGFUL: it records that the client is gone while the
+# SERVER side may still be running the query. The application name then stays
+# available until the server confirms that no backend is left, so the cleanup
+# can finish the bounded server-side termination.
+#
 # A FAILURE HERE IS FATAL for the command: if the running command cannot be
 # recorded, nobody can stop it when the lock is lost, so the caller must not
 # start it in the first place. The failure is therefore NOT swallowed.
@@ -810,7 +815,17 @@ run_bounded_psql() {
 # BOTH SIDES MATTER. Killing the psql CLIENT is not enough: a PostgreSQL
 # backend that is inside a long query does not notice the closed socket until
 # it talks to the client again, so the server side is terminated by its
-# application name first.
+# application name too.
+#
+# THE CLAIM. The watchdog AND the EXIT cleanup can both reach this function
+# for the same command, and a pid is reused by the operating system: a second
+# signal could hit an unrelated process. The claim directory is the atomic
+# one-shot - only the first caller signals the client.
+#
+# THE APPLICATION NAME OUTLIVES THE CLIENT. A killed client leaves a backend
+# behind, so the record keeps the name until the server confirms that no
+# backend is left. The cleanup then finishes the job instead of releasing the
+# locks while a query is still running.
 kill_active_psql() {
   if [ -z "${HARNESS_LOCK_DIR:-}" ] || [ ! -f "$HARNESS_LOCK_DIR/active" ]; then
     return 0
@@ -820,21 +835,41 @@ kill_active_psql() {
   # two different records.
   IFS='|' read -r pid app < "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
   # The CLIENT first: it unblocks a command that is still waiting for its gate
-  # and it stops the command from reading more input.
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
+  # and it stops the command from reading more input. The claim makes it a
+  # ONE-SHOT, so the watchdog and the cleanup never signal the same pid.
+  if [ -n "$pid" ] && mkdir "$HARNESS_LOCK_DIR/kill_${pid}.lock" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
   fi
   # Then the SERVER side, with a bounded attempt: a server that does not
   # answer must never hang the run.
   if [ -n "$app" ]; then
-    PGCONNECT_TIMEOUT=3 PGOPTIONS='-c statement_timeout=3000' \
+    local remaining="" count=""
+    remaining="$(PGCONNECT_TIMEOUT=3 PGOPTIONS='-c statement_timeout=3000' \
       run_bounded_psql 4 -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
-      -v "active_app=$app" >/dev/null 2>&1 <<'SQL' || true
+      -v "active_app=$app" 2>/dev/null <<'SQL'
 SELECT pg_terminate_backend(pid)
   FROM pg_stat_activity
  WHERE application_name = :'active_app'
    AND pid <> pg_backend_pid();
+SELECT count(*)
+  FROM pg_stat_activity
+ WHERE application_name = :'active_app'
+   AND pid <> pg_backend_pid();
 SQL
+    )" || remaining=""
+    # The LAST line is the number of backends that are STILL there.
+    count="${remaining##*$'\n'}"
+    if [ "$count" = "0" ]; then
+      # Nothing is left: the record is not needed any more.
+      rm -f "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
+    else
+      # The termination did not finish (or the server did not answer): the
+      # application name is kept - with an empty pid - so the cleanup retries
+      # the bounded termination before it releases the advisory locks.
+      publish_active_command "" "$app" || true
+    fi
   fi
   :
 }
@@ -904,7 +939,19 @@ run_guarded_psql() {
   { exec 7>&-; } 2>/dev/null || true
   wait "$pid" || rc=$?
   rm -f "$gate" 2>/dev/null || true
-  rm -f "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
+  # The one-shot kill claim of THIS client, if one was created: the client is
+  # gone, so the claim has to go with it.
+  rmdir "$HARNESS_LOCK_DIR/kill_${pid}.lock" 2>/dev/null || true
+  if [ "$rc" -eq 0 ]; then
+    # The command ended cleanly: there is nothing left to terminate.
+    rm -f "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
+  else
+    # The command FAILED or was KILLED. The client is gone, but the SERVER
+    # side may still be inside the query, so the application name is kept in
+    # the record - with an EMPTY pid - and the cleanup finishes the bounded
+    # server-side termination before it releases the advisory locks.
+    publish_active_command "" "$app" 2>/dev/null || true
+  fi
   return "$rc"
 }
 
@@ -1032,7 +1079,23 @@ harness_lock_cleanup() {
   #    lock it must not keep running against a database this run no longer
   #    owns. (The shell itself is already on its way out, so it is NOT
   #    signalled here - that would change the exit code.)
-  kill_active_psql
+  #
+  #    The SERVER-side termination is retried while the application name is
+  #    still known: the record keeps the name until the server confirms that
+  #    no backend is left. A watchdog that was preempted between the client
+  #    kill and the server termination therefore cannot leave a backend
+  #    behind - this cleanup finishes the job BEFORE the advisory locks are
+  #    released.
+  local attempt app=""
+  for attempt in 1 2 3; do
+    kill_active_psql
+    if [ -z "${HARNESS_LOCK_DIR:-}" ] || [ ! -f "$HARNESS_LOCK_DIR/active" ]; then
+      break
+    fi
+    IFS='|' read -r _ app < "$HARNESS_LOCK_DIR/active" 2>/dev/null || app=""
+    [ -n "$app" ] || break
+    sleep 1
+  done
   # 1. Restore an armed database's connection admission: it happens while the
   #    lock session is still alive, so the restore runs under the canonical
   #    advisory locks.
