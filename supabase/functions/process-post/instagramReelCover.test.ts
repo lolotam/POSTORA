@@ -6697,28 +6697,51 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
           });
           assertEquals(webhooks.filter((w) => w.event === "post.completed").length, 1);
 
-          // Expired give_up_at bounds retries: reconciler skips expired row, and direct hit clears schedule + logs error.
+          // Expired give_up_at bounds retries: reconciler retires expired row + logs error,
+          // and direct hit clears any re-seeded expired schedule + logs error too.
           includeStoryInList = false;
           delete postMetadata.final_notified_at;
           const expiredFirstWithheld = new Date(nowMs - CANDIDATE_LESS_RETRY_GIVE_UP_MS - 10_000).toISOString();
           const expiredGiveUpAt = new Date(nowMs - 10_000).toISOString();
+          const expiredSchedule = {
+            first_withheld_at: expiredFirstWithheld,
+            give_up_at: expiredGiveUpAt,
+            next_check_at: new Date(nowMs - 5_000).toISOString(),
+            claimed_until: null,
+            attempts: 3,
+          };
           reelRow = {
             ...reelRow,
             response_data: {
               account_username: "fixture",
               account_metadata: {},
-              [CANDIDATE_LESS_RETRY_KEY]: {
-                first_withheld_at: expiredFirstWithheld,
-                give_up_at: expiredGiveUpAt,
-                next_check_at: new Date(nowMs - 5_000).toISOString(),
-                claimed_until: null,
-                attempts: 3,
-              },
+              [CANDIDATE_LESS_RETRY_KEY]: { ...expiredSchedule },
             },
           };
           const skippedExpired = await runReconcile(createReconcilePorts());
           assertEquals(skippedExpired.claimed, 0, "expired give_up_at must not be dispatched by reconciler");
+          assertEquals(
+            (reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY],
+            undefined,
+            "reconciler must retire expired retry schedule",
+          );
+          assert(
+            systemLogs.some((l) =>
+              l.level === "error" &&
+              l.source === "reconcile-deferred-publishes" &&
+              (l.metadata as Record<string, unknown>)?.event === "candidate_less_notification_given_up"
+            ),
+            "reconciler retirement of expired retry must log an error",
+          );
 
+          reelRow = {
+            ...reelRow,
+            response_data: {
+              account_username: "fixture",
+              account_metadata: {},
+              [CANDIDATE_LESS_RETRY_KEY]: { ...expiredSchedule },
+            },
+          };
           const giveUpRes = await handleProcessPostRequest(
             new Request(`${ORIGIN}/functions/v1/process-post`, {
               method: "POST",
@@ -6738,9 +6761,10 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
           assert(
             systemLogs.some((l) =>
               l.level === "error" &&
+              l.source === "process-post" &&
               (l.metadata as Record<string, unknown>)?.event === "candidate_less_notification_given_up"
             ),
-            "expired candidate-less retry must log an error",
+            "expired candidate-less retry in process-post must log an error",
           );
           const afterClearSummary = await runReconcile(createReconcilePorts());
           assertEquals(afterClearSummary.claimed, 0);
@@ -6883,6 +6907,90 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
             (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
           } else {
             delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
+          }
+        }
+      });
+
+      await test.step("PRRT_kwDOTBx00c7AIbMY: retry persistence read/write errors keep withheld notifications fail-closed (503)", async () => {
+        for (const mode of ["read_error", "write_error"] as const) {
+          const nowMs = Date.now() - 600_000;
+          const reelRowId = RESUME_ROW_ID;
+          const webhooks: Array<Record<string, unknown>> = [];
+          const postMetadata: Record<string, unknown> = {
+            instagram_post_type: ["reel"],
+            selected_account_ids: [ACCOUNT],
+            webhook_url: WEBHOOK_URL,
+          };
+          const reelRow: Record<string, unknown> = {
+            id: reelRowId,
+            post_id: POST,
+            social_account_id: ACCOUNT,
+            platform: "instagram",
+            status: "failed",
+            platform_post_url: null,
+            error_message: "Winner reel failed",
+            response_data: { account_username: "fixture", account_metadata: {} },
+          };
+          let singleRowReads = 0;
+
+          const realNow = Date.now;
+          Date.now = () => nowMs;
+          try {
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.origin === "https://webhook.fixture.invalid") {
+                webhooks.push(await req.json() as Record<string, unknown>);
+                return new Response("ok", { status: 200 });
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  if (mode === "write_error") {
+                    return Response.json({ message: "retry write failed" }, { status: 500 });
+                  }
+                  return Response.json([reelRow]);
+                }
+                if (url.searchParams.get("id") === `eq.${reelRowId}`) {
+                  singleRowReads += 1;
+                  if (mode === "read_error" && singleRowReads > 1) {
+                    return Response.json({ message: "retry read failed" }, { status: 500 });
+                  }
+                  return Response.json(reelRow);
+                }
+                return Response.json({ message: "outcome read failed" }, { status: 500 });
+              }
+              if (table === "posts") {
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "Retry persistence fail-closed test",
+                  status: "failed",
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  processing_started_at: new Date(nowMs - 120_000).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: postMetadata,
+                });
+              }
+              if (table === "system_logs") return new Response(null, { status: 201 });
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: reelRowId }),
+              }),
+              { now: () => nowMs },
+            );
+            assertEquals(res.status, 503, `${mode}: must return 503 instead of silently dropping withheld notification`);
+            assertEquals(webhooks.length, 0);
+          } finally {
+            Date.now = realNow;
           }
         }
       });

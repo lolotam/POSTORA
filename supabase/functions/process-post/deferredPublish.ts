@@ -822,6 +822,49 @@ async function tryCarouselCheckpointAttempt(
 }
 
 /**
+ * Releases an exclusive `publish_attempt_id` only when this worker never entered
+ * `threads_publish` (post-CAS headroom loss or unacknowledged CAS response).
+ */
+async function releaseUnenteredCarouselPublishAttempt(
+  db: PlatformPostsWriter,
+  platformPostId: string,
+  containerId: string,
+  publishAttemptId: string,
+): Promise<void> {
+  const MAX_RELEASE_ATTEMPTS = 2;
+  for (let attempt = 0; attempt < MAX_RELEASE_ATTEMPTS; attempt++) {
+    const { data: latestRow, error: readError } = await db
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", platformPostId)
+      .maybeSingle();
+    if (readError || latestRow?.status !== "pending") return;
+    const freshResponseData = readJsonObject(latestRow.response_data);
+    const freshDeferral = readDeferral(freshResponseData);
+    if (
+      !freshResponseData ||
+      !freshDeferral ||
+      freshDeferral.container_id !== containerId ||
+      freshDeferral.publish_attempt_id !== publishAttemptId ||
+      freshDeferral.publish_outcome !== undefined
+    ) {
+      return;
+    }
+    const cas = await casUpdatePendingResponseData(
+      db,
+      platformPostId,
+      freshResponseData,
+      freshDeferral,
+      {
+        ...freshResponseData,
+        deferred: mergeDeferredFields(freshResponseData, { publish_attempt_id: undefined }),
+      },
+    );
+    if (cas.error || cas.updated) return;
+  }
+}
+
+/**
  * Claims the one send of a checkpointed Threads carousel parent.
  *
  * The claim is a compare-and-set that writes an exclusive `publish_attempt_id`
@@ -890,9 +933,13 @@ async function tryCarouselPublishLeaseAttempt(
     freshDeferral,
     { ...freshResponseData, deferred: mergedDeferred },
   );
-  if (cas.error) return { retry: false, result: { ok: false, reason: "error", error: cas.error } };
+  if (cas.error) {
+    await releaseUnenteredCarouselPublishAttempt(db, platformPostId, containerId, publishAttemptId);
+    return { retry: false, result: { ok: false, reason: "error", error: cas.error } };
+  }
   if (!cas.updated) return { retry: true };
   if (Date.parse(renewedClaimedUntil) - getNow().getTime() < MIN_CAROUSEL_PUBLISH_LEASE_MS) {
+    await releaseUnenteredCarouselPublishAttempt(db, platformPostId, containerId, publishAttemptId);
     return {
       retry: false,
       result: { ok: false, reason: "ownership_lost", error: "Deferred carousel reconciliation lease expired during publish claim" },

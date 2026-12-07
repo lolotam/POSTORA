@@ -692,6 +692,7 @@ function casRowDb(
   onBeforeUpdate?: (attempt: number, row: { id: string; status: string; response_data: Record<string, unknown> }) => void,
   opts: {
     updateError?: string;
+    commitBeforeErrorOnAttempt?: number;
     onAfterUpdateSuccess?: (row: { id: string; status: string; response_data: Record<string, unknown> }) => void;
   } = {},
 ) {
@@ -723,7 +724,16 @@ function casRowDb(
           select: () => {
             updateAttempt += 1;
             onBeforeUpdate?.(updateAttempt, row);
-            if (opts.updateError) {
+            if (opts.commitBeforeErrorOnAttempt === updateAttempt) {
+              const matches = filters.every(({ column, op, expected }) =>
+                matchesPgCasFilter(row, column, op, expected)
+              );
+              if (matches && values.response_data) {
+                row = { ...row, response_data: structuredClone(values.response_data) };
+              }
+              return Promise.resolve({ data: null, error: { message: opts.updateError ?? "commit error" } });
+            }
+            if (opts.updateError && opts.commitBeforeErrorOnAttempt === undefined) {
               return Promise.resolve({ data: null, error: { message: opts.updateError } });
             }
             const matches = filters.every(({ column, op, expected }) =>
@@ -1806,7 +1816,7 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     const shortLeaseIso = new Date(NOW.getTime() + 10_000).toISOString();
     const shortExec: Deferral = { ...execution, claimed_until: shortLeaseIso };
     let postCasClockMs = NOW.getTime();
-    const { db: thinHeadroomDb } = casRowDb(
+    const { db: thinHeadroomDb, getRow: getThinRow } = casRowDb(
       {
         id: "pp-1",
         status: "pending",
@@ -1828,6 +1838,26 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     );
     assertEquals(thinHeadroomRes.ok, false);
     if (!thinHeadroomRes.ok) assertEquals(thinHeadroomRes.reason, "ownership_lost");
+    assertEquals((getThinRow().response_data.deferred as Record<string, unknown>).publish_attempt_id, undefined);
+  });
+
+  await test.step("releases matching publish_attempt_id if CAS commits before returning an error", async () => {
+    const { db, getCounts, getRow } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: execution, account_username: "th_user" },
+      },
+      undefined,
+      {
+        commitBeforeErrorOnAttempt: 1,
+        updateError: "connection reset after commit",
+      },
+    );
+    const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+    assertEquals(res, { ok: false, reason: "error", error: "connection reset after commit" });
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    assertEquals((getRow().response_data.deferred as Record<string, unknown>).publish_attempt_id, undefined);
   });
 
   await test.step("returns error when live row read fails", async () => {

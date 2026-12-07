@@ -272,18 +272,28 @@ interface RetryRow {
   response_data: Record<string, unknown>;
 }
 
-/** A service-role client stand-in that enforces CAS predicates on candidate-less retry leases. */
+/** A service-role client stand-in that enforces CAS predicates on candidate-less retry leases and retirements. */
 function retryAdmin(
   options: { platformPosts: RetryRow[]; posts: Record<string, unknown>[] },
   hooks: { onBeforeLeaseUpdate?: (row: RetryRow) => void } = {},
 ) {
   const rows = options.platformPosts.map((r) => structuredClone(r));
   const leases: Array<{ id: string; response_data: Record<string, unknown> }> = [];
-  const matchesRetryFilter = (row: RetryRow, op: "eq" | "in" | "is", column: string, value: unknown): boolean => {
+  const retirements: Array<{ id: string; response_data: Record<string, unknown> }> = [];
+  const matchesRetryFilter = (
+    row: RetryRow,
+    op: "eq" | "in" | "is" | "not",
+    column: string,
+    value: unknown,
+  ): boolean => {
     if (column === "id") return op === "eq" && row.id === value;
     if (column === "status") return op === "in" && Array.isArray(value) && value.includes(row.status);
     const retry = row.response_data[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown> | undefined;
+    if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}`) {
+      return op === "not" && value === null ? retry != null : true;
+    }
     if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`) {
+      if (op === "is") return value === null && (retry?.attempts === undefined || retry?.attempts === null);
       return op === "eq" && String(retry?.attempts ?? "") === value;
     }
     if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`) {
@@ -297,18 +307,57 @@ function retryAdmin(
       if (table === "posts") {
         return {
           select: () => ({
-            in: () => ({ limit: () => Promise.resolve({ data: structuredClone(options.posts), error: null }) }),
+            in: (_col: string, ids: string[]) => ({
+              limit: (count: number) => {
+                const matched = options.posts
+                  .filter((post) => ids.includes(String((post as { id?: unknown }).id ?? "")))
+                  .slice(0, count);
+                return Promise.resolve({ data: structuredClone(matched), error: null });
+              },
+            }),
           }),
         };
       }
       return {
-        select: () => ({
-          in: () => ({
-            not: () => ({ limit: () => Promise.resolve({ data: structuredClone(rows), error: null }) }),
-          }),
-        }),
+        select: () => {
+          let allowedStatuses: string[] | null = null;
+          let requireRetryKey = false;
+          let afterId: string | null = null;
+          let ascending = true;
+          const selectChain = {
+            in: (column: string, values: string[]) => {
+              if (column === "status") allowedStatuses = values;
+              return selectChain;
+            },
+            not: (column: string, operator: string, value: unknown) => {
+              if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}` && operator === "is" && value === null) {
+                requireRetryKey = true;
+              }
+              return selectChain;
+            },
+            gt: (column: string, value: string) => {
+              if (column === "id") afterId = value;
+              return selectChain;
+            },
+            order: (_column: string, opts: { ascending: boolean }) => {
+              ascending = opts.ascending;
+              return selectChain;
+            },
+            limit: (count: number) => {
+              let filtered = rows.filter((row) => {
+                if (allowedStatuses && !allowedStatuses.includes(row.status)) return false;
+                if (requireRetryKey && row.response_data[CANDIDATE_LESS_RETRY_KEY] == null) return false;
+                if (afterId !== null && !(row.id > afterId)) return false;
+                return true;
+              });
+              filtered = filtered.sort((a, b) => ascending ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id));
+              return Promise.resolve({ data: structuredClone(filtered.slice(0, count)), error: null });
+            },
+          };
+          return selectChain;
+        },
         update: (values: { response_data: Record<string, unknown> }) => {
-          const filters: Array<{ op: "eq" | "in" | "is"; column: string; value: unknown }> = [];
+          const filters: Array<{ op: "eq" | "in" | "is" | "not"; column: string; value: unknown }> = [];
           const chain: Record<string, unknown> = {};
           chain.eq = (column: string, value: string) => {
             filters.push({ op: "eq", column, value });
@@ -322,6 +371,10 @@ function retryAdmin(
             filters.push({ op: "is", column, value });
             return chain;
           };
+          chain.not = (column: string, _operator: string, value: unknown) => {
+            filters.push({ op: "not", column, value });
+            return chain;
+          };
           chain.select = () => {
             const id = filters.find((f) => f.column === "id")?.value;
             const row = rows.find((candidate) => candidate.id === id);
@@ -331,7 +384,11 @@ function retryAdmin(
               return Promise.resolve({ data: [], error: null });
             }
             row.response_data = structuredClone(values.response_data);
-            leases.push({ id: row.id, response_data: row.response_data });
+            if (CANDIDATE_LESS_RETRY_KEY in values.response_data) {
+              leases.push({ id: row.id, response_data: row.response_data });
+            } else {
+              retirements.push({ id: row.id, response_data: row.response_data });
+            }
             return Promise.resolve({ data: [{ id: row.id }], error: null });
           };
           return chain;
@@ -339,7 +396,7 @@ function retryAdmin(
       };
     },
   };
-  return { admin, leases, getRows: () => rows };
+  return { admin, leases, retirements, getRows: () => rows };
 }
 
 const NOW_MS = Date.parse("2026-11-19T12:00:00.000Z");
@@ -374,8 +431,8 @@ Deno.test("a due candidate-less notification retry is discovered and leased", as
   assertEquals(stored.attempts, 2);
 });
 
-Deno.test("a retry that is not due, or whose post has its own recovery path, is left alone", async () => {
-  const { admin, leases } = retryAdmin({
+Deno.test("a retry that is not due, or whose post has its own recovery path, is left alone or retired cleanly", async () => {
+  const { admin, leases, retirements, getRows } = retryAdmin({
     platformPosts: [
       {
         id: "pp-later",
@@ -414,9 +471,23 @@ Deno.test("a retry that is not due, or whose post has its own recovery path, is 
       },
     ],
   });
-  const claimed = await discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS });
+  const giveUps: Array<{ post_id: string; platform_post_id: string; attempts: number }> = [];
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 5,
+    nowMs: NOW_MS,
+    onGiveUp: (entry) => {
+      giveUps.push(entry);
+    },
+  });
   assertEquals(claimed, []);
   assertEquals(leases.length, 0);
+  assertEquals(retirements.map((r) => r.id).sort(), ["pp-enrolled", "pp-given-up"]);
+  assertEquals(giveUps, [{ post_id: "post-given-up", platform_post_id: "pp-given-up", attempts: 2 }]);
+  const rowMap = new Map(getRows().map((r) => [r.id, r]));
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-later")!.response_data, true);
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-leased")!.response_data, true);
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-given-up")!.response_data, false);
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-enrolled")!.response_data, false);
 });
 
 Deno.test("a post already claimed in the same pass is not claimed again", async () => {
@@ -486,12 +557,7 @@ Deno.test("a claimed_until mismatch during candidate-less retry lease loses clea
 });
 
 Deno.test("runReconcile with createReconcilePorts fails claim when hydrateDeferredClaimLeases errors instead of dispatching un-leased rows", async () => {
-  const envSnapshot = new Map(
-    ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"].map((k) => [k, Deno.env.get(k)]),
-  );
   const previousFetch = globalThis.fetch;
-  Deno.env.set("SUPABASE_URL", "https://reconcile-lease-fail.invalid");
-  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "svc-key");
   let processPostDispatches = 0;
 
   try {
@@ -514,17 +580,141 @@ Deno.test("runReconcile with createReconcilePorts fails claim when hydrateDeferr
     };
 
     await assertRejects(
-      () => runReconcile(createReconcilePorts()),
+      () => runReconcile(createReconcilePorts({ supabaseUrl: "https://reconcile-lease-fail.invalid", serviceRoleKey: "svc-key" })),
       Error,
       "platform_posts lease read failed",
     );
     assertEquals(processPostDispatches, 0);
   } finally {
     globalThis.fetch = previousFetch;
-    for (const [k, v] of envSnapshot) {
-      if (v === undefined) Deno.env.delete(k);
-      else Deno.env.set(k, v);
-    }
   }
+});
+
+Deno.test("hydrateDeferredClaimLeases throws when a claimed deferred row is missing from the SELECT result", async () => {
+  const admin = {
+    from: () => ({
+      select: () => ({
+        in: () => ({
+          limit: () => Promise.resolve({
+            data: [
+              { id: "pp-1", response_data: { deferred: { claimed_until: "2026-11-19T12:00:00.000Z" } } },
+            ],
+            error: null,
+          }),
+        }),
+      }),
+    }),
+  };
+  await assertRejects(
+    () =>
+      hydrateDeferredClaimLeases(admin, [
+        { kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" },
+        { kind: "deferred_publish", platform_post_id: "pp-2", post_id: "post-2" },
+      ]),
+    Error,
+    "platform_posts lease read incomplete: missing row pp-2",
+  );
+});
+
+Deno.test("discoverCandidateLessNotificationRetries paginates past expired and ineligible rows without starving due retries (PRRT_kwDOTBx00c7A42gi)", async () => {
+  const { admin, leases, retirements, getRows } = retryAdmin({
+    platformPosts: [
+      { id: "pp-1", post_id: "post-1", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ give_up_at: "2026-11-19T11:50:00.000Z" }) } },
+      { id: "pp-2", post_id: "post-2", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ give_up_at: "2026-11-19T11:51:00.000Z" }) } },
+      { id: "pp-3", post_id: "post-3", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ give_up_at: "2026-11-19T11:52:00.000Z" }) } },
+      { id: "pp-4", post_id: "post-4", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ give_up_at: "2026-11-19T11:53:00.000Z" }) } },
+      { id: "pp-5", post_id: "post-5", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ next_check_at: "2026-11-19T12:05:00.000Z" }) } },
+      { id: "pp-6", post_id: "post-6", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ next_check_at: "2026-11-19T12:06:00.000Z" }) } },
+      { id: "pp-7", post_id: "post-7", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() } },
+      { id: "pp-8", post_id: "post-8", status: "failed", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() } },
+      { id: "pp-9", post_id: "post-9", status: "success", response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() } },
+    ],
+    posts: [
+      { id: "post-7", status: "processing", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} },
+      { id: "post-8", status: "processing", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} },
+      { id: "post-9", status: "completed", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} },
+    ],
+  });
+  const giveUps: string[] = [];
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 1,
+    nowMs: NOW_MS,
+    onGiveUp: (entry) => {
+      giveUps.push(entry.platform_post_id);
+    },
+  });
+  assertEquals(claimed, [{ kind: "deferred_publish", platform_post_id: "pp-9", post_id: "post-9" }]);
+  assertEquals(leases.length, 1);
+  assertEquals(leases[0].id, "pp-9");
+  assertEquals(giveUps, ["pp-1", "pp-2", "pp-3", "pp-4"]);
+  assertEquals(retirements.map((r) => r.id), ["pp-1", "pp-2", "pp-3", "pp-4"]);
+  const rowMap = new Map(getRows().map((r) => [r.id, r]));
+  for (const keptId of ["pp-5", "pp-6", "pp-7", "pp-8"]) {
+    assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get(keptId)!.response_data, true);
+  }
+});
+
+Deno.test("discoverCandidateLessNotificationRetries retires obsolete terminal markers and protects active retry leases", async () => {
+  const { admin, leases, retirements, getRows } = retryAdmin({
+    platformPosts: [
+      {
+        id: "pp-notified",
+        post_id: "post-notified",
+        status: "success",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+      },
+      {
+        id: "pp-notified-failed-row",
+        post_id: "post-notified-2",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+      },
+      {
+        id: "pp-expired-active-lease",
+        post_id: "post-expired-leased",
+        status: "failed",
+        response_data: {
+          [CANDIDATE_LESS_RETRY_KEY]: retryState({
+            give_up_at: "2026-11-19T11:50:00.000Z",
+            claimed_until: "2026-11-19T12:02:00.000Z",
+          }),
+        },
+      },
+    ],
+    posts: [
+      {
+        id: "post-notified",
+        status: "completed",
+        processing_started_at: "2026-11-19T11:00:00.000Z",
+        metadata: { final_notified_at: "2026-11-19T11:30:00.000Z" },
+      },
+      {
+        id: "post-notified-2",
+        status: "failed",
+        processing_started_at: "2026-11-19T11:00:00.000Z",
+        metadata: { legacy_notification_candidate: { candidate_id: "cand-9" } },
+      },
+      {
+        id: "post-expired-leased",
+        status: "failed",
+        processing_started_at: "2026-11-19T11:00:00.000Z",
+        metadata: {},
+      },
+    ],
+  });
+  const giveUps: string[] = [];
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 5,
+    nowMs: NOW_MS,
+    onGiveUp: (entry) => {
+      giveUps.push(entry.platform_post_id);
+    },
+  });
+  assertEquals(claimed, []);
+  assertEquals(leases.length, 0);
+  assertEquals(retirements.map((r) => r.id).sort(), ["pp-notified", "pp-notified-failed-row"]);
+  assertEquals(giveUps, []);
+  const rowMap = new Map(getRows().map((r) => [r.id, r]));
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-expired-active-lease")!.response_data, true);
 });
 

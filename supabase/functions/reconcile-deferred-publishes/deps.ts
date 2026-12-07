@@ -31,9 +31,11 @@ interface QueryResult {
 /** The minimum surface this module needs from the service-role client. */
 interface QueryBuilderLike {
   eq(column: string, value: string): QueryBuilderLike;
+  gt(column: string, value: string): QueryBuilderLike;
   is(column: string, value: null): QueryBuilderLike;
   in(column: string, values: string[]): QueryBuilderLike;
   not(column: string, operator: string, value: unknown): QueryBuilderLike;
+  order(column: string, options: { ascending: boolean }): QueryBuilderLike;
   limit(count: number): PromiseLike<QueryResult>;
   select(columns: string): PromiseLike<QueryResult>;
 }
@@ -76,9 +78,13 @@ export async function hydrateDeferredClaimLeases(
   admin: unknown,
   rows: ClaimedRow[],
 ): Promise<ClaimedRow[]> {
-  const deferredIds = rows
-    .map((row) => deferredPlatformPostId(row))
-    .filter((id): id is string => typeof id === "string");
+  const deferredIds = Array.from(
+    new Set(
+      rows
+        .map((row) => deferredPlatformPostId(row))
+        .filter((id): id is string => typeof id === "string"),
+    ),
+  );
   if (deferredIds.length === 0) return rows;
   const db = admin as ReconcileAdmin;
   const { data, error } = await db.from("platform_posts").select("id, response_data").in("id", deferredIds).limit(deferredIds.length);
@@ -87,6 +93,11 @@ export async function hydrateDeferredClaimLeases(
   for (const entry of (Array.isArray(data) ? data : []) as Array<{ id?: unknown; response_data?: unknown }>) {
     if (!entry || typeof entry.id !== "string") continue;
     leases.set(entry.id, deferredLeaseClaimedUntil(entry.response_data));
+  }
+  for (const id of deferredIds) {
+    if (!leases.has(id)) {
+      throw new Error(`platform_posts lease read incomplete: missing row ${id}`);
+    }
   }
   return rows.map((row) => {
     const platformPostId = deferredPlatformPostId(row);
@@ -136,70 +147,191 @@ async function leaseCandidateLessRetry(
   return Array.isArray(leased) && leased.length === 1;
 }
 
+const MAX_SCAN_PAGES = 50;
+
+function hasActiveRetryLease(
+  retry: ReturnType<typeof readCandidateLessNotificationRetry>,
+  nowMs: number,
+): boolean {
+  if (!retry?.claimed_until) return false;
+  const claimedUntil = Date.parse(retry.claimed_until);
+  return Number.isFinite(claimedUntil) && claimedUntil > nowMs;
+}
+
+function isCandidateLessRetryExpiredOrMalformed(
+  retry: ReturnType<typeof readCandidateLessNotificationRetry>,
+  nowMs: number,
+): boolean {
+  if (!retry) return true;
+  const giveUpAt = Date.parse(retry.give_up_at);
+  const nextCheckAt = Date.parse(retry.next_check_at);
+  return !Number.isFinite(giveUpAt) || !Number.isFinite(nextCheckAt) || giveUpAt <= nowMs;
+}
+
+async function retireCandidateLessRetry(
+  db: ReconcileAdmin,
+  row: RetryCandidate,
+): Promise<boolean> {
+  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  const nextResponseData = { ...responseData };
+  delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
+
+  let retire = db
+    .from("platform_posts")
+    .update({ response_data: nextResponseData })
+    .eq("id", row.id)
+    .in("status", ["success", "failed"])
+    .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
+
+  const rawRetry = (row.response_data as Record<string, unknown> | null | undefined)?.[CANDIDATE_LESS_RETRY_KEY];
+  if (rawRetry && typeof rawRetry === "object" && !Array.isArray(rawRetry)) {
+    const rawAcc = rawRetry as Record<string, unknown>;
+    retire = typeof rawAcc.attempts === "number" && Number.isFinite(rawAcc.attempts)
+      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(rawAcc.attempts))
+      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, null);
+    retire = typeof rawAcc.claimed_until === "string" && rawAcc.claimed_until.length > 0
+      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, rawAcc.claimed_until)
+      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+  }
+
+  const { data: retired, error } = await retire.select("id");
+  if (error) throw new Error(`candidate-less notification retry retire failed: ${error.message}`);
+  return Array.isArray(retired) && retired.length === 1;
+}
+
 /**
  * Finds the terminal rows whose withheld notification nobody else will retry.
  *
  * These are the rows the claim RPC skips: they are terminal, so no deferred
- * container is pending, and they carry no managed recovery path. Each one is
- * leased under its stored retry state, so two passes cannot claim it twice.
+ * container is pending, and they carry no managed recovery path. Scans in
+ * deterministic id order across pages, retires expired/malformed or
+ * permanently obsolete markers under CAS, and leases due rows under their
+ * stored retry state so two passes cannot claim one twice.
  */
 export async function discoverCandidateLessNotificationRetries(
   admin: unknown,
-  options: { limit: number; excludedPostIds?: string[]; nowMs: number },
+  options: {
+    limit: number;
+    excludedPostIds?: string[];
+    nowMs: number;
+    onGiveUp?: (entry: { post_id: string; platform_post_id: string; attempts: number }) => Promise<void> | void;
+  },
 ): Promise<ClaimedRow[]> {
   const limit = options.limit;
   if (limit <= 0) return [];
   const db = admin as ReconcileAdmin;
+  const pageSize = Math.max(1, limit * CANDIDATE_SCAN_FACTOR);
   const excluded = new Set(options.excludedPostIds ?? []);
-  const { data, error } = await db
-    .from("platform_posts")
-    .select("id, post_id, status, response_data")
-    .in("status", ["success", "failed"])
-    .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null)
-    .limit(limit * CANDIDATE_SCAN_FACTOR);
-  if (error) throw new Error(`candidate-less notification retry discovery failed: ${error.message}`);
+  const seenIds = new Set<string>();
+  const claimed: ClaimedRow[] = [];
+  const leaseUntil = new Date(options.nowMs + NOTIFICATION_RETRY_LEASE_MS).toISOString();
+  let cursorId: string | null = null;
 
-  const rows = (Array.isArray(data) ? data : []) as RetryCandidate[];
-  const due = rows.filter((row) => {
-    if (excluded.has(row.post_id)) return false;
-    const retry = readCandidateLessNotificationRetry(row.response_data);
-    return retry !== null && isCandidateLessNotificationRetryDue(retry, options.nowMs);
-  });
-  if (due.length === 0) return [];
+  for (let page = 0; page < MAX_SCAN_PAGES && claimed.length < limit; page++) {
+    let query = db
+      .from("platform_posts")
+      .select("id, post_id, status, response_data")
+      .in("status", ["success", "failed"])
+      .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
+    if (cursorId !== null) query = query.gt("id", cursorId);
+    const { data, error } = await query.order("id", { ascending: true }).limit(pageSize);
+    if (error) throw new Error(`candidate-less notification retry discovery failed: ${error.message}`);
 
-  const postIds = Array.from(new Set(due.map((row) => row.post_id)));
-  const { data: postRows, error: postError } = await db
-    .from("posts")
-    .select("id, status, processing_started_at, metadata")
-    .in("id", postIds)
-    .limit(postIds.length);
-  if (postError) throw new Error(`candidate-less notification retry post read failed: ${postError.message}`);
-  const eligiblePosts = new Set(
-    (Array.isArray(postRows) ? postRows : [])
-      .filter((post) => isCandidateLessNotificationPostEligible(post as {
+    const rows = (Array.isArray(data) ? data : []) as RetryCandidate[];
+    if (rows.length === 0) break;
+
+    const unseenRows: RetryCandidate[] = [];
+    for (const row of rows) {
+      if (typeof row.id !== "string" || !row.id || seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      unseenRows.push(row);
+    }
+    if (unseenRows.length === 0) break;
+
+    const pageDue: RetryCandidate[] = [];
+    for (const row of unseenRows) {
+      const retry = readCandidateLessNotificationRetry(row.response_data);
+      if (!hasActiveRetryLease(retry, options.nowMs) && isCandidateLessRetryExpiredOrMalformed(retry, options.nowMs)) {
+        if (await retireCandidateLessRetry(db, row)) {
+          await options.onGiveUp?.({
+            post_id: row.post_id,
+            platform_post_id: row.id,
+            attempts: retry?.attempts ?? 0,
+          });
+        }
+        continue;
+      }
+      if (excluded.has(row.post_id) || !retry || !isCandidateLessNotificationRetryDue(retry, options.nowMs)) {
+        continue;
+      }
+      pageDue.push(row);
+    }
+
+    if (pageDue.length > 0) {
+      const postIds = Array.from(new Set(pageDue.map((row) => row.post_id)));
+      const { data: postRows, error: postError } = await db
+        .from("posts")
+        .select("id, status, processing_started_at, metadata")
+        .in("id", postIds)
+        .limit(postIds.length);
+      if (postError) throw new Error(`candidate-less notification retry post read failed: ${postError.message}`);
+      const postsById = new Map<string, {
+        id: string;
         status?: string | null;
         processing_started_at?: string | null;
         metadata?: Record<string, unknown> | null;
-      }))
-      .map((post) => (post as { id: string }).id),
-  );
-  if (eligiblePosts.size === 0) return [];
+      }>();
+      for (const rawPost of Array.isArray(postRows) ? postRows : []) {
+        const post = rawPost as {
+          id?: unknown;
+          status?: string | null;
+          processing_started_at?: string | null;
+          metadata?: Record<string, unknown> | null;
+        };
+        if (typeof post?.id === "string") {
+          postsById.set(post.id, {
+            id: post.id,
+            status: post.status,
+            processing_started_at: post.processing_started_at,
+            metadata: post.metadata,
+          });
+        }
+      }
 
-  const leaseUntil = new Date(options.nowMs + NOTIFICATION_RETRY_LEASE_MS).toISOString();
-  const claimed: ClaimedRow[] = [];
-  for (const row of due) {
-    if (claimed.length >= limit) break;
-    if (!eligiblePosts.has(row.post_id)) continue;
-    if (await leaseCandidateLessRetry(db, row, leaseUntil)) {
-      claimed.push({ kind: "deferred_publish", platform_post_id: row.id, post_id: row.post_id });
+      for (const row of pageDue) {
+        if (claimed.length >= limit) break;
+        if (excluded.has(row.post_id)) continue;
+        const post = postsById.get(row.post_id);
+        if (!post) continue;
+        if (!isCandidateLessNotificationPostEligible(post)) {
+          const retry = readCandidateLessNotificationRetry(row.response_data);
+          if ((post.status === "completed" || post.status === "failed") && !hasActiveRetryLease(retry, options.nowMs)) {
+            await retireCandidateLessRetry(db, row);
+          }
+          continue;
+        }
+        if (await leaseCandidateLessRetry(db, row, leaseUntil)) {
+          claimed.push({ kind: "deferred_publish", platform_post_id: row.id, post_id: row.post_id });
+          excluded.add(row.post_id);
+        }
+      }
     }
+
+    const lastId = rows[rows.length - 1]?.id;
+    if (rows.length < pageSize || typeof lastId !== "string" || !lastId || (cursorId !== null && lastId <= cursorId)) {
+      break;
+    }
+    cursorId = lastId;
   }
+
   return claimed;
 }
 
-export function createReconcilePorts(): ReconcilePorts {
-  const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+export function createReconcilePorts(
+  config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null },
+): ReconcilePorts {
+  const supabaseUrl = config?.supabaseUrl ?? Deno.env.get("SUPABASE_URL");
+  const serviceRoleKey = config?.serviceRoleKey ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!supabaseUrl || !serviceRoleKey) throw new Error("reconcile backend unavailable");
   const admin: SupabaseClient = createClient(supabaseUrl, serviceRoleKey);
 
@@ -219,6 +351,19 @@ export function createReconcilePorts(): ReconcilePorts {
         limit: limit - rows.length,
         excludedPostIds: rows.map((row) => row.post_id),
         nowMs: Date.now(),
+        onGiveUp: ({ post_id, platform_post_id, attempts }) =>
+          logToDatabase(admin, {
+            level: "error",
+            category: "post",
+            source: "reconcile-deferred-publishes",
+            message: "Terminal notification was withheld for too long and is given up on",
+            metadata: {
+              event: "candidate_less_notification_given_up",
+              post_id,
+              platform_post_id,
+              attempts,
+            },
+          }),
       });
       return [...rows, ...retries];
     },

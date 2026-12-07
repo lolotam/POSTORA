@@ -2742,11 +2742,33 @@ function hasManagedNotificationRecovery(post: PostData): boolean {
   return false;
 }
 
+function applyCandidateLessRetryCasFilters<
+  T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
+>(query: T, responseData: Record<string, unknown>): T {
+  let current = query.eq("response_data", JSON.stringify(responseData));
+  const rawRetry = responseData[CANDIDATE_LESS_RETRY_KEY];
+  if (rawRetry === undefined || rawRetry === null) {
+    return current.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, null);
+  }
+  if (typeof rawRetry === "object" && !Array.isArray(rawRetry)) {
+    const record = rawRetry as Record<string, unknown>;
+    current = typeof record.attempts === "number" && Number.isFinite(record.attempts)
+      ? current.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(record.attempts))
+      : current.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, null);
+    current = typeof record.claimed_until === "string" && record.claimed_until.length > 0
+      ? current.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, record.claimed_until)
+      : current.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+  }
+  return current;
+}
+
 /**
  * Records a withheld terminal notification so a later pass can deliver it.
  *
  * The state lives on the platform_posts row: posts.metadata is normalized by a
  * fixed key list, so a key of its own would be dropped on the next write.
+ * Transient read/write failures fail closed (return true) so callers answer
+ * 503 instead of silently dropping an undelivered terminal notification.
  */
 async function persistCandidateLessNotificationRetry(
   supabase: SupabaseClient,
@@ -2755,42 +2777,58 @@ async function persistCandidateLessNotificationRetry(
   nowMs: number,
 ): Promise<boolean> {
   if (hasManagedNotificationRecovery(post)) return false;
-  const { data: row, error: readError } = await supabase
-    .from("platform_posts")
-    .select("id, status, response_data")
-    .eq("id", platformPostId)
-    .maybeSingle();
-  if (readError || !row) return false;
-  if (row.status !== "success" && row.status !== "failed") return false;
-  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
-  const previous = readCandidateLessNotificationRetry(responseData);
-  const next = nextCandidateLessNotificationRetry(previous, nowMs);
-  if (Date.parse(next.give_up_at) <= nowMs) {
-    // Bounded: the notification is given up on and the schedule is cleared, so
-    // the row cannot spin forever.
-    const logError = await writeLogRow(supabase, {
-      level: "error", category: "post", source: "process-post", user_id: post.user_id,
-      message: "Terminal notification was withheld for too long and is given up on",
-      metadata: {
-        event: "candidate_less_notification_given_up",
-        post_id: post.id,
-        platform_post_id: platformPostId,
-        attempts: next.attempts,
-      },
-    });
-    if (logError) console.error("Candidate-less notification give-up log failed:", logError);
-    await clearCandidateLessNotificationRetry(supabase, platformPostId, responseData);
-    return false;
+  const MAX_ATTEMPTS = 3;
+  let loggedGiveUp = false;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const { data: row, error: readError } = await supabase
+      .from("platform_posts")
+      .select("id, status, response_data")
+      .eq("id", platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.error("Candidate-less notification retry state could not be read:", readError.message);
+      return true;
+    }
+    if (!row) return false;
+    if (row.status !== "success" && row.status !== "failed") return false;
+    const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+    const previous = readCandidateLessNotificationRetry(responseData);
+    const next = nextCandidateLessNotificationRetry(previous, nowMs);
+    if (Date.parse(next.give_up_at) <= nowMs) {
+      // Bounded: the notification is given up on and the schedule is cleared, so
+      // the row cannot spin forever.
+      if (!loggedGiveUp) {
+        const logError = await writeLogRow(supabase, {
+          level: "error", category: "post", source: "process-post", user_id: post.user_id,
+          message: "Terminal notification was withheld for too long and is given up on",
+          metadata: {
+            event: "candidate_less_notification_given_up",
+            post_id: post.id,
+            platform_post_id: platformPostId,
+            attempts: next.attempts,
+          },
+        });
+        if (logError) console.error("Candidate-less notification give-up log failed:", logError);
+        loggedGiveUp = true;
+      }
+      const cleared = await clearCandidateLessNotificationRetry(supabase, platformPostId, responseData);
+      return !cleared;
+    }
+    const { data: updatedRows, error: writeError } = await applyCandidateLessRetryCasFilters(
+      supabase
+        .from("platform_posts")
+        .update({ response_data: { ...responseData, [CANDIDATE_LESS_RETRY_KEY]: next } })
+        .eq("id", platformPostId)
+        .eq("status", row.status),
+      responseData,
+    ).select("id");
+    if (writeError) {
+      console.error("Candidate-less notification retry state could not be stored:", writeError.message);
+      return true;
+    }
+    if ((updatedRows ?? []).length === 1) return true;
   }
-  const { error: writeError } = await supabase
-    .from("platform_posts")
-    .update({ response_data: { ...responseData, [CANDIDATE_LESS_RETRY_KEY]: next } })
-    .eq("id", platformPostId)
-    .in("status", ["success", "failed"]);
-  if (writeError) {
-    console.error("Candidate-less notification retry state could not be stored:", writeError.message);
-    return false;
-  }
+  console.error("Candidate-less notification retry state could not be stored after concurrent updates");
   return true;
 }
 
@@ -2804,23 +2842,42 @@ async function clearCandidateLessNotificationRetry(
   supabase: SupabaseClient,
   platformPostId: string,
   knownResponseData: Record<string, unknown> | null | undefined,
-): Promise<void> {
-  if (!knownResponseData || readCandidateLessNotificationRetry(knownResponseData) === null) return;
-  const { data: row, error: readError } = await supabase
-    .from("platform_posts")
-    .select("id, response_data")
-    .eq("id", platformPostId)
-    .maybeSingle();
-  if (readError || !row) return;
-  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
-  if (readCandidateLessNotificationRetry(responseData) === null) return;
-  const nextResponseData = { ...responseData };
-  delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
-  const { error: writeError } = await supabase
-    .from("platform_posts")
-    .update({ response_data: nextResponseData })
-    .eq("id", platformPostId);
-  if (writeError) console.error("Candidate-less notification retry state could not be cleared:", writeError.message);
+): Promise<boolean> {
+  if (!knownResponseData || readCandidateLessNotificationRetry(knownResponseData) === null) return true;
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const { data: row, error: readError } = await supabase
+      .from("platform_posts")
+      .select("id, status, response_data")
+      .eq("id", platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.error("Candidate-less notification retry state could not be read for clear:", readError.message);
+      return false;
+    }
+    if (!row) return true;
+    const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+    if (readCandidateLessNotificationRetry(responseData) === null && !(CANDIDATE_LESS_RETRY_KEY in responseData)) {
+      return true;
+    }
+    const nextResponseData = { ...responseData };
+    delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
+    const { data: updatedRows, error: writeError } = await applyCandidateLessRetryCasFilters(
+      supabase
+        .from("platform_posts")
+        .update({ response_data: nextResponseData })
+        .eq("id", platformPostId)
+        .eq("status", String(row.status)),
+      responseData,
+    ).select("id");
+    if (writeError) {
+      console.error("Candidate-less notification retry state could not be cleared:", writeError.message);
+      return false;
+    }
+    if ((updatedRows ?? []).length === 1) return true;
+  }
+  console.error("Candidate-less notification retry state could not be cleared after concurrent updates");
+  return false;
 }
 
 function withheldNotificationResponse(
