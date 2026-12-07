@@ -1,3 +1,4 @@
+import '@/i18n';
 import { describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, screen } from '@testing-library/react';
 import { renderMinimal } from '@/test/test-utils';

@@ -20,6 +20,7 @@ import { ModelParamControls } from '@/components/admin/shared/ModelParamControls
 import { defaultParamsFor, mergeModelSpec } from '@/lib/higgsfieldModelSpecs';
 import { SearchableModelPicker, LARGE_PROVIDER_THRESHOLD } from '@/components/admin/SearchableModelPicker';
 import { GroupedChatModelSelector } from './GroupedChatModelSelector';
+import { PROVIDER_STATUS_DOT } from './shared/providerAvailability';
 import type { ChatListPolicy } from '@/features/ai-providers/infrastructure/chatListGateway';
 
 function primarySpecFor(row: AIModel | null, capability: string) {
@@ -336,15 +337,23 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
   // It stays in the API key group only when it carries an API key of its own,
   // so the admin cannot save a tier with no key behind it. A provider without
   // a subscription keeps its place: a user's own key can still answer for it.
+  // Every provider is listed, so a provider without a usable model for this
+  // category stays visible and carries a red dot instead of vanishing from the
+  // dropdown. A provider the admin reaches only through a subscription keeps
+  // its place: a user's own key can still answer for it.
   const apiKeyProviders = useMemo(() => {
-    if (!oauthCategory || !caps?.enabled) return providers;
+    if (!oauthCategory || !caps?.enabled) return allProviders;
     const subscriptionOnly = new Set<string>(
       caps.providers
         .filter(p => p.has_api_key === false && (p.status === 'connected' || p.status === 'reauth_required'))
         .map(p => p.provider_code),
     );
-    return providers.filter(p => !subscriptionOnly.has(p.provider_code));
-  }, [providers, caps, oauthCategory]);
+    return allProviders.filter(p => !subscriptionOnly.has(p.provider_code));
+  }, [allProviders, caps, oauthCategory]);
+
+  // The providers that can actually serve this category: they carry a usable
+  // model, so their dot is green and their option is selectable.
+  const usableProviderIds = useMemo(() => new Set(providers.map(p => p.id)), [providers]);
 
   // An oauth tier must never read as an API-key tier of the same provider: it
   // would look valid while the subscription is gone, and Radix would swallow a
@@ -357,9 +366,9 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
       const known = oauthProviders.some(p => p.provider_code === currentModel.provider_code);
       return known ? `oauth:${currentModel.provider_code}` : '';
     }
-    const p = apiKeyProviders.find(p => p.provider_code === currentModel.provider_code);
+    const p = providers.find(p => p.provider_code === currentModel.provider_code);
     return p ? `api:${p.id}` : '';
-  }, [currentModel, apiKeyProviders, oauthProviders]);
+  }, [currentModel, providers, oauthProviders]);
 
   const [selection, setSelection] = useState(initialSelection);
 
@@ -429,14 +438,19 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
           <SelectContent>
             <SelectGroup>
               <SelectLabel className="text-[10px]">API key</SelectLabel>
-              {apiKeyProviders.map(p => (
-                <SelectItem key={p.id} value={`api:${p.id}`}>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs">{p.name}</span>
-                    <Badge variant="outline" className="text-[9px] py-0">{p.provider_code}</Badge>
-                  </div>
-                </SelectItem>
-              ))}
+              {apiKeyProviders.map(p => {
+                const usable = usableProviderIds.has(p.id);
+                return (
+                  <SelectItem key={p.id} value={`api:${p.id}`} disabled={!usable}
+                    data-status={usable ? 'green' : 'red'}>
+                    <div className="flex items-center gap-1.5">
+                      <span aria-hidden="true">{PROVIDER_STATUS_DOT[usable ? 'usable' : 'unusable']}</span>
+                      <span className="text-xs">{p.name}</span>
+                      <Badge variant="outline" className="text-[9px] py-0">{p.provider_code}</Badge>
+                    </div>
+                  </SelectItem>
+                );
+              })}
             </SelectGroup>
             {showAuthGroup && (
               <SelectGroup>
@@ -446,8 +460,10 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
                     key={o.oauth_provider}
                     value={`oauth:${o.provider_code}`}
                     disabled={o.status !== 'connected'}
+                    data-status={o.status === 'connected' ? 'green' : 'red'}
                   >
                     <div className="flex items-center gap-1.5">
+                      <span aria-hidden="true">{PROVIDER_STATUS_DOT[o.status === 'connected' ? 'usable' : 'unusable']}</span>
                       <span className="text-xs">{o.name ?? o.provider_code} — subscription</span>
                       <Badge variant="outline" className="text-[9px] py-0">
                         {o.status === 'connected' ? 'oauth' : 'reconnect'}

@@ -2,11 +2,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Bot } from 'lucide-react';
+import '@/i18n';
 import { DefaultModelSelector } from './DefaultModelSelector';
 import type { ChatListGroup, ChatListPolicy } from '@/features/ai-providers/infrastructure/chatListGateway';
 
 vi.mock('@/integrations/supabase/client', () => ({ supabase: { functions: { invoke: vi.fn(async () => ({ data: { enabled: false, providers: [] }, error: null })) } } }));
 vi.mock('@/hooks/useOpenRouterModels', () => ({ useOpenRouterModels: () => ({ data: [] }), extractSeries: () => '', formatPrice: () => '' }));
+
+/**
+ * The reasons now travel with the option they belong to, so they are read from
+ * the option's accessible name instead of a list under the dropdown.
+ */
+const providerOptionNames = (label = 'Primary') =>
+  within(screen.getByRole('combobox', { name: `${label} provider` }))
+    .getAllByRole('option')
+    .map(option => option.getAttribute('aria-label') ?? option.textContent ?? '');
 
 const group = (auth_method: 'api_key' | 'oauth', reason: ChatListGroup['reason'] = null) => ({
   provider_code: 'claude', auth_method, name: auth_method === 'oauth' ? 'Claude subscription' : 'Claude', reason,
@@ -31,7 +41,7 @@ describe('flagged Chat selector', () => {
     expect(screen.getAllByRole('group', { name: 'Auth' })).toHaveLength(3);
     const primary = screen.getByRole('combobox', { name: 'Primary provider' });
     expect(within(primary).getByRole('option', { name: /Auth · Claude subscription/ })).toBeDisabled();
-    expect(screen.getAllByText('Search transport not supported').length).toBeGreaterThan(0);
+    expect(providerOptionNames().some(name => name.includes('Search transport not supported'))).toBe(true);
     expect(screen.queryByText(/Last Resort \(Hardcoded\)/)).not.toBeInTheDocument();
   });
   it('shows Agent Auth groups and tool/fallback requirements for every slot', () => {
@@ -41,7 +51,7 @@ describe('flagged Chat selector', () => {
     expect(screen.getAllByRole('group', { name: 'Auth' })).toHaveLength(3);
     expect(screen.getByRole('combobox', { name: 'Primary model' })).toBeEnabled();
     expect(screen.getByText(/Every Auth tier requires a later active tool-capable API fallback/)).toBeInTheDocument();
-    expect(screen.getAllByText(/Subscription tool transport unavailable/).length).toBeGreaterThan(0);
+    expect(providerOptionNames().some(name => name.includes('Subscription tool transport unavailable'))).toBe(true);
     expect(screen.queryByText(/Last Resort \(Hardcoded\)/)).not.toBeInTheDocument();
   });
   it('keeps a saved Agent Auth choice disabled with its exact tool flag reason', () => {
@@ -80,7 +90,7 @@ describe('flagged Chat selector', () => {
     expect(screen.getAllByRole('group', { name: 'API' })).toHaveLength(3);
     expect(screen.getAllByRole('group', { name: 'Auth' })).toHaveLength(3);
     expect(screen.getByRole('combobox', { name: 'Primary model' })).toBeEnabled();
-    expect(screen.getAllByText(/Triage requires max_tokens: 200; OpenAI Codex Auth cannot honor this output cap/).length).toBeGreaterThan(0);
+    expect(providerOptionNames().some(name => name.includes('Triage requires max_tokens: 200; OpenAI Codex Auth cannot honor this output cap'))).toBe(true);
     expect(screen.getByText(/Claude Auth uses prompt-requested JSON, validated by the strict parser/)).toBeInTheDocument();
     expect(screen.queryByText(/Last Resort \(Hardcoded\)/)).not.toBeInTheDocument();
   });
@@ -125,6 +135,6 @@ describe('flagged Chat selector', () => {
     expect(within(screen.getAllByRole('group', { name: 'API' })[0]).getByRole('option')).toBeDisabled();
     expect(screen.getByRole('combobox', { name: 'Primary provider' })).toBeDisabled();
     expect(screen.getByRole('combobox', { name: 'Primary model' })).toBeDisabled();
-    expect(screen.getAllByText(/API key required/).length).toBeGreaterThan(0);
+    expect(providerOptionNames().some(name => name.includes('API key required'))).toBe(true);
   });
 });
