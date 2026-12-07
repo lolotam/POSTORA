@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_supabase_migrations_20261114160100_analytics_legacy_bootstrap_cron_sql", "label": "20261114160100_analytics_legacy_bootstrap_cron.sql", "file_type": "code", "source_file": "supabase/migrations/20261114160100_analytics_legacy_bootstrap_cron.sql", "source_location": null}], "edges": []}

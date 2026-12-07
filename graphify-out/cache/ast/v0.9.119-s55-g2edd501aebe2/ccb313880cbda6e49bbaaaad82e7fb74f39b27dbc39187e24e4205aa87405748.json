@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_supabase_migrations_20260930110000_activate_whatsapp_scheduled_sender_sql", "label": "20260930110000_activate_whatsapp_scheduled_sender.sql", "file_type": "code", "source_file": "supabase/migrations/20260930110000_activate_whatsapp_scheduled_sender.sql", "source_location": null}], "edges": []}

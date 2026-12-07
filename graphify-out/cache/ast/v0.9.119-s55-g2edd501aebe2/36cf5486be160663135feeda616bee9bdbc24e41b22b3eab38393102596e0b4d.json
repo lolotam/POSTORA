@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_supabase_migrations_20261114160300_ai_agent_tool_capability_backfill_sql", "label": "20261114160300_ai_agent_tool_capability_backfill.sql", "file_type": "code", "source_file": "supabase/migrations/20261114160300_ai_agent_tool_capability_backfill.sql", "source_location": null}], "edges": []}

@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_supabase_migrations_20261206160100_atlascloud_image_provider_sql", "label": "20261206160100_atlascloud_image_provider.sql", "file_type": "code", "source_file": "supabase/migrations/20261206160100_atlascloud_image_provider.sql", "source_location": null}], "edges": []}

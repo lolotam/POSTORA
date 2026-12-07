@@ -64,6 +64,19 @@ const SHA_RE = /^[0-9a-f]{40}$/i;
 const ZERO_SHA = /^0{40}$/i;
 const SOURCE_EXT = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"]);
 
+// The gate diffs two full trees, so the buffer has to hold the worst diff the
+// repository can produce. `graphify-out/graph.json` is a single-line JSON
+// snapshot: on PR #706 a refresh turned it into a ~130 MB unified diff, which
+// overflowed the previous 64 MiB buffer and failed the gate with ENOBUFS.
+// 384 MiB keeps 3x headroom over that case and stays below V8's
+// MAX_STRING_LENGTH (536,870,888 chars), so the captured stdout is still a
+// valid string.
+export const GIT_DIFF_MAX_BUFFER = 384 * 1024 * 1024;
+
+// Blobs read for the suppression comparison can be large tracked source
+// files, so they get their own generous limit instead of the diff budget.
+const GIT_BLOB_MAX_BUFFER = 128 * 1024 * 1024;
+
 export class GateError extends Error {
   constructor(reason, detail = "") {
     super(detail ? `${reason}: ${detail}` : reason);
@@ -870,7 +883,7 @@ function decodeSourceBytes(bytes) {
 function readGitBlob(repo, treeish, filePath) {
   const result = spawnSync("git", ["cat-file", "-p", `${treeish}:${filePath}`], {
     cwd: repo,
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: GIT_BLOB_MAX_BUFFER,
     windowsHide: true,
   });
   if (result.status !== 0) {
@@ -1139,14 +1152,14 @@ export function assertSafeTemp(dir) {
   }
 }
 
-function runGit(repo, args, maxBuffer = 64 * 1024 * 1024) {
+function runGit(repo, args, maxBuffer = GIT_DIFF_MAX_BUFFER) {
   return spawnSync("git", args, { cwd: repo, encoding: "utf8", maxBuffer, windowsHide: true });
 }
 
-function gitOk(repo, args, reason) {
-  const result = runGit(repo, args);
-  if (result.status !== 0) {
-    throw new GateError(reason, `${result.stderr || result.stdout || "git failed"}`.slice(0, 2000));
+function gitOk(repo, args, reason, maxBuffer = GIT_DIFF_MAX_BUFFER) {
+  const result = runGit(repo, args, maxBuffer);
+  if (result.error || result.status !== 0) {
+    throw new GateError(reason, `${result.error?.message || result.stderr || result.stdout || "git failed"}`.slice(0, 2000));
   }
   return result.stdout;
 }
@@ -1155,9 +1168,9 @@ function readOptional(file) {
   return existsSync(file) ? readFileSync(file) : Buffer.from("");
 }
 
-export function readTreeDiff(repo, fromSha, toTree) {
-  const status = gitOk(repo, ["diff", "--find-renames=80%", "--name-status", "-z", fromSha, toTree], "git_diff_failed");
-  const patch = gitOk(repo, ["diff", "--find-renames=80%", "--unified=0", "--no-color", "--no-ext-diff", fromSha, toTree], "git_diff_failed");
+export function readTreeDiff(repo, fromSha, toTree, { maxBuffer = GIT_DIFF_MAX_BUFFER } = {}) {
+  const status = gitOk(repo, ["diff", "--find-renames=80%", "--name-status", "-z", fromSha, toTree], "git_diff_failed", maxBuffer);
+  const patch = gitOk(repo, ["diff", "--find-renames=80%", "--unified=0", "--no-color", "--no-ext-diff", fromSha, toTree], "git_diff_failed", maxBuffer);
   const names = parseNameStatusZ(status);
   const unified = parseUnifiedDiff(patch);
   const suppressions = suppressionDelta(repo, fromSha, toTree, names, unified);
