@@ -48,6 +48,8 @@ function useReasonText() {
         return t('adminai:reasonApiKeyAbsent', 'API key required.');
       case 'no_compatible_models':
         return t('adminai:reasonNoCompatibleModels', 'No compatible Chat models. Sync the catalogue in AI Providers.');
+      case 'no_compatible_category_models':
+        return t('adminai:reasonNoCompatibleCategoryModels', 'No compatible models. Sync the catalogue in AI Providers.');
       case 'no_compatible_triage_models':
         return t('adminai:reasonNoCompatibleTriageModels', 'No compatible Triage models. Sync the catalogue in AI Providers.');
       case 'unsupported_model':
@@ -96,13 +98,16 @@ export function GroupedChatTier({ label, groups, current, onSelect, onDraftChang
               const status = providerAvailability(g, fallbackReason);
               const unusable = status.availability === 'unusable';
               const reason = status.reason ? reasonText(status.reason, g.provider_code) : null;
-              // The dot and the name stay visible in the closed dropdown; the
-              // reason travels with the option as its tooltip and as part of
-              // its accessible name, so a red option explains itself.
-              const visible = `${PROVIDER_STATUS_DOT[status.availability]} ${groupName(method)} · ${g.name} (${g.provider_code})`;
+              // The dot and the name stay visible in the closed dropdown, and a
+              // disabled option carries its reason in the text as well: the
+              // admin reads why the option is closed without hovering it. The
+              // reason travels with the option's tooltip and its accessible
+              // name too, so a red option explains itself.
+              const base = `${PROVIDER_STATUS_DOT[status.availability]} ${groupName(method)} · ${g.name} (${g.provider_code})`;
+              const visible = reason ? `${base} — ${reason}` : base;
               const accessible = reason
-                ? `${visible} — ${t('adminai:providerStatusUnavailable', 'unavailable')}: ${reason}`
-                : `${visible} — ${t('adminai:providerStatusUsable', 'usable')}`;
+                ? `${base} — ${t('adminai:providerStatusUnavailable', 'unavailable')}: ${reason}`
+                : `${base} — ${t('adminai:providerStatusUsable', 'usable')}`;
               return <option key={identity(g.provider_code, method)} value={identity(g.provider_code, method)}
                 disabled={unusable} data-status={unusable ? 'red' : 'green'}
                 title={reason ?? undefined} aria-label={accessible}>
@@ -141,7 +146,10 @@ export function GroupedChatModelSelector({ title, description, icon: Icon, polic
   const fallbackReason: ProviderReason =
     category === 'agent' ? 'no_compatible_agent_models'
       : category === 'agent_triage' ? 'no_compatible_triage_models'
-        : 'no_compatible_models';
+        // The Search category is not the Chat one: its fallback reason names
+        // no category at all.
+        : category === 'search' ? 'no_compatible_category_models'
+          : 'no_compatible_models';
   return <Card><CardHeader><CardTitle className="flex items-center gap-2 text-base"><Icon className="h-5 w-5" />{title}</CardTitle><CardDescription>{description}</CardDescription></CardHeader>
     <CardContent className="space-y-3">
       {saveError && <p role="alert" className="text-sm text-destructive">{saveError} Choose the model again to retry.</p>}

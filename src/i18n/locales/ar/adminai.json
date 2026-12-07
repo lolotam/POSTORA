@@ -36,6 +36,7 @@
   "reasonFlagOff": "استدعاءات الاشتراك متوقفة.",
   "reasonNoCompatibleAgentModels": "مفيش موديلات Agent أكيدة من ناحية الأدوات. اعمل sync أو ظبّط قدرة الأدوات في AI Providers.",
   "reasonNoCompatibleModels": "مفيش موديلات Chat متوافقة. اعمل sync للكتالوج في AI Providers.",
+  "reasonNoCompatibleCategoryModels": "مفيش موديلات متوافقة. اعمل sync للكتالوج في AI Providers.",
   "reasonNoCompatibleTriageModels": "مفيش موديلات Triage متوافقة. اعمل sync للكتالوج في AI Providers.",
   "reasonNotConnected": "وصّل اشتراك في AI Providers.",
   "reasonOauthMaxTokensUnsupported": "الـ Triage محتاج max_tokens: 200؛ و OpenAI Codex Auth مش قادر يحترم السقف ده.",
