@@ -58,6 +58,12 @@ const accountRead = vi.hoisted(() => ({
       }>)
     | null,
 }));
+/** The auth events the client hands over. The card watches them itself. */
+type AuthEventSession = { user?: { id?: string | null } | null; session_id?: string } | null;
+const authStateListeners = vi.hoisted(
+  () => new Set<(event: string, session: AuthEventSession) => void>(),
+);
+
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke },
@@ -73,8 +79,38 @@ vi.mock("@/integrations/supabase/client", () => ({
       ),
       order: vi.fn().mockResolvedValue({ data: [], error: null }),
     })),
+    auth: {
+      onAuthStateChange: vi.fn((cb: (event: string, session: AuthEventSession) => void) => {
+        authStateListeners.add(cb);
+        return {
+          data: {
+            subscription: {
+              unsubscribe: vi.fn(() => {
+                authStateListeners.delete(cb);
+              }),
+            },
+          },
+        };
+      }),
+      getSession: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            session: authOwner.id
+              ? { user: { id: authOwner.id }, session_id: "session-1" }
+              : null,
+          },
+          error: null,
+        }),
+      ),
+    },
   },
 }));
+
+function emitAuthStateChange(event: string, session: AuthEventSession) {
+  for (const listener of authStateListeners) {
+    listener(event, session);
+  }
+}
 
 // The authenticated owner the component renders for. It is the scope every
 // owner-scoped read is made for.
@@ -151,8 +187,12 @@ vi.mock("@/hooks/useWhatsAppSetupSummary", () => ({
 
 const scannerMounts = vi.hoisted(() => ({
   counts: {} as Record<string, number>,
+  lastReconnectResult: undefined as unknown,
+  reconnectResultsCount: 0,
   reset() {
     this.counts = {};
+    this.lastReconnectResult = undefined;
+    this.reconnectResultsCount = 0;
   },
 }));
 
@@ -184,7 +224,15 @@ vi.mock("../WhatsAppQrScanner", async () => {
             </button>
           )}
           {onReconnectQr && (
-            <button data-testid="mock-retry-reconnect" onClick={() => void onReconnectQr()}>
+            <button
+              data-testid="mock-retry-reconnect"
+              onClick={() => {
+                void onReconnectQr().then((res) => {
+                  scannerMounts.lastReconnectResult = res;
+                  scannerMounts.reconnectResultsCount += 1;
+                });
+              }}
+            >
               Retry Reconnect Mock
             </button>
           )}
@@ -603,6 +651,295 @@ describe("WhatsAppSetup QR reconnect", () => {
 
     // Scanner must be remounted for the second id (fresh mount counter == 1)
     expect(scannerMounts.counts["qr-acc-2"]).toBe(1);
+  });
+
+  it.each([
+    ["a null payload", null],
+    ["a non-object string payload", "invalid"],
+    ["a non-object numeric payload", 123],
+    ["an array payload", []],
+    ["an undefined payload", undefined],
+  ])("treats reconnect with %s as failed, releases the lock, and never opens the scanner", async (_label, badData) => {
+    invoke
+      .mockResolvedValueOnce({ data: badData, error: null })
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
+        error: null,
+      });
+
+    renderSetup();
+
+    const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+    fireEvent.click(reconnectBtn);
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(reconnectBtn).toBeEnabled();
+
+    // Lock was released cleanly, so a subsequent retry succeeds and opens the scanner.
+    fireEvent.click(reconnectBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "qr-acc-1");
+    });
+  });
+
+  it.each([
+    {
+      scenario: "the owner signed out (QR response)",
+      event: "SIGNED_OUT",
+      session: null,
+      response: { data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" }, error: null },
+    },
+    {
+      scenario: "the owner signed out (error response)",
+      event: "SIGNED_OUT",
+      session: null,
+      response: { data: null, error: { message: "Bridge error" } },
+    },
+    {
+      scenario: "a different owner signed in (QR response)",
+      event: "SIGNED_IN",
+      session: { user: { id: "owner-2" }, session_id: "session-2" },
+      response: { data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" }, error: null },
+    },
+    {
+      scenario: "the same owner signed in again with a new session (QR response)",
+      event: "SIGNED_IN",
+      session: { user: { id: "owner-1" }, session_id: "session-2" },
+      response: { data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" }, error: null },
+    },
+    {
+      scenario: "the same owner signed in again with a new session (error response)",
+      event: "SIGNED_IN",
+      session: { user: { id: "owner-1" }, session_id: "session-2" },
+      response: { data: null, error: { message: "Bridge error" } },
+    },
+  ])("standalone list reconnect drops stale result after $scenario", async ({ event, session, response }) => {
+    const deferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string } | null;
+      error: { message: string } | null;
+    }>();
+    invoke.mockReturnValue(deferred.promise);
+
+    renderSetup();
+    // Allow mount getSession seed to complete.
+    await act(async () => {});
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "qr-acc-1" },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    await act(async () => {
+      emitAuthStateChange(event, session);
+    });
+
+    await act(async () => {
+      deferred.resolve(response);
+      await deferred.promise;
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it("drops a reconnect result that lands after a same-owner sign-in during mount hydration", async () => {
+    // The read of the live session of the mount is still in flight, so the component
+    // does not know yet which session it works under.
+    const sessionDeferred = makeDeferred<{
+      data: { session: { user: { id: string }; session_id: string } | null };
+      error: null;
+    }>();
+    const getSessionMock = supabase.auth.getSession as unknown as ReturnType<typeof vi.fn>;
+    getSessionMock.mockImplementationOnce(() => sessionDeferred.promise);
+
+    const deferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string } | null;
+      error: { message: string } | null;
+    }>();
+    invoke.mockReturnValue(deferred.promise);
+
+    renderSetup();
+
+    // The reconnect starts before the mount read lands.
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "qr-acc-1" },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    // The same owner signs in again with a new session while the mount read is still
+    // pending, so the observation cannot be compared with the session it replaces.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "owner-1" }, session_id: "session-2" });
+    });
+
+    await act(async () => {
+      deferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await deferred.promise;
+    });
+
+    // The mount read lands after the sign-in and changes nothing.
+    await act(async () => {
+      sessionDeferred.resolve({
+        data: { session: { user: { id: "owner-1" }, session_id: "session-1" } },
+        error: null,
+      });
+      await sessionDeferred.promise;
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it.each([
+    {
+      scenario: "the owner signed out",
+      event: "SIGNED_OUT",
+      session: null,
+    },
+    {
+      scenario: "a different owner signed in",
+      event: "SIGNED_IN",
+      session: { user: { id: "owner-2" }, session_id: "session-2" },
+    },
+    {
+      scenario: "the same owner signed in again with a new session",
+      event: "SIGNED_IN",
+      session: { user: { id: "owner-1" }, session_id: "session-2" },
+    },
+  ])("standalone scanner onReconnectQr callback drops stale result after $scenario", async ({ event, session }) => {
+    const retryDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invoke
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+        error: null,
+      })
+      .mockReturnValueOnce(retryDeferred.promise);
+
+    renderSetup();
+    await act(async () => {});
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByTestId("qr-scanner")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("mock-retry-reconnect"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      emitAuthStateChange(event, session);
+    });
+
+    await act(async () => {
+      retryDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-retry-qr", state: "connecting" },
+        error: null,
+      });
+      await retryDeferred.promise;
+    });
+
+    await waitFor(() => expect(scannerMounts.reconnectResultsCount).toBe(1));
+    expect(scannerMounts.lastReconnectResult).toBeNull();
+  });
+
+  it("keeps standalone list and scanner-callback reconnects working on TOKEN_REFRESHED with same session_id", async () => {
+    const listDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    const retryDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invoke.mockReturnValueOnce(listDeferred.promise).mockReturnValueOnce(retryDeferred.promise);
+
+    renderSetup();
+    await act(async () => {});
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      emitAuthStateChange("TOKEN_REFRESHED", { user: { id: "owner-1" }, session_id: "session-1" });
+    });
+
+    await act(async () => {
+      listDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "qr-after-refresh", state: "connecting" },
+        error: null,
+      });
+      await listDeferred.promise;
+    });
+
+    await waitFor(() => expect(screen.getByTestId("qr-scanner")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("mock-retry-reconnect"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      emitAuthStateChange("TOKEN_REFRESHED", { user: { id: "owner-1" }, session_id: "session-1" });
+    });
+
+    await act(async () => {
+      retryDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "retry-after-refresh", state: "connecting" },
+        error: null,
+      });
+      await retryDeferred.promise;
+    });
+
+    await waitFor(() => expect(scannerMounts.reconnectResultsCount).toBe(1));
+    expect(scannerMounts.lastReconnectResult).toEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({ qr: "retry-after-refresh" }),
+      }),
+    );
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the reconnect working after the same owner signed in again", async () => {
+    invoke.mockResolvedValue({
+      data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
+      error: null,
+    });
+
+    renderSetup();
+
+    // The owner signs out and signs back in as the same owner.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+      emitAuthStateChange("SIGNED_IN", { user: { id: "owner-1" }, session_id: "session-2" });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "qr-acc-1");
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -1,6 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -14,7 +13,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
 import { WhatsAppDiagnostics } from "@/components/messaging/WhatsAppDiagnostics";
-import { WhatsAppSetup, LIVE_SESSION_READ_TIMEOUT_MS, type QrLiveSessionCheck, type QrOnboardingSession, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
+import { WhatsAppSetup, type QrLiveSessionCheck, type QrOnboardingSession, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
 import { BringOverSetupBanner } from "@/components/messaging/BringOverSetupBanner";
 import { UndeliveredStoreOrdersBanner } from "@/components/dashboard/UndeliveredStoreOrdersBanner";
 import { WhatsAppPageHeader } from "@/components/whatsapp/WhatsAppPageHeader";
@@ -22,8 +21,31 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useMessagingAccounts, type MessagingAccount } from "@/hooks/useMessaging";
-import { supabase } from "@/integrations/supabase/client";
 import { useWhatsAppDisconnect } from "@/hooks/useWhatsAppConnect";
+import {
+  ANONYMOUS_QR_RECONNECT_SCOPE,
+  beginSetupUserScope,
+  bumpSetupQrAttemptSeq,
+  claimMountedSetupScope,
+  clearPendingProvisionedOnboarding,
+  ensureSetupAuthListener,
+  invalidateUserSetupSession,
+  notifyQrReconnectListeners,
+  pendingBelongsToAnotherSession,
+  readActiveSetupUserScope,
+  readPendingProvisionedOnboarding,
+  readSetupQrAttemptSeq,
+  readSetupQrOnboardingBusy,
+  readSetupQrReconnectingAccountId,
+  readSetupSessionEpoch,
+  releaseMountedSetupScope,
+  restoreActiveSetupScope,
+  storePendingProvisionedOnboarding,
+  subscribeQrReconnectLock,
+  tryAcquireSetupQrOnboardingLock,
+  tryAcquireSetupQrReconnectLock,
+  verifyLiveSession,
+} from "@/pages/whatsapp/setupQrReconnectStore";
 
 const TABS = ["connect", "webhooks", "diagnostics"] as const;
 type SetupTab = (typeof TABS)[number];
@@ -230,426 +252,6 @@ function lastConnectedMs(account: MessagingAccount): number {
   return Number.isFinite(updated) ? updated : 0;
 }
 
-/**
- * Module-level owner for the QR operation lock so leaving /messaging/whatsapp/setup
- * and returning while a reconnect_qr (or mismatch retry) is still in flight preserves
- * the disabled state and synchronous mutual exclusion across Setup remounts. The same
- * slot holds a QR onboarding (create_and_get_qr), so a reconnect and an onboarding
- * exclude each other across Connect-tab switches and route remounts too.
- *
- * Scoped by authenticated user id and cleared on sign-out so signing out and signing
- * in as another user (or re-signing in) without a full page reload never inherits a
- * previous session's pending reconnect, and a stale request settling later can only
- * release the exact (userScope, token) entry it acquired. An onboarding lock is the
- * exception: its request is still running on the server, so it survives the sign-out
- * and is released by the request itself.
- *
- * A module-level store is smaller and fits better than an app-level Context here:
- * WhatsAppWorkspaceProvider unmounts whenever the user leaves /messaging/whatsapp/*,
- * and the lock is transient UI state owned only by the Setup route rather than global
- * app state.
- */
-const ANONYMOUS_QR_RECONNECT_SCOPE = "__anonymous__";
-
-/**
- * The one QR slot an owner can hold at a time. `reconnect` and `onboarding` are mutually
- * exclusive: a `reconnect_qr` and a `create_and_get_qr` must never run for the same owner
- * at the same time, not even when one of them was started before the other component
- * (re)mounted, because the slot lives above the component.
- */
-type SetupQrOperationLock =
-  | { kind: "reconnect"; accountId: string; token: symbol }
-  | { kind: "onboarding"; token: symbol };
-
-const setupQrReconnectLocksByUser = new Map<string, SetupQrOperationLock>();
-const userSessionEpochs = new Map<string, number>();
-/**
- * How many QR attempts each owner has started, per owner scope.
- *
- * The counter lives above the component because an attempt outlives the component that
- * started it: the owner can leave the Setup route and come back while the attempt's
- * reconciliation is still running, and the attempt that comes back has to be able to
- * tell that the result it is waiting for belongs to an attempt that has been
- * superseded. A counter kept inside the component would be reset by the remount, and
- * the superseded attempt would look current again.
- */
-const userQrAttemptSeqs = new Map<string, number>();
-const setupQrReconnectListeners = new Set<() => void>();
-/**
- * A `create_and_get_qr` that provisioned an account while its component was unmounted.
- * The provisioned account id is kept here so the scanner can still be opened for it when
- * the owner comes back, instead of leaving the Evolution instance orphaned until the
- * server sweeps it.
- */
-const pendingProvisionedOnboardingByUser = new Map<
-  string,
-  { accountId: string; epoch: number; sessionId: string | null }
->();
-let activeSetupUserScope: string | null = null;
-let lastObservedAuthUserId: string | null | undefined = undefined;
-/**
- * The Supabase session id of the last auth event that was observed.
- *
- * It tells two logins of the same user apart: a refreshed token keeps the session id,
- * while a new login replaces it. `undefined` means "not known yet", which is different
- * from `null`, which means "known to be gone".
- */
-let lastObservedAuthSessionId: string | null | undefined = undefined;
-let authListenerSubscription: { unsubscribe?: () => void } | null = null;
-
-function notifyQrReconnectListeners(): void {
-  for (const listener of setupQrReconnectListeners) {
-    listener();
-  }
-}
-
-/**
- * Moves the attempt counter of one owner scope.
- *
- * Every attempt moves it, so a guard that was captured for an earlier attempt stops
- * answering "yes" as soon as a newer attempt starts, no matter which component
- * instance the newer attempt was started from.
- */
-function bumpSetupQrAttemptSeq(userScopeKey: string): void {
-  userQrAttemptSeqs.set(userScopeKey, (userQrAttemptSeqs.get(userScopeKey) ?? 0) + 1);
-}
-
-function invalidateUserSetupSession(
-  userScopeKey: string,
-  options?: { clearActiveIfMatching?: boolean },
-): void {
-  userSessionEpochs.set(userScopeKey, (userSessionEpochs.get(userScopeKey) ?? 0) + 1);
-  // Every attempt that ran under the ended session is dead, so the attempt counter of
-  // this scope moves with the epoch. A new session starts its attempts from a counter
-  // no earlier capture can match.
-  bumpSetupQrAttemptSeq(userScopeKey);
-  if (options?.clearActiveIfMatching && activeSetupUserScope === userScopeKey) {
-    activeSetupUserScope = null;
-  }
-  // A provisioned account from the ended session can never be resumed by it.
-  pendingProvisionedOnboardingByUser.delete(userScopeKey);
-  const lock = setupQrReconnectLocksByUser.get(userScopeKey);
-  // A reconnect lock dies with its session, but an onboarding lock outlives it: the
-  // `create_and_get_qr` request is still running on the server, so releasing the slot
-  // here would let the next session start a duplicate onboarding for the same owner.
-  // The lock is released by the request's own `finally` when it settles.
-  if (lock && lock.kind === "reconnect") {
-    setupQrReconnectLocksByUser.delete(userScopeKey);
-  }
-  // The epoch of this scope moved, so every reader of it has to look again: an open
-  // scanner belongs to the session that just ended and has to be closed.
-  notifyQrReconnectListeners();
-}
-
-/**
- * The id of the Supabase session a session object belongs to.
- *
- * Two logins of the same user are two different sessions, so the session id is what
- * tells "the owner refreshed their token" apart from "the owner signed in again and the
- * old session is over". The client exposes that id either directly on the session or
- * inside the access token, so both are read here.
- */
-function extractSupabaseSessionId(
-  session:
-    | Session
-    | { user?: { id?: string | null } | null; session_id?: unknown; access_token?: unknown }
-    | null,
-): string | null {
-  if (!session) return null;
-  const directSessionId = (session as { session_id?: unknown }).session_id;
-  if (typeof directSessionId === "string" && directSessionId.length > 0) {
-    return directSessionId;
-  }
-  const accessToken = (session as { access_token?: unknown }).access_token;
-  if (typeof accessToken !== "string") return null;
-  const segments = accessToken.split(".");
-  if (segments.length !== 3) return null;
-  try {
-    const normalized = segments[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-    const payload = JSON.parse(atob(padded)) as { session_id?: unknown };
-    return typeof payload.session_id === "string" && payload.session_id.length > 0
-      ? payload.session_id
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function handleSetupAuthStateChange(
-  event: AuthChangeEvent,
-  session: { user?: { id?: string | null } | null; session_id?: unknown; access_token?: unknown } | null,
-): void {
-  const nextUserId =
-    typeof session?.user?.id === "string" && session.user.id.length > 0
-      ? session.user.id
-      : null;
-  const nextSessionId = extractSupabaseSessionId(session);
-
-  if (event === "SIGNED_OUT") {
-    const outgoingUserId =
-      lastObservedAuthUserId ??
-      (activeSetupUserScope !== null && activeSetupUserScope !== ANONYMOUS_QR_RECONNECT_SCOPE
-        ? activeSetupUserScope
-        : null);
-    lastObservedAuthUserId = null;
-    lastObservedAuthSessionId = null;
-    if (outgoingUserId) {
-      invalidateUserSetupSession(outgoingUserId, { clearActiveIfMatching: true });
-    }
-    return;
-  }
-
-  if (
-    lastObservedAuthUserId !== undefined &&
-    lastObservedAuthUserId !== null &&
-    lastObservedAuthUserId !== nextUserId
-  ) {
-    invalidateUserSetupSession(lastObservedAuthUserId, { clearActiveIfMatching: true });
-  } else if (
-    nextUserId !== null &&
-    lastObservedAuthUserId === nextUserId &&
-    typeof lastObservedAuthSessionId === "string" &&
-    typeof nextSessionId === "string" &&
-    lastObservedAuthSessionId !== nextSessionId
-  ) {
-    // The same user signed in again, so the session that started the pending work is
-    // over. A refreshed token keeps the session id and does not end up here.
-    invalidateUserSetupSession(nextUserId);
-  }
-  lastObservedAuthUserId = nextUserId;
-  lastObservedAuthSessionId = nextSessionId;
-}
-
-function ensureSetupAuthListener(): void {
-  if (typeof window === "undefined" || authListenerSubscription !== null) return;
-  if (typeof supabase?.auth?.onAuthStateChange !== "function") return;
-  const result = supabase.auth.onAuthStateChange((event, session) => {
-    handleSetupAuthStateChange(event, session);
-  });
-  authListenerSubscription = result?.data?.subscription ?? {};
-}
-
-function subscribeQrReconnectLock(listener: () => void): () => void {
-  setupQrReconnectListeners.add(listener);
-  return () => {
-    setupQrReconnectListeners.delete(listener);
-  };
-}
-
-function tryAcquireSetupQrReconnectLock(
-  userScopeKey: string,
-  accountId: string,
-): (() => void) | null {
-  if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
-  const token = Symbol(accountId);
-  setupQrReconnectLocksByUser.set(userScopeKey, { kind: "reconnect", accountId, token });
-  // Taking the slot starts an attempt, so the attempt counter of this owner moves: a
-  // result that belongs to an earlier attempt can no longer be applied, not even when
-  // the earlier attempt was started by a component instance that has been unmounted.
-  bumpSetupQrAttemptSeq(userScopeKey);
-  notifyQrReconnectListeners();
-  return () => {
-    const current = setupQrReconnectLocksByUser.get(userScopeKey);
-    if (current?.token !== token) return;
-    setupQrReconnectLocksByUser.delete(userScopeKey);
-    notifyQrReconnectListeners();
-  };
-}
-
-/**
- * Takes the same per-owner slot as a reconnect, so a `create_and_get_qr` and a
- * `reconnect_qr` exclude each other across remounts: whichever started first holds the
- * slot until it settles.
- */
-function tryAcquireSetupQrOnboardingLock(userScopeKey: string): (() => void) | null {
-  if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
-  const token = Symbol("qr-onboarding");
-  setupQrReconnectLocksByUser.set(userScopeKey, { kind: "onboarding", token });
-  // An onboarding is an attempt of its own, so it moves the attempt counter too: the
-  // result of a reconnect that is still running must not be applied after it.
-  bumpSetupQrAttemptSeq(userScopeKey);
-  notifyQrReconnectListeners();
-  return () => {
-    const current = setupQrReconnectLocksByUser.get(userScopeKey);
-    if (current?.token !== token) return;
-    setupQrReconnectLocksByUser.delete(userScopeKey);
-    notifyQrReconnectListeners();
-  };
-}
-
-/**
- * Keeps a provisioned account id for an onboarding that resolved while unmounted.
- *
- * The id is stored against the epoch the request captured, not against the epoch of
- * the moment it is stored: a session that ended while the request was running must
- * not hand a provisioned account to the next session.
- */
-function storePendingProvisionedOnboarding(
-  userScopeKey: string,
-  accountId: string,
-  capturedEpoch: number,
-  sessionId: string | null,
-): void {
-  if ((userSessionEpochs.get(userScopeKey) ?? 0) !== capturedEpoch) return;
-  pendingProvisionedOnboardingByUser.set(userScopeKey, {
-    accountId,
-    epoch: capturedEpoch,
-    sessionId,
-  });
-  notifyQrReconnectListeners();
-}
-
-/**
- * The provisioned account id of an onboarding that resolved while its component was
- * unmounted, or null when there is none or when it belongs to an ended session.
- *
- * The entry is only read here. It survives until the scanner completes, the owner
- * dismisses it, or the session ends, so a visit that leaves the scanner alone does
- * not lose the provisioned account.
- */
-function readPendingProvisionedOnboarding(userScopeKey: string): string | null {
-  const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
-  if (!pending) return null;
-  // The owner signed out or switched users while the onboarding was running, so the
-  // provisioned account belongs to a session that no longer exists.
-  if ((userSessionEpochs.get(userScopeKey) ?? 0) !== pending.epoch) return null;
-  return pending.accountId;
-}
-
-/**
- * Drops a provisioned account id that was never scanned.
- *
- * Only the account that was actually handled is dropped, so an older scanner closing
- * cannot wipe a newer provisioned account.
- */
-function clearPendingProvisionedOnboarding(
-  userScopeKey: string,
-  expectedAccountId: string,
-): void {
-  const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
-  if (!pending || pending.accountId !== expectedAccountId) return;
-  pendingProvisionedOnboardingByUser.delete(userScopeKey);
-  notifyQrReconnectListeners();
-}
-
-/** The outcome of a bounded live-session read. */
-type LiveSessionRead = { ok: true; session: Session | null } | { ok: false };
-
-/**
- * Reads the live authenticated session under a bounded deadline.
- *
- * A read that never settles would hold the caller's QR slot forever, so it is bounded
- * and fails closed: a session that cannot be read is a session that cannot be confirmed.
- */
-async function readLiveSessionBounded(): Promise<LiveSessionRead> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<{ ok: false }>((resolve) => {
-    timeoutId = setTimeout(() => resolve({ ok: false }), LIVE_SESSION_READ_TIMEOUT_MS);
-  });
-  try {
-    return await Promise.race([
-      supabase.auth
-        .getSession()
-        .then((result) => ({ ok: true as const, session: result.data?.session ?? null })),
-      timeoutPromise,
-    ]);
-  } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
-  }
-}
-
-/** A live-session verification, plus the id of the session that was read. */
-type LiveSessionVerification = QrLiveSessionCheck & { sessionId: string | null };
-
-/** The outcome of a verification whose session is gone or belongs to somebody else. */
-function endedSessionOutcome(): LiveSessionVerification {
-  return { status: "ended", active: false, accessToken: null, sessionId: null };
-}
-
-/**
- * The outcome of a verification whose session could not be read.
- *
- * A read that fails is not a proof that the session is over, so the session is reported
- * as unavailable unless its scope was invalidated while the read was in flight.
- */
-function unreadableSessionOutcome(isScopeIntact: () => boolean): LiveSessionVerification {
-  return {
-    status: isScopeIntact() ? "unavailable" : "ended",
-    active: false,
-    accessToken: null,
-    sessionId: null,
-  };
-}
-
-/**
- * Whether the provisioned account that is waiting to be scanned belongs to a session
- * that was replaced by a new login of the same owner.
- */
-function pendingBelongsToAnotherSession(
-  userScopeKey: string,
-  liveSessionId: string | null,
-): boolean {
-  if (!liveSessionId) return false;
-  const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
-  if (!pending?.sessionId) return false;
-  return pending.sessionId !== liveSessionId;
-}
-
-/**
- * Verifies that the live authenticated session still belongs to the owner that started
- * a request.
- *
- * The scope and epoch captured when the request started are checked before the session
- * read and again once it settles, because a session that ends while the read is in
- * flight must not pass the guard even when the read still answers with the same user id.
- *
- * The outcome distinguishes three cases, because they need different handling:
- * `active` (the session is the owner's), `ended` (it is gone, or it belongs to somebody
- * else) and `unavailable` (it could not be read at all, so it is neither confirmed nor
- * refuted).
- */
-async function verifyLiveSession(
-  startUserScope: string,
-  startUserEpoch: number,
-  expectedUserId: string | null,
-): Promise<LiveSessionVerification> {
-  const isScopeIntact = () =>
-    activeSetupUserScope === startUserScope &&
-    (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
-  if (!isScopeIntact()) return endedSessionOutcome();
-  if (typeof supabase?.auth?.getSession !== "function") {
-    return { status: "active", active: true, accessToken: null, sessionId: null };
-  }
-  let liveSession: LiveSessionRead;
-  try {
-    liveSession = await readLiveSessionBounded();
-  } catch {
-    return unreadableSessionOutcome(isScopeIntact);
-  }
-  if (!liveSession.ok) return unreadableSessionOutcome(isScopeIntact);
-  if (!isScopeIntact()) return endedSessionOutcome();
-  const liveUserId =
-    typeof liveSession.session?.user?.id === "string" ? liveSession.session.user.id : null;
-  if (liveUserId !== expectedUserId) {
-    // The live session belongs to somebody else. The auth event was not observed, so
-    // this is the only place that can tell the two apart, and the owner's scope has to
-    // be invalidated for an open scanner to be closed.
-    invalidateUserSetupSession(startUserScope);
-    return endedSessionOutcome();
-  }
-  const liveSessionId = extractSupabaseSessionId(liveSession.session);
-  if (pendingBelongsToAnotherSession(startUserScope, liveSessionId)) {
-    // The provisioned account belongs to a session that was replaced by a new login of
-    // the same user, so it is dropped with the session that created it.
-    invalidateUserSetupSession(startUserScope);
-    return endedSessionOutcome();
-  }
-  const accessToken =
-    typeof liveSession.session?.access_token === "string" ? liveSession.session.access_token : null;
-  return { status: "active", active: true, accessToken, sessionId: liveSessionId };
-}
-
 export default function Setup() {
   const { t } = useTranslation("whatsapp");
   const {
@@ -702,26 +304,30 @@ export default function Setup() {
   // from and back to Setup, while staying isolated per authenticated user.
   const prevUserScopeRef = useRef(userScopeKey);
   const mountedScopeSyncedRef = useRef(false);
-  const getQrReconnectingIdSnapshot = useCallback(() => {
-    const lock = setupQrReconnectLocksByUser.get(userScopeKey);
-    return lock && lock.kind === "reconnect" ? lock.accountId : null;
-  }, [userScopeKey]);
+  // The identity of this instance of the route. The mounted scope above the component
+  // is claimed with it, so the cleanup of an instance that was replaced does not clear
+  // the entry of the instance that took its place.
+  const mountedInstanceTokenRef = useRef(Symbol("setup-instance"));
+  const getQrReconnectingIdSnapshot = useCallback(
+    () => readSetupQrReconnectingAccountId(userScopeKey),
+    [userScopeKey],
+  );
   const qrReconnectingId = useSyncExternalStore(
     subscribeQrReconnectLock,
     getQrReconnectingIdSnapshot,
     getQrReconnectingIdSnapshot,
   );
-  const getQrOnboardingBusySnapshot = useCallback(() => {
-    const lock = setupQrReconnectLocksByUser.get(userScopeKey);
-    return Boolean(lock && lock.kind === "onboarding");
-  }, [userScopeKey]);
+  const getQrOnboardingBusySnapshot = useCallback(
+    () => readSetupQrOnboardingBusy(userScopeKey),
+    [userScopeKey],
+  );
   const qrOnboardingBusy = useSyncExternalStore(
     subscribeQrReconnectLock,
     getQrOnboardingBusySnapshot,
     getQrOnboardingBusySnapshot,
   );
   const getSessionEpochSnapshot = useCallback(
-    () => userSessionEpochs.get(userScopeKey) ?? 0,
+    () => readSetupSessionEpoch(userScopeKey),
     [userScopeKey],
   );
   // The epoch of the session the owner is working under. It moves whenever that
@@ -761,10 +367,10 @@ export default function Setup() {
   );
   const captureSessionGuard = useCallback(() => {
     const startUserScope = userScopeKey;
-    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
+    const startUserEpoch = readSetupSessionEpoch(startUserScope);
     return () =>
-      activeSetupUserScope === startUserScope &&
-      (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
+      readActiveSetupUserScope() === startUserScope &&
+      readSetupSessionEpoch(startUserScope) === startUserEpoch;
   }, [userScopeKey]);
   /**
    * A guard for a result that belongs to one attempt and to no later one.
@@ -780,12 +386,12 @@ export default function Setup() {
    */
   const captureAttemptGuard = useCallback(() => {
     const startUserScope = userScopeKey;
-    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
-    const startAttemptSeq = userQrAttemptSeqs.get(startUserScope) ?? 0;
+    const startUserEpoch = readSetupSessionEpoch(startUserScope);
+    const startAttemptSeq = readSetupQrAttemptSeq(startUserScope);
     return () =>
-      activeSetupUserScope === startUserScope &&
-      (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch &&
-      (userQrAttemptSeqs.get(startUserScope) ?? 0) === startAttemptSeq;
+      readActiveSetupUserScope() === startUserScope &&
+      readSetupSessionEpoch(startUserScope) === startUserEpoch &&
+      readSetupQrAttemptSeq(startUserScope) === startAttemptSeq;
   }, [userScopeKey]);
   /**
    * Moves the attempt counter of the owner this page renders for.
@@ -807,7 +413,7 @@ export default function Setup() {
    */
   const captureLiveSessionGuard = useCallback((): QrOnboardingSession => {
     const startUserScope = userScopeKey;
-    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
+    const startUserEpoch = readSetupSessionEpoch(startUserScope);
     const expectedUserId =
       startUserScope === ANONYMOUS_QR_RECONNECT_SCOPE ? null : startUserScope;
     // The session id of the session that was verified. A later verification that reads a
@@ -964,14 +570,21 @@ export default function Setup() {
     prevUserScopeRef.current = userScopeKey;
     const isInitialSync = !mountedScopeSyncedRef.current;
     mountedScopeSyncedRef.current = true;
-    const previousActiveScope = activeSetupUserScope;
+    const previousActiveScope = readActiveSetupUserScope();
+
+    // The scope this instance renders for is claimed above the component, so the auth
+    // listener can recognise a sign-in of this owner even when no render follows it.
+    claimMountedSetupScope(mountedInstanceTokenRef.current, userScopeKey);
 
     if (isInitialSync || prevScope !== userScopeKey) {
-      activeSetupUserScope = userScopeKey;
-      lastObservedAuthUserId = userScopeKey !== ANONYMOUS_QR_RECONNECT_SCOPE ? userScopeKey : null;
-      // The session of the new scope is unknown until an auth event reports it, so the
-      // previous scope's session id must not be compared against it.
-      lastObservedAuthSessionId = undefined;
+      beginSetupUserScope(userScopeKey);
+    } else {
+      // The scope of the page did not change, so the block above did not restore it.
+      // A sign-out that was followed by a sign-in of the same owner — which arrives in
+      // one batch, while this page stays mounted — clears the scope without the scope
+      // of the page ever changing, and the page would drop its own answers from then
+      // on.
+      restoreActiveSetupScope(userScopeKey);
     }
     if (prevScope !== userScopeKey) {
       invalidateUserSetupSession(prevScope);
@@ -1012,6 +625,7 @@ export default function Setup() {
     const tabNavigationKey = tabNavigationKeyRef;
     const blockedCleanupToken = blockedCleanupTokenRef;
     const cleanupNavigation = cleanupNavigationRef;
+    const mountedInstanceToken = mountedInstanceTokenRef.current;
     return () => {
       isMountedRef.current = false;
       pendingDisconnectedIds.clear();
@@ -1020,6 +634,9 @@ export default function Setup() {
       tabNavigationKey.current = null;
       blockedCleanupToken.current = null;
       cleanupNavigation.current = null;
+      // Only the instance that owns the mounted scope releases it: an instance that
+      // was replaced must not clear the entry of the instance that took its place.
+      releaseMountedSetupScope(mountedInstanceToken);
     };
   }, []);
 
