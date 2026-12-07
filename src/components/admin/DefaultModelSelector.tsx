@@ -1,4 +1,5 @@
 import { useState, useMemo, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from '@/components/ui/card';
@@ -313,7 +314,11 @@ interface TierSelectorProps {
 }
 
 function TierSelector({ label, icon, providers, allProviders, filteredModels, currentModel, onSelect, isSaving, category, modelNote }: TierSelectorProps) {
+  const { t } = useTranslation(['adminai']);
   const oauthCategory = isOAuthCategory(category);
+  // The reason a provider carries when it cannot serve this category. The copy
+  // names no category, because the same reason is asked for in every one.
+  const noModelsReason = t('adminai:reasonNoCompatibleCategoryModels', 'No compatible models. Sync the catalogue in AI Providers.');
   // The capabilities answer carries each provider's key status, which a
   // category that can be served by a subscription needs to tell an API-key
   // provider from a subscription-only one.
@@ -440,13 +445,20 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
               <SelectLabel className="text-[10px]">API key</SelectLabel>
               {apiKeyProviders.map(p => {
                 const usable = usableProviderIds.has(p.id);
+                // A provider with no usable model for this category says so in
+                // its own option: the reason is read where the choice is made,
+                // and it travels with the option's name and its tooltip.
+                const reason = usable ? null : noModelsReason;
                 return (
                   <SelectItem key={p.id} value={`api:${p.id}`} disabled={!usable}
-                    data-status={usable ? 'green' : 'red'}>
-                    <div className="flex items-center gap-1.5">
+                    data-status={usable ? 'green' : 'red'}
+                    title={reason ?? undefined}
+                    aria-label={reason ? `${p.name} ${p.provider_code} — ${reason}` : undefined}>
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <span aria-hidden="true">{PROVIDER_STATUS_DOT[usable ? 'usable' : 'unusable']}</span>
                       <span className="text-xs">{p.name}</span>
                       <Badge variant="outline" className="text-[9px] py-0">{p.provider_code}</Badge>
+                      {reason && <span className="text-[10px] text-muted-foreground">{reason}</span>}
                     </div>
                   </SelectItem>
                 );
@@ -455,22 +467,37 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
             {showAuthGroup && (
               <SelectGroup>
                 <SelectLabel className="text-[10px]">Auth (subscription)</SelectLabel>
-                {oauthProviders.map(o => (
-                  <SelectItem
-                    key={o.oauth_provider}
-                    value={`oauth:${o.provider_code}`}
-                    disabled={o.status !== 'connected'}
-                    data-status={o.status === 'connected' ? 'green' : 'red'}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <span aria-hidden="true">{PROVIDER_STATUS_DOT[o.status === 'connected' ? 'usable' : 'unusable']}</span>
-                      <span className="text-xs">{o.name ?? o.provider_code} — subscription</span>
-                      <Badge variant="outline" className="text-[9px] py-0">
-                        {o.status === 'connected' ? 'oauth' : 'reconnect'}
-                      </Badge>
-                    </div>
-                  </SelectItem>
-                ))}
+                {oauthProviders.map(o => {
+                  // A connected subscription with no model yet is not usable:
+                  // it carries a red dot and says why, exactly like a
+                  // disconnected one does.
+                  const usable = o.status === 'connected' && o.models.length > 0;
+                  const reason = o.status === 'reauth_required'
+                    ? t('adminai:reasonReauthRequired', 'Reauthentication required.')
+                    : o.status !== 'connected'
+                      ? t('adminai:reasonNotConnected', 'Connect a subscription in AI Providers.')
+                      : usable ? null : noModelsReason;
+                  const label = `${o.name ?? o.provider_code} — subscription ${o.status === 'connected' ? 'oauth' : 'reconnect'}`;
+                  return (
+                    <SelectItem
+                      key={o.oauth_provider}
+                      value={`oauth:${o.provider_code}`}
+                      disabled={!usable}
+                      data-status={usable ? 'green' : 'red'}
+                      title={reason ?? undefined}
+                      aria-label={reason ? `${label} — ${reason}` : undefined}
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span aria-hidden="true">{PROVIDER_STATUS_DOT[usable ? 'usable' : 'unusable']}</span>
+                        <span className="text-xs">{o.name ?? o.provider_code} — subscription</span>
+                        <Badge variant="outline" className="text-[9px] py-0">
+                          {o.status === 'connected' ? 'oauth' : 'reconnect'}
+                        </Badge>
+                        {reason && <span className="text-[10px] text-muted-foreground">{reason}</span>}
+                      </div>
+                    </SelectItem>
+                  );
+                })}
               </SelectGroup>
             )}
           </SelectContent>
