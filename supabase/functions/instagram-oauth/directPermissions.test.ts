@@ -3,6 +3,7 @@ import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import type { MetaOAuthReceipt } from "../_shared/metaOAuthAttemptStore.ts";
 import {
   type DirectPermissionEvidence,
+  exchangeDirectIdentity,
   extractDirectExchangePermissions,
   recordDirectInstagramPermissions,
 } from "./directPermissions.ts";
@@ -145,13 +146,101 @@ Deno.test("a permission list in an unusable shape is unknown, not a grant or a f
   }
 });
 
-Deno.test("legacy direct OAuth never fetches graph.instagram.com/v22.0/me/permissions", async () => {
-  const source = await Deno.readTextFile(new URL("./index.ts", import.meta.url));
-  assertEquals(source.includes("graph.instagram.com/v22.0/me/permissions"), false);
-  assertEquals(source.includes("/me/permissions"), false);
-  assertEquals(source.includes("readMetaPermissionList"), false);
-  assertEquals(source.includes("permissions_http_error"), false);
-  assertEquals(/state:\s*"failed"/.test(source), false);
+Deno.test("legacy direct exchange uses only token exchange permissions and never calls /me/permissions", async () => {
+  for (
+    const scenario of [
+      {
+        label: "granted comma-separated scopes",
+        tokenPayload: {
+          access_token: "short-token",
+          permissions: "instagram_business_manage_insights,instagram_business_basic",
+        },
+        profilePayload: {
+          id: CANONICAL_ID,
+          user_id: "igid-1",
+          username: "flexitolkw",
+          account_type: "BUSINESS",
+        },
+        expectedKind: "ok" as const,
+        expectedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
+        expectedShape: "string" as const,
+        expectedEvidence: {
+          state: "ok" as const,
+          grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
+        },
+      },
+      {
+        label: "omitted permissions stays unknown (never failed)",
+        tokenPayload: { access_token: "short-token" },
+        profilePayload: {
+          id: CANONICAL_ID,
+          user_id: "igid-1",
+          username: "flexitolkw",
+          account_type: "MEDIA_CREATOR",
+        },
+        expectedKind: "ok" as const,
+        expectedScopes: null,
+        expectedShape: "missing" as const,
+        expectedEvidence: { state: "unknown" as const },
+      },
+      {
+        label: "personal account preserves permission evidence without probing /me/permissions",
+        tokenPayload: { access_token: "short-token", permissions: ["instagram_business_basic"] },
+        profilePayload: { account_type: "PERSONAL" },
+        expectedKind: "personal" as const,
+        expectedScopes: ["instagram_business_basic"],
+        expectedShape: "array" as const,
+        expectedEvidence: {
+          state: "ok" as const,
+          grantedScopes: ["instagram_business_basic"],
+        },
+      },
+    ]
+  ) {
+    const requestedUrls: string[] = [];
+    const identity = await exchangeDirectIdentity({
+      code: "oauth-code",
+      appId: "app-id",
+      appSecret: "app-secret",
+      redirectUri: "https://api.postora.cloud/functions/v1/instagram-oauth",
+      fetcher: (url) => {
+        const href = String(url);
+        requestedUrls.push(href);
+        if (href === "https://api.instagram.com/oauth/access_token") {
+          return Promise.resolve(Response.json(scenario.tokenPayload));
+        }
+        if (href.startsWith("https://graph.instagram.com/v22.0/access_token?")) {
+          return Promise.resolve(Response.json({ access_token: "long-token", expires_in: 5184000 }));
+        }
+        if (href.startsWith("https://graph.instagram.com/v22.0/me?")) {
+          return Promise.resolve(Response.json(scenario.profilePayload));
+        }
+        throw new Error(`Unexpected provider endpoint requested: ${href}`);
+      },
+    });
+
+    assertEquals(requestedUrls.some((url) => url.includes("/permissions")), false, scenario.label);
+    assertEquals(requestedUrls.length, 3, scenario.label);
+    assertEquals(identity.kind, scenario.expectedKind, scenario.label);
+    assertEquals(identity.grantedScopes, scenario.expectedScopes, scenario.label);
+    assertEquals(identity.permissionEvidenceShape, scenario.expectedShape, scenario.label);
+    assertEquals(identity.evidence, scenario.expectedEvidence, scenario.label);
+  }
+
+  const errorUrls: string[] = [];
+  const rejected = await exchangeDirectIdentity({
+    code: "bad-code",
+    appId: "app-id",
+    appSecret: "app-secret",
+    redirectUri: "https://api.postora.cloud/functions/v1/instagram-oauth",
+    fetcher: (url) => {
+      errorUrls.push(String(url));
+      return Promise.resolve(Response.json({ error_message: "Invalid verification code" }, { status: 400 }));
+    },
+  });
+  assertEquals(errorUrls, ["https://api.instagram.com/oauth/access_token"]);
+  assertEquals(rejected.kind, "error");
+  assertEquals(rejected.evidence, { state: "unknown" });
 });
 
 Deno.test("the exchange's grant set is written once, fenced on the committed generation", async () => {
