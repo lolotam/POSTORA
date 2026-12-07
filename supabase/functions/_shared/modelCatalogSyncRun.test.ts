@@ -1352,7 +1352,10 @@ Deno.test("adversarial: an Atlas row an administrator turned off stays off even 
   // administrator's row is rewritten without being turned on.
   assertEquals(report.added, 1);
   assertEquals(report.updated, 1);
-  assertEquals(report.activated, report.added);
+  // The row that was added lands inactive (an administrator decides which
+  // models run), and the administrator's row is not turned on either: nothing
+  // was activated.
+  assertEquals(report.activated, 0);
   const patches = writes.filter((w) => w.table === "ai_models" && w.op === "update");
   assertEquals(patches.length, 1);
   const payload = patches[0].payload as Record<string, unknown>;
@@ -1523,23 +1526,17 @@ Deno.test("adversarial: two Atlas syncs at once cannot write a half-applied cata
 });
 
 /**
- * BUG 2 — a catalogue refresh keeps the OLD catalogue facts.
+ * A catalogue refresh applies the upstream price, not the stored one.
  *
- * The enrichment merges the stored atlas metadata OVER the freshly mapped one,
- * so the stored values win. A model whose price or categories changed
- * upstream therefore keeps its old price and its old categories for ever,
- * and the sync reports that it updated the row while the price it shows is
- * the one from the previous run.
+ * The catalogue decides the fields it owns (price, categories, edit, schema
+ * URL), so the fresh listing wins over what the row carries. The schema's own
+ * facts are a different thing: they are kept until the schema is read again.
  *
- * About: supabase/functions/_shared/modelCatalogSyncRun.ts:171
- *   (enrichAtlasCatalog: `{ ...(model.metadata.atlas), ...(storedAtlas ?? {}) }`)
- *   together with supabase/functions/_shared/modelCatalogSync.ts:522
+ * About: supabase/functions/_shared/modelCatalogSyncRun.ts
+ *   (enrichAtlasCatalog) together with supabase/functions/_shared/modelCatalogSync.ts
  *   (mapAtlasCatalog, which reads the upstream price and categories).
- *
- * The expected value is the upstream price; the actual value is the stored
- * one.
  */
-Deno.test("BUG (fails): a catalogue refresh must apply the upstream price, not keep the stored one", async () => {
+Deno.test("a catalogue refresh must apply the upstream price, not keep the stored one", async () => {
   const models = [{
     id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
     is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
@@ -1564,6 +1561,107 @@ Deno.test("BUG (fails): a catalogue refresh must apply the upstream price, not k
   assertEquals(atlas.price_per_image, 0.5);
 });
 
+Deno.test("a model whose schema facts are older than seven days are read again", async () => {
+  // The schema is the provider's own document and it changes: a model that
+  // starts taking two images must not stay frozen on the facts of a sync
+  // weeks ago.
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+    is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: { atlas: { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1"], facts_read_at: eightDaysAgo } },
+    updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  let asked = 0;
+  const fetchImpl = ((url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return Promise.resolve(new Response(JSON.stringify({ code: "200", data: [ATLAS_CATALOGUE[0]] }), { status: 200 }));
+    }
+    asked++;
+    return Promise.resolve(new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  const { db } = fakeDb({ models, settings: [] });
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  // The facts are stale, so the schema is read again, and the new facts win.
+  assertEquals(asked, 1);
+  const atlas = (models[0].metadata as Record<string, Record<string, unknown>>).atlas;
+  assertEquals(atlas.ratio_field, "size");
+  assertEquals(atlas.aspect_ratio_values, undefined);
+});
+
+Deno.test("a model whose schema facts are fresh are not read again", async () => {
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+    is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: {
+      atlas: {
+        ratio_field: "aspect_ratio",
+        aspect_ratio_values: ["1:1"],
+        facts_read_at: new Date().toISOString(),
+      },
+    },
+    updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  let asked = 0;
+  const fetchImpl = ((url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return Promise.resolve(new Response(JSON.stringify({ code: "200", data: [ATLAS_CATALOGUE[0]] }), { status: 200 }));
+    }
+    asked++;
+    return Promise.resolve(new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  const { db } = fakeDb({ models, settings: [] });
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  // The facts are fresh, so the schema is not read again.
+  assertEquals(asked, 0);
+  assertEquals((models[0].metadata as Record<string, Record<string, unknown>>).atlas.aspect_ratio_values, ["1:1"]);
+});
+
+Deno.test("the schema the catalogue names is the one that is read", async () => {
+  const seen: string[] = [];
+  const upstream = [{
+    model: "google/nano-banana-2/text-to-image", type: "Image", displayName: "Nano Banana 2",
+    categories: ["TEXT-TO-IMAGE"],
+    schema: "https://static.atlascloud.ai/model/schema/nano-banana-2.json",
+  }];
+  const fetchImpl = ((url: string) => {
+    seen.push(String(url));
+    if (String(url).includes("/api/v1/models")) {
+      return Promise.resolve(new Response(JSON.stringify({ code: "200", data: upstream }), { status: 200 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  const { db } = fakeDb({ models: [], settings: [] });
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  // The provider's own schema URL is read, not one rebuilt from the model id.
+  assertEquals(seen.includes("https://static.atlascloud.ai/model/schema/nano-banana-2.json"), true);
+});
+
+Deno.test("adversarial: a catalogue that names a schema outside the schema host is refused", async () => {
+  const seen: string[] = [];
+  const upstream = [{
+    model: "google/nano-banana-2/text-to-image", type: "Image", displayName: "Nano Banana 2",
+    categories: ["TEXT-TO-IMAGE"],
+    schema: "https://evil.example/model/schema/nano-banana-2.json",
+  }];
+  const fetchImpl = ((url: string) => {
+    seen.push(String(url));
+    if (String(url).includes("/api/v1/models")) {
+      return Promise.resolve(new Response(JSON.stringify({ code: "200", data: upstream }), { status: 200 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  const rows = upsertedRows(writes);
+  const atlas = (rows[0].metadata as Record<string, Record<string, unknown>>).atlas;
+  // The document is not stored, and it is never fetched.
+  assertEquals(atlas.schema_url, undefined);
+  assertEquals(seen.includes("https://evil.example/model/schema/nano-banana-2.json"), false);
+});
+
 Deno.test("the AtlasCloud sync keeps the schema facts it already stored", async () => {
   const models = [{
     id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
@@ -1573,13 +1671,13 @@ Deno.test("the AtlasCloud sync keeps the schema facts it already stored", async 
     updated_at: "2026-12-07T00:00:00.000Z",
   }];
   let asked = 0;
-  const fetchImpl = (async (url: string) => {
+  const fetchImpl = ((url: string) => {
     if (String(url).includes("/api/v1/models")) {
-      return new Response(JSON.stringify({ code: "200", data: [ATLAS_CATALOGUE[0]] }), { status: 200 });
+      return Promise.resolve(new Response(JSON.stringify({ code: "200", data: [ATLAS_CATALOGUE[0]] }), { status: 200 }));
     }
     asked++;
-    return new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 });
-  }) as typeof fetch;
+    return Promise.resolve(new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
   const { db } = fakeDb({ models, settings: [] });
   await runCatalogSync(db, "atlascloud", fetchImpl);
   // The facts are known, so the schema is not read again.

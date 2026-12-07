@@ -1,7 +1,7 @@
 // Pure: turns a provider's /models catalogue into ai_models rows and plans the
 // DB diff. No I/O here — modelCatalogSyncRun.ts owns fetching and writing.
 
-import { atlasCategoriesAreEdit } from "./atlasCloudCatalogue.ts";
+import { atlasCategoriesAreEdit, atlasSchemaUrlOrNull } from "./atlasCloudCatalogue.ts";
 
 export type Capability = "chat" | "image" | "video" | "embedding" | "tts" | "stt" | "triage";
 
@@ -514,11 +514,15 @@ export function mapAtlasCatalog(data: unknown[]): MappedCatalog {
     const basePrice = typeof actual.base_price === "string" || typeof actual.base_price === "number"
       ? Number(actual.base_price)
       : null;
+    // The schema document is the one the catalogue names, and only when it
+    // points at the schema host: a row must never send the platform to a
+    // document somewhere else.
+    const schemaUrl = atlasSchemaUrlOrNull(str(row.schema));
     model.metadata = {
       atlas: {
         categories,
         edit: atlasCategoriesAreEdit(categories),
-        schema_url: str(row.schema),
+        ...(schemaUrl ? { schema_url: schemaUrl } : {}),
         ...(basePrice !== null && Number.isFinite(basePrice) ? { price_per_image: basePrice } : {}),
       },
     };

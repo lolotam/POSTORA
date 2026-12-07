@@ -2,7 +2,14 @@ import {
   type ExistingModelRow, type MappedCatalog, type ModelUpdate, mapAnthropicCatalog, mapAtlasCatalog, mapDeepSeekCatalog, mapGeminiCatalog,
   mapIdOnlyChatCatalog, mapOpenAICatalog, mapOpenRouterCatalog, mapVercelCatalog, mapXaiCatalog, planCatalogSync,
 } from "./modelCatalogSync.ts";
-import { ATLAS_CATALOGUE_URL, readAtlasModelFacts, type AtlasModelFacts } from "./atlasCloudCatalogue.ts";
+import {
+  ATLAS_CATALOGUE_URL,
+  ATLAS_FACT_FIELDS,
+  ATLAS_FACTS_MAX_AGE_MS,
+  atlasSchemaUrlOrNull,
+  readAtlasModelFacts,
+  type AtlasModelFacts,
+} from "./atlasCloudCatalogue.ts";
 import { resolveProviderKey } from "./providerKeys.ts";
 import { ProviderReadError } from "./providerEndpoint.ts";
 import { providerFetch } from './providerUrlPolicy.ts';
@@ -161,26 +168,62 @@ async function enrichAtlasCatalog(
   ctx: { fetchImpl: typeof fetch; signal?: AbortSignal },
 ): Promise<MappedCatalog> {
   const storedByModelId = new Map(existing.map((row) => [row.model_id, row]));
-  const pending: string[] = [];
+  // A model whose schema was never read comes first: it has no facts at all,
+  // while a stale fact set still works until it is read again.
+  const unread: string[] = [];
+  const stale: string[] = [];
+  const readAt = new Date().toISOString();
   for (const model of catalogue.models) {
     const stored = storedByModelId.get(model.model_id);
     const storedAtlas = atlasMeta(stored?.metadata);
     const facts = atlasFacts(storedAtlas);
-    // The stored facts are carried into the new metadata: a catalogue refresh
-    // must not drop what the previous sync learned about the model.
-    model.metadata = { ...model.metadata, atlas: { ...(model.metadata.atlas as Record<string, unknown>), ...(storedAtlas ?? {}) } };
-    if (!facts) pending.push(model.model_id);
+    // The catalogue decides its own fields (price, categories, edit, schema
+    // URL) and the fresh listing always wins, so a price that changed
+    // upstream reaches the row. The schema's facts are a different thing:
+    // they are kept until the schema is read again.
+    const merged: Record<string, unknown> = {
+      ...factFields(storedAtlas),
+      ...((model.metadata?.atlas as Record<string, unknown> | undefined) ?? {}),
+    };
+    model.metadata = { ...model.metadata, atlas: merged };
+    if (!facts) {
+      unread.push(model.model_id);
+      continue;
+    }
+    const stamped = storedAtlas?.facts_read_at;
+    if (typeof stamped !== "string" || !stamped) {
+      // The facts were read before the timestamp existed, so their age is
+      // unknown: the clock starts now and the next sync re-reads them.
+      model.metadata = { ...model.metadata, atlas: { ...merged, facts_read_at: readAt } };
+      continue;
+    }
+    const age = Date.now() - Date.parse(stamped);
+    if (!Number.isFinite(age) || age > ATLAS_FACTS_MAX_AGE_MS) stale.push(model.model_id);
   }
+  const pending = [...unread, ...stale];
   if (!pending.length) return catalogue;
+
+  // The catalogue names the schema document of each model, and that URL is
+  // read instead of one rebuilt from the model id.
+  const schemaUrls = new Map<string, string>();
+  for (const model of catalogue.models) {
+    const url = atlasSchemaUrlOrNull((model.metadata?.atlas as Record<string, unknown> | undefined)?.schema_url);
+    if (url) schemaUrls.set(model.model_id, url);
+  }
 
   const read = await readAtlasModelFacts(pending, {
     fetchImpl: ctx.fetchImpl,
+    schemaUrls,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
   });
   for (const model of catalogue.models) {
     const facts = read.get(model.model_id);
     if (!facts) continue;
-    model.metadata = { ...model.metadata, atlas: { ...(model.metadata.atlas as Record<string, unknown>), ...facts } };
+    // A successful read replaces the stored facts entirely: a field the
+    // schema no longer declares must not survive in the row.
+    const next: Record<string, unknown> = { ...(model.metadata?.atlas as Record<string, unknown> | undefined) };
+    for (const field of ATLAS_FACT_FIELDS) delete next[field];
+    model.metadata = { ...model.metadata, atlas: { ...next, ...facts, facts_read_at: readAt } };
   }
   return catalogue;
 }
@@ -191,13 +234,30 @@ function atlasMeta(metadata: Record<string, unknown> | null | undefined): Record
   return atlas && typeof atlas === "object" && !Array.isArray(atlas) ? (atlas as Record<string, unknown>) : null;
 }
 
+/**
+ * The schema's own facts inside a stored `atlas` metadata part.
+ *
+ * The part also carries the catalogue's fields (price, categories, edit,
+ * schema URL), which are not facts and are never carried over from a stored
+ * row: the catalogue decides them.
+ */
+function factFields(atlas: Record<string, unknown> | null): Record<string, unknown> {
+  if (!atlas) return {};
+  const facts: Record<string, unknown> = {};
+  for (const field of ATLAS_FACT_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(atlas, field)) facts[field] = atlas[field];
+  }
+  return facts;
+}
+
 /** The schema facts of a stored `atlas` metadata part, or null when it has none. */
 function atlasFacts(atlas: Record<string, unknown> | null): AtlasModelFacts | null {
   if (!atlas) return null;
-  if (typeof atlas.ratio_field !== "string" && !atlas.input_image_field && atlas.allows_base64_output === undefined) {
-    return null;
-  }
-  return atlas as unknown as AtlasModelFacts;
+  // A fact set always carries the shape field, even when the schema declares
+  // no shape at all. Its absence means the schema was never read for this
+  // row, so there are no facts to keep.
+  if (!Object.prototype.hasOwnProperty.call(atlas, "ratio_field")) return null;
+  return factFields(atlas) as unknown as AtlasModelFacts;
 }
 
 type DbError = { message: string; code?: string } | null;
@@ -643,7 +703,11 @@ export async function runCatalogSync(
     }
   }
   return {
-    activated: addedCount + reactivatedCount,
+    // A row that lands active is only activated when the provider's rows land
+    // active. AtlasCloud's rows land inactive (an administrator decides), so
+    // adding one is not an activation: only a row that was switched off and
+    // is switched on again counts.
+    activated: (newRowsActive ? addedCount : 0) + reactivatedCount,
     added: addedCount, updated: updatedCount, deactivated: deactivatedCount,
     skipped: skippedCount,
     kept_in_use: plan.keptInUse, skipped_by_type: mapped.skippedByType, synced_at: now, dry_run: dryRun,
