@@ -51,7 +51,7 @@
 --   hand.
 --
 --   A persisted job row is not tied to the run under review: the query joins
---   the account's most recent persisted job. An account that became
+--   the account's single persisted job row. An account that became
 --   dispatchable again after its inputs moved can therefore show an EARLIER
 --   attempt's state and reason_code before the new run records an outcome.
 --   Reconcile the job with the run under review and verify BOTH its state and
@@ -200,7 +200,7 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        --      'bootstrap_no_story_gain' — treat these as inventory-only flags
        --      and use the persisted job's reason_code for actual live refusals.
        --      RECONCILE THE JOB WITH THE RUN UNDER REVIEW FIRST: the joined
-       --      job row is the account's most recent persisted job, NOT a result
+       --      job row is the account's single persisted job row, NOT a result
        --      tied to the run under review. An account can become dispatchable
        --      again once its inputs move and the dispatcher re-evaluates it, so
        --      an EARLIER attempt's state and reason_code can still be visible
