@@ -4251,4 +4251,113 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       vi.useRealTimers();
     }
   });
+
+  it("aborts and bounds a hung compensating media DELETE so executingRef and the reservation release (#705 P2-1/P2-2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      const baseFrom = (supabase.from as Mock).getMockImplementation();
+      if (!baseFrom) throw new Error("Expected base supabase.from mock");
+
+      const deleteSignals: AbortSignal[] = [];
+      let simulatePartialHangingDelete = true;
+      (supabase.from as Mock).mockImplementation((table: string) => {
+        if (table === "media_files" && simulatePartialHangingDelete) {
+          return {
+            insert: () => ({
+              select: async () => ({
+                data: [{ id: "partial-1" }],
+                error: null,
+              }),
+            }),
+            delete: () => ({
+              in: () => {
+                let attachedSignal: AbortSignal | undefined;
+                let deletePromise: Promise<unknown> | null = null;
+                const getDeletePromise = () => {
+                  if (!deletePromise) {
+                    deletePromise = new Promise((_resolve, reject) => {
+                      if (attachedSignal) {
+                        const onAbort = () =>
+                          reject(new DOMException("The operation was aborted.", "AbortError"));
+                        if (attachedSignal.aborted) onAbort();
+                        else attachedSignal.addEventListener("abort", onAbort, { once: true });
+                      }
+                    });
+                  }
+                  return deletePromise;
+                };
+                const query = {
+                  abortSignal: (signal: AbortSignal) => {
+                    attachedSignal = signal;
+                    deleteSignals.push(signal);
+                    return query;
+                  },
+                  then: (
+                    onFulfilled?: ((value: unknown) => unknown) | null,
+                    onRejected?: ((reason: unknown) => unknown) | null,
+                  ) => getDeletePromise().then(onFulfilled, onRejected),
+                };
+                return query;
+              },
+            }),
+          };
+        }
+        return baseFrom(table);
+      });
+
+      const twoMediaNodes = publishNodes("partial-delete-timeout").map((node) =>
+        node.id === "m-1"
+          ? {
+              ...node,
+              data: {
+                mediaFiles: [
+                  { id: "f1", url: "https://cdn.example.com/1.jpg", type: "image" },
+                  { id: "f2", url: "https://cdn.example.com/2.jpg", type: "image" },
+                ],
+              },
+            }
+          : node,
+      );
+
+      const { result } = renderWorkflow();
+      let failedRun!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        failedRun = result.current.executeWorkflow(twoMediaNodes, publishEdges, undefined, "p-1");
+      });
+      await flushPendingPromises();
+      expect(result.current.isExecuting).toBe(true);
+      expect(deleteSignals).toHaveLength(1);
+      expect(deleteSignals[0].aborted).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+      expect(deleteSignals[0].aborted).toBe(true);
+      await act(async () => {
+        expect(await failedRun).toEqual({
+          status: "failed",
+          errors: ["Failed to save media attachment."],
+        });
+      });
+      expect(result.current.isExecuting).toBe(false);
+      expect(store.postInserts).toHaveLength(0);
+
+      // Both executingRef and the reservation slot were freed cleanly, so the same hook
+      // instance can publish immediately once the backend recovers.
+      simulatePartialHangingDelete = false;
+      await act(async () => {
+        const nextOutcome = await result.current.executeWorkflow(
+          publishNodes("recovered-after-delete-timeout"),
+          publishEdges,
+          undefined,
+          "p-1",
+        );
+        expect(nextOutcome.status).toBe("submitted");
+      });
+      expect(store.postInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

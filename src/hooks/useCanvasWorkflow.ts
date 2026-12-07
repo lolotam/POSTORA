@@ -727,12 +727,19 @@ type PlatformNodeData = {
 async function cleanupCreatedMediaRows(mediaFileIds: string[]): Promise<void> {
   if (mediaFileIds.length === 0) return;
   try {
-    const cleanupResult = await supabase
-      .from("media_files")
-      .delete()
-      .in("id", mediaFileIds);
-    if (cleanupResult?.error) {
-      console.error("Media cleanup error:", cleanupResult.error);
+    const outcome = await raceWithStepTimeout((signal) => {
+      const query = attachAbortSignal(
+        supabase.from("media_files").delete().in("id", mediaFileIds),
+        signal,
+      );
+      return Promise.resolve(query) as Promise<{ error?: unknown } | null | undefined>;
+    });
+    if (outcome.timedOut === true) {
+      console.error("Media cleanup timed out");
+      return;
+    }
+    if (outcome.value?.error) {
+      console.error("Media cleanup error:", outcome.value.error);
     }
   } catch (cleanupError) {
     console.error("Media cleanup error:", cleanupError);
@@ -1683,6 +1690,7 @@ export function useCanvasWorkflow() {
       const reservation = reservePendingSubmission(submission, authGeneration);
       if (reservation !== "reserved") {
         if (reservation === "capacity") {
+          console.warn("Canvas publish refused at capacity:", reservation);
           // Every reserved attempt of this owner is still running, so none of
           // them may be dropped to make room for this one.
           toast({
@@ -1693,6 +1701,7 @@ export function useCanvasWorkflow() {
           return { status: "failed", errors: [CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE] };
         }
         if (reservation === "capacity_unresolved") {
+          console.warn("Canvas publish refused at capacity:", reservation);
           // The store holds attempts whose outcome could not be confirmed. Their
           // post id and media rows are needed for a reconciliation, so none of
           // them is dropped to make room for this one.
