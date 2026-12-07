@@ -10,7 +10,7 @@ import { SyncAllButton } from '../SyncAllButton';
 // would hide exactly that, so the mock sits at the supabase client, which is
 // the boundary the whole app talks through.
 
-type InvokeResult = { data: unknown; error: null };
+type InvokeResult = { data: unknown; error: unknown };
 
 const { invoke, from } = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -44,6 +44,11 @@ const providerRows = [
   { id: 'prov-higgsfield', provider_code: 'higgsfield', name: 'Higgsfield', is_active: true },
 ];
 
+/** The same rows with the Higgsfield provider switched off. */
+const inactiveHiggsfieldRows = providerRows.map(row =>
+  row.provider_code === 'higgsfield' ? { ...row, is_active: false } : row,
+);
+
 const capability = (provider_code: string, oauth_provider: string, status: string, active: boolean, models: string[]) => ({
   provider_code, oauth_provider, name: provider_code, active, status,
   account_label: null, expires_at: null, models,
@@ -57,8 +62,14 @@ const unconnectedCapability = capability('moonshot', 'kimi-coding', 'not_connect
 function installNetwork(overrides: {
   hasKey?: (code: string) => boolean;
   fail?: (fn: string, action: unknown) => boolean;
+  /** Whether the platform Higgsfield answers as connected. */
+  connected?: boolean;
+  /** Whether the catalogue sync answers with a not-connected refusal. */
+  refuseSync?: boolean;
+  /** The provider rows the configuration read answers with. */
+  providers?: unknown[];
 } = {}) {
-  from.mockImplementation((table: string) => tableBuilder(table === 'ai_providers' ? providerRows : []));
+  from.mockImplementation((table: string) => tableBuilder(table === 'ai_providers' ? (overrides.providers ?? providerRows) : []));
   invoke.mockImplementation(async (fn: string, opts?: { body?: Record<string, unknown> }): Promise<InvokeResult> => {
     const action = opts?.body?.action;
     const providerCode = String(opts?.body?.provider_code ?? '');
@@ -87,7 +98,25 @@ function installNetwork(overrides: {
         error: null,
       };
     }
-    if (fn === 'higgsfield-oauth') return { data: { success: true }, error: null };
+    if (fn === 'higgsfield-oauth' && action === 'status') {
+      return { data: { success: true, connected: overrides.connected ?? true }, error: null };
+    }
+    if (fn === 'higgsfield-oauth' && action === 'sync_models') {
+      if (overrides.refuseSync) {
+        // The shape supabase-js really returns for a 409: no data and the
+        // original response on the error's context.
+        return {
+          data: null,
+          error: Object.assign(new Error('Edge Function returned a non-2xx status code'), {
+            context: new Response(
+              JSON.stringify({ error: 'Higgsfield is not connected.', code: 'HIGGSFIELD_NOT_CONNECTED' }),
+              { status: 409 },
+            ),
+          }),
+        };
+      }
+      return { data: { success: true }, error: null };
+    }
     return { data: {}, error: null };
   });
 }
@@ -176,6 +205,62 @@ describe('Sync all models', () => {
     const calls = invoke.mock.calls.map(call => call[0]);
     expect(calls).toContain('ai-config');
     expect(calls).toContain('ai-provider-auth');
+  });
+
+  it('never calls the Higgsfield catalogue sync while the provider is switched off', async () => {
+    installNetwork({ providers: inactiveHiggsfieldRows });
+    const { queryClient } = renderButton();
+    await waitForCapabilities(queryClient);
+    fireEvent.click(screen.getByRole('button', { name: /Sync all models/ }));
+
+    await waitFor(() => expect(screen.getByRole('list', { name: 'Sync all results' })).toBeInTheDocument());
+    const calls = invoke.mock.calls.map(call => [call[0], (call[1] as { body?: Record<string, unknown> } | undefined)?.body]);
+    // A provider the admin switched off is not synced, and not even read.
+    expect(calls.some(([fn]) => fn === 'higgsfield-oauth')).toBe(false);
+    // The other providers still went through.
+    expect(calls.some(([fn, body]) => fn === 'ai-config' && body?.action === 'sync-models')).toBe(true);
+  });
+
+  it('skips the Higgsfield catalogue when the platform is not connected', async () => {
+    installNetwork({ connected: false });
+    const { queryClient } = renderButton();
+    await waitForCapabilities(queryClient);
+    fireEvent.click(screen.getByRole('button', { name: /Sync all models/ }));
+
+    await waitFor(() => expect(screen.getByRole('list', { name: 'Sync all results' })).toBeInTheDocument());
+    // A platform that is not connected has nothing to sync: the row is
+    // skipped, not failed.
+    const row = screen.getByText(/higgsfield \(Higgsfield\)/);
+    expect(row.closest('li')).toHaveAttribute('data-status', 'skipped');
+    expect(screen.getByText(/Higgsfield is not connected/)).toBeInTheDocument();
+    const calls = invoke.mock.calls.map(call => [call[0], (call[1] as { body?: Record<string, unknown> } | undefined)?.body]);
+    expect(calls.some(([fn, body]) => fn === 'higgsfield-oauth' && body?.action === 'sync_models')).toBe(false);
+  });
+
+  it('syncs the Higgsfield catalogue when the provider is active and the platform is connected', async () => {
+    installNetwork();
+    const { queryClient } = renderButton();
+    await waitForCapabilities(queryClient);
+    fireEvent.click(screen.getByRole('button', { name: /Sync all models/ }));
+
+    await waitFor(() => expect(screen.getByRole('list', { name: 'Sync all results' })).toBeInTheDocument());
+    const calls = invoke.mock.calls.map(call => [call[0], (call[1] as { body?: Record<string, unknown> } | undefined)?.body]);
+    expect(calls.some(([fn, body]) => fn === 'higgsfield-oauth' && body?.action === 'sync_models')).toBe(true);
+    const row = screen.getByText(/higgsfield \(Higgsfield\)/);
+    expect(row.closest('li')).toHaveAttribute('data-status', 'ok');
+  });
+
+  it('reports a not-connected refusal from the Higgsfield catalogue sync as skipped', async () => {
+    installNetwork({ refuseSync: true });
+    const { queryClient } = renderButton();
+    await waitForCapabilities(queryClient);
+    fireEvent.click(screen.getByRole('button', { name: /Sync all models/ }));
+
+    await waitFor(() => expect(screen.getByRole('list', { name: 'Sync all results' })).toBeInTheDocument());
+    const row = screen.getByText(/higgsfield \(Higgsfield\)/);
+    // The function refuses with 409 when the platform connection is gone.
+    expect(row.closest('li')).toHaveAttribute('data-status', 'skipped');
+    expect(screen.getByText(/Higgsfield is not connected/)).toBeInTheDocument();
   });
 
   it('refreshes the subscription and the provider health reads after the sync', async () => {

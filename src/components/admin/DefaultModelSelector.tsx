@@ -319,6 +319,9 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
   // The reason a provider carries when it cannot serve this category. The copy
   // names no category, because the same reason is asked for in every one.
   const noModelsReason = t('adminai:reasonNoCompatibleCategoryModels', 'No compatible models. Sync the catalogue in AI Providers.');
+  // The reason a provider the admin switched off carries: it is not waiting
+  // for a catalogue, so it must not borrow the no-models reason.
+  const inactiveReason = t('adminai:reasonProviderInactive', 'Provider inactive.');
   // The capabilities answer carries each provider's key status, which a
   // category that can be served by a subscription needs to tell an API-key
   // provider from a subscription-only one.
@@ -448,7 +451,7 @@ function TierSelector({ label, icon, providers, allProviders, filteredModels, cu
                 // A provider with no usable model for this category says so in
                 // its own option: the reason is read where the choice is made,
                 // and it travels with the option's name and its tooltip.
-                const reason = usable ? null : noModelsReason;
+                const reason = usable ? null : p.is_active ? noModelsReason : inactiveReason;
                 return (
                   <SelectItem key={p.id} value={`api:${p.id}`} disabled={!usable}
                     data-status={usable ? 'green' : 'red'}

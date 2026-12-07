@@ -40,12 +40,24 @@ export function SyncAllButton() {
         .map(provider => ({ code: provider.provider_code, kind: 'oauth' as const, oauthProvider: provider.oauth_provider }))
     : [];
 
+  // A Higgsfield the admin switched off is listed so the row says why it was
+  // left alone, but it is never synced: nothing is fetched behind the admin's
+  // back. Whether the platform connection is live is read when the sync runs,
+  // so a disconnected Higgsfield is reported as skipped instead of failing.
+  const higgsfieldProvider = (aiConfig?.providers ?? [])
+    .find(provider => provider.provider_code === 'higgsfield');
+  const higgsfieldTargets: SyncAllTarget[] = higgsfieldProvider
+    ? [{
+        code: 'higgsfield',
+        kind: 'higgsfield' as const,
+        ...(higgsfieldProvider.is_active ? {} : { skip: 'inactive' as const }),
+      }]
+    : [];
+
   const targets: SyncAllTarget[] = [
     ...apiKeyTargets,
     ...oauthTargets,
-    ...((aiConfig?.providers ?? []).some(provider => provider.provider_code === 'higgsfield')
-      ? [{ code: 'higgsfield', kind: 'higgsfield' as const }]
-      : []),
+    ...higgsfieldTargets,
   ];
 
   const run = () => syncAll.mutate(targets, {

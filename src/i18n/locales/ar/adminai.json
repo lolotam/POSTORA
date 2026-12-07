@@ -48,6 +48,7 @@
   "reasonToolsUnsupported": "الموديل مالهوش قدرة أدوات أكيدة.",
   "reasonTriageApiUnsupported": "نقل Claude API مش مدعوم للـ Triage. اختر Claude Auth أو موديل API متوافق.",
   "reasonUnsupportedModel": "الموديل مش مدعوم في نقل الاشتراك.",
+  "skipHiggsfieldNotConnected": "Higgsfield مش متوصّل.",
   "skipNoApiKey": "مفيش مفتاح API مُهيّأ.",
   "skipNotConnected": "الاشتراك مش متوصّل.",
   "skipProviderInactive": "المزوّد متوقّف.",

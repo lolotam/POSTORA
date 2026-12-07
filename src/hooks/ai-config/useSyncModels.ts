@@ -1,5 +1,6 @@
 import { CHAT_LIST_POLICY_QUERY_KEY } from '@/features/ai-providers/infrastructure/chatListGateway';
 import { aiProviderAuthGateway, type AiOAuthCapabilities, type OAuthProviderId } from '@/features/ai-providers/infrastructure/aiProviderAuthGateway';
+import { higgsfieldGateway } from '@/features/ai-providers/infrastructure/higgsfieldGateway';
 import { AI_PROVIDER_AUTH_QUERY_KEY, useAiProviderAuthCapabilities } from '@/hooks/ai-config/useAiProviderAuth';
 import { AI_PROVIDER_HEALTH_QUERY_KEY } from '@/hooks/ai-config/queryKeys';
 import { useAIConfiguration, type AIProvider } from '@/hooks/useAIConfiguration';
@@ -48,6 +49,12 @@ export interface SyncAllTarget {
   kind: SyncAllKind;
   /** The pi-ai provider id of a subscription (anthropic, openai-codex, ...). */
   oauthProvider?: string;
+  /**
+   * Why this target is not synced at all, when the caller already knows. The
+   * target still appears in the results so the admin reads why it was left
+   * alone instead of wondering where it went.
+   */
+  skip?: 'inactive';
 }
 
 export interface SyncAllResult {
@@ -72,6 +79,7 @@ interface SyncMessages {
   inactive: string;
   notConnected: string;
   noApiKey: string;
+  higgsfieldNotConnected: string;
 }
 
 /**
@@ -103,6 +111,7 @@ function skipReason(
   providers: AIProvider[] | undefined,
   messages: SyncMessages,
 ): string | null {
+  if (target.skip === 'inactive') return messages.inactive;
   if (target.kind === 'api_key') {
     const provider = providers?.find(p => p.provider_code === target.code);
     if (provider && !provider.is_active) return messages.inactive;
@@ -115,31 +124,60 @@ function skipReason(
     if (provider.status !== 'connected') return messages.notConnected;
     return null;
   }
+  // The Higgsfield catalogue comes from the platform connection, so a
+  // provider row the admin switched off has nothing behind it either.
+  const provider = providers?.find(p => p.provider_code === 'higgsfield');
+  if (provider && !provider.is_active) return messages.inactive;
   return null;
 }
+
+/**
+ * Whether the platform Higgsfield is connected.
+ *
+ * A read that fails is unknown, not "not connected": an unknown answer never
+ * skips a target that might well be configured, so the sync is attempted and
+ * the function's own refusal decides.
+ */
+async function higgsfieldPlatformConnected(): Promise<boolean> {
+  try {
+    const status = await higgsfieldGateway.platformStatus();
+    return status.connected;
+  } catch {
+    return true;
+  }
+}
+
+/** What one target's sync ended with. */
+type TargetOutcome =
+  | { status: 'ok'; warning?: string }
+  | { status: 'skipped'; message: string };
 
 /**
  * Runs one target's sync. The subscription catalogue is synced through the
  * gateway, so a refusal arrives as its stable code and not as a raw HTTP
  * error, and a warning travels with a successful result.
  */
-async function syncTarget(target: SyncAllTarget): Promise<string | undefined> {
+async function syncTarget(target: SyncAllTarget, messages: SyncMessages): Promise<TargetOutcome> {
   if (target.kind === 'api_key') {
     const { data, error } = await supabase.functions.invoke('ai-config', {
       body: { action: 'sync-models', provider_code: target.code },
     });
     if (error) throw error;
     if (data?.error) throw new Error(data.error);
-    return undefined;
+    return { status: 'ok' };
   }
   if (target.kind === 'oauth') {
     const result = await aiProviderAuthGateway.syncModels(target.oauthProvider as OAuthProviderId);
-    return result.warning ?? undefined;
+    return { status: 'ok', warning: result.warning ?? undefined };
   }
-  const { data, error } = await supabase.functions.invoke('higgsfield-oauth', { body: { action: 'sync_models' } });
-  if (error) throw error;
-  if (data?.error) throw new Error(data.error);
-  return undefined;
+  // Higgsfield answers 409 when the platform connection is gone. That is not
+  // a failure: there is nothing to sync until the admin reconnects, so the
+  // row is reported as skipped.
+  const outcome = await higgsfieldGateway.syncModels();
+  if (outcome.status === 'not_connected') {
+    return { status: 'skipped', message: messages.higgsfieldNotConnected };
+  }
+  return { status: 'ok' };
 }
 
 /**
@@ -166,6 +204,7 @@ export function useSyncAllModels() {
     inactive: t('adminai:skipProviderInactive', 'Provider inactive.'),
     notConnected: t('adminai:skipNotConnected', 'Subscription not connected.'),
     noApiKey: t('adminai:skipNoApiKey', 'No API key configured.'),
+    higgsfieldNotConnected: t('adminai:skipHiggsfieldNotConnected', 'Higgsfield is not connected.'),
   };
   return useMutation({
     mutationFn: async (targets: SyncAllTarget[]): Promise<SyncAllResult[]> => {
@@ -186,11 +225,27 @@ export function useSyncAllModels() {
           });
           continue;
         }
+        // The Higgsfield catalogue is written from the platform connection, so
+        // a platform that is not connected has nothing to sync: the row is
+        // skipped instead of failing the run.
+        if (target.kind === 'higgsfield' && !(await higgsfieldPlatformConnected())) {
+          results.push({
+            code: target.code, kind: target.kind, label, status: 'skipped',
+            message: messages.higgsfieldNotConnected,
+          });
+          continue;
+        }
         try {
-          const warning = await syncTarget(target);
+          const outcome = await syncTarget(target, messages);
+          if (outcome.status === 'skipped') {
+            results.push({
+              code: target.code, kind: target.kind, label, status: 'skipped', message: outcome.message,
+            });
+            continue;
+          }
           results.push({
             code: target.code, kind: target.kind, label, status: 'ok',
-            ...(warning ? { warning } : {}),
+            ...(outcome.warning ? { warning: outcome.warning } : {}),
           });
         } catch (e) {
           results.push({

@@ -35,6 +35,11 @@ const providers = [
     id: 'prov-claude', provider_code: 'claude', name: 'Anthropic API',
     api_endpoint: '', api_key_env_var: '', api_type: '', supports_streaming: true, is_active: true,
   },
+  {
+    // The admin switched this provider off: it is not waiting for a catalogue.
+    id: 'prov-mistral', provider_code: 'mistral', name: 'Mistral',
+    api_endpoint: '', api_key_env_var: '', api_type: '', supports_streaming: true, is_active: false,
+  },
 ] as never;
 
 // Only the OpenAI provider carries a model for the Chat category, so the
@@ -126,6 +131,23 @@ describe('DefaultModelSelector — a provider that cannot serve the category', (
     expect(option).toHaveAttribute('data-status', 'green');
     expect(option).toBeEnabled();
     expect(within(option).queryByText(REASON)).not.toBeInTheDocument();
+  });
+
+  it('tells an inactive provider it is switched off instead of blaming its catalogue', async () => {
+    caps.current = { enabled: false, providers: [] };
+    invoke.mockReset();
+    invoke.mockImplementation(async () => ({ data: caps.current, error: null }));
+
+    const primarySection = renderSelector();
+    await openProviderDropdown(primarySection);
+
+    const option = screen.getByRole('option', { name: new RegExp(`^Mistral`) });
+    expect(option).toHaveAttribute('data-status', 'red');
+    expect(option).toHaveAttribute('aria-disabled', 'true');
+    // The provider is switched off, so the no-models reason would be a lie.
+    expect(within(option).getByText('Provider inactive.')).toBeInTheDocument();
+    expect(within(option).queryByText(REASON)).not.toBeInTheDocument();
+    expect(option.getAttribute('aria-label')).toContain('Provider inactive.');
   });
 
   it('marks a connected subscription without a model red and explains it', async () => {
