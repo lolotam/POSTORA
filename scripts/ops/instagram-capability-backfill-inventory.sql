@@ -50,6 +50,14 @@
 --   next run. The preflight decides; this plan does not edit job rows by
 --   hand.
 --
+--   A persisted job row is not tied to the run under review: the query joins
+--   the account's single persisted job row. An account that became
+--   dispatchable again after its inputs moved can therefore show an EARLIER
+--   attempt's state and reason_code before the new run records an outcome.
+--   Reconcile the job with the run under review and verify BOTH its state and
+--   its reason_code before acting on a live refusal; a stale row is never a
+--   reason to request a reconnect.
+--
 --   Eligibility is not dispatchability. Whether the worker picks an account
 --   in a given run is answered by the dispatch preflight in
 --   docs/runbooks/instagram-capability-backfill.md, immediately before that
@@ -191,6 +199,15 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        --      as NULL (not true) and can fall through to 'bootstrap' or
        --      'bootstrap_no_story_gain' — treat these as inventory-only flags
        --      and use the persisted job's reason_code for actual live refusals.
+       --      RECONCILE THE JOB WITH THE RUN UNDER REVIEW FIRST: the joined
+       --      job row is the account's single persisted job row, NOT a result
+       --      tied to the run under review. An account can become dispatchable
+       --      again once its inputs move and the dispatcher re-evaluates it, so
+       --      an EARLIER attempt's state and reason_code can still be visible
+       --      before the new run records an outcome. Verify BOTH the state and
+       --      the reason_code against the run under review before acting on a
+       --      live refusal; a job row that does not match the run is stale and
+       --      is NEVER a reason to request a reconnect.
        --      Operators MUST check platform_user_id_numeric IS NOT TRUE
        --      (false OR NULL) across ALL inventory rows regardless of
        --      predicted_outcome bucket (including rows classified as
