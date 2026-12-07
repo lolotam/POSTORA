@@ -118,7 +118,7 @@ Deno.test("submit: a 5xx and a 408 are unconfirmed, because neither says the job
 Deno.test("check: pending, done, and a failed prediction (the reason stays in the detail)", async () => {
   const check = (answer: () => Response) => checkAtlasJob({ ...base, predictionId: "pred-1", fetchFn: fakeAtlas(submitted, [answer]).fetchFn });
   assertEquals(await check(pending), { ok: true, state: "pending" });
-  assertEquals(await check(completed()), { ok: true, state: "done", outputUrl: "https://cdn.atlascloud.ai/out.png" });
+  assertEquals(await check(completed()), { ok: true, state: "done", outputKind: "url", outputUrl: "https://cdn.atlascloud.ai/out.png" });
   const failed = await check(() => json({ data: { status: "failed", error: "unsupported image" } }));
   assertEquals(failed.ok === false && [failed.kind, failed.httpStatus, failed.detail.includes("unsupported image")], ["failed", 502, true]);
 });
@@ -144,6 +144,65 @@ Deno.test("check: an output that may not be used is unconfirmed, never a definit
   }
 });
 
+/**
+ * A tiny 1x1 PNG, the smallest payload that still carries real image bytes.
+ */
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/** The base64 of the given text, so a refusal case can be built from real bytes. */
+const base64Of = (text: string): string => btoa(text);
+
+Deno.test("check: an inline image is accepted, and its type comes from its bytes", async () => {
+  const result = await checkAtlasJob({
+    ...base,
+    predictionId: "p",
+    expectBase64: true,
+    fetchFn: fakeAtlas(submitted, [completed(`data:image/jpeg;base64,${PNG_BASE64}`)]).fetchFn,
+  });
+  // The provider announced JPEG, but the bytes are PNG: the bytes decide.
+  assertEquals(result, {
+    ok: true,
+    state: "done",
+    outputKind: "base64",
+    outputBase64: PNG_BASE64,
+    outputMime: "image/png",
+  });
+});
+
+Deno.test("check: an inline payload that is not an image is refused", async () => {
+  const refusals: Array<[string, string]> = [
+    ["text/html", `data:text/html;base64,${base64Of("<html>not an image</html>")}`],
+    ["image/svg+xml", `data:image/svg+xml;base64,${base64Of("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")}`],
+    ["no prefix at all", base64Of("just some text that is not an image at all")],
+  ];
+  for (const [label, output] of refusals) {
+    const result = await checkAtlasJob({
+      ...base,
+      predictionId: "p",
+      expectBase64: true,
+      fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn,
+    });
+    // The job was billed, so a payload we may not hand over is an unknown
+    // outcome, never a definite failure.
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], label);
+  }
+});
+
+Deno.test("check: an inline payload over the output limit is refused before it is decoded", async () => {
+  // A payload far larger than the 40 MB output cap must be refused on its
+  // length alone: decoding it first would spend the memory it is meant to
+  // protect.
+  const huge = "A".repeat(60 * 1024 * 1024);
+  const result = await checkAtlasJob({
+    ...base,
+    predictionId: "p",
+    expectBase64: true,
+    fetchFn: fakeAtlas(submitted, [completed(`data:image/png;base64,${huge}`)]).fetchFn,
+  });
+  assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502]);
+});
+
 Deno.test("check: an output on an Atlas host is used", async () => {
   for (const output of [
     "https://cdn.atlascloud.ai/out.png",
@@ -151,7 +210,7 @@ Deno.test("check: an output on an Atlas host is used", async () => {
     "https://images.cdn.atlascloud.ai/a/b.png",
   ]) {
     const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
-    assertEquals(result.ok === true && result.state === "done" && result.outputUrl, output, String(output));
+    assertEquals(result.ok === true && result.state === "done" && result.outputKind === "url" && result.outputUrl, output, String(output));
   }
 });
 
@@ -163,7 +222,36 @@ Deno.test("check: an output in the Atlas media bucket on Alibaba OSS is used", a
     "https://atlas-media.oss-eu-central-1.aliyuncs.com/assetd-history/v1/abc.png",
   ]) {
     const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
-    assertEquals(result.ok === true && result.state === "done" && result.outputUrl, output, String(output));
+    assertEquals(result.ok === true && result.state === "done" && result.outputKind === "url" && result.outputUrl, output, String(output));
+  }
+});
+
+Deno.test("check: an output in the Seedream bucket on Volcengine TOS is used", async () => {
+  // The host came from a live response on 2026-12-06.
+  const live = "https://ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com/image/20261206/8f1c2b3d-4e5a-6b7c-8d9e-0a1b2c3d4e5f.png";
+  for (const output of [
+    live,
+    "https://ark-acg-eu-west-1.tos-eu-west-1.volces.com/image/abc.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === true && result.state === "done" && result.outputKind === "url" && result.outputUrl, output, String(output));
+  }
+});
+
+Deno.test("check: another Volcengine host is refused, only the Seedream bucket is allowed", async () => {
+  for (const output of [
+    "https://evil.volces.com/out.png",
+    // The bucket name and the TOS endpoint must name the SAME region: a
+    // mismatch is another bucket, not this one.
+    "https://ark-acg-ap-southeast-1.tos-eu-west-1.volces.com/out.png",
+    "https://ark-acg-eu-west-1.tos-ap-southeast-1.volces.com/out.png",
+    "https://ark-acg-x.tos-y.volces.com.evil.com/out.png",
+    "https://ark-acg-x.tos-y.volces.com.cn/out.png",
+    "https://volces.com/out.png",
+    "http://ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com/out.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(output));
   }
 });
 
@@ -262,7 +350,7 @@ Deno.test("poll: keeps checking until the prediction is done", async () => {
   const clock = fakeClock();
   const { fetchFn, calls } = fakeAtlas(submitted, [pending, pending, completed()]);
   const result = await pollAtlasJob({ ...base, predictionId: "pred-1", fetchFn, deadline: clock.now() + 30_000, now: clock.now, sleep: clock.sleep });
-  assertEquals(result, { ok: true, state: "done", outputUrl: "https://cdn.atlascloud.ai/out.png" });
+  assertEquals(result, { ok: true, state: "done", outputKind: "url", outputUrl: "https://cdn.atlascloud.ai/out.png" });
   assertEquals(calls.length, 3);
   assertEquals(calls[0].url, "https://api.atlascloud.ai/api/v1/model/prediction/pred-1");
 });

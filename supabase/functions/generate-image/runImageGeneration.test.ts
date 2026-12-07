@@ -411,6 +411,61 @@ Deno.test("Atlas: an aspect ratio it does not support is left out of the request
   assertEquals(JSON.parse(bodies[0]).aspect_ratio, undefined);
 });
 
+Deno.test("Atlas: a model that takes a size gets a size, and no aspect ratio", async () => {
+  // gpt-image-2 refused the aspect_ratio field outright ("Unknown parameter:
+  // aspect_ratio", live test on 2026-12-06), so the shape has to travel as the
+  // size the model accepts.
+  const sizeModel = { ...atlas, model_id: "openai/gpt-image-2/text-to-image" };
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(sizeModel, "key", "a cat", "16:9", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.size, "2048x1152");
+  assertEquals(body.aspect_ratio, undefined);
+});
+
+Deno.test("Atlas: Seedream gets its own size format, and no aspect ratio", async () => {
+  // Seedream writes its sizes with an asterisk, and its outputs come from a
+  // Volcengine host (live test on 2026-12-06).
+  const seedream = { ...atlas, model_id: "bytedance/seedream-v5.0-pro/text-to-image" };
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(seedream, "key", "a cat", "9:16", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.size, "1152*2048");
+  assertEquals(body.aspect_ratio, undefined);
+});
+
+// ── A row whose schema could not be read ────────────────────────────────────
+
+/**
+ * A row whose schema could not be read still asks for the shape the user chose.
+ *
+ * The sync stores the catalogue facts (categories, edit, schema_url) even when
+ * the schema read failed, so the row has a `metadata.atlas` object but no
+ * `ratio_field` in it. The request path must not read that object as the
+ * model's facts: `buildAtlasModelBody` would see a fact set with no shape
+ * field and send NO shape at all, dropping the aspect ratio the user chose.
+ *
+ * The fallback that the same module documents ("a model whose facts are not
+ * stored falls back to the table above") only runs when the row carries no
+ * facts at all.
+ *
+ * About: supabase/functions/generate-image/runImageGeneration.ts
+ *   (atlasFactsFromMetadata) and supabase/functions/generate-image/atlasModelBody.ts
+ *   (buildAtlasModelBody).
+ */
+Deno.test("a row whose schema could not be read must still ask for the shape the user chose", async () => {
+  const rowWithoutFacts = {
+    ...atlas,
+    metadata: { atlas: { categories: ["TEXT-TO-IMAGE"], edit: false, schema_url: "https://static.atlascloud.ai/model/schema/x.json" } },
+  } as unknown as ResolvedModel;
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-nofacts", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(rowWithoutFacts, "key", "a cat", "16:9", [], atlasBudget(() => 0), {},
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  // The user asked for 16:9, so the request must carry it.
+  assertEquals(body.aspect_ratio, "16:9");
+});
+
 Deno.test("Atlas: a reference image is refused before any request", async () => {
   let called = false;
   const fetchFn = (async () => { called = true; return new Response("{}"); }) as typeof fetch;
@@ -553,6 +608,280 @@ Deno.test("Atlas: a prediction that cannot be read after it was accepted stops t
     // The job was accepted, but the status query says nothing about it: the
     // prediction may still be running and billing.
     return new Response("no such prediction", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const attempted: string[] = [];
+    const { deps } = fakeDeps({
+      resolveChain: async () => [atlas, google],
+      generateWithModel: (m, apiKey, prompt, ratio, refs, b, ctx) => {
+        attempted.push(m.model_id);
+        return generateWithModel(m, apiKey, prompt, ratio, refs, b, ctx);
+      },
+    });
+    const result = await runImageGeneration(deps, job(200_000));
+    assertEquals(result.kind, "outcome_unknown");
+    assertEquals(attempted, ["google/nano-banana-2/text-to-image"]);
+    assertEquals(requests.filter((u) => u.includes("generateImage")).length, 1);
+  } finally { globalThis.fetch = originalFetch; clock.now = 0; }
+});
+
+// ── Adversarial: the edit-model reference path and the output allowlist ──
+
+/** An edit model: its schema declares the field its input image goes in. */
+const atlasEdit = {
+  ...atlas,
+  model_id: "google/nano-banana-2/edit",
+  metadata: {
+    atlas: {
+      ratio_field: "aspect_ratio",
+      aspect_ratio_values: ["1:1", "16:9"],
+      input_image_field: "images",
+      input_image_is_array: true,
+      input_image_max: 2,
+      allows_base64_output: false,
+    },
+  },
+} as unknown as ResolvedModel;
+
+/** A model whose schema declares no input image field at all. */
+const atlasNoInput = {
+  ...atlas,
+  metadata: { atlas: { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1", "16:9"] } },
+} as unknown as ResolvedModel;
+
+/** The reference is staged, so the staged URL is what the provider is given. */
+const stagedAs = (url: string) => ({ stageReference: async () => url });
+
+Deno.test("Atlas: an edit model sends its reference in the field its schema declares", async () => {
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-ref", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(atlasEdit, "key", "a cat", "16:9",
+    [{ url: "https://cdn.example/a.png", type: "style", priority: 1 }],
+    atlasBudget(() => 0), stagedAs("https://media.example/staged.png"),
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.images, ["https://media.example/staged.png"]);
+  assertEquals(body.aspect_ratio, "16:9");
+});
+
+Deno.test("Atlas: a reference that is not a public https URL is refused before any request", async () => {
+  // The staged value is what reaches the provider, so a data: URL, an http://
+  // URL or a private host must all be refused here, before anything is sent.
+  const refused = [
+    "data:image/png;base64,AAAA",
+    "http://cdn.example/a.png",
+    "https://127.0.0.1/a.png",
+    "https://localhost/a.png",
+    "https://10.0.0.5/a.png",
+    "https://169.254.169.254/latest/meta-data",
+  ];
+  for (const url of refused) {
+    let called = false;
+    const fetchFn = (async () => { called = true; return new Response("{}"); }) as typeof fetch;
+    await assertRejects(
+      () => generateWithAtlasCloud(atlasEdit, "key", "p", "1:1",
+        [{ url: "https://cdn.example/a.png", type: "style", priority: 1 }],
+        atlasBudget(() => 0), stagedAs(url), { fetchFn }),
+      Error, "cannot take a reference image");
+    assertEquals(called, false, url);
+  }
+});
+
+Deno.test("Atlas: a model whose schema declares no input image cannot take a reference", async () => {
+  let called = false;
+  const fetchFn = (async () => { called = true; return new Response("{}"); }) as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(atlasNoInput, "key", "p", "1:1",
+      [{ url: "https://cdn.example/a.png", type: "style", priority: 1 }],
+      atlasBudget(() => 0), stagedAs("https://media.example/staged.png"), { fetchFn }),
+    Error, "cannot take a reference image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: the schema's own limit on the input images is respected", async () => {
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-limit", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(atlasEdit, "key", "p", "1:1",
+    [
+      { url: "https://cdn.example/a.png", type: "style", priority: 1 },
+      { url: "https://cdn.example/b.png", type: "style", priority: 2 },
+      { url: "https://cdn.example/c.png", type: "style", priority: 3 },
+    ],
+    atlasBudget(() => 0), stagedAs("https://media.example/staged.png"),
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  // The schema says maxItems 2, so a third reference is not sent.
+  assertEquals((body.images as string[]).length, 2);
+});
+
+Deno.test("Atlas: a single-image field carries one image, not an array", async () => {
+  const single = {
+    ...atlas,
+    metadata: {
+      atlas: {
+        ratio_field: "aspect_ratio",
+        aspect_ratio_values: ["1:1"],
+        input_image_field: "image",
+        input_image_is_array: false,
+      },
+    },
+  } as unknown as ResolvedModel;
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-single", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(single, "key", "p", "1:1",
+    [{ url: "https://cdn.example/a.png", type: "style", priority: 1 }],
+    atlasBudget(() => 0), stagedAs("https://media.example/staged.png"),
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.image, "https://media.example/staged.png");
+  assertEquals(body.images, undefined);
+});
+
+/** An edit model: its schema says it cannot run without an input image. */
+const atlasEditRequired = {
+  ...atlas,
+  model_id: "google/nano-banana-2/edit",
+  metadata: {
+    atlas: {
+      ratio_field: "aspect_ratio",
+      aspect_ratio_values: ["1:1", "16:9"],
+      input_image_field: "images",
+      input_image_is_array: true,
+      input_image_max: 2,
+      input_image_required: true,
+      allows_base64_output: false,
+    },
+  },
+} as unknown as ResolvedModel;
+
+Deno.test("Atlas: an edit model without a reference is refused before any request", async () => {
+  // The provider refuses such a request AFTER it was billed, so it must never
+  // leave the platform.
+  let called = false;
+  const fetchFn = (() => { called = true; return Promise.resolve(new Response("{}")); }) as unknown as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(atlasEditRequired, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn }),
+    Error, "needs an input image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: a catalogue edit model without a reference is refused before any request", async () => {
+  // The catalogue lists the model as an edit model, so it cannot run from a
+  // prompt alone even when its schema was never read.
+  const editModel = {
+    ...atlas,
+    model_id: "google/nano-banana-2/edit",
+    metadata: { atlas: { categories: ["IMAGE-TO-IMAGE"], edit: true } },
+  } as unknown as ResolvedModel;
+  let called = false;
+  const fetchFn = (() => { called = true; return Promise.resolve(new Response("{}")); }) as unknown as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(editModel, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn }),
+    Error, "needs an input image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: an edit model without a reference is skipped by the chain, and the next model runs", async () => {
+  const { deps, calls } = fakeDeps({
+    resolveChain: () => Promise.resolve([atlasEditRequired, google]),
+    generateWithModel: (m) => {
+      calls.push(`gen:${m.model_id}`);
+      return Promise.resolve({ imageUrl: "data:image/png;base64,AA", description: "d" });
+    },
+  });
+  const r = await runImageGeneration(deps, job());
+  assertEquals(r.kind, "succeeded");
+  // The edit model was never run, so nothing was billed for it.
+  assertEquals(calls.some((c) => c.includes("nano-banana-2/edit")), false);
+  assertEquals(calls.includes("gen:gemini-2.5-flash-image"), true);
+});
+
+Deno.test("Atlas: a schema that says no limit still carries at most five references", async () => {
+  // A schema that does not say how many images it takes is given the platform's
+  // own limit, so a request never carries more references than the platform
+  // stages and pays for.
+  const noLimit = {
+    ...atlas,
+    metadata: {
+      atlas: {
+        ratio_field: "aspect_ratio",
+        aspect_ratio_values: ["1:1"],
+        input_image_field: "images",
+        input_image_is_array: true,
+      },
+    },
+  } as unknown as ResolvedModel;
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-cap", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(noLimit, "key", "p", "1:1",
+    Array.from({ length: 8 }, (_, i) => ({ url: `https://cdn.example/${i}.png`, type: "style", priority: i + 1 })),
+    atlasBudget(() => 0), stagedAs("https://media.example/staged.png"),
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals((body.images as string[]).length, 5);
+});
+
+Deno.test("Atlas: a model that allows base64 output asks for it and downloads nothing", async () => {
+  const base64Model = {
+    ...atlas,
+    metadata: { atlas: { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1"], allows_base64_output: true } },
+  } as unknown as ResolvedModel;
+  // A real PNG, so the payload is an image by its bytes and not by what the
+  // provider says about it.
+  const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const { fetchFn, urls, bodies } = atlasFetch((url) => url.includes("/generateImage")
+    ? Response.json({ code: 200, data: { id: "pred-b64" } })
+    : url.includes("/prediction/")
+      ? Response.json({ data: { status: "completed", outputs: [payload] } })
+      : new Response(pngBytes(), { headers: { "Content-Type": "image/png" } }));
+  const result = await generateWithAtlasCloud(base64Model, "key", "p", "1:1", [], atlasBudget(() => 0), {},
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  assertEquals(JSON.parse(bodies[0]).enable_base64_output, true);
+  assertEquals(result.imageUrl.startsWith("data:image/png;base64,"), true);
+  // The image came back inside the answer, so no output was fetched.
+  assertEquals(urls.length, 2);
+});
+
+Deno.test("Atlas: an output on a host that is not allowed leaves the outcome unknown, and no second provider runs", async () => {
+  // The job finished, so it was billed: an output we may not fetch is not a
+  // definite failure, and the chain must not bill a second image.
+  const hosts = [
+    "https://elsewhere.example/out.png",
+    "https://atlascloud.ai.evil.example/out.png",
+    "https://notatlascloud.ai/out.png",
+    "https://127.0.0.1/out.png",
+    "https://[::1]/out.png",
+  ];
+  for (const host of hosts) {
+    clock.now = 0;
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes("/generateImage")) return Response.json({ code: 200, data: { id: "pred-host" } });
+      return Response.json({ data: { status: "completed", outputs: [host] } });
+    }) as typeof fetch;
+    try {
+      const attempted: string[] = [];
+      const { deps } = fakeDeps({
+        resolveChain: async () => [atlas, google],
+        generateWithModel: (m, apiKey, prompt, ratio, refs, b, ctx) => {
+          attempted.push(m.model_id);
+          return generateWithModel(m, apiKey, prompt, ratio, refs, b, ctx);
+        },
+      });
+      const result = await runImageGeneration(deps, job(200_000));
+      assertEquals(result.kind, "outcome_unknown", host);
+      assertEquals(attempted, ["google/nano-banana-2/text-to-image"], host);
+      assertEquals(requests.filter((u) => u.includes("generateImage")).length, 1, host);
+    } finally { globalThis.fetch = originalFetch; clock.now = 0; }
+  }
+});
+
+Deno.test("Atlas: a submit that answers with a server error is an unknown outcome, so the chain stops", async () => {
+  clock.now = 0;
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input) => {
+    requests.push(String(input));
+    return new Response("gateway error", { status: 502 });
   }) as typeof fetch;
   try {
     const attempted: string[] = [];

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { FunctionsHttpError } from '@supabase/supabase-js';
 import { AiProvidersCard } from './AiProvidersCard';
 import i18n from '@/i18n';
 
@@ -244,7 +245,132 @@ describe('AiProvidersCard', () => {
     })));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
+
+  it('offers the model sync on the AtlasCloud card', async () => {
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-atlas', provider_code: 'atlascloud', name: 'AtlasCloud' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'AtlasCloud' });
+    const tile = screen.getByRole('heading', { name: 'AtlasCloud' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ai-config', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync-models', provider_code: 'atlascloud' }),
+    })));
+  });
+
+
+  it('a provider whose catalogue cannot be synced has no Sync button', async () => {
+    // A provider outside the syncable list must not offer a sync at all:
+    // clicking it could only fail.
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-kimi', provider_code: 'kimi-coding', name: 'Kimi Coding' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'Kimi Coding' });
+    const tile = screen.getByRole('heading', { name: 'Kimi Coding' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    expect(within(tile).queryByRole('button', { name: /Sync/ })).not.toBeInTheDocument();
+  });
+
+  it('the Sync button on a provider card never opens the provider dialog', async () => {
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-atlas', provider_code: 'atlascloud', name: 'AtlasCloud' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'AtlasCloud' });
+    const tile = screen.getByRole('heading', { name: 'AtlasCloud' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ai-config', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync-models', provider_code: 'atlascloud' }),
+    })));
+    // The sync button belongs to the tile, not to the dialog: a click on it
+    // must not open the provider dialog behind it.
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('a refused model sync is reported as an error and never as a success', async () => {
+    toast.error.mockClear();
+    toast.success.mockClear();
+    invoke.mockImplementation(async (fn: string, args: { body: Record<string, unknown> }) => {
+      if (fn === 'ai-provider-auth') return { data: { enabled: true, providers: [claudeCapability] }, error: null };
+      if (args?.body?.action === 'check-service-key') return { data: { has_key: false }, error: null };
+      if (args?.body?.action === 'sync-models') {
+        return { data: { error: 'A provider check or model sync is already running. Try again later.' }, error: null };
+      }
+      return { data: {}, error: null };
+    });
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-atlas', provider_code: 'atlascloud', name: 'AtlasCloud' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'AtlasCloud' });
+    const tile = screen.getByRole('heading', { name: 'AtlasCloud' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(
+      'A provider check or model sync is already running. Try again later.'));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('a second sync cannot start while the first one is still running', async () => {
+    toast.error.mockClear();
+    let syncs = 0;
+    let release!: () => void;
+    invoke.mockImplementation(async (fn: string, args: { body: Record<string, unknown> }) => {
+      if (fn === 'ai-provider-auth') return { data: { enabled: true, providers: [claudeCapability] }, error: null };
+      if (args?.body?.action === 'check-service-key') return { data: { has_key: false }, error: null };
+      if (args?.body?.action === 'sync-models') {
+        syncs++;
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { data: {}, error: null };
+      }
+      return { data: {}, error: null };
+    });
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-atlas', provider_code: 'atlascloud', name: 'AtlasCloud' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'AtlasCloud' });
+    const tile = screen.getByRole('heading', { name: 'AtlasCloud' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(within(tile).getByRole('button', { name: /Sync/ })).toBeDisabled());
+    // The running sync owns the button, so a second click cannot start a
+    // second sync of the same provider.
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    expect(syncs).toBe(1);
+    release();
+  });
+
+  it('a refused Higgsfield catalogue sync is reported as an error', async () => {
+    toast.error.mockClear();
+    toast.success.mockClear();
+    invoke.mockImplementation(async (fn: string) => {
+      if (fn === 'ai-provider-auth') return { data: { enabled: true, providers: [claudeCapability] }, error: null };
+      if (fn === 'higgsfield-oauth') {
+        // The function refuses a sync that has no connected account with a 409
+        // and a body; supabase-js hands that back as a FunctionsHttpError whose
+        // context carries the response.
+        return {
+          data: null,
+          error: new FunctionsHttpError(
+            new Response(JSON.stringify({ error: 'HIGGSFIELD_NOT_CONNECTED' }), { status: 409 }),
+          ),
+        };
+      }
+      return { data: { has_key: false }, error: null };
+    });
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-hf', provider_code: 'higgsfield', name: 'Higgsfield Hub' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'Higgsfield Hub' });
+    const tile = screen.getByRole('heading', { name: 'Higgsfield Hub' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('HIGGSFIELD_NOT_CONNECTED'));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+  it('syncs the Higgsfield catalogue through its own OAuth action, not the model sync', async () => {
+    tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-hf', provider_code: 'higgsfield', name: 'Higgsfield Hub' }];
+    renderCard();
+    await screen.findByRole('heading', { name: 'Higgsfield Hub' });
+    const tile = screen.getByRole('heading', { name: 'Higgsfield Hub' }).closest('[class*="space-y-1.5"]') as HTMLElement;
+    fireEvent.click(within(tile).getByRole('button', { name: /Sync/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('higgsfield-oauth', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync_models', scope_kind: 'platform' }),
+    })));
+    expect(invoke).not.toHaveBeenCalledWith('ai-config', expect.objectContaining({
+      body: expect.objectContaining({ action: 'sync-models', provider_code: 'higgsfield' }),
+    }));
+  });
 });
+
 
 it('round5 configuration read failure offers retry without migration advice', async () => {
   tables.ai_providers = [claudeProvider];

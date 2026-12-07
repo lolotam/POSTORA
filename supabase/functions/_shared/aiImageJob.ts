@@ -233,6 +233,17 @@ async function settle(
     return failed(spec, result);
   }
   if (result.state === "pending") return processing(spec, predictionId, stagedPath, token);
+  // These two jobs never ask for an inline image: the provider is told
+  // enable_base64_output=false, so a base64 answer is not an output this route
+  // can store. The job was billed, so it stays an unknown outcome.
+  if (result.outputKind !== "url") {
+    return failed(spec, {
+      ok: false,
+      kind: "unconfirmed",
+      httpStatus: 502,
+      detail: `prediction ${predictionId}: completed with an inline image this route cannot store`,
+    });
+  }
   return finish(spec, deps, { outputUrl: result.outputUrl, predictionId, stagedPath });
 }
 

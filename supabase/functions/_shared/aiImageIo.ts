@@ -26,6 +26,36 @@ export type ImageInput =
   | { kind: "url"; url: string }
   | { kind: "bytes"; bytes: Uint8Array; extension: string; mime: string };
 
+/**
+ * A base64 payload decoded into the bytes it really is.
+ *
+ * The bytes decide what a payload is: the type a provider announces (in a
+ * data: prefix, or in a field name) is a label, and only the bytes may be
+ * trusted. A payload that is not one of the accepted image types is refused
+ * rather than handed over as something it is not.
+ */
+export function decodeBase64Image(
+  payload: string,
+  maxBytes = MAX_OUTPUT_BYTES,
+): { bytes: Uint8Array; extension: string; mime: string } | null {
+  const clean = payload.replace(/\s+/g, "");
+  if (!clean) return null;
+  let binary: string;
+  try {
+    binary = atob(clean);
+  } catch {
+    return null;
+  }
+  if (binary.length === 0 || binary.length > maxBytes) return null;
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  // The type comes from the bytes: only the formats the platform stores are
+  // accepted, so an HTML or SVG payload never reaches a client.
+  const extension = extensionForBytes(bytes);
+  if (!extension) return null;
+  return { bytes, extension, mime: MIME_FOR_EXTENSION[extension] };
+}
+
 export type ReadInputResult =
   | { ok: true; input: ImageInput; fields: Record<string, unknown> }
   | { ok: false; status: number; message: string };

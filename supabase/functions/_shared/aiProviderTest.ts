@@ -25,12 +25,13 @@ import { providerFetch } from './providerUrlPolicy.ts';
 // the card Test sent Firecrawl and ElevenLabs keys to /chat/completions.
 export type ProviderTestKind =
   | "firecrawl" | "apify" | "elevenlabs" | "brave" | "exa" | "jina"
-  | "zai" | "xai" | "minimax" | "perplexity"
+  | "zai" | "xai" | "minimax" | "perplexity" | "moonshot"
   | "google" | "anthropic" | "openai" | "atlascloud";
 
 const BY_CODE: Record<string, ProviderTestKind> = {
   firecrawl: "firecrawl", apify: "apify", elevenlabs: "elevenlabs", brave_search: "brave", exa: "exa",
   jina: "jina", zai: "zai", xai: "xai", minimax: "minimax", perplexity: "perplexity",
+  moonshot: "moonshot",
   atlascloud: "atlascloud",
 };
 
@@ -148,6 +149,7 @@ export async function probeProvider(
       case 'xai': return await testXAI(key, ep, timeoutMs, fetchImpl);
       case 'minimax': return await testMinimax(key, ep, timeoutMs, fetchImpl);
       case 'perplexity': return await testPerplexity(key, ep, timeoutMs, fetchImpl);
+      case 'moonshot': return await testMoonshot(key, ep, timeoutMs, fetchImpl);
       case 'google': return await testGemini(key, ep, timeoutMs, fetchImpl);
       case 'anthropic': return await testAnthropic(key, ep, timeoutMs, fetchImpl);
       case 'openai': return await testOpenAI(key, ep, await defaultTestModel(db, provider, signal), timeoutMs, fetchImpl);
@@ -270,6 +272,22 @@ async function testPerplexity(key: string, ep: string, timeoutMs: number, fetchI
   await handleRes(res, 'Perplexity', key);
 }
 
+/**
+ * Moonshot (Kimi).
+ *
+ * The model list is the cheapest authoritative check of the key: a chat
+ * completion would also fail on an empty balance or a rate limit, which say
+ * nothing about the key, and it costs a token to find out. The key used to be
+ * probed with a chat completion, because Moonshot's api_type is "openai" and
+ * the probe chain fell through to the OpenAI one.
+ */
+async function testMoonshot(key: string, ep: string, timeoutMs: number, fetchImpl: typeof fetch) {
+  const url = ep.replace(/\/$/, '') + '/models';
+  const res = await fetchWithTimeout(fetchImpl, url, { headers: { Authorization: `Bearer ${key}` } }, timeoutMs);
+  if (res.ok) { await res.body?.cancel(); return; }
+  await handleRes(res, 'Moonshot', key);
+}
+
 async function testZAI(key: string, ep: string, timeoutMs: number, fetchImpl: typeof fetch) {
   // Validate the key with a lightweight GET /models. Chat completions fail on
   // insufficient balance / rate limits (429), which do not reflect key
@@ -296,6 +314,28 @@ async function testExa(key: string, timeoutMs: number, fetchImpl: typeof fetch) 
   await handleRes(res, 'Exa', key);
 }
 
+/**
+ * The structured complaint of an ElevenLabs answer.
+ *
+ * The API puts its own verdict in `detail`: a string for the old shape, an
+ * object with a status and a code for the current one. Only these two fields
+ * are read, because anything else in the body is the provider's own words.
+ */
+function readElevenLabsDetail(body: string): { status?: string; code?: string } {
+  try {
+    const detail = (JSON.parse(body) as { detail?: unknown })?.detail;
+    if (typeof detail === 'string') return { status: detail };
+    if (detail && typeof detail === 'object') {
+      const record = detail as { status?: unknown; code?: unknown };
+      return {
+        ...(typeof record.status === 'string' ? { status: record.status } : {}),
+        ...(typeof record.code === 'string' ? { code: record.code } : {}),
+      };
+    }
+  } catch { /* Not a structured answer. */ }
+  return {};
+}
+
 async function testElevenLabs(key: string, ep: string, timeoutMs: number, fetchImpl: typeof fetch) {
   const baseUrl = (ep || 'https://api.elevenlabs.io/v1').replace(/\/$/, '');
   // A valid key may be scope-limited (missing models_read / voices_read /
@@ -314,15 +354,17 @@ async function testElevenLabs(key: string, ep: string, timeoutMs: number, fetchI
       return;
     }
     const t = await res.text();
-    let scopeCode: unknown;
-    try {
-      const detail = (JSON.parse(t) as { detail?: unknown })?.detail;
-      scopeCode = typeof detail === 'string' ? detail : (detail as { status?: unknown } | null)?.status;
-    } catch { /* Not a structured scope error. */ }
-    if (res.status === 403 && (scopeCode === 'missing_permissions' || scopeCode === 'restricted')) {
+    const detail = readElevenLabsDetail(t);
+    if (res.status === 403 && (detail.status === 'missing_permissions' || detail.status === 'restricted')) {
       // Key authenticates but lacks this read scope - try the next probe.
       sawScopeLimited = true;
       continue;
+    }
+    // ElevenLabs names a refused key itself, and it answers with that name
+    // whatever the status is (/voices answers 400 for a refused key). The key
+    // is refused, so the card says that instead of naming the status.
+    if (detail.status === 'invalid_api_key' || detail.code === 'invalid_api_key') {
+      throw new ProviderTestError('Invalid API key', 401, t);
     }
     if (res.status === 401 || res.status === 429) {
       throw new ProviderTestError(describeProviderFailure('ElevenLabs', res.status, t), res.status, t);

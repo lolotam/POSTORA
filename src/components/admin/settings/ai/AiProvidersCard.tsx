@@ -21,6 +21,7 @@ import {
 } from '@/hooks/useAIConfiguration';
 import type { AIProvider, SystemSettingRow, TestConnectionResult } from '@/hooks/useAIConfiguration';
 import { SyncModelsButton } from './SyncModelsButton';
+import { HiggsfieldSyncModelsButton } from './HiggsfieldSyncModelsButton';
 import { ProviderHealthButton } from './ProviderHealthButton';
 import { SubscriptionLoginSection } from './SubscriptionLoginSection';
 import { SubscriptionLoginsStrip } from './SubscriptionLoginsStrip';
@@ -328,6 +329,11 @@ export function AiProvidersCard() {
                       {(SYNCABLE_PROVIDER_CODES as readonly string[]).includes(provider.provider_code) && (
                         <SyncModelsButton providerCode={provider.provider_code} compact />
                       )}
+                      {/* Higgsfield's catalogue comes from its OAuth connection, so its
+                          sync is the higgsfield-oauth action, not the model sync. */}
+                      {provider.provider_code === 'higgsfield' && (
+                        <HiggsfieldSyncModelsButton compact />
+                      )}
                       <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <Switch id={`p-${provider.id}`} checked={provider.is_active}
                           onCheckedChange={() => handleToggleProvider(provider.id, provider.is_active)} className="scale-75" />
@@ -414,6 +420,12 @@ export function AiProvidersCard() {
               <span className="text-xs text-muted-foreground">Pull the provider's current model list</span>
               <SyncModelsButton providerCode={selectedProvider.provider_code}
                 lastSyncedAt={lastCatalogSyncedAt(aiConfig?.settings ?? [], selectedProvider.provider_code)} />
+            </div>
+          )}
+          {selectedProvider?.provider_code === 'higgsfield' && (
+            <div className="flex items-center justify-between pt-2">
+              <span className="text-xs text-muted-foreground">Pull the connected account's model list</span>
+              <HiggsfieldSyncModelsButton />
             </div>
           )}
 
