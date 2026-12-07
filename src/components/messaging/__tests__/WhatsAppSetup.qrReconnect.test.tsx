@@ -657,6 +657,8 @@ describe("WhatsAppSetup QR reconnect", () => {
     ["a null payload", null],
     ["a non-object string payload", "invalid"],
     ["a non-object numeric payload", 123],
+    ["an array payload", []],
+    ["an undefined payload", undefined],
   ])("treats reconnect with %s as failed, releases the lock, and never opens the scanner", async (_label, badData) => {
     invoke
       .mockResolvedValueOnce({ data: badData, error: null })
@@ -747,6 +749,62 @@ describe("WhatsAppSetup QR reconnect", () => {
     await act(async () => {
       deferred.resolve(response);
       await deferred.promise;
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it("drops a reconnect result that lands after a same-owner sign-in during mount hydration", async () => {
+    // The read of the live session of the mount is still in flight, so the component
+    // does not know yet which session it works under.
+    const sessionDeferred = makeDeferred<{
+      data: { session: { user: { id: string }; session_id: string } | null };
+      error: null;
+    }>();
+    const getSessionMock = supabase.auth.getSession as unknown as ReturnType<typeof vi.fn>;
+    getSessionMock.mockImplementationOnce(() => sessionDeferred.promise);
+
+    const deferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string } | null;
+      error: { message: string } | null;
+    }>();
+    invoke.mockReturnValue(deferred.promise);
+
+    renderSetup();
+
+    // The reconnect starts before the mount read lands.
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "qr-acc-1" },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    // The same owner signs in again with a new session while the mount read is still
+    // pending, so the observation cannot be compared with the session it replaces.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "owner-1" }, session_id: "session-2" });
+    });
+
+    await act(async () => {
+      deferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await deferred.promise;
+    });
+
+    // The mount read lands after the sign-in and changes nothing.
+    await act(async () => {
+      sessionDeferred.resolve({
+        data: { session: { user: { id: "owner-1" }, session_id: "session-1" } },
+        error: null,
+      });
+      await sessionDeferred.promise;
     });
 
     expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();

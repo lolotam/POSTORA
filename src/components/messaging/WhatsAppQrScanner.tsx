@@ -310,6 +310,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   const observedAuthUserIdRef = useRef<string | null | undefined>(undefined);
   const observedAuthSessionIdRef = useRef<string | null | undefined>(undefined);
   const authEventSeqRef = useRef(0);
+  // True while the live session of the mount is still being read. Until that read
+  // lands, nothing is known about the session the scanner works under, so a
+  // sign-in that arrives in that window cannot be compared with the session it
+  // replaces — and the work started in it belongs to a session that is over.
+  const authSeedPendingRef = useRef(false);
   const pollTimerRef = useRef<OwnedTimer | null>(null);
   const countdownTimerRef = useRef<OwnedTimer | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
@@ -365,12 +370,35 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     || targetAccountId !== currentAccountIdRef.current
   ), []);
 
+  // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
+  // rescanned, or the number was claimed by something else.
+  const clearSkippedRefreshRetry = useCallback(() => {
+    if (skippedRetryTimer.current !== null) {
+      window.clearTimeout(skippedRetryTimer.current);
+      skippedRetryTimer.current = null;
+    }
+    skippedRetryCount.current = 0;
+  }, []);
+
+  // A QR code belongs to the session it was fetched under. Once that session is over,
+  // an answer of it must not reach the scanner, and no request may be sent for it.
+  const isStaleAuthSession = useCallback((startedSessionEpoch: number, startedSignedOut: boolean) => (
+    startedSignedOut
+    || authSessionSignedOutRef.current
+    || authSessionEpochRef.current !== startedSessionEpoch
+  ), []);
+
   // Reads an auth observation into the tracked session. The epoch moves whenever the
   // session that the tracked work belongs to ends, and the observation replaces what
   // is known about the session.
   const applyAuthObservation = useCallback(
     (nextUserId: string | null, nextSessionId: string | null, event?: string) => {
       authEventSeqRef.current += 1;
+      // The seed of the live session has not landed yet, so the observation cannot
+      // be compared with the session it replaces: a sign-in that arrives in that
+      // window ends the session the tracked work belongs to.
+      const wasSeedPending = authSeedPendingRef.current;
+      authSeedPendingRef.current = false;
       const change = readAuthSessionChange(
         {
           userId: observedAuthUserIdRef.current,
@@ -379,14 +407,21 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         { userId: nextUserId, sessionId: nextSessionId },
         event,
       );
-      if (change.changed) {
+      const sessionEnded = change.changed || (wasSeedPending && event === "SIGNED_IN");
+      if (sessionEnded) {
         authSessionEpochRef.current += 1;
+        // The session the polling belongs to is over: no poll may run for it any
+        // more, and no answer of one that is still in flight may land.
+        pollGeneration.current += 1;
+        stopPollingTimers();
+        cancelCompletionTimer();
+        clearSkippedRefreshRetry();
       }
       authSessionSignedOutRef.current = change.signedOut;
       observedAuthUserIdRef.current = nextUserId;
       observedAuthSessionIdRef.current = nextSessionId;
     },
-    [],
+    [cancelCompletionTimer, clearSkippedRefreshRetry, stopPollingTimers],
   );
 
   // The session the scanner starts under is the one its answers belong to. It is only
@@ -395,15 +430,25 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   const seedObservedAuthSession = useCallback(async () => {
     const startSeq = authEventSeqRef.current;
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
       if (!isMounted.current || authEventSeqRef.current !== startSeq) return;
+      // A session that could not be read is not an empty session: the observation
+      // stays as it is, so a failed read never looks like a signed-out owner.
+      if (sessionError) return;
       const session = sessionData?.session ?? null;
+      if (!session) return;
       observedAuthUserIdRef.current = readAuthSessionUserId(session);
       observedAuthSessionIdRef.current = extractSupabaseSessionId(session);
     } catch {
       // A session that cannot be read is not a session that can be invalidated, so
       // the tracked session stays as it is and the auth events still report what
       // happens next.
+    } finally {
+      // The window in which a sign-in ends the session is over, unless an auth
+      // event already closed it.
+      if (authEventSeqRef.current === startSeq) {
+        authSeedPendingRef.current = false;
+      }
     }
   }, []);
 
@@ -426,23 +471,17 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     });
 
     if (typeof supabase?.auth?.getSession === "function") {
+      // The live session is read from here on, so a sign-in that arrives before the
+      // read lands is known to end the session the tracked work belongs to.
+      authSeedPendingRef.current = true;
       void seedObservedAuthSession();
     }
 
     return () => {
       data?.subscription?.unsubscribe?.();
+      authSeedPendingRef.current = false;
     };
   }, [applyAuthObservation, seedObservedAuthSession]);
-
-  // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
-  // rescanned, or the number was claimed by something else.
-  const clearSkippedRefreshRetry = useCallback(() => {
-    if (skippedRetryTimer.current !== null) {
-      window.clearTimeout(skippedRetryTimer.current);
-      skippedRetryTimer.current = null;
-    }
-    skippedRetryCount.current = 0;
-  }, []);
 
   // The server skipped a refresh because another operation holds the number, so the code
   // it answered with is the dead one. Nothing is shown to the owner and the countdown is
@@ -484,6 +523,15 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // account never reaches the account now on screen.
     const startedGeneration = accountGeneration.current;
     const targetAccountId = socialAccountId;
+    // The session this poll was issued under. A QR code belongs to the session it
+    // was fetched under, so an answer that lands after that session ended must not
+    // reach the scanner.
+    const startedSessionEpoch = authSessionEpochRef.current;
+    const startedSignedOut = authSessionSignedOutRef.current;
+    const isStaleSession = () => isStaleAuthSession(startedSessionEpoch, startedSignedOut);
+    const isStale = () => isStaleAccount(startedGeneration, targetAccountId) || isStaleSession();
+    // A signed-out owner has no session to poll under, so no request is sent for it.
+    if (startedSignedOut) return null;
     const sequence = ++pollSequence.current;
     let invokeResult: { data: (QrStatusAnswer & { error?: string; expected_last4?: string | null }) | null; error: { message?: string } | null } | null | undefined;
     try {
@@ -491,7 +539,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         body: { action: "get_qr_status", social_account_id: targetAccountId, refresh_qr: refreshQr },
       });
     } catch (err) {
-      if (isStaleAccount(startedGeneration, targetAccountId)) return null;
+      if (isStale()) return null;
       if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
       // A failure is not an answer: it does not move the applied watermark, so a
       // terminal answer that is still in flight can still land and cancel the
@@ -504,7 +552,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       throw err;
     }
-    if (isStaleAccount(startedGeneration, targetAccountId)) return null;
+    if (isStale()) return null;
     if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
     const { data, error: invokeError } = invokeResult ?? { data: null, error: null };
     if (invokeError || !data || data.error) {
@@ -559,13 +607,20 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     if (data.state === "number_mismatch") mismatchSeen.current = true;
     if (data.state === "open" && !mismatchSeen.current && !completionReported.current) {
       completionReported.current = true;
-      completionTimer.current = window.setTimeout(() => onCompleteRef.current(), 1500);
+      // The completion belongs to the session the answer came from: a session that
+      // ends before the timer fires must not report the connection as complete.
+      const completionEpoch = authSessionEpochRef.current;
+      completionTimer.current = window.setTimeout(() => {
+        if (authSessionSignedOutRef.current) return;
+        if (authSessionEpochRef.current !== completionEpoch) return;
+        onCompleteRef.current();
+      }, 1500);
     }
     // A renewal over the dead code must not restart the countdown: the code on screen is
     // the one nobody can scan any more.
     if (refreshQr && meaning.fresh) restartQrClock();
     return { skipped: refreshQr && !meaning.fresh };
-  }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry, isStaleAccount, restartQrClock, socialAccountId]);
+  }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry, isStaleAccount, isStaleAuthSession, restartQrClock, socialAccountId]);
 
   // The polling and countdown intervals of a run. They are installed by the polling
   // effect and installed again when a reconnect brings the scanner back to life, so
@@ -664,6 +719,13 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // after the owner moved on must not touch the new account.
     const startedGeneration = accountGeneration.current;
     const targetAccountId = socialAccountId;
+    // The renewal belongs to the session it started under as well: a code renewed
+    // for a session nobody is in any more must not be shown.
+    const startedSessionEpoch = authSessionEpochRef.current;
+    const startedSignedOut = authSessionSignedOutRef.current;
+    const isStaleSession = () => isStaleAuthSession(startedSessionEpoch, startedSignedOut);
+    // A signed-out owner has no session to renew under, so no request is sent for it.
+    if (startedSignedOut) return;
     if (renewalInFlight.current) return;
     renewalInFlight.current = true;
     // A status poll issued before this renewal may still carry the expired stored code;
@@ -672,7 +734,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     setIsRefreshing(true);
     try {
       const answer = await pollStatus(true);
-      if (isStaleAccount(startedGeneration, targetAccountId)) return;
+      if (isStaleAccount(startedGeneration, targetAccountId) || isStaleSession()) return;
       if (answer?.skipped) {
         scheduleSkippedRefreshRetry();
       } else {
@@ -682,7 +744,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         setBusyNotice(null);
       }
     } catch (err) {
-      if (isStaleAccount(startedGeneration, targetAccountId)) return;
+      if (isStaleAccount(startedGeneration, targetAccountId) || isStaleSession()) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
@@ -769,7 +831,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         throw new Error(t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
       const { data, error: invokeError } = invokeResult;
-      if (invokeError || !data || data.error) {
+      if (invokeError || !data || typeof data !== "object" || Array.isArray(data) || data.error) {
         // The bridge answers a refusal with the code as its message, so the code is read
         // from the refused call: another operation holding the number is a case the owner
         // can retry, not a broken connection. Reuse a pre-decoded refusalCode when provided

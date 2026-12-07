@@ -20,11 +20,12 @@
  * app state.
  */
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
-import { LIVE_SESSION_READ_TIMEOUT_MS, type QrLiveSessionCheck } from "@/components/messaging/WhatsAppSetup";
 import {
+  LIVE_SESSION_READ_TIMEOUT_MS,
   extractSupabaseSessionId,
   readAuthSessionChange,
   readAuthSessionUserId,
+  type QrLiveSessionCheck,
 } from "@/lib/whatsappAuthSession";
 import { supabase } from "@/integrations/supabase/client";
 

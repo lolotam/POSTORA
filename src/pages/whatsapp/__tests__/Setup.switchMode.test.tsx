@@ -20,7 +20,8 @@ import {
   readActiveSetupUserScope,
   resetSetupQrReconnectStoreForTests,
 } from "@/pages/whatsapp/setupQrReconnectStore";
-import { LIVE_SESSION_READ_TIMEOUT_MS, QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
+import { QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
+import { LIVE_SESSION_READ_TIMEOUT_MS } from "@/lib/whatsappAuthSession";
 import type { MessagingAccount } from "@/hooks/useMessaging";
 import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
 

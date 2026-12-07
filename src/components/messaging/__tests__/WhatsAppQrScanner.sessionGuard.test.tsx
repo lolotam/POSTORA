@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { supabase } from "@/integrations/supabase/client";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
 
 const translate = vi.hoisted(() => (
@@ -414,5 +415,109 @@ describe("WhatsAppQrScanner session guard", () => {
       );
     });
     expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("drops a reconnect QR answer that lands after a same-owner sign-in during mount hydration", async () => {
+    // The read of the live session of the mount is still in flight, so the scanner
+    // does not know yet which session its answers belong to.
+    const sessionDeferred = makeDeferred<{
+      data: { session: { user: { id: string }; session_id: string } | null };
+      error: null;
+    }>();
+    const getSessionMock = supabase.auth.getSession as unknown as ReturnType<typeof vi.fn>;
+    getSessionMock.mockImplementationOnce(() => sessionDeferred.promise);
+
+    const reconnectDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") return reconnectDeferred.promise;
+      return Promise.resolve(mismatchAnswer);
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    // The rescan starts before the mount read lands.
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "acc-qr-1" },
+      });
+    });
+
+    // The same owner signs in again with a new session while the mount read is still
+    // pending, so the observation cannot be compared with the session it replaces.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+    });
+
+    await act(async () => {
+      reconnectDeferred.resolve({
+        data: { success: true, social_account_id: "acc-qr-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await reconnectDeferred.promise;
+    });
+
+    // The mount read lands after the sign-in and changes nothing.
+    await act(async () => {
+      sessionDeferred.resolve({
+        data: { session: { user: { id: "user-1" }, session_id: "session-1" } },
+        error: null,
+      });
+      await sessionDeferred.promise;
+    });
+
+    expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeEnabled();
+  });
+
+  it("drops an in-flight status poll that lands after the owner signed out", async () => {
+    vi.useFakeTimers();
+
+    const pollDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invoke.mockImplementation(() => pollDeferred.promise);
+
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    // The session the poll belongs to ends while the poll is still running.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+    });
+
+    await act(async () => {
+      pollDeferred.resolve({
+        data: { success: true, social_account_id: "acc-qr-1", qr: "late-qr", state: "connecting" },
+        error: null,
+      });
+      await pollDeferred.promise;
+    });
+
+    // The answer belongs to a session nobody is in any more, so no code is shown.
+    expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+
+    // The polling of that session is over, so no further poll is sent for it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 });

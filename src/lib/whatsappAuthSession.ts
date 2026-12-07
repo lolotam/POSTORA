@@ -20,6 +20,36 @@
  */
 
 /**
+ * Upper bound on the live-session read that guards a QR onboarding.
+ *
+ * The read is the only thing that can tell the rendered owner apart from the session
+ * the request would run under, so it must never be able to hang: a read that never
+ * settles would pin the owner's QR slot forever. It fails closed instead, because a
+ * session that cannot be read is a session that cannot be confirmed.
+ */
+export const LIVE_SESSION_READ_TIMEOUT_MS = 5_000;
+
+/**
+ * The outcome of a live-session verification.
+ *
+ * `ended` and `unavailable` both fail closed, but they are not the same thing:
+ * `ended` means the session is gone or belongs to somebody else, while
+ * `unavailable` means the session could not be read at all and is therefore
+ * neither confirmed nor refuted.
+ */
+export type QrLiveSessionStatus = "active" | "ended" | "unavailable";
+
+/** The outcome of a live-session verification. */
+export interface QrLiveSessionCheck {
+  /** Why the live session is (not) the session that started the request. */
+  status: QrLiveSessionStatus;
+  /** True while the live session still belongs to the owner that started the request. */
+  active: boolean;
+  /** The access token of that verified session, when the client exposes one. */
+  accessToken: string | null;
+}
+
+/**
  * The parts of a Supabase session this module reads.
  *
  * The typed `Session` of the client satisfies this shape, and so does the plain
