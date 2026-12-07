@@ -61,7 +61,7 @@ function fakeDb(rateAllowed = true) {
 
 const caller = (db: SupabaseClient, userId = "user-a"): RouteCaller => ({ db, userId, startedAt: T0 });
 
-const done: AtlasCheckResult = { ok: true, state: "done", outputUrl: "https://atlas.example/out.png" };
+const done: AtlasCheckResult = { ok: true, state: "done", outputKind: "url", outputUrl: "https://atlas.example/out.png" };
 const pending: AtlasCheckResult = { ok: true, state: "pending" };
 const fetchedPng: FetchedImage = { ok: true, bytes: PNG, extension: "png", mime: "image/png" };
 function deps(over: { poll?: AtlasCheckResult; check?: AtlasCheckResult } = {}): AtlasJobDeps {

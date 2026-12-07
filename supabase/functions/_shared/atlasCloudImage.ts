@@ -16,6 +16,8 @@
  */
 
 
+import { decodeBase64Image, MAX_OUTPUT_BYTES } from "./aiImageIo.ts";
+
 const ATLAS_MODEL_API = "https://api.atlascloud.ai/api/v1/model";
 /** Longest one provider request may take; callers budget their deadlines around it. */
 export const ATLAS_REQUEST_TIMEOUT_MS = 10_000;
@@ -45,9 +47,16 @@ export interface AtlasFailure {
 
 export type AtlasSubmitResult = { ok: true; predictionId: string } | AtlasFailure;
 
+/**
+ * A finished job carries exactly one output: a URL to fetch, or the image
+ * itself. The two are different shapes on purpose, so a caller cannot read an
+ * output that is not there: the old optional bag allowed a "done" answer with
+ * neither, and every consumer had to re-check it by hand.
+ */
 export type AtlasCheckResult =
   | { ok: true; state: "pending" }
-  | { ok: true; state: "done"; outputUrl?: string; outputBase64?: string; outputMime?: string }
+  | { ok: true; state: "done"; outputKind: "url"; outputUrl: string }
+  | { ok: true; state: "done"; outputKind: "base64"; outputBase64: string; outputMime: string }
   | AtlasFailure;
 
 interface CallOptions {
@@ -160,7 +169,7 @@ const ATLAS_OSS_MEDIA_HOST = /^atlas-media\.oss-[a-z0-9-]+\.aliyuncs\.com$/;
  * Only that shape is allowed: the whole volces.com domain is not, and neither
  * is a host that merely starts with it.
  */
-const ATLAS_SEEDREAM_HOST = /^ark-acg-[a-z0-9-]+\.tos-[a-z0-9-]+\.volces\.com$/;
+const ATLAS_SEEDREAM_HOST = /^ark-acg-([a-z0-9-]+)\.tos-\1\.volces\.com$/;
 
 /** An IP literal is never an Atlas host, and it is what a server-side request forgery would use. */
 function isIpLiteral(host: string): boolean {
@@ -328,26 +337,38 @@ function pollHttpFailure(predictionId: string, status: number, text: string): At
 }
 
 /**
+ * The longest base64 payload that can still be an image inside the output
+ * limit: base64 costs four characters per three bytes.
+ */
+const MAX_BASE64_CHARS = Math.ceil((MAX_OUTPUT_BYTES * 4) / 3) + 64;
+
+/**
  * The image itself, when the model answered with base64 instead of a URL.
  *
  * The answer may be a data URL or a bare payload, and it may sit in an object
  * (some models answer with an object per output). A URL is never base64, so a
  * URL falls through to the download path.
+ *
+ * What the payload IS is decided by its bytes, never by what the provider
+ * says: a data: prefix is a label, and the bytes are what the platform would
+ * later store and show. Only the four image formats the platform accepts are
+ * taken, so an HTML or SVG payload is refused rather than handed over.
  */
 function atlasBase64Output(value: unknown): { base64: string; mime: string } | null {
   const read = (raw: unknown): { base64: string; mime: string } | null => {
     if (typeof raw !== "string" || raw.length < 64) return null;
+    // The size is refused before the payload is decoded, so a huge answer is
+    // never turned into a huge buffer.
+    if (raw.length > MAX_BASE64_CHARS) return null;
     if (/^https?:\/\//i.test(raw)) return null;
     const dataUrl = /^data:([a-z0-9.+/-]+);base64,(.*)$/i.exec(raw);
-    if (dataUrl) {
-      const payload = dataUrl[2].replace(/\s+/g, "");
-      return payload.length >= 64 && /^[A-Za-z0-9+/=]+$/.test(payload)
-        ? { base64: payload, mime: dataUrl[1] }
-        : null;
-    }
-    const payload = raw.replace(/\s+/g, "");
-    if (!/^[A-Za-z0-9+/=]+$/.test(payload)) return null;
-    return { base64: payload, mime: "image/png" };
+    const payload = (dataUrl ? dataUrl[2] : raw).replace(/\s+/g, "");
+    if (payload.length < 64 || payload.length > MAX_BASE64_CHARS) return null;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) return null;
+    const decoded = decodeBase64Image(payload);
+    if (!decoded) return null;
+    // The mime comes from the bytes, not from the provider's data: prefix.
+    return { base64: payload, mime: decoded.mime };
   };
   const direct = read(value);
   if (direct) return direct;
@@ -394,14 +415,14 @@ export async function checkAtlasJob(opts: CallOptions & { predictionId: string }
     if (opts.expectBase64) {
       const inline = atlasBase64Output(first);
       // The image came back in the answer, so no output URL is fetched at all.
-      if (inline) return { ok: true, state: "done", outputBase64: inline.base64, outputMime: inline.mime };
+      if (inline) return { ok: true, state: "done", outputKind: "base64", outputBase64: inline.base64, outputMime: inline.mime };
     }
     const outputUrl = atlasOutputUrl(first);
     // The job finished, so it was billed. An output we may not fetch or hand
     // over is not a definite failure: the outcome stays unknown and the chain
     // must not bill a second image.
     return outputUrl
-      ? { ok: true, state: "done", outputUrl }
+      ? { ok: true, state: "done", outputKind: "url", outputUrl }
       : failure("unconfirmed", `prediction ${opts.predictionId}: completed without a usable https output`);
   }
   return { ok: true, state: "pending" };

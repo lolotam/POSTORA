@@ -36,7 +36,7 @@ const base = (over: Partial<AtlasJobBase> = {}): AtlasJobBase => ({
 });
 const start = (over: Partial<StartSpec> = {}): StartSpec => ({ ...base(), input: urlInput, buildBody: (image) => ({ model: "m", image }), ...over });
 
-const done: AtlasCheckResult = { ok: true, state: "done", outputUrl: "https://atlas.example/out.png" };
+const done: AtlasCheckResult = { ok: true, state: "done", outputKind: "url", outputUrl: "https://atlas.example/out.png" };
 const pending: AtlasCheckResult = { ok: true, state: "pending" };
 const fetchedPng: FetchedImage = { ok: true, bytes: PNG, extension: "png", mime: "image/png" };
 

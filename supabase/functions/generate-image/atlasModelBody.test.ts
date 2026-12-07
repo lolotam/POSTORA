@@ -196,15 +196,15 @@ Deno.test("adversarial: the shape field the facts declare wins over the one the 
 
 Deno.test("adversarial: a stored size whose format disagrees with its values still yields the model's own value", () => {
   // A wrong format must not rewrite the size into something the model never
-  // declared. Whatever comes out has to be one of the schema's own values.
+  // declared: the value is read from the value itself, so the size that comes
+  // out is the schema's own, and the one that matches the ratio.
   const facts: AtlasModelFacts = {
     ratio_field: "size",
     size_values: ["2048*2048", "2496*1664"],
     size_format: "WxH",
   };
   const body = buildAtlasModelBody(SEEDREAM, "16:9", facts);
-  assertEquals(typeof body.size, "string");
-  assertEquals((facts.size_values ?? []).includes(String(body.size)), true);
+  assertEquals(body.size, "2496*1664");
   assertEquals(body.aspect_ratio, undefined);
 });
 

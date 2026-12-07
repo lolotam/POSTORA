@@ -1,7 +1,8 @@
 // deno-lint-ignore-file no-import-prefix
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
-  atlasCategoriesAreEdit, atlasSchemaUrl, parseAtlasSchemaFacts, readAtlasModelFacts,
+  ATLAS_SCHEMA_BUDGET_MS, atlasCategoriesAreEdit, atlasSchemaUrl, atlasSchemaUrlOrNull,
+  parseAtlasSchemaFacts, readAtlasModelFacts,
 } from "./atlasCloudCatalogue.ts";
 
 /** The schema of a model that takes an aspect ratio and an array of images. */
@@ -75,6 +76,48 @@ Deno.test("an array input image field is recorded as one, with its limit", () =>
   assertEquals(facts?.input_image_field, "images");
   assertEquals(facts?.input_image_is_array, true);
   assertEquals(facts?.input_image_max, 10);
+});
+
+Deno.test("a schema that requires its image field says the model cannot run without one", () => {
+  // EDIT_SCHEMA requires "images" and asks for at least one item: the model is
+  // an edit model, and a request without an image is refused upstream AFTER it
+  // was billed.
+  assertEquals(parseAtlasSchemaFacts(EDIT_SCHEMA)?.input_image_required, true);
+});
+
+Deno.test("a schema that asks for at least one image says the model cannot run without one", () => {
+  const facts = parseAtlasSchemaFacts({
+    components: {
+      schemas: {
+        Input: {
+          properties: { images: { type: "array", items: { type: "string" }, minItems: 1 } },
+        },
+      },
+    },
+  });
+  assertEquals(facts?.input_image_required, true);
+});
+
+Deno.test("a schema whose image field is optional says the model can run without one", () => {
+  const facts = parseAtlasSchemaFacts({
+    components: {
+      schemas: {
+        Input: {
+          required: ["model", "prompt"],
+          properties: { image: { type: "string" } },
+        },
+      },
+    },
+  });
+  assertEquals(facts?.input_image_field, "image");
+  assertEquals(facts?.input_image_required, false);
+});
+
+Deno.test("a model that takes no image at all does not need one", () => {
+  const facts = parseAtlasSchemaFacts({
+    components: { schemas: { Input: { properties: { prompt: { type: "string" } } } } },
+  });
+  assertEquals(facts?.input_image_required, undefined);
 });
 
 Deno.test("base64 output is recorded only when the schema declares it", () => {
@@ -246,4 +289,71 @@ Deno.test("adversarial: a schema that answers with a 404 is skipped and leaves n
   const fetchImpl = (async () => new Response("not found", { status: 404 })) as unknown as typeof fetch;
   const facts = await readAtlasModelFacts(["a/b/text-to-image"], { fetchImpl });
   assertEquals(facts.size, 0);
+});
+
+Deno.test("a schema URL is only read when it points at the schema host", () => {
+  assertEquals(
+    atlasSchemaUrlOrNull("https://static.atlascloud.ai/model/schema/a-b.json"),
+    "https://static.atlascloud.ai/model/schema/a-b.json",
+  );
+  // A document somewhere else is never fetched, however it is spelled.
+  for (const url of [
+    "https://evil.example/model/schema/a-b.json",
+    "https://static.atlascloud.ai.evil.example/a.json",
+    "http://static.atlascloud.ai/model/schema/a-b.json",
+    "",
+    null,
+    42,
+  ]) {
+    assertEquals(atlasSchemaUrlOrNull(url), null, String(url));
+  }
+});
+
+Deno.test("the schema read's own budget stays below the caller's deadline", () => {
+  // The health check gives the read 13 seconds and the admin sync about 25.
+  // The read must be well inside the shortest of them.
+  assertEquals(ATLAS_SCHEMA_BUDGET_MS < 10_000, true);
+});
+
+Deno.test("adversarial: a slow catalogue is read inside the caller's deadline, and what was read is returned", async () => {
+  // The caller aborts after 13 seconds. The read must be back long before
+  // that, with the facts it managed to read: the next sync reads the rest, so
+  // the sync converges instead of losing a whole catalogue.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 13_000);
+  const ids = Array.from({ length: 60 }, (_, i) => `vendor/model-${i}/text-to-image`);
+  const fetchImpl = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return new Response(JSON.stringify(EDIT_SCHEMA), { status: 200 });
+  }) as unknown as typeof fetch;
+  const started = Date.now();
+  try {
+    const facts = await readAtlasModelFacts(ids, { fetchImpl, signal: controller.signal, budgetMs: 200, concurrency: 2 });
+    const elapsed = Date.now() - started;
+    assertEquals(elapsed < 13_000, true);
+    // The read was cut short, and what it read is still there.
+    assertEquals(facts.size > 0, true);
+    assertEquals(facts.size < ids.length, true);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+Deno.test("adversarial: one schema request never outlives the budget", async () => {
+  // A request that would run past the budget is cut short with it, so the
+  // read as a whole stays inside the time the caller waits.
+  let asked = 0;
+  const fetchImpl = ((_url: string, init?: RequestInit) => {
+    asked++;
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const fail = () => reject(new DOMException("aborted", "TimeoutError"));
+      if (!signal) return;
+      if (signal.aborted) fail();
+      else signal.addEventListener("abort", fail, { once: true });
+    });
+  }) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts(["a/slow/text-to-image"], { fetchImpl, budgetMs: 60, timeoutMs: 60_000 });
+  assertEquals(facts.size, 0);
+  assertEquals(asked, 1);
 });

@@ -39,13 +39,13 @@ export interface AtlasModelBody {
   size?: string;
 }
 
-/** How a model writes its size: "1024x1024" or "1024*1024". */
-type AtlasSizeFormat = "WxH" | "W*H";
-
 interface AtlasSizeModel {
-  /** The format the model's schema writes its sizes in. */
-  format: AtlasSizeFormat;
-  /** Every size the model's schema accepts. */
+  /**
+   * Every size the model's schema accepts.
+   *
+   * Each value carries its own separator ("1024x1024" or "1024*1024"), so
+   * nothing has to know which format a model writes its sizes in.
+   */
   sizes: readonly string[];
   /** Sizes below this on the short side are not asked for. */
   minShortSide?: number;
@@ -68,7 +68,6 @@ interface AtlasSizeModel {
  * the band 1024..2048, which still holds a size for every ratio we offer.
  */
 const GPT_IMAGE_2: AtlasSizeModel = {
-  format: "WxH",
   sizes: [
     "1024x1024",
     "1024x768",
@@ -101,7 +100,6 @@ const GPT_IMAGE_2: AtlasSizeModel = {
  * ratio rather than a smaller near-match.
  */
 const SEEDREAM: AtlasSizeModel = {
-  format: "W*H",
   sizes: [
     "2048*2048",
     "2368*1776",
@@ -156,9 +154,21 @@ const REFERENCE_LONG_SIDE = 1536;
 /** Two ratios this close count as the same shape. */
 const RATIO_EPSILON = 1e-9;
 
-function readSize(text: string, format: AtlasSizeFormat): Size {
-  const separator = format === "WxH" ? "x" : "*";
-  const [width, height] = text.split(separator).map(Number);
+/**
+ * A pixel size written as "1024x1024" or "2048*2048".
+ *
+ * Both sides must be a positive number, and the separator is read from the
+ * value itself: a stored format that disagrees with the value must not turn
+ * the size into something the model never declared.
+ */
+const SIZE_PATTERN = /^(\d+)[xX*](\d+)$/;
+
+function readSize(text: string): Size | null {
+  const match = SIZE_PATTERN.exec(text);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!(width > 0) || !(height > 0)) return null;
   return {
     text,
     width,
@@ -197,12 +207,15 @@ function sizeForRatio(model: AtlasSizeModel, ratio: string): string {
   const target = width / height;
   let best: Size | null = null;
   for (const text of model.sizes) {
-    const size = readSize(text, model.format);
+    const size = readSize(text);
+    // A size that is not a size at all cannot be compared, so it is not asked
+    // for either.
+    if (!size) continue;
     if (model.minShortSide !== undefined && Math.min(size.width, size.height) < model.minShortSide) continue;
     if (model.maxLongSide !== undefined && size.long > model.maxLongSide) continue;
     if (best === null || compareSizes(size, best, target) < 0) best = size;
   }
-  return best?.text ?? model.sizes[0];
+  return best?.text ?? "";
 }
 
 /**
@@ -267,8 +280,10 @@ export function buildAtlasModelBody(
     if (facts.ratio_field === "size") {
       const sizes = facts.size_values ?? [];
       if (!sizes.length) return {};
-      const format = facts.size_format ?? (sizes.some((s) => s.includes("*")) ? "W*H" : "WxH");
-      return { size: sizeForRatio({ format, sizes }, ratio) };
+      // The value that comes back is the model's own value, written the way
+      // the model writes it: the stored format never rewrites it.
+      const size = sizeForRatio({ sizes }, ratio);
+      return size ? { size } : {};
     }
     // The schema declares no shape field, so the request carries none.
     return {};

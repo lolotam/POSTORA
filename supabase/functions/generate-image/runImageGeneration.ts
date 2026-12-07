@@ -547,12 +547,46 @@ function logAtlasFailure(kind: AtlasFailureKind, detail: string, context: { user
  *
  * They are the model's own schema, read at sync time, so the request does not
  * have to guess which field the provider expects.
+ *
+ * A row's `metadata.atlas` also holds the CATALOGUE's fields (price,
+ * categories, edit, schema URL). Those are not facts: a row whose schema could
+ * not be read carries them and nothing else, and treating it as a fact set
+ * would send the request no shape at all. A fact set always carries the shape
+ * field, even when the schema declares no shape, so that field is what tells
+ * the two apart.
  */
 function atlasFactsFromMetadata(metadata: Record<string, unknown> | null | undefined): AtlasModelFacts | null {
   const atlas = metadata?.atlas;
   if (!atlas || typeof atlas !== "object" || Array.isArray(atlas)) return null;
+  if (!Object.prototype.hasOwnProperty.call(atlas, "ratio_field")) return null;
   return atlas as unknown as AtlasModelFacts;
 }
+
+/**
+ * Whether a model cannot run without an input image.
+ *
+ * An edit model is refused before anything is sent: the provider refuses such
+ * a request AFTER it was billed, so the request must never leave the platform.
+ * Two things say a model needs an image: its schema requires the image field
+ * (or asks for at least one item), and the catalogue lists it as an edit
+ * model.
+ */
+export function atlasNeedsReference(m: ResolvedModel): boolean {
+  const atlas = m.metadata?.atlas;
+  if (!atlas || typeof atlas !== "object" || Array.isArray(atlas)) return false;
+  const meta = atlas as Record<string, unknown>;
+  if (meta.edit === true) return true;
+  return atlasFactsFromMetadata(m.metadata)?.input_image_required === true;
+}
+
+/**
+ * How many reference images an AtlasCloud request carries at most.
+ *
+ * A schema that says how many images it takes is believed. A schema that does
+ * not say is given this many, so a request never carries more references than
+ * the platform stages and pays for.
+ */
+export const MAX_ATLAS_REFERENCES = 5;
 
 /**
  * The reference images, in the field the model's schema declares.
@@ -572,7 +606,10 @@ async function atlasReferenceBody(
   if (!references.length) return {};
   const field = facts?.input_image_field;
   if (!field || !context.stageReference) throw new Error("cannot take a reference image");
-  const limit = Math.max(1, facts?.input_image_max ?? references.length);
+  // The schema's own limit is believed. A schema that does not say how many
+  // images it takes is given MAX_ATLAS_REFERENCES, so a request never carries
+  // more references than the platform stages and pays for.
+  const limit = Math.max(1, Math.min(facts?.input_image_max ?? MAX_ATLAS_REFERENCES, references.length));
   const urls: string[] = [];
   for (const ref of references.slice(0, limit)) {
     const url = await context.stageReference(ref.url);
@@ -605,6 +642,11 @@ export async function generateWithAtlasCloud(
   options: AtlasCallOptions = {},
 ): Promise<{ imageUrl: string; description: string }> {
   const facts = atlasFactsFromMetadata(m.metadata);
+  // An edit model cannot run from a prompt alone. It is refused here, before
+  // the request is sent, so the provider never refuses (and bills) it.
+  if (!references.length && atlasNeedsReference(m)) {
+    throw new Error("AtlasCloud model needs an input image");
+  }
   // The references go into the field the model's own schema declares.
   const referenceBody = await atlasReferenceBody(facts, references, context);
   assertTimeLeft(budget, PROVIDER_MIN_MS.atlascloud);
@@ -657,15 +699,13 @@ export async function generateWithAtlasCloud(
   });
 
   if (checked.ok && checked.state === "done") {
-    if (checked.outputBase64) {
-      // The image came back inside the answer: nothing is fetched.
+    if (checked.outputKind === "base64") {
+      // The image came back inside the answer: nothing is fetched. Its type
+      // was read from the bytes, so it is a real image type.
       return {
-        imageUrl: `data:${checked.outputMime ?? "image/png"};base64,${checked.outputBase64}`,
+        imageUrl: `data:${checked.outputMime};base64,${checked.outputBase64}`,
         description: `Generated with AtlasCloud ${m.model_id}`,
       };
-    }
-    if (!checked.outputUrl) {
-      throw new ProviderOutcomeUnknownError(`AtlasCloud prediction ${predictionId} finished without an image`);
     }
     const image = await fetchOutputImage(checked.outputUrl, {
       redirect: "error",
@@ -838,6 +878,13 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
       return { kind: "succeeded", imageUrl: out.url, description: `Generated with Higgsfield ${m.model_id}`, usedModel: m,
         credentialSource: cred.source, attemptErrors };
     }
+    // A model that cannot run without an input image is refused before
+    // anything is dispatched: the request would be sent, billed and refused
+    // upstream. The chain moves on to a model that can take the prompt.
+    if (m.provider_code === "atlascloud" && !job.references.length && atlasNeedsReference(m)) {
+      record(m, new Error("needs an input image"));
+      continue;
+    }
     const apiKey = await deps.getApiKey(m);
     if (!apiKey) {
       const msg = `[${m.source}] ${m.provider_code}/${m.model_id}: missing ${m.api_key_env_var}`;
@@ -930,12 +977,29 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
             : {}),
         });
       } finally {
-        for (const path of stagedPaths) {
+        // The staged copies are disposable, and removing them must not change
+        // the outcome of the generation. They go in ONE call under a bounded
+        // timeout: a remove per copy would spend the worker's own time
+        // reserve on waiting for the storage, and the last copy would be left
+        // behind when the deadline passes.
+        if (stagedPaths.length) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            await admin.storage.from("media").remove([path]);
-          } catch {
-            // The staged copy is disposable: a failure to remove it must not
-            // change the outcome of the generation.
+            const timeout = new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("reference cleanup timed out")),
+                Math.max(1_000, Math.min(5_000, timeLeftMs(budget))),
+              );
+            });
+            const { error } = await Promise.race([
+              admin.storage.from("media").remove(stagedPaths),
+              timeout,
+            ]);
+            if (error) console.warn("[generate-image] could not remove staged references:", error.message);
+          } catch (error) {
+            console.warn("[generate-image] could not remove staged references:", error instanceof Error ? error.message : String(error));
+          } finally {
+            clearTimeout(timer);
           }
         }
       }

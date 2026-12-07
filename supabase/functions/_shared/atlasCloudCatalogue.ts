@@ -23,6 +23,19 @@ export function atlasSchemaUrl(modelId: string): string {
   return `${ATLAS_SCHEMA_BASE}${modelId.replace(/\//g, "-")}.json`;
 }
 
+/**
+ * A schema URL the platform is willing to read, or null.
+ *
+ * The catalogue names the schema document of each model, and that URL is
+ * preferred over one rebuilt from the model id. It is only read when it points
+ * at the schema host: a document somewhere else is never fetched.
+ */
+export function atlasSchemaUrlOrNull(url: unknown): string | null {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  return trimmed.startsWith(ATLAS_SCHEMA_BASE) ? trimmed : null;
+}
+
 /** The field a request uses to say what shape the image should have. */
 export type AtlasRatioField = "aspect_ratio" | "size";
 
@@ -53,9 +66,54 @@ export interface AtlasModelFacts {
   input_image_is_array?: boolean;
   /** How many images that field takes. */
   input_image_max?: number;
+  /**
+   * Whether the model cannot run without an input image.
+   *
+   * A schema that REQUIRES its image field, or that declares the field with
+   * minItems of one, is an edit model: sending it a prompt alone would be
+   * refused by the provider after it was billed.
+   */
+  input_image_required?: boolean;
   /** Whether the model can return the image as base64 instead of a URL. */
   allows_base64_output?: boolean;
+  /**
+   * When these facts were read.
+   *
+   * The schema is the provider's own document and it changes, so a fact set
+   * that is older than `ATLAS_FACTS_MAX_AGE_MS` is read again.
+   */
+  facts_read_at?: string;
 }
+
+/**
+ * The keys a schema read fills in.
+ *
+ * Everything else in a row's `metadata.atlas` is the catalogue's own
+ * (categories, edit, price, schema URL), which the catalogue decides and the
+ * sync always refreshes. These are the schema's, and they are only replaced
+ * when the schema was read again.
+ */
+export const ATLAS_FACT_FIELDS = [
+  "ratio_field",
+  "aspect_ratio_values",
+  "size_values",
+  "size_format",
+  "input_image_field",
+  "input_image_is_array",
+  "input_image_max",
+  "input_image_required",
+  "allows_base64_output",
+  "facts_read_at",
+] as const;
+
+/**
+ * How long a schema read stays valid.
+ *
+ * The schema is the provider's own document and it changes: a model that
+ * starts taking two images, or stops taking one, must not be frozen on the
+ * facts of a sync weeks ago.
+ */
+export const ATLAS_FACTS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The fields an input image can arrive in, in the order they are preferred. */
 const IMAGE_FIELDS: AtlasImageField[] = ["images", "image_urls", "reference_images", "image"];
@@ -65,8 +123,17 @@ type Row = Record<string, unknown>;
 const stringList = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
 
-/** A pixel size: "1024x1024" or "2048*2048". */
-const isPixelSize = (value: string): boolean => /^\d+([xX*])\d+$/.test(value);
+/**
+ * A pixel size: "1024x1024" or "2048*2048".
+ *
+ * Both sides must be a positive number: a size of "0x0" describes no image,
+ * and a value like "1024x1024x1024" is not a size at all.
+ */
+const isPixelSize = (value: string): boolean => {
+  const match = /^(\d+)[xX*](\d+)$/.exec(value);
+  if (!match) return false;
+  return Number(match[1]) > 0 && Number(match[2]) > 0;
+};
 
 /** An aspect ratio: "16:9" (a decimal is allowed on either side). */
 const isRatio = (value: string): boolean => /^\d+(\.\d+)?:\d+(\.\d+)?$/.test(value);
@@ -134,6 +201,11 @@ export function parseAtlasSchemaFacts(schema: unknown): AtlasModelFacts | null {
     facts.input_image_field = chosen;
     facts.input_image_is_array = chosenSchema.type === "array" || chosenSchema.items !== undefined;
     if (typeof chosenSchema.maxItems === "number") facts.input_image_max = chosenSchema.maxItems;
+    // An edit model: the schema REQUIRES its image field, or declares it with
+    // at least one item. Such a model cannot run from a prompt alone, and a
+    // request sent without an image is refused upstream AFTER it was billed.
+    const minItems = typeof chosenSchema.minItems === "number" ? chosenSchema.minItems : 0;
+    facts.input_image_required = required.includes(chosen) || minItems > 0;
   }
 
   facts.allows_base64_output = Object.prototype.hasOwnProperty.call(properties, "enable_base64_output");
@@ -157,22 +229,41 @@ export interface AtlasSchemaReadOptions {
   concurrency?: number;
   /** How long the whole read may take before the rest is skipped. */
   budgetMs?: number;
+  /**
+   * The schema document of each model, when the catalogue named one.
+   *
+   * The provider's own URL is read then, and not one rebuilt from the model
+   * id. A URL that does not point at the schema host is ignored.
+   */
+  schemaUrls?: Map<string, string>;
 }
 
 /** How long one schema request may take. */
 export const ATLAS_SCHEMA_TIMEOUT_MS = 5_000;
 /** How many schema requests run at the same time. */
 export const ATLAS_SCHEMA_CONCURRENCY = 12;
-/** How long the whole schema read may take. */
-export const ATLAS_SCHEMA_BUDGET_MS = 20_000;
+/**
+ * How long the whole schema read may take.
+ *
+ * The read runs inside a caller's own deadline (the health check has 13
+ * seconds, the admin sync about 25), so the budget stays well below the
+ * shortest of them: what is not read in time is read by the next sync, and
+ * the facts that were read are already stored.
+ */
+export const ATLAS_SCHEMA_BUDGET_MS = 8_000;
 
 /**
  * The schema facts of the given models.
  *
  * Bounded on purpose: every request has its own timeout, only a few run at
- * once, and the whole read stops when the budget is spent. A model whose schema
- * could not be read is simply absent from the result, and its row keeps the
- * fallback the request path uses for a row synced before the facts existed.
+ * once, and the whole read stops when the budget is spent or the caller's
+ * signal is aborted. A model whose schema could not be read is simply absent
+ * from the result, and its row keeps the fallback the request path uses for a
+ * row synced before the facts existed.
+ *
+ * Whatever was read is returned even when the read was cut short, so a sync
+ * that ran out of time still stores what it learned; the next sync reads the
+ * rest.
  */
 export async function readAtlasModelFacts(
   modelIds: string[],
@@ -185,13 +276,20 @@ export async function readAtlasModelFacts(
   const concurrency = Math.max(1, options.concurrency ?? ATLAS_SCHEMA_CONCURRENCY);
   const budgetMs = options.budgetMs ?? ATLAS_SCHEMA_BUDGET_MS;
   const started = Date.now();
+  const deadline = started + budgetMs;
   let next = 0;
 
   const readOne = async (modelId: string): Promise<void> => {
-    const timeout = AbortSignal.timeout(timeoutMs);
+    // The caller's deadline comes first: an aborted request must not start,
+    // and a request that would outlive the budget is cut short, so the whole
+    // read stays inside the time the caller is willing to wait.
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || options.signal?.aborted) return;
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, remaining)));
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     try {
-      const response = await fetchImpl(atlasSchemaUrl(modelId), { signal, redirect: "error" });
+      const url = atlasSchemaUrlOrNull(options.schemaUrls?.get(modelId)) ?? atlasSchemaUrl(modelId);
+      const response = await fetchImpl(url, { signal, redirect: "error" });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         return;
@@ -206,9 +304,10 @@ export async function readAtlasModelFacts(
 
   const worker = async (): Promise<void> => {
     for (;;) {
+      if (options.signal?.aborted) return;
       const index = next++;
       if (index >= modelIds.length) return;
-      if (Date.now() - started > budgetMs) return;
+      if (Date.now() >= deadline) return;
       await readOne(modelIds[index]);
     }
   };

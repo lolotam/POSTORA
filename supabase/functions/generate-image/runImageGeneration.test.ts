@@ -434,33 +434,26 @@ Deno.test("Atlas: Seedream gets its own size format, and no aspect ratio", async
   assertEquals(body.aspect_ratio, undefined);
 });
 
-// ── Real bugs found while writing these tests ───────────────────────────────
-//
-// Both tests below FAIL on the current code. They are kept as they are: the
-// production code is not touched by this change, and the failures are
-// reported instead. Each one names the file and the line it is about.
+// ── A row whose schema could not be read ────────────────────────────────────
 
 /**
- * BUG 1 — a row whose schema could not be read loses its shape entirely.
+ * A row whose schema could not be read still asks for the shape the user chose.
  *
  * The sync stores the catalogue facts (categories, edit, schema_url) even when
  * the schema read failed, so the row has a `metadata.atlas` object but no
- * `ratio_field` in it. The request path reads that object as the model's
- * facts, so `buildAtlasModelBody` sees a fact set with no shape field and
- * sends NO shape at all: the request drops the aspect ratio the user chose.
+ * `ratio_field` in it. The request path must not read that object as the
+ * model's facts: `buildAtlasModelBody` would see a fact set with no shape
+ * field and send NO shape at all, dropping the aspect ratio the user chose.
  *
  * The fallback that the same module documents ("a model whose facts are not
- * stored falls back to the table above") never runs, because the fact set is
- * present but empty.
+ * stored falls back to the table above") only runs when the row carries no
+ * facts at all.
  *
- * About: supabase/functions/generate-image/runImageGeneration.ts:551
+ * About: supabase/functions/generate-image/runImageGeneration.ts
  *   (atlasFactsFromMetadata) and supabase/functions/generate-image/atlasModelBody.ts
- *   (buildAtlasModelBody, the `facts.ratio_field === null` branch).
- *
- * The expected value is the fallback shape: the aspect ratio the user asked
- * for. The actual value is no shape field at all.
+ *   (buildAtlasModelBody).
  */
-Deno.test("BUG (fails): a row whose schema could not be read must still ask for the shape the user chose", async () => {
+Deno.test("a row whose schema could not be read must still ask for the shape the user chose", async () => {
   const rowWithoutFacts = {
     ...atlas,
     metadata: { atlas: { categories: ["TEXT-TO-IMAGE"], edit: false, schema_url: "https://static.atlascloud.ai/model/schema/x.json" } },
@@ -741,12 +734,97 @@ Deno.test("Atlas: a single-image field carries one image, not an array", async (
   assertEquals(body.images, undefined);
 });
 
+/** An edit model: its schema says it cannot run without an input image. */
+const atlasEditRequired = {
+  ...atlas,
+  model_id: "google/nano-banana-2/edit",
+  metadata: {
+    atlas: {
+      ratio_field: "aspect_ratio",
+      aspect_ratio_values: ["1:1", "16:9"],
+      input_image_field: "images",
+      input_image_is_array: true,
+      input_image_max: 2,
+      input_image_required: true,
+      allows_base64_output: false,
+    },
+  },
+} as unknown as ResolvedModel;
+
+Deno.test("Atlas: an edit model without a reference is refused before any request", async () => {
+  // The provider refuses such a request AFTER it was billed, so it must never
+  // leave the platform.
+  let called = false;
+  const fetchFn = (() => { called = true; return Promise.resolve(new Response("{}")); }) as unknown as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(atlasEditRequired, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn }),
+    Error, "needs an input image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: a catalogue edit model without a reference is refused before any request", async () => {
+  // The catalogue lists the model as an edit model, so it cannot run from a
+  // prompt alone even when its schema was never read.
+  const editModel = {
+    ...atlas,
+    model_id: "google/nano-banana-2/edit",
+    metadata: { atlas: { categories: ["IMAGE-TO-IMAGE"], edit: true } },
+  } as unknown as ResolvedModel;
+  let called = false;
+  const fetchFn = (() => { called = true; return Promise.resolve(new Response("{}")); }) as unknown as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(editModel, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn }),
+    Error, "needs an input image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: an edit model without a reference is skipped by the chain, and the next model runs", async () => {
+  const { deps, calls } = fakeDeps({
+    resolveChain: () => Promise.resolve([atlasEditRequired, google]),
+    generateWithModel: (m) => {
+      calls.push(`gen:${m.model_id}`);
+      return Promise.resolve({ imageUrl: "data:image/png;base64,AA", description: "d" });
+    },
+  });
+  const r = await runImageGeneration(deps, job());
+  assertEquals(r.kind, "succeeded");
+  // The edit model was never run, so nothing was billed for it.
+  assertEquals(calls.some((c) => c.includes("nano-banana-2/edit")), false);
+  assertEquals(calls.includes("gen:gemini-2.5-flash-image"), true);
+});
+
+Deno.test("Atlas: a schema that says no limit still carries at most five references", async () => {
+  // A schema that does not say how many images it takes is given the platform's
+  // own limit, so a request never carries more references than the platform
+  // stages and pays for.
+  const noLimit = {
+    ...atlas,
+    metadata: {
+      atlas: {
+        ratio_field: "aspect_ratio",
+        aspect_ratio_values: ["1:1"],
+        input_image_field: "images",
+        input_image_is_array: true,
+      },
+    },
+  } as unknown as ResolvedModel;
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-cap", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(noLimit, "key", "p", "1:1",
+    Array.from({ length: 8 }, (_, i) => ({ url: `https://cdn.example/${i}.png`, type: "style", priority: i + 1 })),
+    atlasBudget(() => 0), stagedAs("https://media.example/staged.png"),
+    { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals((body.images as string[]).length, 5);
+});
+
 Deno.test("Atlas: a model that allows base64 output asks for it and downloads nothing", async () => {
   const base64Model = {
     ...atlas,
     metadata: { atlas: { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1"], allows_base64_output: true } },
   } as unknown as ResolvedModel;
-  const payload = "A".repeat(200);
+  // A real PNG, so the payload is an image by its bytes and not by what the
+  // provider says about it.
+  const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const { fetchFn, urls, bodies } = atlasFetch((url) => url.includes("/generateImage")
     ? Response.json({ code: 200, data: { id: "pred-b64" } })
     : url.includes("/prediction/")
