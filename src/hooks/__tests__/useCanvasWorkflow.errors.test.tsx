@@ -7,7 +7,10 @@ import {
   useCanvasWorkflow,
   CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
   CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE,
+  CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE,
+  CANVAS_PUBLISH_STEP_TIMEOUT_MS,
   CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE,
+  CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE,
   __resetPendingCanvasSubmissionsForTests,
 } from "../useCanvasWorkflow";
 
@@ -2695,6 +2698,11 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
   ];
 
+  // The report of a publish attempt.
+  type WorkflowOutcome = Awaited<
+    ReturnType<ReturnType<typeof renderWorkflow>["result"]["current"]["executeWorkflow"]>
+  >;
+
   interface AttemptStoreState {
     insertCall: number;
     mediaCall: number;
@@ -2832,6 +2840,25 @@ describe("Canvas shared attempt settlement and store fencing", () => {
   async function flush() {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  // Advances the fake clock past the timeout of a step. The steps of an
+  // attempt run one after another and each of them starts its own timeout, so
+  // the clock is advanced a few times to let every step reach its own timeout.
+  async function advancePastStepTimeout() {
+    for (let round = 0; round < 4; round += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+    }
+  }
+
+  // Lets every pending promise settle without waiting for a real timer.
+  async function flushPendingPromises() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
     });
   }
 
@@ -3016,9 +3043,13 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     expect(store.postInserts[0].media_file_ids).toEqual(["media-row-1"]);
   });
 
-  it("never drops a running attempt when the shared store is full (PRRT_kwDOTBx00c7AOusP)", async () => {    const store = createAttemptStore();
+  it("never drops an unresolved attempt when the shared store is full (PRRT_kwDOTBx00c7AOusP)", async () => {    const store = createAttemptStore();
     store.state.hangInsert = (call) => call === 1;
-    store.state.failInsert = (call) => (call >= 2 ? { message: "504 Gateway Time-out" } : null);
+    // The 31 attempts after the running one lose their acknowledgement, so
+    // their outcome stays unresolved. The reconciliation of one of them
+    // succeeds later, so the inserts after them are not failed.
+    store.state.failInsert = (call) =>
+      call >= 2 && call <= 32 ? { message: "504 Gateway Time-out" } : null;
 
     // The oldest attempt of the owner stays in flight.
     const runningVisit = renderWorkflow();
@@ -3046,8 +3077,8 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     }
     expect(store.postInserts).toHaveLength(32);
 
-    // The next attempt drops the oldest unconfirmed attempt, never the running
-    // one.
+    // The next attempt is refused: an unresolved attempt keeps the post id and
+    // the media rows a reconciliation needs, so none of them is dropped.
     await act(async () => {
       expect(
         await sequentialVisit.result.current.executeWorkflow(
@@ -3056,14 +3087,26 @@ describe("Canvas shared attempt settlement and store fencing", () => {
           undefined,
           "p-1",
         ),
-      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      ).toEqual({ status: "failed", errors: [CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE] });
     });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Too many unconfirmed publish attempts",
+        description: CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE,
+        variant: "destructive",
+      }),
+    );
     expect(toast).not.toHaveBeenCalledWith(
       expect.objectContaining({ description: CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE }),
     );
+    // The refused attempt wrote nothing, and every unresolved attempt kept
+    // its identity.
+    expect(store.postInserts).toHaveLength(32);
+    expect(store.mediaInserts).toHaveLength(32);
 
-    // The dropped attempt is gone, so publishing it again is a fresh attempt
-    // with its own media batch instead of a reconciliation without media.
+    // The unresolved attempt is reconciled instead of dropped: it reuses its
+    // own post id and its own media rows.
+    const unresolvedPostId = String(store.postInserts[1].id);
     await act(async () => {
       expect(
         await sequentialVisit.result.current.executeWorkflow(
@@ -3072,11 +3115,27 @@ describe("Canvas shared attempt settlement and store fencing", () => {
           undefined,
           "p-1",
         ),
-      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      ).toEqual({ status: "submitted", postId: unresolvedPostId });
     });
-    expect(store.mediaInserts).toHaveLength(34);
+    expect(store.postInserts).toHaveLength(33);
+    expect(String(store.postInserts[32].id)).toBe(unresolvedPostId);
+    // The media batch of the reconciled attempt was not written a second time.
+    expect(store.mediaInserts).toHaveLength(32);
+
+    // The reconciliation freed the slot of the resolved attempt, so a new
+    // attempt succeeds again.
+    await act(async () => {
+      expect(
+        await sequentialVisit.result.current.executeWorkflow(
+          publishNodes("brand new"),
+          publishEdges,
+          undefined,
+          "p-1",
+        ),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[33].id) });
+    });
     expect(store.postInserts).toHaveLength(34);
-    expect(store.postInserts[33].id).not.toBe(store.postInserts[1].id);
+    expect(store.mediaInserts).toHaveLength(33);
 
     // The running attempt kept its reservation, so a second instance joins it
     // instead of publishing the content a second time.
@@ -3087,7 +3146,7 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     });
     await flush();
     expect(store.postInserts).toHaveLength(34);
-    expect(store.mediaInserts).toHaveLength(34);
+    expect(store.mediaInserts).toHaveLength(33);
 
     await act(async () => {
       store.releaseInserts("success");
@@ -3358,5 +3417,359 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     // credentials of the wrong user.
     expect(store.postInserts).toHaveLength(0);
     expect(store.state.mediaDeletes).toBe(0);
+  });
+
+  it("releases the reservation of a fresh attempt when its quota lookup times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      quotaState.canCreatePost.mockImplementation(() => new Promise<{ allowed: boolean }>(() => {}));
+
+      const { result } = renderWorkflow();
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("quota timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({ status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] });
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: "Execution failed",
+        description: CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE,
+        variant: "destructive",
+      }));
+      // Nothing was written, so the attempt left no reservation behind.
+      expect(store.postInserts).toHaveLength(0);
+      expect(store.mediaInserts).toHaveLength(0);
+
+      // The released slot lets the next attempt publish again.
+      quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("quota timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+      });
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the identity of an unresolved attempt when the quota lookup of its reconciliation times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.failInsert = (call) => (call === 1 ? { message: "504 Gateway Time-out" } : null);
+
+      const { result } = renderWorkflow();
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("reconcile timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+      const postId = String(store.postInserts[0].id);
+      expect(store.mediaInserts).toHaveLength(1);
+
+      // The reconciliation of the unresolved attempt never gets its quota.
+      quotaState.canCreatePost.mockImplementation(() => new Promise<{ allowed: boolean }>(() => {}));
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("reconcile timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+
+      // The attempt kept its post id and its media rows, so the next retry
+      // reconciles the same post instead of publishing it a second time.
+      quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("reconcile timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId });
+      });
+      expect(store.postInserts).toHaveLength(2);
+      expect(String(store.postInserts[1].id)).toBe(postId);
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("frees the reservation and cleans up late media rows when the media insert times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      let releaseMedia!: () => void;
+      const mediaBarrier = new Promise<void>((resolve) => {
+        releaseMedia = resolve;
+      });
+      store.state.mediaBarrier = mediaBarrier;
+
+      const { result } = renderWorkflow();
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("media timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({ status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] });
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: "Execution failed",
+        description: CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE,
+        variant: "destructive",
+      }));
+      // The post row was never written, so the reservation is released instead
+      // of being kept as an unresolved attempt without media.
+      expect(store.postInserts).toHaveLength(0);
+      expect(store.state.mediaDeletes).toBe(0);
+
+      // The insert answers after the timeout, so its rows are cleaned up:
+      // no post references them.
+      store.state.mediaBarrier = null;
+      releaseMedia();
+      await flushPendingPromises();
+      expect(store.state.mediaDeletes).toBe(1);
+
+      // The released slot lets the next attempt publish again.
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("media timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+      });
+      expect(store.postInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the identity of an attempt when its post insert times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.hangInsert = () => true;
+
+      const { result } = renderWorkflow();
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("insert timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+
+      // The attempt kept its post id and its media rows, so the next retry
+      // reconciles the same post instead of publishing it a second time.
+      store.state.hangInsert = () => false;
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("insert timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+      });
+      expect(store.postInserts).toHaveLength(2);
+      expect(String(store.postInserts[1].id)).toBe(String(store.postInserts[0].id));
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases the in flight locks of every hanging post insert when the step times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.hangInsert = () => true;
+
+      const attempts: Array<ReturnType<ReturnType<typeof renderWorkflow>["result"]["current"]["executeWorkflow"]>> = [];
+      for (let index = 0; index < 32; index += 1) {
+        const visit = renderWorkflow();
+        act(() => {
+          attempts.push(
+            visit.result.current.executeWorkflow(publishNodes(`busy-${index}`), publishEdges, undefined, "p-1"),
+          );
+        });
+      }
+
+      await advancePastStepTimeout();
+
+      let outcomes!: WorkflowOutcome[];
+      await act(async () => {
+        outcomes = await Promise.all(attempts);
+      });
+      outcomes.forEach((outcome) => {
+        expect(outcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+      expect(store.postInserts).toHaveLength(32);
+
+      // Every attempt is unresolved now, so a new attempt is refused instead
+      // of dropping one of them.
+      const refusedVisit = renderWorkflow();
+      await act(async () => {
+        expect(
+          await refusedVisit.result.current.executeWorkflow(
+            publishNodes("one too many"),
+            publishEdges,
+            undefined,
+            "p-1",
+          ),
+        ).toEqual({ status: "failed", errors: [CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE] });
+      });
+      expect(store.postInserts).toHaveLength(32);
+      expect(store.mediaInserts).toHaveLength(32);
+
+      // One of the unresolved attempts is reconciled, which frees its slot.
+      store.state.hangInsert = () => false;
+      await act(async () => {
+        expect(
+          await refusedVisit.result.current.executeWorkflow(
+            publishNodes("busy-0"),
+            publishEdges,
+            undefined,
+            "p-1",
+          ),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+      });
+      expect(store.postInserts).toHaveLength(33);
+      // The media batch of the reconciled attempt was not written a second time.
+      expect(store.mediaInserts).toHaveLength(32);
+
+      // The freed slot lets a new attempt publish again.
+      await act(async () => {
+        expect(
+          await refusedVisit.result.current.executeWorkflow(
+            publishNodes("brand new"),
+            publishEdges,
+            undefined,
+            "p-1",
+          ),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[33].id) });
+      });
+      expect(store.postInserts).toHaveLength(34);
+      expect(store.mediaInserts).toHaveLength(33);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the identity of an attempt when its publish handoff times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      (supabase.functions.invoke as Mock).mockImplementation(() => new Promise(() => {}));
+
+      const { result } = renderWorkflow();
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("handoff timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({
+        status: "failed",
+        errors: ["Could not confirm the publish request. Check History for its status."],
+      });
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+
+      // The attempt kept its post id and its media rows, so the next retry
+      // reconciles the same post.
+      (supabase.functions.invoke as Mock).mockImplementation(
+        async (_name: string, options?: { body?: { post_id?: string } }) => ({
+          data: {
+            accepted: true,
+            post_id: options?.body?.post_id ?? "post-1",
+            status: "processing",
+          },
+          error: null,
+        }),
+      );
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("handoff timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+      });
+      expect(store.postInserts).toHaveLength(2);
+      expect(String(store.postInserts[1].id)).toBe(String(store.postInserts[0].id));
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the identity of an unresolved attempt when its reconciliation read times out (PRRT_kwDOTBx00c7AO7Y2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.failInsert = (call) => (call === 1 ? { message: "504 Gateway Time-out" } : null);
+
+      const { result } = renderWorkflow();
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("read timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+      const postId = String(store.postInserts[0].id);
+
+      // The reconciliation read never answers.
+      store.state.readBarrier = new Promise<void>(() => {});
+      let run!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        run = result.current.executeWorkflow(publishNodes("read timeout"), publishEdges, undefined, "p-1");
+      });
+
+      await advancePastStepTimeout();
+
+      let outcome!: WorkflowOutcome;
+      await act(async () => {
+        outcome = await run;
+      });
+      expect(outcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+
+      // The attempt kept its post id and its media rows, so the next retry
+      // reconciles the same post.
+      store.state.readBarrier = null;
+      await act(async () => {
+        expect(
+          await result.current.executeWorkflow(publishNodes("read timeout"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "submitted", postId });
+      });
+      expect(store.postInserts).toHaveLength(2);
+      expect(String(store.postInserts[1].id)).toBe(postId);
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

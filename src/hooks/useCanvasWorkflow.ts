@@ -41,7 +41,64 @@ export const CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE =
 export const CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE =
   "The post was saved and may still publish automatically. Check History before retrying.";
 
+// The shared attempt store of the owner is full of attempts whose outcome
+// could not be confirmed. Their post id and media rows are still needed for a
+// reconciliation, so none of them may be dropped to make room for a new
+// attempt: the owner resolves one of them instead.
+export const CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE =
+  "Too many unconfirmed publish attempts are waiting to be checked. Retry one of those posts or check History before publishing a new one.";
+
+// A network step of a publish attempt holds the reservation of that attempt,
+// so it must not wait forever. A step that never answers is abandoned after
+// this timeout and its outcome is reported as the timeout message.
+export const CANVAS_PUBLISH_STEP_TIMEOUT_MS = 30_000;
+
+export const CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE =
+  "The publish request timed out before it could start. Please try again.";
+
 const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+
+// Waits for a network step of a publish attempt without waiting forever. The
+// step receives an abort signal, and a step that is abandoned still settles
+// later: its rejection is swallowed, because nobody awaits it any more.
+//
+// The step is not cancelled when the timeout wins. It may already have
+// reached the server, and cancelling it would only hide the outcome that the
+// reconciliation of the attempt depends on. The reservation is bounded
+// instead, and a late result is cleaned up where it leaves rows behind.
+async function raceWithStepTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number = CANVAS_PUBLISH_STEP_TIMEOUT_MS,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = operation(controller.signal);
+    // The step may reject after the timeout, and nobody awaits it then.
+    pending.catch(() => {});
+    const timeout = new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+    });
+    return await Promise.race([
+      pending.then((value) => ({ timedOut: false, value }) as const),
+      timeout,
+    ]);
+  } finally {
+    // The timer is only left behind when it did not fire, so an abandoned
+    // step never keeps the event loop busy for longer than the timeout.
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+// Hands the abort signal of a step to a query builder. The builders of the
+// test doubles do not support the signal, so the query is returned unchanged
+// when the method is missing.
+function attachAbortSignal<T extends object>(query: T, signal: AbortSignal): T {
+  const abortable = query as { abortSignal?: (abortSignal: AbortSignal) => unknown };
+  if (typeof abortable.abortSignal !== "function") return query;
+  const signalled = abortable.abortSignal(signal);
+  return signalled && typeof signalled === "object" ? (signalled as T) : query;
+}
 
 // These SQLSTATEs are not rejections: the server cannot tell whether the
 // statement committed, so the insert outcome stays unknown instead of being
@@ -185,11 +242,19 @@ class SupersededAttemptError extends Error {
 // unknown so it is never mistaken for an absent row.
 async function readPostRow(postId: string): Promise<PostReconciliation> {
   try {
-    const { data, error } = await supabase
-      .from("posts")
-      .select("id, status, scheduled_at")
-      .eq("id", postId)
-      .maybeSingle();
+    const outcome = await raceWithStepTimeout((signal) => {
+      const query = attachAbortSignal(
+        supabase.from("posts").select("id, status, scheduled_at").eq("id", postId),
+        signal,
+      );
+      return Promise.resolve(query.maybeSingle());
+    });
+    if (outcome.timedOut === true) {
+      // The read never answered, so the fate of the row stays unknown.
+      console.error("Post reconciliation read timed out");
+      return { status: "unknown" };
+    }
+    const { data, error } = outcome.value;
     if (error) {
       console.error("Post reconciliation read error:", error);
       return { status: "unknown" };
@@ -225,25 +290,34 @@ async function insertPendingPost(params: {
   selectedAccountIds: string[];
 }): Promise<PostInsertOutcome> {
   try {
-    const insertResult = await supabase
-      .from("posts")
-      .insert({
-        id: params.clientPostId,
-        user_id: params.userId,
-        caption: params.caption,
-        platforms: params.platforms,
-        media_file_ids: params.mediaFileIds.length > 0 ? params.mediaFileIds : null,
-        status: "pending",
-        publish_requested_at: params.publishRequestedAtIso,
-        scheduled_at: params.scheduledAtIso,
-        metadata: {
-          platform_settings: params.platformSettings,
-          source: "canvas",
-          selected_account_ids: params.selectedAccountIds,
-        },
-      })
-      .select("id")
-      .single();
+    const outcome = await raceWithStepTimeout((signal) => {
+      const builder = attachAbortSignal(
+        supabase.from("posts").insert({
+          id: params.clientPostId,
+          user_id: params.userId,
+          caption: params.caption,
+          platforms: params.platforms,
+          media_file_ids: params.mediaFileIds.length > 0 ? params.mediaFileIds : null,
+          status: "pending",
+          publish_requested_at: params.publishRequestedAtIso,
+          scheduled_at: params.scheduledAtIso,
+          metadata: {
+            platform_settings: params.platformSettings,
+            source: "canvas",
+            selected_account_ids: params.selectedAccountIds,
+          },
+        }),
+        signal,
+      );
+      return Promise.resolve(builder.select("id").single());
+    });
+    if (outcome.timedOut === true) {
+      // The insert never answered, so the row may or may not have been
+      // committed: the retry identity is kept and reconciled later.
+      console.error("Post insert timed out");
+      return { status: "unknown" };
+    }
+    const insertResult = outcome.value;
     const post = (insertResult.data ?? null) as { id?: string } | null;
     const error = (insertResult.error ?? null) as { message?: string; code?: string } | null;
     if (error) {
@@ -318,8 +392,10 @@ function setActiveUnsavedDraftScope(scope: string): void {
   activeUnsavedDraftScope = scope;
 }
 
-// The number of unconfirmed submissions kept per owner. The oldest entry is
-// dropped first, so a long session cannot grow the store without a bound.
+// The number of unconfirmed submissions kept per owner. The bound exists so a
+// long session cannot grow the store without a limit. It never drops an
+// entry: an unresolved attempt holds the identity a reconciliation needs, and
+// a running attempt holds its reservation.
 const MAX_PENDING_SUBMISSIONS_PER_USER = 32;
 
 // Unconfirmed submissions live outside React state on purpose: leaving the
@@ -369,20 +445,6 @@ function readPendingSubmission(userId: string, fingerprint: string): PendingSubm
   return pendingSubmissionsByUser.get(userId)?.get(fingerprint) ?? null;
 }
 
-// Drops the oldest unconfirmed attempt when the store is full. Only an
-// attempt that is no longer running may be dropped: an attempt that is still
-// running keeps its reservation, so a later submission cannot take its place
-// and let the late completion of the running attempt mutate the replacement.
-function evictOldestUnknownSubmission(store: Map<string, PendingSubmission>): boolean {
-  for (const [fingerprint, entry] of store) {
-    if (entry.phase === "unknown") {
-      store.delete(fingerprint);
-      return true;
-    }
-  }
-  return false;
-}
-
 // The outcome of a reservation attempt.
 type ReservationOutcome =
   // The submission is reserved and the caller owns the attempt.
@@ -391,7 +453,11 @@ type ReservationOutcome =
   | "taken"
   // Every reserved attempt of the owner is still running, so a new one must
   // wait instead of dropping a running attempt.
-  | "capacity";
+  | "capacity"
+  // The store holds attempts whose outcome could not be confirmed. Their post
+  // id and media rows are needed for a reconciliation, so a new attempt is
+  // refused instead of dropping one of them.
+  | "capacity_unresolved";
 
 // Reserves the attempt in the shared store before the first awaited write. The
 // reservation is what keeps a remounted canvas from allocating a second post
@@ -408,11 +474,18 @@ function reservePendingSubmission(
   }
   if (store.has(entry.fingerprint)) return "taken";
   if (store.size >= MAX_PENDING_SUBMISSIONS_PER_USER) {
-    if (!evictOldestUnknownSubmission(store)) {
-      // Every reserved attempt of this owner is still running, so none of them
-      // may be dropped to make room for a new one.
-      return "capacity";
+    // No entry is dropped to make room for a new attempt: an unresolved
+    // attempt holds the post id and the media rows a reconciliation needs,
+    // and a running attempt holds its reservation. The owner resolves one of
+    // the unresolved attempts instead of publishing a second time.
+    let hasUnresolvedAttempt = false;
+    for (const reserved of store.values()) {
+      if (reserved.phase === "unknown") {
+        hasUnresolvedAttempt = true;
+        break;
+      }
     }
+    return hasUnresolvedAttempt ? "capacity_unresolved" : "capacity";
   }
   store.set(entry.fingerprint, entry);
   return "reserved";
@@ -660,9 +733,46 @@ async function cleanupCreatedMediaRows(mediaFileIds: string[]): Promise<void> {
   }
 }
 
+// The ids of the media rows an insert returned.
+function extractMediaFileIds(records: unknown): string[] {
+  if (!Array.isArray(records)) return [];
+  return records
+    .map((record) => (record as { id?: unknown } | null)?.id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+// The answer of a media insert: the rows it created and the error it reported.
+interface MediaInsertOutcome {
+  data: unknown;
+  error: { message?: string } | null;
+}
+
+// Removes the media rows of an insert that answered after its attempt was
+// given up. The cleanup runs only under the session that created the rows: a
+// signed out or replaced session would delete them with the wrong credentials.
+async function cleanupLateMediaRows(
+  pendingInsert: Promise<MediaInsertOutcome> | null,
+  authGeneration: number,
+): Promise<void> {
+  if (!pendingInsert) return;
+  try {
+    const result = await pendingInsert;
+    const lateIds = extractMediaFileIds(result.data);
+    if (lateIds.length === 0) return;
+    if (authGeneration !== authSessionGeneration) return;
+    await cleanupCreatedMediaRows(lateIds);
+  } catch {
+    // The insert failed instead of answering late, so it left no rows behind.
+  }
+}
+
+// Persists the media rows of a fresh attempt. The insert is bounded by the
+// step timeout: an insert that never answers releases the reservation of the
+// attempt instead of blocking the owner for the rest of the session.
 async function persistWorkflowMediaFiles(
   userId: string,
   mediaFiles: ReadonlyArray<{ url: string; type: string }>,
+  authGeneration: number,
 ): Promise<string[]> {
   if (mediaFiles.length === 0) return [];
 
@@ -673,10 +783,22 @@ async function persistWorkflowMediaFiles(
     mime_type: media.type === "video" ? "video/mp4" : "image/jpeg",
   }));
 
-  const { data: mediaRecords, error } = await supabase
-    .from("media_files")
-    .insert(rows)
-    .select("id");
+  let pendingInsert: Promise<MediaInsertOutcome> | null = null;
+  const outcome = await raceWithStepTimeout((signal) => {
+    const builder = attachAbortSignal(supabase.from("media_files").insert(rows), signal);
+    const pending = Promise.resolve(builder.select("id")) as Promise<MediaInsertOutcome>;
+    pendingInsert = pending;
+    return pending;
+  });
+
+  if (outcome.timedOut === true) {
+    // The insert may still commit after the timeout, so its late result is
+    // cleaned up instead of leaving media rows that no post references.
+    void cleanupLateMediaRows(pendingInsert, authGeneration);
+    throw new Error(CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE);
+  }
+
+  const { data: mediaRecords, error } = outcome.value;
 
   if (error) {
     console.error("Media insert error:", error);
@@ -687,11 +809,7 @@ async function persistWorkflowMediaFiles(
     );
   }
 
-  const mediaFileIds = Array.isArray(mediaRecords)
-    ? mediaRecords
-        .map((record) => record?.id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0)
-    : [];
+  const mediaFileIds = extractMediaFileIds(mediaRecords);
 
   if (mediaFileIds.length !== mediaFiles.length) {
     await cleanupCreatedMediaRows(mediaFileIds);
@@ -1089,10 +1207,17 @@ export function useCanvasWorkflow() {
       if (!isAttemptLeaseLive(params.lease)) {
         throwUnconfirmedPublishHandoff(params.lease);
       }
-      const reconciledAcceptance = await enqueuePostPublish({
-        postId: params.existingPost.id,
-        mode: "publish_now",
-      });
+      const reconciledHandoff = await raceWithStepTimeout(() =>
+        enqueuePostPublish({
+          postId: params.existingPost.id,
+          mode: "publish_now",
+        }),
+      );
+      // A handoff that timed out is not a refusal: the durable request may
+      // still run, so it is treated like a lost acknowledgement.
+      const reconciledAcceptance = reconciledHandoff.timedOut === true
+        ? { accepted: false as const, reason: "error" as const }
+        : reconciledHandoff.value;
       if (reconciledAcceptance.accepted === false) {
         // The publish request was not confirmed, so the retry identity is kept
         // and the next retry reconciles the same post.
@@ -1235,7 +1360,14 @@ export function useCanvasWorkflow() {
     if (!isAttemptLeaseLive(params.lease)) {
       throwUnconfirmedPublishHandoff(params.lease);
     }
-    const acceptance = await enqueuePostPublish({ postId, mode: "publish_now" });
+    const handoff = await raceWithStepTimeout(() =>
+      enqueuePostPublish({ postId, mode: "publish_now" }),
+    );
+    // A handoff that timed out is not a refusal: the durable request may still
+    // run, so it is treated like a lost acknowledgement.
+    const acceptance = handoff.timedOut === true
+      ? { accepted: false as const, reason: "error" as const }
+      : handoff.value;
     if (acceptance.accepted === false) {
       // The publish request was not confirmed, so the pending submission is
       // kept and the next retry reconciles the same post.
@@ -1297,7 +1429,23 @@ export function useCanvasWorkflow() {
     // The row is absent, so the same ids are reused: a late commit of the
     // original transaction cannot turn into a duplicate post, and the already
     // persisted media rows are not written a second time.
-    const quotaCheck = await canCreatePost();
+    const quotaOutcome = await raceWithStepTimeout(() => canCreatePost());
+    if (quotaOutcome.timedOut === true) {
+      // The quota lookup never answered, so the attempt stays reconcilable:
+      // its post id and its media rows are kept for the next retry.
+      markAttemptUnknown(lease, {
+        postId: submission.postId,
+        mediaFileIds: submission.mediaFileIds,
+        identity: context.identity,
+      });
+      settleAttempt(lease, {
+        outcome: "unknown",
+        errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+        result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
+      });
+      throwUnknownPostOutcome();
+    }
+    const quotaCheck = quotaOutcome.value;
     if (!quotaCheck.allowed) {
       toast({
         title: "Post limit reached",
@@ -1534,6 +1682,17 @@ export function useCanvasWorkflow() {
           });
           return { status: "failed", errors: [CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE] };
         }
+        if (reservation === "capacity_unresolved") {
+          // The store holds attempts whose outcome could not be confirmed. Their
+          // post id and media rows are needed for a reconciliation, so none of
+          // them is dropped to make room for this one.
+          toast({
+            title: "Too many unconfirmed publish attempts",
+            description: CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE,
+            variant: "destructive",
+          });
+          return { status: "failed", errors: [CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE] };
+        }
         // Another instance reserved the same submission first.
         const winner = readPendingSubmission(user.id, fingerprint);
         if (!winner) {
@@ -1547,7 +1706,25 @@ export function useCanvasWorkflow() {
       }
       claimedLease = { submission, runId: submission.runId, authGeneration };
 
-      const quotaCheck = await canCreatePost();
+      const quotaOutcome = await raceWithStepTimeout(() => canCreatePost());
+      if (quotaOutcome.timedOut === true) {
+        // The quota lookup never answered, so the attempt is given up: its
+        // reservation is released instead of blocking the owner for the rest
+        // of the session. Nothing was written yet, so a retry starts fresh.
+        deleteAttempt(claimedLease);
+        settleAttempt(claimedLease, {
+          outcome: "failed_confirmed",
+          errorMessage: CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE,
+          result: { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] },
+        });
+        toast({
+          title: "Execution failed",
+          description: CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE,
+          variant: "destructive",
+        });
+        return { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] };
+      }
+      const quotaCheck = quotaOutcome.value;
       if (!quotaCheck.allowed) {
         toast({
           title: "Post limit reached",
@@ -1568,7 +1745,7 @@ export function useCanvasWorkflow() {
       // a newer session owns it now, and the write would publish the content
       // a second time.
       assertLiveAttempt(claimedLease);
-      const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
+      const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles, authGeneration);
       if (!isLiveLease(claimedLease)) {
         // The attempt was taken over while the media was written, so the rows
         // are removed again: no post will reference them. The delete runs only
