@@ -567,9 +567,10 @@ function atlasFactsFromMetadata(metadata: Record<string, unknown> | null | undef
  *
  * An edit model is refused before anything is sent: the provider refuses such
  * a request AFTER it was billed, so the request must never leave the platform.
- * Two things say a model needs an image: its schema requires the image field
- * (or asks for at least one item), and the catalogue lists it as an edit
- * model.
+ * Two things say a model needs an image: its schema lists the image field
+ * as required, and the catalogue lists it as an edit model. An optional array
+ * with a minItems of one is not enough: the field may be left out, so the
+ * model still runs from a prompt on its own.
  */
 export function atlasNeedsReference(m: ResolvedModel): boolean {
   const atlas = m.metadata?.atlas;

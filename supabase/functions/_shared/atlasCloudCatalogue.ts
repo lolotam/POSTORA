@@ -69,9 +69,13 @@ export interface AtlasModelFacts {
   /**
    * Whether the model cannot run without an input image.
    *
-   * A schema that REQUIRES its image field, or that declares the field with
-   * minItems of one, is an edit model: sending it a prompt alone would be
-   * refused by the provider after it was billed.
+   * Only the schema's own REQUIRED list says so: a schema that lists the
+   * image field as required is an edit model, and sending it a prompt alone
+   * would be refused by the provider after it was billed.
+   *
+   * A minItems of one on an OPTIONAL array does not make the image required:
+   * it only says that an array which is sent must not be empty, so a
+   * prompt-only request is still a request the model accepts.
    */
   input_image_required?: boolean;
   /** Whether the model can return the image as base64 instead of a URL. */
@@ -142,7 +146,6 @@ interface SchemaProperty {
   type?: unknown;
   enum?: unknown;
   items?: unknown;
-  minItems?: unknown;
   maxItems?: unknown;
 }
 
@@ -201,11 +204,15 @@ export function parseAtlasSchemaFacts(schema: unknown): AtlasModelFacts | null {
     facts.input_image_field = chosen;
     facts.input_image_is_array = chosenSchema.type === "array" || chosenSchema.items !== undefined;
     if (typeof chosenSchema.maxItems === "number") facts.input_image_max = chosenSchema.maxItems;
-    // An edit model: the schema REQUIRES its image field, or declares it with
-    // at least one item. Such a model cannot run from a prompt alone, and a
-    // request sent without an image is refused upstream AFTER it was billed.
-    const minItems = typeof chosenSchema.minItems === "number" ? chosenSchema.minItems : 0;
-    facts.input_image_required = required.includes(chosen) || minItems > 0;
+    // An edit model: the schema REQUIRES its image field. Such a model cannot
+    // run from a prompt alone, and a request sent without an image is refused
+    // upstream AFTER it was billed.
+    //
+    // Only the REQUIRED list decides this. A minItems of one on an optional
+    // array does not: the field may be left out entirely, so the model still
+    // accepts a prompt on its own, and refusing it here would send a
+    // prompt-only request that the provider would have answered.
+    facts.input_image_required = required.includes(chosen);
   }
 
   facts.allows_base64_output = Object.prototype.hasOwnProperty.call(properties, "enable_base64_output");

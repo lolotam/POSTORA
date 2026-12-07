@@ -201,6 +201,24 @@ function compareSizes(a: Size, b: Size, target: number): number {
   return a.area - b.area;
 }
 
+/**
+ * The resolution limits of a model, when the per-model table defines them.
+ *
+ * The table holds the band the platform works with: the short side below
+ * which the resolution is too low, and the long side above which the size
+ * costs more than we pay for.
+ *
+ * A sync stores the model's own size list, and that list holds sizes we never
+ * ask for (a 768-wide shape, a 4K one). The limits are applied to the synced
+ * list as well, so a sync can neither lower the resolution we ask for nor
+ * move the request to a costlier size. A model with no table entry has no
+ * limits of its own, so its schema list is used as it is.
+ */
+function sizeLimits(modelId: string): { minShortSide?: number; maxLongSide?: number } {
+  const entry = SIZE_MODELS[modelId];
+  return { minShortSide: entry?.minShortSide, maxLongSide: entry?.maxLongSide };
+}
+
 /** The size of the model that matches the requested ratio best. */
 function sizeForRatio(model: AtlasSizeModel, ratio: string): string {
   const [width, height] = ratio.split(":").map(Number);
@@ -256,6 +274,12 @@ function closestRatio(requested: string, candidates: string[]): string | null {
  * model whose facts are not stored (a row synced before the facts existed)
  * falls back to the table above.
  *
+ * The resolution LIMITS are not part of the schema, so they do not move: a
+ * model with an entry in the table keeps its band (the short side below which
+ * the resolution is too low, the long side above which the size costs more)
+ * even when the synced list holds sizes outside it. A model with no entry has
+ * no limits, so its schema list is used as it is.
+ *
  * A model that takes a size gets one, and never an aspect ratio: sending both
  * is what AtlasCloud refused on 2026-12-06. A model that takes an aspect ratio
  * gets that one. A model whose schema declares no shape field gets none at all:
@@ -282,7 +306,7 @@ export function buildAtlasModelBody(
       if (!sizes.length) return {};
       // The value that comes back is the model's own value, written the way
       // the model writes it: the stored format never rewrites it.
-      const size = sizeForRatio({ sizes }, ratio);
+      const size = sizeForRatio({ sizes, ...sizeLimits(modelId) }, ratio);
       return size ? { size } : {};
     }
     // The schema declares no shape field, so the request carries none.

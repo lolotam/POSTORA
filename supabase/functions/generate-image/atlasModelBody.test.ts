@@ -155,6 +155,54 @@ Deno.test("a size model and an aspect-ratio model never both answer a ratio", ()
   }
 });
 
+Deno.test("the model's own size limits still apply to the sizes a sync stored", () => {
+  // gpt-image-2's schema lists sizes outside the band the platform works
+  // with: the 768-wide shapes and everything above 2048px. A sync must not
+  // lower the resolution we ask for, nor move the request to a costlier
+  // size, so the limits hold over the synced list too.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: [
+      "1024x1024",
+      "1024x768",
+      "768x1024",
+      "1024x1536",
+      "1536x1024",
+      "2048x2048",
+      "2048x1152",
+      "1152x2048",
+      "2560x1088",
+      "1088x2560",
+      "2880x2160",
+      "2160x2880",
+      "3840x2160",
+      "2160x3840",
+    ],
+    size_format: "WxH",
+  };
+  // 4:3 is answered by the 1536x1024 shape, not by the 2880x2160 one the
+  // synced list holds.
+  assertEquals(buildAtlasModelBody(GPT_IMAGE_2, "4:3", facts), { size: "1536x1024" });
+  // 21:9 is answered by the 2048x1152 shape, not by the 2560x1088 one.
+  assertEquals(buildAtlasModelBody(GPT_IMAGE_2, "21:9", facts), { size: "2048x1152" });
+});
+
+Deno.test("a model with no limits of its own uses the synced sizes as they are", () => {
+  // A model that has no entry in the table has no band, so the schema's own
+  // list decides: the closest shape it holds is the one asked for.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: ["1024x1024", "2560x1088", "2880x2160"],
+    size_format: "WxH",
+  };
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "21:9", facts), {
+    size: "2560x1088",
+  });
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "4:3", facts), {
+    size: "2880x2160",
+  });
+});
+
 // ── Adversarial: stored facts that are wrong, empty or unknown ──
 
 Deno.test("adversarial: a stored fact with no values at all asks for no shape", () => {

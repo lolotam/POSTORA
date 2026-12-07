@@ -85,7 +85,28 @@ Deno.test("a schema that requires its image field says the model cannot run with
   assertEquals(parseAtlasSchemaFacts(EDIT_SCHEMA)?.input_image_required, true);
 });
 
-Deno.test("a schema that asks for at least one image says the model cannot run without one", () => {
+Deno.test("a schema that REQUIRES its image field says the model cannot run without one", () => {
+  // The REQUIRED list is the only thing that says so. The field may be left
+  // out of the request entirely, so the model is an edit model and a request
+  // without an image is refused upstream AFTER it was billed.
+  const facts = parseAtlasSchemaFacts({
+    components: {
+      schemas: {
+        Input: {
+          required: ["model", "prompt", "images"],
+          properties: { images: { type: "array", items: { type: "string" } } },
+        },
+      },
+    },
+  });
+  assertEquals(facts?.input_image_field, "images");
+  assertEquals(facts?.input_image_required, true);
+});
+
+Deno.test("an optional image array with a minItems of one is still optional", () => {
+  // minItems says an array that IS sent must not be empty. It does not say the
+  // array has to be sent: the field is not in the REQUIRED list, so a
+  // prompt-only request is one this model accepts.
   const facts = parseAtlasSchemaFacts({
     components: {
       schemas: {
@@ -95,7 +116,9 @@ Deno.test("a schema that asks for at least one image says the model cannot run w
       },
     },
   });
-  assertEquals(facts?.input_image_required, true);
+  assertEquals(facts?.input_image_field, "images");
+  assertEquals(facts?.input_image_is_array, true);
+  assertEquals(facts?.input_image_required, false);
 });
 
 Deno.test("a schema whose image field is optional says the model can run without one", () => {
