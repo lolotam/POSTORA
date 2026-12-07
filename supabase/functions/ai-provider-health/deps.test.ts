@@ -1878,12 +1878,17 @@ Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models pa
           access: codexJwt,
           syncDeactivatedId: 'gpt-5.3-codex',
           modelsPayload: { models: [{ slug: 'gpt-5.3-codex' }, { display_name: 'broken' }] },
+          // A partly readable Codex catalogue is synced additively: the models
+          // it names are added and refreshed, and nothing is retired.
+          syncsCatalogue: true,
         },
         {
           target: { provider_code: 'claude', auth_method: 'oauth' as const, oauth_provider: 'anthropic', display_name: 'Claude' },
           access: 'ant-tok',
           syncDeactivatedId: 'claude-sonnet-4-6',
           modelsPayload: { data: [{ id: 'claude-sonnet-4-6' }, null] },
+          // The Anthropic catalogue is read in full or not at all.
+          syncsCatalogue: false,
         },
       ] as const
     ) {
@@ -1929,12 +1934,18 @@ Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models pa
         ProviderConfigurationError,
       );
       assertEquals(inferenceCalls, 0, `${spec.target.oauth_provider}: malformed payload must not recover sync_deactivated row`);
-      assertEquals(await ports.syncOAuthCatalogue(spec.target, AbortSignal.timeout(1000)), {
-        added: null,
-        updated: null,
-        deactivated: null,
-      });
-      assertEquals(catalogWrites, 0, `${spec.target.oauth_provider}: malformed payload must never write catalogue`);
+      const syncReport = await ports.syncOAuthCatalogue(spec.target, AbortSignal.timeout(1000));
+      if (spec.syncsCatalogue) {
+        assertEquals(syncReport.added !== null, true, `${spec.target.oauth_provider}: a partly read catalogue is synced`);
+        assertEquals(syncReport.deactivated, 0, `${spec.target.oauth_provider}: a partly read catalogue retires nothing`);
+      } else {
+        assertEquals(syncReport, {
+          added: null,
+          updated: null,
+          deactivated: null,
+        });
+        assertEquals(catalogWrites, 0, `${spec.target.oauth_provider}: malformed payload must never write catalogue`);
+      }
     }
   } finally {
     globalThis.fetch = originalFetch;

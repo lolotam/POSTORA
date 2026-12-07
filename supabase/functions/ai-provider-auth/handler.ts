@@ -109,6 +109,7 @@ const RequestSchema = z.discriminatedUnion("action", [
     attempt_id: z.string().min(1).max(128).optional(),
   }),
   z.object({ action: z.literal("disconnect"), oauth_provider: OAuthProviderSchema }),
+  z.object({ action: z.literal("sync_models"), oauth_provider: OAuthProviderSchema }),
   z.object({
     action: z.literal("test"),
     oauth_provider: OAuthProviderSchema,
@@ -333,6 +334,20 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
         }
         throw cause;
       }
+    }
+    case "sync_models": {
+      // The catalogue refresh for one subscription provider. It runs only for a
+      // connected provider: a disconnected one has no token to list models
+      // with, and a failed list must not look like an empty catalogue.
+      const statuses = await deps.statuses();
+      const row = statuses.find((s) => s.oauth_provider === request.oauth_provider);
+      if ((row?.status ?? "not_connected") !== "connected") {
+        return refusal(deps, "sync_models", "not_connected", userId, 409);
+      }
+      const snapshot = deps.listModelsWithStatus
+        ? await deps.listModelsWithStatus(request.oauth_provider, true, true)
+        : { models: [], syncedAt: null, error: "model_list_failed" };
+      return json({ models: snapshot.models.length, synced_at: snapshot.syncedAt, error: snapshot.error });
     }
     case "test": {
       const result = await deps.test(request.oauth_provider, request.model_id);

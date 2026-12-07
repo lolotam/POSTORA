@@ -45,5 +45,9 @@
   "reasonSearchTransportUnsupported": "النقل بالبحث مش مدعوم",
   "reasonToolsUnsupported": "الموديل مالهوش قدرة أدوات أكيدة.",
   "reasonTriageApiUnsupported": "نقل Claude API مش مدعوم للـ Triage. اختر Claude Auth أو موديل API متوافق.",
-  "reasonUnsupportedModel": "الموديل مش مدعوم في نقل الاشتراك."
+  "reasonUnsupportedModel": "الموديل مش مدعوم في نقل الاشتراك.",
+  "syncAll": "sync كل الموديلات",
+  "syncAllDone": "تمت مزامنة {{total}} provider.",
+  "syncAllFailed": "تمت مزامنة {{ok}} من {{total}}. فشل: {{failed}}",
+  "syncAllResults": "نتائج المزامنة"
 }

@@ -1323,7 +1323,7 @@ Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write fail
   });
 });
 
-Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads are flagged partial and suppress sync writes", async () => {
+Deno.test("PRRT_kwDOTBx00c6_tDMR: a malformed catalogue is refused as a whole, and a partly readable one is synced additively", async () => {
   const codexToken = fakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_42" } });
   const cases = [
     {
@@ -1334,6 +1334,13 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads a
       validId: "gpt-5.4-codex",
       existingId: "gpt-5.3-codex",
       deactivatedId: "gpt-5.2-codex",
+      // The Codex catalogue is read in part: the readable models are synced
+      // additively, so a newly published model reaches the picker instead of
+      // the whole catalogue being frozen at the models it already had.
+      mixedSource: "fallback" as const,
+      mixedError: "Invalid model catalogue response" as string | null,
+      mixedIncomplete: true as boolean | undefined,
+      syncsCatalogue: true,
     },
     {
       provider: "anthropic" as const,
@@ -1343,14 +1350,21 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads a
       validId: "claude-sonnet-4-6",
       existingId: "claude-opus-4-6",
       deactivatedId: "claude-haiku-4-5",
+      // The Anthropic catalogue is refused as a whole: it is read in full or
+      // not at all, so a malformed payload never reaches the catalogue.
+      mixedSource: "fallback" as const,
+      mixedError: "Invalid model catalogue response" as string | null,
+      mixedIncomplete: undefined as boolean | undefined,
+      syncsCatalogue: false,
     },
   ];
 
   for (const c of cases) {
     const partialRes = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.mixedPayload));
-    assertEquals(partialRes.source, "fallback", c.provider);
-    assertEquals(partialRes.partial, true, c.provider);
-    assertEquals(partialRes.error, "Invalid model catalogue response", c.provider);
+    assertEquals(partialRes.source, c.mixedSource, c.provider);
+    assertEquals(partialRes.partial, c.mixedSource === "fallback" ? true : undefined, c.provider);
+    assertEquals(partialRes.error, c.mixedError, c.provider);
+    assertEquals(partialRes.incomplete, c.mixedIncomplete, c.provider);
     assertEquals(partialRes.models.map((m) => m.id), [c.validId], c.provider);
 
     const emptyPartial = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.allBadPayload));
@@ -1377,9 +1391,16 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads a
       true,
       true,
     );
-    assertEquals(snap.models, [c.existingId], `${c.provider}: preserves existing synced catalogue`);
-    assertEquals(snap.error, "Invalid model catalogue response", c.provider);
-    assertEquals(getSyncWrites(), 0, `${c.provider}: partial malformed payload must not write catalogue`);
+    assertEquals(snap.error, c.mixedError, c.provider);
+    if (c.syncsCatalogue) {
+      // A partly read catalogue is written additively: the models it names are
+      // added and refreshed, and nothing is retired on the strength of an entry
+      // the parser could not read.
+      assertEquals(getSyncWrites() > 0, true, `${c.provider}: a partly read catalogue is synced`);
+    } else {
+      assertEquals(snap.models, [c.existingId], `${c.provider}: preserves existing synced catalogue`);
+      assertEquals(getSyncWrites(), 0, `${c.provider}: partial malformed payload must not write catalogue`);
+    }
 
     const testAllowed = await resolveOAuthModelsForTest(
       admin as never,
@@ -1387,6 +1408,9 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads a
       c.validId,
       { apiKey: c.token, fetchImpl: async () => Response.json(c.mixedPayload) },
     );
-    assertEquals(testAllowed.map((m) => m.id), [c.validId], `${c.provider}: Test allows usable partial model`);
+    // The catalogue the admin may test against holds the usable model, and
+    // never a row the admin deactivated.
+    assertEquals(testAllowed.map((m) => m.id).includes(c.validId), true, `${c.provider}: Test allows usable partial model`);
+    assertEquals(testAllowed.map((m) => m.id).includes(c.deactivatedId), false, `${c.provider}: Test never allows a deactivated model`);
   }
 });
