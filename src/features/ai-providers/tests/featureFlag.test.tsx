@@ -16,7 +16,15 @@ vi.mock("@/integrations/supabase/client", () => ({ supabase: {
     };
     return query;
   },
-  functions: { invoke: () => Promise.resolve({ data: { ok: true, data: { keys: [] } }, error: null }) },
+  functions: {
+    invoke: (_name: string, opts?: { body?: { action?: string } }) => {
+      const action = opts?.body?.action;
+      if (action === "list") return Promise.resolve({ data: { ok: true, data: { keys: [] } }, error: null });
+      if (action === "list_models") return Promise.resolve({ data: { ok: true, data: { models: [] } }, error: null });
+      if (action === "routing_list_policy") return Promise.resolve({ data: { ok: true, data: { enabled: false } }, error: null });
+      return Promise.resolve({ data: { ok: true, data: {} }, error: null });
+    },
+  },
   channel: () => { const channel = { on: () => channel, subscribe: () => channel }; return channel; },
   removeChannel: vi.fn(),
 } }));
@@ -28,12 +36,17 @@ describe("BYOK stored visibility for administrators (real feature flag hook)", (
     state.flag = enabled;
     const { container } = render(<AiProvidersPanel />, queryWrapper());
     await waitFor(() => expect(screen.queryByRole("status", { name: "Loading AI provider settings" })).not.toBeInTheDocument());
-    if (enabled) expect(screen.getByText("Your AI keys")).toBeInTheDocument();
-    else expect(container).toBeEmptyDOMElement();
+    if (enabled) {
+      expect(await screen.findByRole("radiogroup", { name: "All routing mode" })).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "Use POSTORA providers" })).toBeInTheDocument();
+    } else {
+      expect(container).toBeEmptyDOMElement();
+    }
   });
   it("honors a per-user beta override while the global flag is false", async () => {
     state.override = true;
     render(<AiProvidersPanel />, queryWrapper());
-    expect(await screen.findByText("Your AI keys")).toBeInTheDocument();
+    expect(await screen.findByRole("radiogroup", { name: "All routing mode" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Use POSTORA providers" })).toBeInTheDocument();
   });
 });

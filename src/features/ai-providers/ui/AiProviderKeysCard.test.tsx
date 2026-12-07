@@ -15,6 +15,89 @@ describe("Your AI keys", () => {
     render(<AiProviderKeysCard gateway={createSupabaseAiProvidersGateway("user-1")} userId="user-1" />, context);
     return context;
   }
+  it("collapses the API-key accordion by default with connected count, and expands/collapses rows", async () => {
+    invoke.mockResolvedValue({ data: { ok: true, data: { keys: [connectedKey] } }, error: null });
+    mount();
+    expect(screen.getByRole("radio", { name: "API key" })).toBeChecked();
+    const trigger = await screen.findByRole("button", { name: /API keys/i });
+    expect(trigger).toHaveTextContent("1 of 4 connected");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("region", { name: "OpenAI" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Anthropic" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Google Gemini" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "OpenRouter" })).toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
+  });
+  it("shows disabled coming-soon provider items when Sign in mode is selected", async () => {
+    invoke.mockResolvedValue({ data: { ok: true, data: { keys: [] } }, error: null });
+    mount();
+    fireEvent.click(screen.getByRole("radio", { name: /Sign in/i }));
+    const region = screen.getByRole("region", { name: "Sign in with provider" });
+    expect(within(region).getByText("Signing in with your own provider account or subscription is coming soon. Use an API key to connect right now.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /API keys/i })).not.toBeInTheDocument();
+    for (const item of within(region).getAllByRole("listitem")) {
+      expect(item).not.toHaveAttribute("aria-disabled");
+    }
+    for (const name of ["OpenAI", "Anthropic", "Google Gemini", "OpenRouter"]) {
+      expect(within(region).getByText(name)).toBeInTheDocument();
+    }
+    const buttons = within(region).getAllByRole("button", { name: "Sign in" });
+    expect(buttons).toHaveLength(4);
+    for (const button of buttons) expect(button).toBeDisabled();
+    expect(within(region).getAllByText("Coming soon")).toHaveLength(4);
+  });
+  it("counts active and invalid keys separately in the accordion header", async () => {
+    invoke.mockResolvedValue({
+      data: { ok: true, data: { keys: [connectedKey, { ...connectedKey, provider_code: "claude", status: "invalid" }] } },
+      error: null,
+    });
+    mount();
+    const trigger = await screen.findByRole("button", { name: /API keys/i });
+    expect(trigger).toHaveTextContent("1 of 4 connected");
+    expect(trigger).toHaveTextContent("1 invalid");
+  });
+  it("preserves a partially typed key when collapsing the accordion or switching to Sign in", async () => {
+    invoke.mockResolvedValue({ data: { ok: true, data: { keys: [] } }, error: null });
+    mount();
+    const trigger = await screen.findByRole("button", { name: /API keys/i });
+    fireEvent.click(trigger);
+    const input = within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key");
+    fireEvent.change(input, { target: { value: "sk-partial-123" } });
+
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
+    fireEvent.click(trigger);
+    expect(within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key")).toHaveValue("sk-partial-123");
+
+    fireEvent.click(screen.getByRole("radio", { name: /Sign in/i }));
+    fireEvent.click(screen.getByRole("radio", { name: "API key" }));
+    expect(within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key")).toHaveValue("sk-partial-123");
+  });
+  it("remains uncontrolled when connectionMethod is passed without onConnectionMethodChange and wires id/htmlFor labels", async () => {
+    invoke.mockResolvedValue({ data: { ok: true, data: { keys: [] } }, error: null });
+    render(
+      <AiProviderKeysCard gateway={createSupabaseAiProvidersGateway("user-1")} userId="user-1" connectionMethod="sign_in" />,
+      queryWrapper(),
+    );
+    const apiKeyRadio = screen.getByRole("radio", { name: "API key" });
+    const signInRadio = screen.getByRole("radio", { name: /Sign in/i });
+    expect(apiKeyRadio.id).toBeTruthy();
+    expect(signInRadio.id).toBeTruthy();
+    expect(document.querySelector(`label[for="${apiKeyRadio.id}"]`)).toBeInTheDocument();
+    expect(document.querySelector(`label[for="${signInRadio.id}"]`)).toBeInTheDocument();
+
+    expect(signInRadio).toBeChecked();
+    fireEvent.click(apiKeyRadio);
+    expect(apiKeyRadio).toBeChecked();
+    expect(await screen.findByRole("button", { name: /API keys/i })).toBeInTheDocument();
+  });
   it("saves through the endpoint, clears the password, and keeps secrets out of both caches", async () => {
     let saved = false;
     const submittedValue = crypto.randomUUID().concat(connectedKey.key_hint);
@@ -23,6 +106,7 @@ describe("Your AI keys", () => {
       return { data: { ok: true, data: { keys: saved ? [connectedKey] : [] } }, error: null };
     });
     const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: /API keys/i }));
     const row = within(await screen.findByRole("region", { name: "OpenAI" }));
     const input = row.getByLabelText("OpenAI API key");
     expect(row.getByRole("button", { name: "Save" })).toBeDisabled();
@@ -40,6 +124,7 @@ describe("Your AI keys", () => {
       ? { data: { ok: true, data: { keys: [] } }, error: null }
       : { data: null, error: { context: new Response(JSON.stringify({ ok: false, code: "AI_USER_KEY_INVALID" }), { status: 400 }) } });
     mount();
+    fireEvent.click(await screen.findByRole("button", { name: /API keys/i }));
     const row = within(await screen.findByRole("region", { name: "OpenAI" }));
     fireEvent.change(row.getByLabelText("OpenAI API key"), { target: { value: crypto.randomUUID() } });
     fireEvent.click(row.getByRole("button", { name: "Save" }));
@@ -49,6 +134,7 @@ describe("Your AI keys", () => {
   it("requires a dialog confirmation before removing a connected key", async () => {
     invoke.mockResolvedValue({ data: { ok: true, data: { keys: [connectedKey] } }, error: null });
     mount();
+    fireEvent.click(await screen.findByRole("button", { name: /API keys/i }));
     const row = within(await screen.findByRole("region", { name: "OpenAI" }));
     fireEvent.click(row.getByRole("button", { name: "Remove" }));
     expect(invoke).not.toHaveBeenCalledWith("user-ai-providers", { body: { action: "delete_key", provider_code: "openai" }, timeout: 30_000 });

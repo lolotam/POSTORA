@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import { connectedKey, fakeGateway, model, queryWrapper } from "../tests/fixtures";
 import { AiRoutingCard } from "./AiRoutingCard";
 import type { AiProvidersGateway } from '../application/ports';
@@ -15,12 +16,15 @@ async function mount(gateway: AiProvidersGateway = fakeGateway()) {
 }
 
 describe("Routing", () => {
+  afterEach(async () => {
+    await i18n.changeLanguage("en");
+  });
   it('separates API/Auth without letting user_only select platform subscriptions', async () => {
     const gateway = fakeGateway();
     const routingListPolicy = async () => ({ enabled: true });
     await mount({ ...gateway, routingListPolicy });
     fireEvent.click(screen.getByRole('radio', { name: 'Use only my keys' }));
-    fireEvent.keyDown(screen.getByRole('combobox', { name: '* provider' }), { key: 'Enter' });
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'All provider' }), { key: 'Enter' });
     expect(await screen.findByRole('group', { name: 'API' })).toBeInTheDocument();
     expect(screen.getByRole('group', { name: 'Auth' })).toBeInTheDocument();
     const auth = screen.getAllByRole('option').filter(option => option.textContent?.includes('subscription'));
@@ -33,8 +37,8 @@ describe("Routing", () => {
   it("requires fallback consent and saves true only for user_first", async () => {
     const gateway = await mount();
     fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
-    await select("* provider", "OpenAI");
-    await select("* model", "Test model");
+    await select("All provider", "OpenAI");
+    await select("All model", "Test model");
     const save = screen.getByRole("button", { name: "Save routing" });
     expect(save).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: "If my key fails or is invalid, run the request on POSTORA's providers and quota instead." }));
@@ -44,8 +48,8 @@ describe("Routing", () => {
   it("hides consent for user_only and saves false", async () => {
     const gateway = await mount();
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
-    await select("* provider", "OpenAI");
-    await select("* model", "Test model");
+    await select("All provider", "OpenAI");
+    await select("All model", "Test model");
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save routing" }));
     await waitFor(() => expect(gateway.upsertPreference).toHaveBeenCalledWith(expect.objectContaining({ mode: "user_only", allow_platform_fallback: false })));
@@ -55,7 +59,7 @@ describe("Routing", () => {
     gateway.listKeys.mockResolvedValue([connectedKey, { ...connectedKey, provider_code: "claude", status: "invalid" }]);
     await mount(gateway);
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "* provider" }), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "All provider" }), { key: "Enter" });
     expect(await screen.findAllByRole("option")).toHaveLength(1);
     expect(screen.getByRole("option", { name: "OpenAI" })).toBeInTheDocument();
   });
@@ -78,5 +82,83 @@ describe("Routing", () => {
     render(<AiRoutingCard gateway={gateway} userId="user-1" />, queryWrapper());
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
     expect(screen.queryByRole("button", { name: "Save routing" })).not.toBeInTheDocument();
+  });
+  it("notifies onUsesKeysChange across routing mode changes and points empty key hint below", async () => {
+    const gateway = fakeGateway();
+    gateway.listKeys.mockResolvedValue([]);
+    const onUsesKeysChange = vi.fn();
+    render(<AiRoutingCard gateway={gateway} userId="user-1" onUsesKeysChange={onUsesKeysChange} />, queryWrapper());
+    await screen.findByRole("region", { name: "Global routing" });
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByText("Connect an AI key below to choose a provider.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("derives usesKeys from preferences when policy fails, hides while loading, and defaults to true on preferences error", async () => {
+    const pendingGateway = fakeGateway();
+    pendingGateway.getPreferences.mockImplementation(() => new Promise(() => {}));
+    const onPending = vi.fn();
+    render(<AiRoutingCard gateway={pendingGateway} userId="user-1" onUsesKeysChange={onPending} />, queryWrapper());
+    expect(onPending).toHaveBeenLastCalledWith(false);
+
+    const policyFailGateway = fakeGateway();
+    policyFailGateway.getPreferences.mockResolvedValue([
+      {
+        capability: "*",
+        mode: "user_only",
+        preferred_provider_code: "openai",
+        preferred_model_id: model.model_id,
+        allow_platform_fallback: false,
+      },
+    ]);
+    const onPolicyFail = vi.fn();
+    render(
+      <AiRoutingCard
+        gateway={{ ...policyFailGateway, routingListPolicy: vi.fn().mockRejectedValue(new Error("policy failed")) }}
+        userId="user-1"
+        onUsesKeysChange={onPolicyFail}
+      />,
+      queryWrapper(),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
+    expect(onPolicyFail).toHaveBeenLastCalledWith(true);
+
+    const prefsFailGateway = fakeGateway();
+    prefsFailGateway.getPreferences.mockRejectedValue(new Error("prefs failed"));
+    const onPrefsFail = vi.fn();
+    render(<AiRoutingCard gateway={prefsFailGateway} userId="user-1" onUsesKeysChange={onPrefsFail} />, queryWrapper());
+    await waitFor(() => expect(onPrefsFail).toHaveBeenLastCalledWith(true));
+  });
+
+  it("uses translated human capability labels in aria-labels and id/htmlFor on radio items", async () => {
+    await mount();
+    expect(screen.getByRole("radiogroup", { name: "All routing mode" })).toBeInTheDocument();
+    const userOnlyRadio = screen.getByRole("radio", { name: "Use only my keys" });
+    expect(userOnlyRadio.id).toBeTruthy();
+    expect(document.querySelector(`label[for="${userOnlyRadio.id}"]`)).toHaveTextContent("Use only my keys");
+
+    fireEvent.click(userOnlyRadio);
+    expect(screen.getByRole("combobox", { name: "All provider" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "All model" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Chat (captions & hashtags)" }));
+    expect(screen.getByRole("radiogroup", { name: "Chat routing mode" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Agent replies" }));
+    expect(screen.getByRole("radiogroup", { name: "Agent routing mode" })).toBeInTheDocument();
+
+    await i18n.changeLanguage("ar");
+    expect(screen.getByRole("radiogroup", { name: "وضع التوجيه لـ الكل" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "مزوّد الكل" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "موديل الكل" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "وضع التوجيه لـ الدردشة" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "وضع التوجيه لـ الوكيل" })).toBeInTheDocument();
   });
 });
