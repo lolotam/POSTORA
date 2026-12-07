@@ -663,7 +663,11 @@ export async function generateWithAtlasCloud(
     enable_base64_output: base64Output,
     // The shape field depends on the model: some take an aspect ratio, some a
     // size, and sending the wrong one is refused by the provider.
-    ...buildAtlasModelBody(m.model_id, aspectRatio, facts),
+    //
+    // A request that carries a reference image is an edit, and an edit keeps
+    // the model's own thinking default: the pass is where a text-to-image
+    // call spends its time, and skipping it there buys nothing.
+    ...buildAtlasModelBody(m.model_id, aspectRatio, facts, { editing: references.length > 0 }),
     ...referenceBody,
   };
 
