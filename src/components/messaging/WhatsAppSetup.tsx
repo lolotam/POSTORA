@@ -69,6 +69,11 @@ import {
   readBridgeWhatsAppQrStatus,
   readOwnedWhatsAppQrAccountState,
 } from "@/lib/whatsappQrReconnect";
+import {
+  extractSupabaseSessionId,
+  readAuthSessionChange,
+  readAuthSessionUserId,
+} from "@/lib/whatsappAuthSession";
 import { WhatsAppAccountName, WhatsAppIsolatedLabel } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
 import { useUserRole } from "@/hooks/useUserRole";
@@ -484,6 +489,18 @@ interface WhatsAppSetupProps {
   qrReconnectLock?: WhatsAppQrReconnectLock;
 }
 
+/**
+ * Whether a reconnect answer is a refusal rather than a fresh QR code.
+ *
+ * An answer without a payload is a refusal too: the bridge that answers with
+ * nothing has no code to show, so opening a scanner for it would show a scanner
+ * for a connection that was never started.
+ */
+function isQrReconnectRefusal(data: unknown): boolean {
+  if (!data || typeof data !== "object") return true;
+  return Boolean((data as { error?: unknown }).error);
+}
+
 export function WhatsAppSetup({
   connectedAccounts,
   focusedAccountId,
@@ -564,6 +581,85 @@ export function WhatsAppSetup({
   // though the running handler still holds the old owner.
   const latestOwnerIdRef = useRef<string | null>(user?.id ?? null);
   latestOwnerIdRef.current = user?.id ?? null;
+  // The owner the previous render rendered for. A change of owner ends the session
+  // the pending work belongs to, so it is compared against the current one.
+  const previousOwnerIdRef = useRef<string | null>(user?.id ?? null);
+  // The session the component works under, when it works without a parent lock.
+  //
+  // Without a parent lock there is no store above the component that could tell a
+  // finished session from a running one, so the component keeps its own epoch. It
+  // moves whenever the session ends: the owner signed out, signed in as somebody
+  // else, or signed in again with a new session.
+  const internalSessionEpochRef = useRef(0);
+  // True while no owner is signed in.
+  const internalSignedOutRef = useRef(false);
+  // The owner and the session id of the last auth observation. `undefined` means
+  // "not observed yet", which is different from `null`, which means "observed and
+  // gone".
+  const observedAuthUserIdRef = useRef<string | null | undefined>(undefined);
+  const observedAuthSessionIdRef = useRef<string | null | undefined>(undefined);
+  // Whether a parent owns the session guard. With a parent lock the parent answers
+  // the session question, so this component does not watch the auth events itself.
+  const hasParentSessionGuard = Boolean(qrReconnectLock?.captureSessionGuard);
+
+  // Reads an auth observation into the tracked session. The epoch moves whenever the
+  // session that the tracked work belongs to ends, and the observation replaces what
+  // is known about the session.
+  const applyAuthObservation = useCallback(
+    (nextUserId: string | null, nextSessionId: string | null, event?: string) => {
+      const change = readAuthSessionChange(
+        {
+          userId: observedAuthUserIdRef.current,
+          sessionId: observedAuthSessionIdRef.current,
+        },
+        { userId: nextUserId, sessionId: nextSessionId },
+        event,
+      );
+      if (change.changed) {
+        internalSessionEpochRef.current += 1;
+      }
+      internalSignedOutRef.current = change.signedOut;
+      observedAuthUserIdRef.current = nextUserId;
+      observedAuthSessionIdRef.current = nextSessionId;
+    },
+    [],
+  );
+
+  // The session the component works under, tracked in the layout phase.
+  //
+  // The rendered owner is the first sign that the session ended, but the auth event
+  // that ends a session does not always come with a render. The auth listener is
+  // therefore read here as well, so the epoch moves before the next render — a
+  // request that settles between the sign-out and the render still sees the ended
+  // session.
+  useLayoutEffect(() => {
+    const nextOwnerId = user?.id ?? null;
+    const previousOwnerId = previousOwnerIdRef.current;
+    if (previousOwnerId !== nextOwnerId) {
+      previousOwnerIdRef.current = nextOwnerId;
+      internalSessionEpochRef.current += 1;
+      internalSignedOutRef.current = nextOwnerId === null;
+    }
+  });
+
+  useLayoutEffect(() => {
+    // With a parent lock the parent owns the session, so the parent answers the
+    // session question and this component does not watch the auth events at all.
+    if (hasParentSessionGuard) return;
+    if (typeof supabase?.auth?.onAuthStateChange !== "function") return;
+
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      applyAuthObservation(
+        readAuthSessionUserId(session),
+        extractSupabaseSessionId(session),
+        event,
+      );
+    });
+
+    return () => {
+      data?.subscription?.unsubscribe?.();
+    };
+  }, [applyAuthObservation, hasParentSessionGuard]);
   const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
   const tryAcquireQrReconnectLock =
     qrReconnectLock?.tryAcquire ??
@@ -729,11 +825,26 @@ export function WhatsAppSetup({
     }
   };
 
+  /**
+   * The guard for a result that belongs to the session it was requested under.
+   *
+   * With a parent lock the parent owns the session, so it answers. Without one the
+   * component answers for itself: the result belongs to the owner it was requested
+   * for, and to the session that was live when it was requested. A request that
+   * settles after the owner signed out, signed in as somebody else, or signed in
+   * again with a new session is dropped instead of applied.
+   */
   const captureQrSessionGuard = () => {
     if (qrReconnectLock?.captureSessionGuard) {
       return qrReconnectLock.captureSessionGuard();
     }
-    return () => isMountedRef.current;
+    const capturedOwnerId = latestOwnerIdRef.current;
+    const capturedEpoch = internalSessionEpochRef.current;
+    return () =>
+      isMountedRef.current &&
+      !internalSignedOutRef.current &&
+      latestOwnerIdRef.current === capturedOwnerId &&
+      internalSessionEpochRef.current === capturedEpoch;
   };
 
   /**
@@ -823,6 +934,9 @@ export function WhatsAppSetup({
     });
   };
 
+  /**
+   * Starts a reconnect for an account and opens the scanner for it when it works.
+   */
   const handleQrReconnect = async (accountId: string, opener?: HTMLElement | null) => {
     // The owner this attempt runs for. It is captured once, here, so every read that
     // follows is scoped to the same owner the reconnect was started for.
@@ -838,7 +952,10 @@ export function WhatsAppSetup({
       await handleTimedOutQrReconnect(accountId, ownerId, opener ?? null, isCurrentAttempt);
       return;
     }
-    if (error || data?.error) {
+    // A result that belongs to a session the owner is no longer in must not be shown:
+    // neither the error toast nor the scanner may open for it.
+    if (!isSessionActive() || !(isAttemptCurrent?.() ?? true)) return;
+    if (error || isQrReconnectRefusal(data)) {
       showQrReconnectErrorToast(refusalCode);
       return;
     }

@@ -16,6 +16,7 @@ import {
 } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
+import { resetSetupQrReconnectStoreForTests } from "@/pages/whatsapp/setupQrReconnectStore";
 import { LIVE_SESSION_READ_TIMEOUT_MS, QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
 import type { MessagingAccount } from "@/hooks/useMessaging";
 import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
@@ -5179,5 +5180,117 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
       onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
       liveSessionState.sessionId = null;
     }
+  });
+});
+
+describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invokeMock.mockReset();
+    // The QR store lives above the route on purpose, so it outlives the component.
+    // It is emptied here so a suite that does not care about the scope of an earlier
+    // suite cannot inherit it.
+    resetSetupQrReconnectStoreForTests();
+    accountRead.data = null;
+    accountRead.error = null;
+    accountRead.resolveNext = null;
+    authOwner.id = "user-1";
+    messagingState.isLoading = false;
+    messagingState.userId = "user-1";
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    messagingState.accounts = [];
+    reconnectableState.meta = [];
+    reconnectableState.fetchQr = null;
+    reconnectableState.qr = [
+      {
+        id: "qr-acc-1",
+        platform_user_id: "96597950350",
+        platform_username: "Direct QR Support",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-10-01T12:00:00Z",
+      },
+    ];
+  });
+
+  it("still reconnects after a sign-out and a same-owner sign-in arrive in one batch while the page stays mounted", async () => {
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "fresh-qr", state: "connecting" },
+          error: null,
+        });
+      }
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: null, state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const view = renderSetupFlow("/messaging/whatsapp/setup");
+    await screen.findByTestId("reconnectable-account");
+
+    // The owner signs out and signs back in as the same owner, in one batch, while the
+    // page stays mounted. The sign-out clears the scope of the page, and the scope of
+    // the page never changes, so the page has to restore it itself.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" } });
+    });
+
+    const row = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
+
+    // The page dropped its own answer before the fix, so no scanner ever opened.
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+    view.unmount();
+  });
+
+  it("drops the answer of a reconnect that was started before the batched sign-out and sign-in", async () => {
+    const reconnectDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") return reconnectDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: null, state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const view = renderSetupFlow("/messaging/whatsapp/setup");
+    const row = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.some(([, options]) => options?.body?.action === "reconnect_qr"),
+      ).toBe(true),
+    );
+
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" } });
+    });
+
+    await act(async () => {
+      reconnectDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await reconnectDeferred.promise;
+    });
+
+    // The request belongs to the session that was signed out, so its answer is dropped.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+    view.unmount();
   });
 });

@@ -10,6 +10,11 @@ import {
   WHATSAPP_OPERATION_IN_PROGRESS,
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
+import {
+  extractSupabaseSessionId,
+  readAuthSessionChange,
+  readAuthSessionUserId,
+} from "@/lib/whatsappAuthSession";
 
 export interface QrReconnectResponse {
   data: { qr?: string | null; state?: string | null; error?: string } | null;
@@ -288,6 +293,22 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // answer still in flight, belongs to that closed popup and must not close a
   // newer one.
   const isMounted = useRef(true);
+  // The auth session the scanner's answers belong to. A reconnect that is answered
+  // after the owner signed out, signed in as somebody else, or signed in again with
+  // a new session answers a session nobody is in any more, so its QR code must not
+  // be shown.
+  //
+  // The epoch moves whenever that session ends. A rescan captures the epoch it
+  // started under and drops its answer as soon as the epoch moved, which is the
+  // same rule the account generation applies to a switched account.
+  const authSessionEpochRef = useRef(0);
+  // True while no owner is signed in.
+  const authSessionSignedOutRef = useRef(false);
+  // The owner and the session id of the last auth observation. `undefined` means
+  // "not observed yet", which is different from `null`, which means "observed and
+  // gone".
+  const observedAuthUserIdRef = useRef<string | null | undefined>(undefined);
+  const observedAuthSessionIdRef = useRef<string | null | undefined>(undefined);
   const pollTimerRef = useRef<OwnedTimer | null>(null);
   const countdownTimerRef = useRef<OwnedTimer | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
@@ -342,6 +363,72 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     || startedGeneration !== accountGeneration.current
     || targetAccountId !== currentAccountIdRef.current
   ), []);
+
+  // Reads an auth observation into the tracked session. The epoch moves whenever the
+  // session that the tracked work belongs to ends, and the observation replaces what
+  // is known about the session.
+  const applyAuthObservation = useCallback(
+    (nextUserId: string | null, nextSessionId: string | null, event?: string) => {
+      const change = readAuthSessionChange(
+        {
+          userId: observedAuthUserIdRef.current,
+          sessionId: observedAuthSessionIdRef.current,
+        },
+        { userId: nextUserId, sessionId: nextSessionId },
+        event,
+      );
+      if (change.changed) {
+        authSessionEpochRef.current += 1;
+      }
+      authSessionSignedOutRef.current = change.signedOut;
+      observedAuthUserIdRef.current = nextUserId;
+      observedAuthSessionIdRef.current = nextSessionId;
+    },
+    [],
+  );
+
+  // The session the scanner starts under is the one its answers belong to. It is only
+  // read, never treated as a change, so mounting the scanner does not invalidate the
+  // work that is already running.
+  const seedObservedAuthSession = useCallback(async () => {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const session = sessionData?.session ?? null;
+      observedAuthUserIdRef.current = readAuthSessionUserId(session);
+      observedAuthSessionIdRef.current = extractSupabaseSessionId(session);
+    } catch {
+      // A session that cannot be read is not a session that can be invalidated, so
+      // the tracked session stays as it is and the auth events still report what
+      // happens next.
+    }
+  }, []);
+
+  // The scanner watches the auth session, because a QR code belongs to the session it
+  // was fetched under. The owner can sign out, switch users, or sign in again while a
+  // reconnect is in flight, and the answer then belongs to a session that is over.
+  //
+  // The client is read directly instead of through the auth context: the scanner is
+  // mounted on its own as well, and a client that exposes no auth at all must not
+  // break it.
+  useLayoutEffect(() => {
+    if (typeof supabase?.auth?.onAuthStateChange !== "function") return;
+
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      applyAuthObservation(
+        readAuthSessionUserId(session),
+        extractSupabaseSessionId(session),
+        event,
+      );
+    });
+
+    if (typeof supabase?.auth?.getSession === "function") {
+      void seedObservedAuthSession();
+    }
+
+    return () => {
+      data?.subscription?.unsubscribe?.();
+    };
+  }, [applyAuthObservation, seedObservedAuthSession]);
 
   // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
   // rescanned, or the number was claimed by something else.
@@ -643,7 +730,20 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // after the owner moved on must not touch the new account.
     const startedGeneration = accountGeneration.current;
     const targetAccountId = socialAccountId;
+    // The rescan belongs to the session it started under as well. The epoch moves
+    // when that session ends, so an answer that lands after a sign-out, a user
+    // switch, or a new sign-in of the same owner is dropped instead of shown.
+    const startedSessionEpoch = authSessionEpochRef.current;
+    const startedSignedOut = authSessionSignedOutRef.current;
+    const isStaleAttempt = () =>
+      isStaleAccount(startedGeneration, targetAccountId)
+      || authSessionSignedOutRef.current
+      || startedSignedOut
+      || authSessionEpochRef.current !== startedSessionEpoch;
     if (reconnectInFlight.current) return;
+    // A rescan that starts after the owner signed out belongs to a session nobody is
+    // in, so no request is sent for it.
+    if (startedSignedOut) return;
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
     pollGeneration.current += 1;
@@ -660,7 +760,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         : await supabase.functions.invoke("whatsapp-evolution-bridge", {
             body: { action: "reconnect_qr", social_account_id: targetAccountId },
           });
-      if (!invokeResult || isStaleAccount(startedGeneration, targetAccountId)) return;
+      if (!invokeResult || isStaleAttempt()) return;
       if ("timedOut" in invokeResult && invokeResult.timedOut) {
         throw new Error(t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
@@ -676,7 +776,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
           predecodedCode !== undefined
             ? predecodedCode
             : await readBridgeRefusalCode({ data, error: invokeError });
-        if (isStaleAccount(startedGeneration, targetAccountId)) return;
+        if (isStaleAttempt()) return;
         if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
           const message = t(
             "qr.busy",
@@ -689,7 +789,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         }
         throw new Error(invokeError?.message || data?.error || t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
-      if (isStaleAccount(startedGeneration, targetAccountId)) return;
+      if (isStaleAttempt()) return;
       mismatchSeen.current = false;
       setStatus({ qr: data.qr || null, state: data.state || null, expectedLast4: null });
       setError(null);
@@ -706,7 +806,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       // is left to land and describe the current state.
       pollGeneration.current += 1;
     } catch (err) {
-      if (isStaleAccount(startedGeneration, targetAccountId)) return;
+      if (isStaleAttempt()) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });

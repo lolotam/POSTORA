@@ -58,6 +58,12 @@ const accountRead = vi.hoisted(() => ({
       }>)
     | null,
 }));
+/** The auth events the client hands over. The card watches them itself. */
+type AuthEventSession = { user?: { id?: string | null } | null; session_id?: string } | null;
+const authStateListeners = vi.hoisted(
+  () => new Set<(event: string, session: AuthEventSession) => void>(),
+);
+
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke },
@@ -73,8 +79,31 @@ vi.mock("@/integrations/supabase/client", () => ({
       ),
       order: vi.fn().mockResolvedValue({ data: [], error: null }),
     })),
+    auth: {
+      onAuthStateChange: vi.fn((cb: (event: string, session: AuthEventSession) => void) => {
+        authStateListeners.add(cb);
+        return {
+          data: {
+            subscription: {
+              unsubscribe: vi.fn(() => {
+                authStateListeners.delete(cb);
+              }),
+            },
+          },
+        };
+      }),
+      getSession: vi.fn(() =>
+        Promise.resolve({ data: { session: null }, error: null }),
+      ),
+    },
   },
 }));
+
+function emitAuthStateChange(event: string, session: AuthEventSession) {
+  for (const listener of authStateListeners) {
+    listener(event, session);
+  }
+}
 
 // The authenticated owner the component renders for. It is the scope every
 // owner-scoped read is made for.
@@ -603,6 +632,86 @@ describe("WhatsAppSetup QR reconnect", () => {
 
     // Scanner must be remounted for the second id (fresh mount counter == 1)
     expect(scannerMounts.counts["qr-acc-2"]).toBe(1);
+  });
+
+  it("never opens the scanner when the bridge answers a reconnect without a payload", async () => {
+    // The bridge answered, but it answered with nothing. There is no code to show,
+    // so the owner is told the reconnect did not start instead of being shown a
+    // scanner for a connection that was never started.
+    invoke.mockResolvedValue({ data: null, error: null });
+
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+  });
+
+  it("drops a reconnect answer that lands after the owner signed out", async () => {
+    const deferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invoke.mockReturnValue(deferred.promise);
+
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "qr-acc-1" },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    // The owner signs out while the reconnect is still running.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+    });
+
+    await act(async () => {
+      deferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await deferred.promise;
+    });
+
+    // The answer belongs to a session nobody is in any more.
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the reconnect working after the same owner signed in again", async () => {
+    invoke.mockResolvedValue({
+      data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
+      error: null,
+    });
+
+    renderSetup();
+
+    // The owner signs out and signs back in as the same owner.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+      emitAuthStateChange("SIGNED_IN", { user: { id: "owner-1" }, session_id: "session-2" });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "qr-acc-1");
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
   });
 });
 
