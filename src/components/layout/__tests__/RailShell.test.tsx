@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter, useParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import arNav from "@/i18n/locales/ar/nav.json";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
@@ -190,6 +190,16 @@ function GuardedTestRoute() {
   );
 }
 
+function PlatformOverviewStub() {
+  const { platform } = useParams<{ platform: string }>();
+  return (
+    <div>
+      <span>Platform view</span>
+      <span data-testid="platform-overview-slug">{platform}</span>
+    </div>
+  );
+}
+
 function renderShell(initialEntries = ["/dashboard"]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -199,8 +209,9 @@ function renderShell(initialEntries = ["/dashboard"]) {
           <Route element={<DashboardLayout />}>
             <Route path="/dashboard" element={<div>Dashboard view <input aria-label="Draft caption" /></div>} />
             <Route path="/post" element={<div>Create post view</div>} />
+            <Route path="/profiles" element={<div>Connected accounts view</div>} />
             <Route path="/settings" element={<div>Settings view</div>} />
-            <Route path="/platforms/:platform" element={<div>Platform view</div>} />
+            <Route path="/platforms/:platform" element={<PlatformOverviewStub />} />
             <Route path="/platforms/other" element={<div>Other channels view</div>} />
             <Route path="/analytics/threads" element={<div>Threads analytics view</div>} />
             <Route
@@ -687,6 +698,86 @@ describe("RailShell", () => {
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(await screen.findByText("Create post view")).toBeInTheDocument();
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+  });
+
+  it("navigates directly to each platform overview and workspace landing route when clicked on the desktop rail", async () => {
+    renderShell(["/dashboard"]);
+    const rail = screen.getByRole("navigation", { name: "Workspace switcher" });
+
+    await userEvent.click(within(rail).getByRole("button", { name: "Instagram" }));
+    expect(screen.getByText("Platform view")).toBeInTheDocument();
+    expect(screen.getByTestId("platform-overview-slug")).toHaveTextContent("instagram");
+    expect(within(rail).getByRole("button", { name: "Instagram" })).toHaveAttribute("aria-current", "true");
+    expect(
+      within(screen.getByRole("navigation", { name: "Instagram" })).getByRole("link", { name: "Instagram" }),
+    ).toHaveAttribute("aria-current", "page");
+
+    await userEvent.click(within(rail).getByRole("button", { name: "Facebook" }));
+    expect(screen.getByTestId("platform-overview-slug")).toHaveTextContent("facebook");
+    expect(within(rail).getByRole("button", { name: "Facebook" })).toHaveAttribute("aria-current", "true");
+    expect(
+      within(screen.getByRole("navigation", { name: "Facebook" })).getByRole("link", { name: "Facebook" }),
+    ).toHaveAttribute("aria-current", "page");
+
+    // Brand Two connects Threads only -> clicking Threads on the rail opens /platforms/threads
+    await userEvent.click(screen.getByRole("combobox", { name: "Select brand" }));
+    await userEvent.click(await screen.findByRole("option", { name: "Brand Two" }));
+    await userEvent.click(within(rail).getByRole("button", { name: "Threads" }));
+    expect(screen.getByTestId("platform-overview-slug")).toHaveTextContent("threads");
+    expect(within(rail).getByRole("button", { name: "Threads" })).toHaveAttribute("aria-current", "true");
+
+    // Collapsing the desktop panel then clicking All reopens it and navigates to /dashboard
+    await userEvent.click(screen.getByRole("button", { name: "Hide navigation panel" }));
+    expect(screen.queryByRole("navigation", { name: "Threads" })).not.toBeInTheDocument();
+    await userEvent.click(within(rail).getByRole("button", { name: "All" }));
+    expect(screen.getByText("Dashboard view")).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "All" })).toBeInTheDocument();
+
+    await userEvent.click(within(rail).getByRole("button", { name: "Setup" }));
+    expect(screen.getByText("Connected accounts view")).toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "Setup" })).toHaveAttribute("aria-current", "true");
+  });
+
+  it("guards desktop rail workspace navigation when the active route has unsaved changes", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DashboardLayout />,
+          children: [
+            { path: "/dashboard", element: <div>Dashboard view</div> },
+            { path: "/platforms/:platform", element: <PlatformOverviewStub /> },
+            { path: "/guarded", element: <GuardedTestRoute /> },
+          ],
+        },
+      ],
+      { initialEntries: ["/dashboard", "/guarded"] },
+    );
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const rail = screen.getByRole("navigation", { name: "Workspace switcher" });
+    await userEvent.click(within(rail).getByRole("button", { name: "Facebook" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/guarded");
+
+    // Keep editing keeps the user on /guarded and keeps the All workspace panel active
+    await userEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/guarded");
+    expect(screen.getByRole("navigation", { name: "All" })).toBeInTheDocument();
+
+    // Discard changes proceeds once to /platforms/facebook without double prompting
+    await userEvent.click(within(rail).getByRole("button", { name: "Facebook" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/platforms/facebook"));
+    expect(screen.getByTestId("platform-overview-slug")).toHaveTextContent("facebook");
     expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
   });
 });
