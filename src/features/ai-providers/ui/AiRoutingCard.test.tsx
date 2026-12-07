@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { connectedKey, fakeGateway, model, queryWrapper } from "../tests/fixtures";
 import { AiRoutingCard } from "./AiRoutingCard";
 import type { AiProvidersGateway } from '../application/ports';
@@ -78,5 +78,23 @@ describe("Routing", () => {
     render(<AiRoutingCard gateway={gateway} userId="user-1" />, queryWrapper());
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
     expect(screen.queryByRole("button", { name: "Save routing" })).not.toBeInTheDocument();
+  });
+  it("notifies onUsesKeysChange across routing mode changes and points empty key hint below", async () => {
+    const gateway = fakeGateway();
+    gateway.listKeys.mockResolvedValue([]);
+    const onUsesKeysChange = vi.fn();
+    render(<AiRoutingCard gateway={gateway} userId="user-1" onUsesKeysChange={onUsesKeysChange} />, queryWrapper());
+    await screen.findByRole("region", { name: "Global routing" });
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByText("Connect an AI key below to choose a provider.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
+    expect(onUsesKeysChange).toHaveBeenLastCalledWith(false);
   });
 });

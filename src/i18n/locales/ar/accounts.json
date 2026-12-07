@@ -1,4 +1,76 @@
 {
+  "aiProviders": {
+    "actions": {
+      "retry": "إعادة المحاولة"
+    },
+    "keys": {
+      "accordionTitle": "مفاتيح API",
+      "cancel": "إلغاء",
+      "comingSoon": "قريباً",
+      "connectedCount": "{{connected}} من {{total}} متوصل",
+      "inputAria": "مفتاح {{provider}} API",
+      "inputPlaceholder": "اكتب مفتاح API",
+      "lastVerified": "آخر تحقق: {{date}}",
+      "loadError": "ما قدرناش نحمّل مفاتيح الذكاء الاصطناعي بتاعتك.",
+      "loading": "جاري تحميل مفاتيح الذكاء الاصطناعي",
+      "methodAria": "طريقة الربط",
+      "methodLabel": "حابب توصل إزاي؟",
+      "methods": {
+        "apiKey": "مفتاح API",
+        "signIn": "تسجيل الدخول (مصادقة)"
+      },
+      "remove": "إزالة",
+      "removeConfirm": "إزالة المفتاح",
+      "removeDesc": "الطلبات اللي بتستخدم المفتاح ده بس هتوقف. تفضيلات التوجيه بتاعتك هتفضل زي ما هي.",
+      "removeTitle": "تشيل مفتاح {{provider}}؟",
+      "save": "حفظ",
+      "signInButton": "تسجيل الدخول",
+      "signInDescription": "تسجيل الدخول بحسابك أو اشتراكك الشخصي عند المزوّد هيتاح قريب. استخدم مفتاح API للربط دلوقتي.",
+      "signInRegion": "تسجيل الدخول بالمزوّد",
+      "status": {
+        "connected": "متوصل",
+        "connectedWithHint": "متوصل · آخره ••••{{hint}}",
+        "invalid": "غير صالح — أعد الربط",
+        "notConnected": "مش متوصل"
+      },
+      "test": "اختبار",
+      "title": "مفاتيح الذكاء الاصطناعي بتاعتك"
+    },
+    "loading": "جاري تحميل إعدادات مزوّدي الذكاء الاصطناعي",
+    "routing": {
+      "authClaudeDisabled": "اشتراك Claude — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
+      "authCodexDisabled": "اشتراك OpenAI Codex — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
+      "authModelDisabled": "بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
+      "capabilities": {
+        "agent": "ردود الوكيل",
+        "chat": "الدردشة (الكابشنز والهاشتاجات)"
+      },
+      "chooseModel": "اختار الموديل",
+      "chooseProvider": "اختار مزوّد متوصل",
+      "connectKeyHint": "وصّل مفتاح ذكاء اصطناعي تحت عشان تختار مزوّد.",
+      "fallbackConsent": "لو مفتاحي فشل أو طلع غلط، شغّل الطلب على مزوّدي Postora وحصتي بدل كده.",
+      "globalLabel": "التوجيه العام",
+      "groups": {
+        "api": "API",
+        "auth": "المصادقة"
+      },
+      "loadError": "ما قدرناش نحمّل إعدادات التوجيه.",
+      "loading": "جاري تحميل إعدادات التوجيه",
+      "modeAria": "وضع التوجيه لـ {{capability}}",
+      "modes": {
+        "followGlobal": "اتّبع الإعداد العام",
+        "postoraOnly": "استخدام مزوّدي Postora",
+        "userFirst": "استخدام مفاتيحي الأول، وبعدين Postora",
+        "userOnly": "استخدام مفاتيحي بس"
+      },
+      "modelAria": "موديل {{capability}}",
+      "noModels": "مفيش موديلات نشطة متاحة للمزوّد ده.",
+      "policyHint": "الـ API بيستخدم مفاتيحك. المصادقة (Auth): بتتدار من مسؤول Postora؛ استخدم مزوّدي Postora.",
+      "providerAria": "مزوّد {{capability}}",
+      "save": "حفظ التوجيه",
+      "title": "التوجيه"
+    }
+  },
   "ai": {
     "credits": {
       "err401": "انتهت الجلسة — لازم تسجّل دخول تاني",

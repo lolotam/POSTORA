@@ -28,12 +28,12 @@ describe("BYOK stored visibility for administrators (real feature flag hook)", (
     state.flag = enabled;
     const { container } = render(<AiProvidersPanel />, queryWrapper());
     await waitFor(() => expect(screen.queryByRole("status", { name: "Loading AI provider settings" })).not.toBeInTheDocument());
-    if (enabled) expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    if (enabled) expect(await screen.findByText("Routing")).toBeInTheDocument();
     else expect(container).toBeEmptyDOMElement();
   });
   it("honors a per-user beta override while the global flag is false", async () => {
     state.override = true;
     render(<AiProvidersPanel />, queryWrapper());
-    expect(await screen.findByText("Your AI keys")).toBeInTheDocument();
+    expect(await screen.findByText("Routing")).toBeInTheDocument();
   });
 });
