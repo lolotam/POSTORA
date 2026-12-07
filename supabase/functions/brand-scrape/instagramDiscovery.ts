@@ -123,8 +123,26 @@ export async function discoveryCacheKey(owner: string, username: string, identit
   return `instagram:v2:${owner}:${username}:${fingerprint}`;
 }
 
-function nullableScore(likes: number | null, comments: number | null, views: number | null): number | null {
-  return likes === null || comments === null || views === null ? null : Math.round(likes + comments * 2 + views * 0.1);
+/**
+ * The engagement score of one media.
+ *
+ * A video is scored on its views, an image or a carousel on its interactions:
+ * Meta reports no view count for an image, so requiring views there would
+ * score every image and carousel as unknown and rank them behind the videos.
+ * A missing like or comment count leaves the score unknown, because a partial
+ * count is not a smaller count.
+ */
+function nullableScore(
+  mediaType: "IMAGE" | "CAROUSEL" | "VIDEO" | "REEL",
+  likes: number | null,
+  comments: number | null,
+  views: number | null,
+): number | null {
+  if (likes === null || comments === null) return null;
+  if (mediaType === "VIDEO" || mediaType === "REEL") {
+    return views === null ? null : Math.round(likes + comments * 2 + views * 0.1);
+  }
+  return Math.round(likes + comments * 2);
 }
 
 function discoveryText(raw: unknown, maxLength = 2_000): string | null {
@@ -167,7 +185,7 @@ export function discoveryMedia(raw: unknown) {
   return { id: media.ig_media_id, mediaType, thumbnailUrl: media.thumbnail_url ?? mediaUrl,
     mediaUrl, caption: media.caption ?? "",
     likesCount: media.like_count, commentsCount: media.comments_count, videoViewCount: media.view_count,
-    sharesCount: null, savesCount: null, engagementScore: nullableScore(media.like_count, media.comments_count, media.view_count),
+    sharesCount: null, savesCount: null, engagementScore: nullableScore(mediaType, media.like_count, media.comments_count, media.view_count),
     timestamp: media.published_at, permalink: media.permalink ?? "" };
 }
 

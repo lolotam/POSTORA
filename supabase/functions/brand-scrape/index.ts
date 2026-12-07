@@ -339,9 +339,9 @@ Deno.serve(async (req) => {
 
       return new Response(JSON.stringify({
         ...cachedData,
-        posts: allPosts.slice(offset, offset + 10),
+        posts: allPosts.slice(offset, offset + maxPosts),
         totalPosts: allPosts.length,
-        hasMore: allPosts.length > offset + 10,
+        hasMore: allPosts.length > offset + maxPosts,
         fromCache: true,
       }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -512,9 +512,9 @@ Deno.serve(async (req) => {
 
     return new Response(JSON.stringify({
       ...result,
-      posts: result.posts.slice(offset, offset + 10),
+      posts: result.posts.slice(offset, offset + maxPosts),
       totalPosts: result.posts.length,
-      hasMore: result.posts.length > offset + 10,
+      hasMore: result.posts.length > offset + maxPosts,
     }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

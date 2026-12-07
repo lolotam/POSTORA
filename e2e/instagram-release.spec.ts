@@ -297,7 +297,7 @@ test("canonical owner and competitor screens retain exact outliers across period
   await page.keyboard.press("Escape");
 
   const account = manifest.accounts.find((item) => item.key === "pageGranted")!;
-  const ownerResponse = (period: number, cursor = false) => page.waitForResponse((reply) => {
+  const ownerResponse = (period: number | "all", cursor = false) => page.waitForResponse((reply) => {
     if (!reply.url().endsWith("/functions/v1/instagram-insights-report")) return false;
     const body = reply.request().postDataJSON();
     return body?.social_account_id === account.id && body.period_days === period && Boolean(body.cursor) === cursor;
@@ -346,13 +346,21 @@ test("canonical owner and competitor screens retain exact outliers across period
   expect(ownerOriginal.outlier).toMatchObject({ baselineSize: 12, baselineMedian: 100, metricBasis: "views" });
   expect(ownerItems.find((item) => item.mediaId === `${account.providerId}_six_baseline_0`)?.outlier)
     .toMatchObject({ baselineSize: 6, baselineMedian: 100, metricBasis: "interactions" });
-  const shortOwnerReply = ownerResponse(90);
-  await page.getByRole("button", { name: "90d", exact: true }).click();
-  const shortOwnerResponse = await shortOwnerReply;
-  expect(shortOwnerResponse.status()).toBe(200);
-  const shortOwner: OwnerReport = await shortOwnerResponse.json();
-  expect(shortOwner.media.page.items.find((item) => item.mediaId === ownerOriginal.mediaId)?.outlier).toEqual(ownerOriginal.outlier);
-  expect(shortOwner.media.page.items.find((item) => item.mediaId === `${account.providerId}_six_baseline_0`)?.outlier)
+  await expect(page.getByRole("button", { name: "1d", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "30d", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "All time", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "90d", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "365d", exact: true })).toHaveCount(0);
+  const oneDayReply = ownerResponse(1);
+  await page.getByRole("button", { name: "1d", exact: true }).click();
+  expect((await oneDayReply).status()).toBe(200);
+  const allTimeReply = ownerResponse("all");
+  await page.getByRole("button", { name: "All time", exact: true }).click();
+  const allTimeResponse = await allTimeReply;
+  expect(allTimeResponse.status()).toBe(200);
+  const allTimeOwner: OwnerReport = await allTimeResponse.json();
+  expect(allTimeOwner.media.page.items.find((item) => item.mediaId === ownerOriginal.mediaId)?.outlier).toEqual(ownerOriginal.outlier);
+  expect(allTimeOwner.media.page.items.find((item) => item.mediaId === `${account.providerId}_six_baseline_0`)?.outlier)
     .toEqual(ownerItems.find((item) => item.mediaId === `${account.providerId}_six_baseline_0`)?.outlier);
   const ownerRow = page.getByRole("row").filter({ has: page.getByText(ownerOriginal.mediaId, { exact: true }) });
   await expect(ownerRow.getByText("Metric basis: owner organic views", { exact: true })).toBeVisible();

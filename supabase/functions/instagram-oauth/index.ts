@@ -51,7 +51,6 @@ import {
   type MetaOAuthCandidate,
   type MetaOAuthFlow,
 } from "../_shared/metaOAuthAttemptStore.ts";
-import { readMetaPermissionList } from "../_shared/metaPermissionList.ts";
 import { normalizeInstagramUsername } from "../_shared/instagramAccountFence.ts";
 import {
   PROTECTED_ATTEMPT_STATE_KEY,
@@ -89,10 +88,14 @@ import {
   captureOwnerInstagramBaseline,
   commitFencedInstagramConnection,
   enqueueOwnerCollection,
-  type InstagramPermissionEvidence,
   type OwnerInstagramBaseline,
 } from "../_shared/instagramCapabilityLifecycle.ts";
-import { type DirectPermissionEvidence, recordDirectInstagramPermissions } from "./directPermissions.ts";
+import {
+  type DirectPermissionEvidence,
+  type DirectProviderIdentity,
+  exchangeDirectIdentity,
+  recordDirectInstagramPermissions,
+} from "./directPermissions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -167,137 +170,6 @@ function configMissing(): boolean {
   );
 }
 
-interface InstagramProfile {
-  id: string;
-  // Instagram Login returns two ids for the same account: `id` is app-scoped and
-  // `user_id` is the Instagram-scoped id (IGID). Messaging webhooks address the
-  // account by its IGID, so both have to be stored to route an inbound DM back.
-  user_id?: string;
-  username?: string;
-  account_type?: string;
-  profile_picture_url?: string;
-}
-
-/**
- * The verified provider identity for one direct Instagram login.
- *
- * `canonicalId` is the app-scoped id. `igid` is the messaging-scoped id.
- * Both come from the SAME verified profile response.
- */
-interface DirectProviderIdentity {
-  kind: "ok" | "personal" | "error";
-  canonicalId: string | null;
-  igid: string | null;
-  username: string | null;
-  profilePictureUrl: string | null;
-  token: string | null;
-  expiresIn: number | null;
-  /**
-   * The permissions Meta actually granted, or null when Meta did not answer
-   * with a permission list. An empty list and "no answer" are different
-   * facts, so they are not the same value.
-   */
-  grantedScopes: string[] | null;
-  /** The stable code of a failed permission read. Never provider text. */
-  permissionReadError: string | null;
-  message: string | null;
-}
-
-async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdentity> {
-  // Step 1: short-lived token
-  const tokenResp = await fetch("https://api.instagram.com/oauth/access_token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: INSTAGRAM_APP_ID,
-      client_secret: INSTAGRAM_APP_SECRET,
-      grant_type: "authorization_code",
-      redirect_uri: INSTAGRAM_REDIRECT_URI,
-      code,
-    }),
-  });
-  const tokenData = await tokenResp.json();
-  if (tokenData.error_message || tokenData.error) {
-    return {
-      kind: "error",
-      canonicalId: null,
-      igid: null,
-      username: null,
-      profilePictureUrl: null,
-      token: null,
-      expiresIn: null,
-      grantedScopes: null,
-      permissionReadError: null,
-      message: "Instagram rejected the authorization code.",
-    };
-  }
-
-  const shortLivedToken = tokenData.access_token as string;
-
-  // Step 2: long-lived token
-  const longLivedResp = await fetch(
-    `https://graph.instagram.com/v22.0/access_token?grant_type=ig_exchange_token&client_secret=${INSTAGRAM_APP_SECRET}&access_token=${shortLivedToken}`,
-  );
-  const longLivedData = await longLivedResp.json();
-  const finalAccessToken = (longLivedData.access_token as string) || shortLivedToken;
-  const expiresIn = (longLivedData.expires_in as number) || 5184000;
-
-  // What Meta actually answered. `null` means Meta did not answer with a
-  // permission list. That is recorded as a failed read and never as an empty
-  // scope list, because "nothing was granted" and "we do not know" are
-  // different facts and only one of them may be published.
-  let grantedScopes: string[] | null = null;
-  let permissionReadError: string | null = null;
-  try {
-    const permResp = await fetch(
-      `https://graph.instagram.com/v22.0/me/permissions?access_token=${encodeURIComponent(finalAccessToken)}`,
-    );
-    const permData = await permResp.json();
-    const read = readMetaPermissionList(permResp.ok, permData);
-    if (read.grantedScopes === null) {
-      permissionReadError = read.errorCode;
-    } else {
-      grantedScopes = read.grantedScopes;
-    }
-  } catch (_err) {
-    permissionReadError = "permissions_request_failed";
-  }
-
-  // Step 3: profile. Both identities come from this one verified response.
-  const profileResp = await fetch(
-    `https://graph.instagram.com/v22.0/me?fields=id,user_id,username,account_type,profile_picture_url&access_token=${finalAccessToken}`,
-  );
-  const profileData = (await profileResp.json()) as InstagramProfile & { error?: unknown };
-
-  if (profileData.account_type === "PERSONAL") {
-    return {
-      kind: "personal",
-      canonicalId: null,
-      igid: null,
-      username: null,
-      profilePictureUrl: null,
-      token: finalAccessToken,
-      expiresIn,
-      grantedScopes,
-      permissionReadError,
-      message: null,
-    };
-  }
-
-  return {
-    kind: "ok",
-    canonicalId: profileData.id ? String(profileData.id) : null,
-    igid: profileData.user_id ? String(profileData.user_id) : null,
-    username: profileData.username ?? null,
-    profilePictureUrl: profileData.profile_picture_url ?? null,
-    token: finalAccessToken,
-    expiresIn,
-    grantedScopes,
-    permissionReadError,
-    message: null,
-  };
-}
-
 /**
  * The legacy writer. It keeps the existing behaviour of the direct Instagram
  * login: the app-scoped id stays the canonical `platform_user_id` and the
@@ -351,11 +223,11 @@ async function persistDirectAccount(
       flow: "direct",
       source: "instagram_business_login",
       // The scope list is published only when Meta answered with one. A
-      // failed read keeps the list empty and records why, so the metadata
-      // never claims a check that did not happen.
+      // missing answer keeps the list empty and records no check, so the
+      // metadata never claims a check that did not happen.
       granted_scopes: identity.grantedScopes ?? [],
       scopes_checked_at: identity.grantedScopes === null ? null : new Date().toISOString(),
-      scopes_check_error: identity.permissionReadError,
+      scopes_check_error: null,
     },
     connected_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -364,9 +236,14 @@ async function persistDirectAccount(
     last_refresh_error: null,
   };
 
-  const evidence: InstagramPermissionEvidence = identity.grantedScopes === null
-    ? { state: "failed", errorCode: identity.permissionReadError ?? "permissions_unavailable" }
-    : { state: "ok", grantedScopes: identity.grantedScopes };
+  // Single source of truth derived at exchange time; never rebuilt or downgraded to failed.
+  const evidence = identity.evidence;
+
+  console.log("[instagram-oauth] legacy direct permission evidence", {
+    event: "legacy_direct_permission_evidence",
+    evidence_shape: identity.permissionEvidenceShape,
+    state: evidence.state,
+  });
 
   const outcome = await commitFencedInstagramConnection({
     rpc,
@@ -753,7 +630,12 @@ Deno.serve(async (req) => {
           302,
         );
       }
-      const identity = await exchangeDirectIdentity(code);
+      const identity = await exchangeDirectIdentity({
+        code,
+        appId: INSTAGRAM_APP_ID,
+        appSecret: INSTAGRAM_APP_SECRET,
+        redirectUri: INSTAGRAM_REDIRECT_URI,
+      });
       if (identity.kind === "personal") {
         return Response.redirect(
           appendQuery(returnTo, { error: "personal_account" }),
@@ -927,7 +809,12 @@ Deno.serve(async (req) => {
         });
         return jsonResponse(req, { error: "capability_fence_unavailable" }, 503);
       }
-      const identity = await exchangeDirectIdentity(code);
+      const identity = await exchangeDirectIdentity({
+        code,
+        appId: INSTAGRAM_APP_ID,
+        appSecret: INSTAGRAM_APP_SECRET,
+        redirectUri: INSTAGRAM_REDIRECT_URI,
+      });
       if (identity.kind === "personal") {
         return jsonResponse(req, {
           error: "personal_account",

@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
-import { decodeOwnerReportCursor as parseCursor } from "../../../../supabase/functions/instagram-insights-report/contracts";
+import {
+  decodeOwnerReportCursor as parseCursor,
+  parseOwnerReportPeriod,
+} from "../../../../supabase/functions/instagram-insights-report/contracts";
+import { OWNER_REPORT_PERIOD_DAYS } from "../domain/types";
 import { reportFixture } from "../tests/reportFixture";
 import { SupabaseInstagramInsightsGateway } from "./supabaseInstagramInsightsGateway";
 
@@ -42,5 +46,15 @@ describe("Instagram report gateway contract", () => {
     btoa(JSON.stringify({ publishedAt: "2026-10-26T12:00:00.123456Z", mediaId: "media-999" })),
   ])("preserves microseconds in supported HTTP cursor encoding: %j", (cursor) => {
     expect(parseCursor(cursor)).toEqual({ publishedAt: "2026-10-26T12:00:00.123456Z", mediaId: "media-999" });
+  });
+
+  it("keeps the backend OWNER_REPORT_PERIOD_DAYS API contract accepting 7, 14, 90, and 365 alongside UI periods", () => {
+    expect(OWNER_REPORT_PERIOD_DAYS).toEqual([1, 7, 14, 30, 90, 365, "all"]);
+    for (const period of OWNER_REPORT_PERIOD_DAYS) {
+      expect(parseOwnerReportPeriod(period)).toBe(period);
+    }
+    for (const unsupported of ["7d", 0, 180, "", null]) {
+      expect(() => parseOwnerReportPeriod(unsupported)).toThrow();
+    }
   });
 });

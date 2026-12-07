@@ -57,6 +57,30 @@ Deno.test("discovery refuses malformed grammar, cursor loops and provider bodies
   });
 });
 
+Deno.test("an image and a carousel are scored on their interactions, not on a view count they never have", () => {
+  // Meta reports no view count for an image, so requiring views there scored
+  // every image and carousel as unknown and ranked them behind the videos.
+  const image = discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, like_count: 120, comments_count: 15 }));
+  assertEquals(image.mediaType, "IMAGE");
+  assertEquals(image.videoViewCount, null);
+  assertEquals(image.engagementScore, 150);
+
+  const carousel = discoveryMedia(media("carousel", { media_type: "CAROUSEL_ALBUM", view_count: undefined, like_count: 40, comments_count: 5 }));
+  assertEquals(carousel.mediaType, "CAROUSEL");
+  assertEquals(carousel.engagementScore, 50);
+
+  // A video or reel still needs its views, and a missing or negative interaction
+  // count still leaves the score unknown.
+  assertEquals(discoveryMedia(media("video", { view_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("reel", { media_product_type: "REELS", view_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, like_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, comments_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, like_count: -1, comments_count: 5 })).engagementScore, null);
+  assertEquals(discoveryMedia(media("carousel", { media_type: "CAROUSEL_ALBUM", view_count: undefined, like_count: 10, comments_count: -1 })).engagementScore, null);
+  assertEquals(discoveryMedia(media("video", { like_count: 100, comments_count: 10, view_count: 200 })).engagementScore, 140);
+  assertEquals(discoveryMedia(media("reel", { media_product_type: "REELS", like_count: 100, comments_count: 10, view_count: 200 })).engagementScore, 140);
+});
+
 Deno.test("own-account source and FEED video survive the direct transport with missing views remaining null", async () => {
   const report = await scrapeInstagramOwn({ username: "owner", igUserId: "77001", accessToken: "synthetic-direct-token", maxPosts: 25,
     fetchFn: ((url) => Promise.resolve(new URL(String(url)).pathname.endsWith("/media") ? json({ data: [media("1", { view_count: undefined })] }) : json({ id: "77001", username: "owner", followers_count: 0 }))) as typeof fetch });
@@ -282,6 +306,7 @@ Deno.test("registered discovery handler retains source and null cells through ca
   let maxPostsSetting = 1;
   let providerFailure: "malformed" | "rate" | null = null;
   let facebookSecondPageTimesOut = true;
+  let customGraphHandler: ((url: URL) => Response) | null = null;
   const throttleWrites: Record<string, unknown>[] = [];
   try {
     Deno.env.set("SUPABASE_URL", "http://127.0.0.1:61999");
@@ -303,6 +328,7 @@ Deno.test("registered discovery handler retains source and null cells through ca
       if (url.hostname === "graph.facebook.com") {
         providerCalls++;
         assertEquals(url.searchParams.get("access_token"), "synthetic-user-token");
+        if (customGraphHandler) return customGraphHandler(url);
         if (providerFailure === "rate") return json({ error: { code: 4 } }, 400);
         return json({ business_discovery: { id: "target", username: "target", media: { data: providerFailure === "malformed" ? [{}] :
           [media("1", { like_count: undefined, view_count: undefined }), media("2", { like_count: undefined, view_count: undefined })] } } });
@@ -337,7 +363,11 @@ Deno.test("registered discovery handler retains source and null cells through ca
       throw new Error(`Unexpected synthetic database route ${table}`);
     }) as typeof fetch;
     const { resolveMaxPosts } = await import("./index.ts");
-    const request = (platform = "instagram", username = "target") => new Request("http://127.0.0.1:61999/functions/v1/brand-scrape", { method: "POST", headers: { Authorization: "Bearer synthetic-caller", "Content-Type": "application/json" }, body: JSON.stringify({ platform, username }) });
+    const request = (platform = "instagram", username = "target", offset?: number) => new Request("http://127.0.0.1:61999/functions/v1/brand-scrape", {
+      method: "POST",
+      headers: { Authorization: "Bearer synthetic-caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ platform, username, ...(offset !== undefined ? { offset } : {}) }),
+    });
     const invalidHandle = await handler!(request("instagram", "tar@get"));
     assertEquals(invalidHandle.status, 400);
     assertEquals(authorityReads, 0);
@@ -420,6 +450,118 @@ Deno.test("registered discovery handler retains source and null cells through ca
     const complete = await handler!(request("facebook", "fbtarget"));
     assertEquals(complete.status, 200);
     assertEquals((cache as Record<string, unknown> | null)?.cache_key, "facebook:fbtarget");
+
+    // >10-post mixed-media scrape (maxPosts = 26) returns all 26 posts on
+    // initial offset = 0 (not capped at 10), includes follows_count, scores
+    // IMAGE/CAROUSEL on interactions while keeping unviewed VIDEO/REEL and
+    // missing/negative interaction rows null, and paginates via offset > 0.
+    cache = null;
+    maxPostsSetting = 26;
+    const mixedPage1 = [
+      ...Array.from({ length: 10 }, (_, i) => media(`m-${String(i).padStart(2, "0")}`, {
+        media_type: "IMAGE", media_product_type: "FEED", view_count: undefined, like_count: 100 + i * 10, comments_count: 5,
+      })),
+      ...Array.from({ length: 6 }, (_, i) => media(`m-${String(10 + i).padStart(2, "0")}`, {
+        media_type: "CAROUSEL_ALBUM", media_product_type: "FEED", view_count: undefined, like_count: 50 + i * 5, comments_count: 2,
+      })),
+      ...Array.from({ length: 3 }, (_, i) => media(`m-${String(16 + i).padStart(2, "0")}`, {
+        media_type: "VIDEO", media_product_type: "REELS", like_count: 10, comments_count: 5, view_count: 100 + i * 100,
+      })),
+      media("m-19", { media_type: "VIDEO", media_product_type: "REELS", like_count: 500, comments_count: 50, view_count: undefined }),
+      media("m-20", { media_type: "VIDEO", media_product_type: "REELS", like_count: 450, comments_count: 45, view_count: undefined }),
+      media("m-21", { media_type: "VIDEO", media_product_type: "FEED", like_count: 400, comments_count: 40, view_count: undefined }),
+      media("m-22", { media_type: "VIDEO", media_product_type: "FEED", like_count: 350, comments_count: 35, view_count: undefined }),
+      media("m-23", { media_type: "IMAGE", media_product_type: "FEED", view_count: undefined, like_count: undefined, comments_count: 20 }),
+      media("m-24", { media_type: "CAROUSEL_ALBUM", media_product_type: "FEED", view_count: undefined, like_count: 90, comments_count: -1 }),
+    ];
+    const mixedPage2 = [
+      media("m-25", { media_type: "VIDEO", media_product_type: "FEED", like_count: 80, comments_count: 10, view_count: 2000 }),
+    ];
+    customGraphHandler = (url) => {
+      const fields = url.searchParams.get("fields") ?? "";
+      assertStringIncludes(fields.slice(0, fields.indexOf("media.limit(")), "follows_count");
+      return json({
+        business_discovery: {
+          id: "target",
+          username: "target",
+          followers_count: 5000,
+          follows_count: 321,
+          media_count: 26,
+          media: fields.includes("after(page_2_mixed)")
+            ? { data: mixedPage2 }
+            : { data: mixedPage1, paging: { cursors: { after: "page_2_mixed" } } },
+        },
+      });
+    };
+
+    const twentySixRes = await handler!(request("instagram", "target", 0));
+    assertEquals(twentySixRes.status, 200);
+    const twentySixPayload = await twentySixRes.json();
+    assertEquals(twentySixPayload.profile.followingCount, 321);
+    assertEquals(twentySixPayload.posts.length, 26);
+    assertEquals(twentySixPayload.totalPosts, 26);
+    assertEquals(twentySixPayload.hasMore, false);
+    assertEquals(twentySixPayload.fromCache, undefined);
+    const byId = new Map((twentySixPayload.posts as Array<Record<string, unknown>>).map((p) => [p.id, p]));
+    assertEquals(twentySixPayload.posts[0].id, "m-25");
+    assertEquals(byId.get("m-25")?.engagementScore, 300);
+    assertEquals(byId.get("m-09")?.mediaType, "IMAGE");
+    assertEquals(byId.get("m-09")?.engagementScore, 200);
+    assertEquals(byId.get("m-15")?.mediaType, "CAROUSEL");
+    assertEquals(byId.get("m-15")?.engagementScore, 79);
+    assertEquals(byId.get("m-18")?.mediaType, "REEL");
+    assertEquals(byId.get("m-18")?.engagementScore, 50);
+    for (const nullId of ["m-19", "m-20", "m-21", "m-22", "m-23", "m-24"]) {
+      assertEquals(byId.get(nullId)?.engagementScore, null, nullId);
+    }
+    assertEquals(twentySixPayload.posts.slice(20).map((p: { id: string }) => p.id), ["m-19", "m-20", "m-21", "m-22", "m-23", "m-24"]);
+
+    const offsetTenRes = await handler!(request("instagram", "target", 10));
+    assertEquals(offsetTenRes.status, 200);
+    const offsetTenPayload = await offsetTenRes.json();
+    assertEquals(offsetTenPayload.fromCache, true);
+    assertEquals(offsetTenPayload.posts.length, 16);
+    assertEquals(offsetTenPayload.totalPosts, 26);
+    assertEquals(offsetTenPayload.hasMore, false);
+    assertEquals(
+      offsetTenPayload.posts.map((p: { id: string }) => p.id),
+      twentySixPayload.posts.slice(10).map((p: { id: string }) => p.id),
+    );
+
+    const offsetEndRes = await handler!(request("instagram", "target", 26));
+    assertEquals(offsetEndRes.status, 200);
+    const offsetEndPayload = await offsetEndRes.json();
+    assertEquals(offsetEndPayload.fromCache, true);
+    assertEquals(offsetEndPayload.posts.length, 0);
+    assertEquals(offsetEndPayload.totalPosts, 26);
+    assertEquals(offsetEndPayload.hasMore, false);
+
+    // Cached hits carrying more than maxPosts are sliced to maxPosts and offset.
+    customGraphHandler = null;
+    maxPostsSetting = 12;
+    cache = {
+      cache_key: "facebook:fbtarget",
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      response_data: {
+        profile: { id: "777", username: "fbtarget", platform: "facebook" },
+        posts: twentySixPayload.posts,
+      },
+    };
+    const fbSlicedRes = await handler!(request("facebook", "fbtarget", 0));
+    assertEquals(fbSlicedRes.status, 200);
+    const fbSlicedPayload = await fbSlicedRes.json();
+    assertEquals(fbSlicedPayload.fromCache, true);
+    assertEquals(fbSlicedPayload.posts.length, 12);
+    assertEquals(fbSlicedPayload.totalPosts, 12);
+    assertEquals(fbSlicedPayload.hasMore, false);
+
+    const fbOffsetRes = await handler!(request("facebook", "fbtarget", 5));
+    assertEquals(fbOffsetRes.status, 200);
+    const fbOffsetPayload = await fbOffsetRes.json();
+    assertEquals(fbOffsetPayload.fromCache, true);
+    assertEquals(fbOffsetPayload.posts.length, 7);
+    assertEquals(fbOffsetPayload.totalPosts, 12);
+    assertEquals(fbOffsetPayload.hasMore, false);
     const resolverCases: [unknown, number][] = [
       [1, 1], [50, 50], [100, 100], [101, 100], [150, 100], [-3, 1], [-0.5, 1],
       [1.5, 1], [99.9, 99], [100.5, 100], [0.5, 1], [0, 50],
