@@ -24,10 +24,14 @@ vi.mock("@/hooks/useSocialAccounts", () => ({
   }),
 }));
 
+// The media of the fixture are published inside the last day, so every
+// offered period (1 day, 30 days, all time) holds all 21 of them and the
+// period under test is the only thing that changes between the pages.
+const FIXTURE_WINDOW_START_MS = Date.UTC(2026, 9, 28, 23, 0, 0);
 const rows = Array.from({ length: 21 }, (_, index) => mediaFixture({
   id: `snapshot-${index}`,
   mediaId: `media-${index}`,
-  publishedAt: new Date(Date.UTC(2026, 9, 26 - index)).toISOString(),
+  publishedAt: new Date(FIXTURE_WINDOW_START_MS - index * 5 * 60_000).toISOString(),
 }));
 
 function reportPage(periodDays: OwnerReportPeriodDays = 30, cursor: OwnerReportCursor | null = null) {
@@ -83,7 +87,7 @@ describe("Instagram performance pagination through the real gateway and report a
     fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
     expect(await screen.findByText("media-20")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /^90d$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^1d$/i }));
 
     // The new period holds all 21 media again: its first page is the first
     // 20, and the second page loaded for the old period is gone.
@@ -93,6 +97,21 @@ describe("Instagram performance pagination through the real gateway and report a
       expect(screen.getAllByRole("row")).toHaveLength(21);
     });
     expect(screen.getByRole("button", { name: /Load more/i })).toBeInTheDocument();
+  });
+
+  it("offers only the periods the report can answer", async () => {
+    vi.mocked(supabase.functions.invoke).mockResolvedValue({ data: reportPage(), error: null });
+    renderPerformance();
+    expect(await screen.findByText("media-0")).toBeInTheDocument();
+
+    // 90 and 365 days have no exact unique reach and no media window the
+    // owner can act on, so they are not offered. The report itself keeps
+    // serving them to the callers that ask.
+    expect(screen.getByRole("button", { name: /^1d$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^30d$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /All time/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^90d$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^365d$/i })).not.toBeInTheDocument();
   });
 
   it("keeps already loaded media visible when the next page fails", async () => {

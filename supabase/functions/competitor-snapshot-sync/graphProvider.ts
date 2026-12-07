@@ -145,6 +145,7 @@ const TARGET_FIELDS = [
   "username",
   "name",
   "followers_count",
+  "follows_count",
   "media_count",
   "profile_picture_url",
   "biography",

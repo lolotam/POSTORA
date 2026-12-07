@@ -1,7 +1,11 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 
 import type { MetaOAuthReceipt } from "../_shared/metaOAuthAttemptStore.ts";
-import { type DirectPermissionEvidence, recordDirectInstagramPermissions } from "./directPermissions.ts";
+import {
+  type DirectPermissionEvidence,
+  extractDirectExchangePermissions,
+  recordDirectInstagramPermissions,
+} from "./directPermissions.ts";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const ACCOUNT_ID = "40e7f6d0-e762-4a00-b83e-aa8b56065458";
@@ -75,6 +79,37 @@ function recordWith(answer: Answer, receipt = receiptOf(), granted: string[] | n
 }
 
 const echo: Answer = (payload) => ({ data: projectionOf(payload), error: null });
+
+Deno.test("the exchange response itself is the only source of the permission evidence", () => {
+  assertEquals(extractDirectExchangePermissions({ permissions: "instagram_business_basic,instagram_business_manage_insights" }), {
+    grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
+    permissionEvidenceShape: "string",
+    evidence: { state: "ok", grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"] },
+  });
+  assertEquals(extractDirectExchangePermissions({ data: [{ permissions: ["instagram_business_basic"] }] }), {
+    grantedScopes: ["instagram_business_basic"],
+    permissionEvidenceShape: "array",
+    evidence: { state: "ok", grantedScopes: ["instagram_business_basic"] },
+  });
+});
+
+Deno.test("an exchange without a permission list stays unknown and never claims a refusal", () => {
+  for (const response of [{}, { permissions: undefined }, { permissions: null }, { data: [] }, null, "not a response"]) {
+    assertEquals(extractDirectExchangePermissions(response), {
+      grantedScopes: null,
+      permissionEvidenceShape: "missing",
+      evidence: { state: "unknown" },
+    });
+  }
+});
+
+Deno.test("a permission list in an unusable shape is unknown, not a grant", () => {
+  for (const response of [{ permissions: "" }, { permissions: [] }, { permissions: 42 }, { permissions: ["not a name"] }, { permissions: ["has spaces"] }]) {
+    const extracted = extractDirectExchangePermissions(response);
+    assertEquals(extracted.grantedScopes, null);
+    assertEquals(extracted.evidence, { state: "unknown" });
+  }
+});
 
 Deno.test("the exchange's grant set is written once, fenced on the committed generation", async () => {
   const { outcome, calls } = recordWith(echo);

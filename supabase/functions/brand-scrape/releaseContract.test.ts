@@ -57,6 +57,25 @@ Deno.test("discovery refuses malformed grammar, cursor loops and provider bodies
   });
 });
 
+Deno.test("an image and a carousel are scored on their interactions, not on a view count they never have", () => {
+  // Meta reports no view count for an image, so requiring views there scored
+  // every image and carousel as unknown and ranked them behind the videos.
+  const image = discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, like_count: 120, comments_count: 15 }));
+  assertEquals(image.mediaType, "IMAGE");
+  assertEquals(image.videoViewCount, null);
+  assertEquals(image.engagementScore, 150);
+
+  const carousel = discoveryMedia(media("carousel", { media_type: "CAROUSEL_ALBUM", view_count: undefined, like_count: 40, comments_count: 5 }));
+  assertEquals(carousel.mediaType, "CAROUSEL");
+  assertEquals(carousel.engagementScore, 50);
+
+  // A video still needs its views, and a missing interaction still leaves the
+  // score unknown.
+  assertEquals(discoveryMedia(media("video", { view_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("image", { media_type: "IMAGE", view_count: undefined, like_count: undefined })).engagementScore, null);
+  assertEquals(discoveryMedia(media("video", { like_count: 100, comments_count: 10, view_count: 200 })).engagementScore, 140);
+});
+
 Deno.test("own-account source and FEED video survive the direct transport with missing views remaining null", async () => {
   const report = await scrapeInstagramOwn({ username: "owner", igUserId: "77001", accessToken: "synthetic-direct-token", maxPosts: 25,
     fetchFn: ((url) => Promise.resolve(new URL(String(url)).pathname.endsWith("/media") ? json({ data: [media("1", { view_count: undefined })] }) : json({ id: "77001", username: "owner", followers_count: 0 }))) as typeof fetch });

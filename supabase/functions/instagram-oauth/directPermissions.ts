@@ -2,7 +2,13 @@ import {
   type InstagramAccountCapability, parseInstagramAccountCapability, type ServiceRpcCaller,
 } from "../_shared/facebookUserCredentialStore.ts";
 import type { MetaOAuthReceipt } from "../_shared/metaOAuthAttemptStore.ts";
-import { readServiceEnvelope } from "../_shared/metaOAuthProtectedBoundary.ts";
+import {
+  describePermissionEvidenceShape,
+  parseDirectGrantedPermissions,
+  type PermissionEvidenceShape,
+  readServiceEnvelope,
+} from "../_shared/metaOAuthProtectedBoundary.ts";
+import type { InstagramPermissionEvidence } from "../_shared/instagramCapabilityLifecycle.ts";
 
 export type DirectPermissionOutcome =
   | { status: "ok"; insights_granted: boolean }
@@ -12,6 +18,20 @@ export type DirectPermissionOutcome =
 export interface DirectPermissionEvidence {
   canonicalId: string;
   grantedPermissions: string[] | null;
+}
+
+/**
+ * What a token exchange carried about the permissions it granted.
+ *
+ * `grantedScopes` is what Meta actually granted, or null when the exchange
+ * carried no permission evidence at all. `permissionEvidenceShape` is the JSON
+ * type of the raw field, never its values. `evidence` is the capability
+ * evidence the same facts produce.
+ */
+export interface DirectExchangePermissions {
+  grantedScopes: string[] | null;
+  permissionEvidenceShape: PermissionEvidenceShape;
+  evidence: InstagramPermissionEvidence;
 }
 
 type RecordInput = {
@@ -29,6 +49,39 @@ const STALE_CODES = new Set(["ICG01", "ICG02"]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * The raw `permissions` field of a token exchange response.
+ *
+ * Meta documents the field on the token response itself. Some responses carry
+ * the token inside a `data` array instead, so the first entry is read too.
+ */
+function readExchangePermissions(tokenData: unknown): unknown {
+  if (!isRecord(tokenData)) return undefined;
+  if (tokenData.permissions !== undefined) return tokenData.permissions;
+  const data = tokenData.data;
+  if (!Array.isArray(data) || data.length === 0 || !isRecord(data[0])) return undefined;
+  return data[0].permissions;
+}
+
+/**
+ * The permission evidence a direct token exchange carries.
+ *
+ * The exchange is the only source of truth here. A response without a
+ * permission list is NOT a denial and NOT a failed read: Meta simply did not
+ * answer, so the capability stays in its unknown state instead of being told
+ * that the grant failed. That is the difference between "we do not know" and
+ * "nothing was granted", and only one of them may be published.
+ */
+export function extractDirectExchangePermissions(tokenData: unknown): DirectExchangePermissions {
+  const raw = readExchangePermissions(tokenData);
+  const grantedScopes = parseDirectGrantedPermissions(raw);
+  return {
+    grantedScopes,
+    permissionEvidenceShape: describePermissionEvidenceShape(raw),
+    evidence: grantedScopes === null ? { state: "unknown" } : { state: "ok", grantedScopes },
+  };
+}
 
 /** The evidence came from this callback's exchange, for the direct account its commit named. */
 function belongsToDirectCommit(receipt: MetaOAuthReceipt, evidence: DirectPermissionEvidence): boolean {

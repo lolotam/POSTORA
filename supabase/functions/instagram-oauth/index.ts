@@ -51,7 +51,6 @@ import {
   type MetaOAuthCandidate,
   type MetaOAuthFlow,
 } from "../_shared/metaOAuthAttemptStore.ts";
-import { readMetaPermissionList } from "../_shared/metaPermissionList.ts";
 import { normalizeInstagramUsername } from "../_shared/instagramAccountFence.ts";
 import {
   PROTECTED_ATTEMPT_STATE_KEY,
@@ -92,7 +91,11 @@ import {
   type InstagramPermissionEvidence,
   type OwnerInstagramBaseline,
 } from "../_shared/instagramCapabilityLifecycle.ts";
-import { type DirectPermissionEvidence, recordDirectInstagramPermissions } from "./directPermissions.ts";
+import {
+  type DirectPermissionEvidence,
+  extractDirectExchangePermissions,
+  recordDirectInstagramPermissions,
+} from "./directPermissions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -198,8 +201,8 @@ interface DirectProviderIdentity {
    * facts, so they are not the same value.
    */
   grantedScopes: string[] | null;
-  /** The stable code of a failed permission read. Never provider text. */
-  permissionReadError: string | null;
+  /** The JSON type the exchange carried in `permissions`, never its values. */
+  permissionEvidenceShape: PermissionEvidenceShape;
   message: string | null;
 }
 
@@ -227,7 +230,7 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
       token: null,
       expiresIn: null,
       grantedScopes: null,
-      permissionReadError: null,
+      permissionEvidenceShape: "missing",
       message: "Instagram rejected the authorization code.",
     };
   }
@@ -242,26 +245,20 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
   const finalAccessToken = (longLivedData.access_token as string) || shortLivedToken;
   const expiresIn = (longLivedData.expires_in as number) || 5184000;
 
-  // What Meta actually answered. `null` means Meta did not answer with a
-  // permission list. That is recorded as a failed read and never as an empty
-  // scope list, because "nothing was granted" and "we do not know" are
-  // different facts and only one of them may be published.
-  let grantedScopes: string[] | null = null;
-  let permissionReadError: string | null = null;
-  try {
-    const permResp = await fetch(
-      `https://graph.instagram.com/v22.0/me/permissions?access_token=${encodeURIComponent(finalAccessToken)}`,
-    );
-    const permData = await permResp.json();
-    const read = readMetaPermissionList(permResp.ok, permData);
-    if (read.grantedScopes === null) {
-      permissionReadError = read.errorCode;
-    } else {
-      grantedScopes = read.grantedScopes;
-    }
-  } catch (_err) {
-    permissionReadError = "permissions_request_failed";
-  }
+  // What Meta actually answered with the token exchange.
+  //
+  // The permission list is read from the exchange response itself. There is no
+  // separate permission endpoint on the Instagram Graph host, so a read
+  // against one only ever produced an HTTP failure, and that failure was
+  // published as a failed permission read: an account whose grant was never
+  // refused was recorded as refused and stayed stuck on "verifying".
+  //
+  // A response without a permission list is NOT a denial. It leaves the
+  // capability in its unknown state, because "we do not know" and "nothing was
+  // granted" are different facts and only one of them may be published.
+  const exchanged = extractDirectExchangePermissions(tokenData);
+  const grantedScopes = exchanged.grantedScopes;
+  const permissionEvidenceShape = exchanged.permissionEvidenceShape;
 
   // Step 3: profile. Both identities come from this one verified response.
   const profileResp = await fetch(
@@ -279,7 +276,7 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
       token: finalAccessToken,
       expiresIn,
       grantedScopes,
-      permissionReadError,
+      permissionEvidenceShape,
       message: null,
     };
   }
@@ -293,7 +290,7 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
     token: finalAccessToken,
     expiresIn,
     grantedScopes,
-    permissionReadError,
+    permissionEvidenceShape,
     message: null,
   };
 }
@@ -351,11 +348,11 @@ async function persistDirectAccount(
       flow: "direct",
       source: "instagram_business_login",
       // The scope list is published only when Meta answered with one. A
-      // failed read keeps the list empty and records why, so the metadata
-      // never claims a check that did not happen.
+      // missing answer keeps the list empty and records no check, so the
+      // metadata never claims a check that did not happen.
       granted_scopes: identity.grantedScopes ?? [],
       scopes_checked_at: identity.grantedScopes === null ? null : new Date().toISOString(),
-      scopes_check_error: identity.permissionReadError,
+      scopes_check_error: null,
     },
     connected_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -364,9 +361,17 @@ async function persistDirectAccount(
     last_refresh_error: null,
   };
 
+  // What the exchange reported. A missing permission list leaves the
+  // capability unknown instead of recording a refusal Meta never made.
   const evidence: InstagramPermissionEvidence = identity.grantedScopes === null
-    ? { state: "failed", errorCode: identity.permissionReadError ?? "permissions_unavailable" }
+    ? { state: "unknown" }
     : { state: "ok", grantedScopes: identity.grantedScopes };
+
+  console.log("[instagram-oauth] legacy direct permission evidence", {
+    event: "legacy_direct_permission_evidence",
+    evidence_shape: identity.permissionEvidenceShape,
+    state: evidence.state,
+  });
 
   const outcome = await commitFencedInstagramConnection({
     rpc,

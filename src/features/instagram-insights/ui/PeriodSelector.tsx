@@ -2,8 +2,15 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import type { OwnerReportPeriodDays } from "../domain/types";
 
-/** The periods the screen offers; the report also serves 7 and 14 days. */
-const SELECTABLE_PERIODS: readonly OwnerReportPeriodDays[] = [1, 30, 90, 365, "all"];
+/**
+ * The periods the screen offers.
+ *
+ * A day count over 30 days has no exact unique reach, and Meta's own media
+ * insights are read for the last 90 days at most, so 90 and 365 days are not
+ * offered. The report still serves 7, 14, 90 and 365 days to the callers that
+ * ask for them.
+ */
+const SELECTABLE_PERIODS: readonly OwnerReportPeriodDays[] = [1, 30, "all"];
 
 export type PeriodSelectorProps = {
   selectedPeriod: OwnerReportPeriodDays;
