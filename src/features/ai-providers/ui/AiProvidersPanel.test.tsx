@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   flagsLoading: false,
   roleLoading: false,
   preferences: [] as unknown[],
+  preferencesError: null as { code: string } | null,
 }));
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useFeatureFlags", () => ({ useFeatureFlags: () => ({ flags: { byokProviders: state.enabled }, isLoading: state.flagsLoading }) }));
@@ -15,20 +16,21 @@ vi.mock("@/hooks/useUserRole", () => ({ useUserRole: () => ({ isAdmin: true, isL
 vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "user-1" } }) }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { functions: { invoke }, from: (table: string) => {
   const rows = table === "user_ai_routing_preferences" ? state.preferences : [];
+  const error = table === "user_ai_routing_preferences" ? state.preferencesError : null;
   const query = {
     select: () => query,
     eq: () => query,
     in: () => query,
-    order: () => Promise.resolve({ data: rows, error: null }),
+    order: () => Promise.resolve({ data: rows, error }),
     maybeSingle: () => Promise.resolve({ data: null, error: null }),
-    then: (resolve: (value: unknown) => void) => Promise.resolve({ data: rows, error: null }).then(resolve),
+    then: (resolve: (value: unknown) => void) => Promise.resolve({ data: rows, error }).then(resolve),
   };
   return query;
 } } }));
 
 describe("AI providers panel gate", () => {
   beforeEach(() => {
-    Object.assign(state, { enabled: false, flagsLoading: false, roleLoading: false, preferences: [] });
+    Object.assign(state, { enabled: false, flagsLoading: false, roleLoading: false, preferences: [], preferencesError: null });
     invoke.mockReset().mockImplementation(async (_fn: string, opts?: { body?: { action?: string } }) => {
       const action = opts?.body?.action;
       if (action === "list") return { data: { ok: true, data: { keys: [] } }, error: null };
@@ -116,5 +118,53 @@ describe("AI providers panel gate", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
     expect(screen.getByRole("radio", { name: /Sign in/i })).toBeChecked();
     expect(screen.getByRole("region", { name: "Sign in with provider" })).toBeInTheDocument();
+  });
+
+  it("keeps Your AI keys visible when preferences are user_only and policy query fails", async () => {
+    state.enabled = true;
+    state.preferences = [
+      {
+        capability: "*",
+        mode: "user_only",
+        preferred_provider_code: "openai",
+        preferred_model_id: "gpt-test",
+        allow_platform_fallback: false,
+      },
+    ];
+    invoke.mockImplementation(async (_fn: string, opts?: { body?: { action?: string } }) => {
+      const action = opts?.body?.action;
+      if (action === "list") return { data: { ok: true, data: { keys: [] } }, error: null };
+      if (action === "list_models") return { data: { ok: true, data: { models: [] } }, error: null };
+      if (action === "routing_list_policy") return { data: { ok: false, code: "POLICY_FAILED" }, error: null };
+      return { data: { ok: true, data: {} }, error: null };
+    });
+    render(<AiProvidersPanel />, queryWrapper());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings.");
+    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+  });
+
+  it("shows Your AI keys as a safe default when loading preferences fails", async () => {
+    state.enabled = true;
+    state.preferencesError = { code: "PREFS_READ_FAILED" };
+    render(<AiProvidersPanel />, queryWrapper());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings.");
+    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+  });
+
+  it("preserves expanded accordion and partially typed key when toggling routing modes", async () => {
+    state.enabled = true;
+    render(<AiProvidersPanel />, queryWrapper());
+    await screen.findByRole("region", { name: "Global routing" });
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
+    fireEvent.click(screen.getByRole("button", { name: /API keys/i }));
+    const openAiInput = within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key");
+    fireEvent.change(openAiInput, { target: { value: "sk-draft-value" } });
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
+    expect(screen.queryByText("Your AI keys")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
+    expect(within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key")).toHaveValue("sk-draft-value");
   });
 });

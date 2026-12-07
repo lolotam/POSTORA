@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectGroup, SelectLabel, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PROVIDERS, type AiProvidersGateway, type Capability, type KeyStatus, type ProviderCode, type ProviderModel, type RoutingMode, type RoutingPreference } from "../application/ports";
@@ -39,6 +40,17 @@ function RoutingForm({ capability, preference, keys, models, routing, grouped, o
   const valid = !usesKey || (connected.some(key => key.provider_code === provider) && availableModels.some(row => row.model_id === model) && (mode !== "user_first" || consent));
   const busy = routing.save.isPending || routing.remove.isPending;
   const dir = i18n.dir();
+  const radioGroupId = useId();
+  const capabilityName = (() => {
+    switch (capability) {
+      case "*":
+        return t("aiProviders.routing.capabilityLabels.all", "All");
+      case "chat":
+        return t("aiProviders.routing.capabilityLabels.chat", "Chat");
+      case "agent":
+        return t("aiProviders.routing.capabilityLabels.agent", "Agent");
+    }
+  })();
 
   function modeLabel(value: RoutingMode): string {
     switch (value) {
@@ -67,7 +79,7 @@ function RoutingForm({ capability, preference, keys, models, routing, grouped, o
 
   return <div className="space-y-4">
     <RadioGroup
-      aria-label={t("aiProviders.routing.modeAria", "{{capability}} routing mode", { capability })}
+      aria-label={t("aiProviders.routing.modeAria", "{{capability}} routing mode", { capability: capabilityName })}
       value={mode}
       disabled={busy}
       onValueChange={value => {
@@ -77,23 +89,33 @@ function RoutingForm({ capability, preference, keys, models, routing, grouped, o
         onModeChange?.(next);
       }}
     >
-      {capability !== "*" && (
-        <label className="flex items-center gap-2">
-          <RadioGroupItem value="follow" />
-          <span>{t("aiProviders.routing.modes.followGlobal", "Follow global")}</span>
-        </label>
-      )}
-      {ROUTING_MODES.map(value => (
-        <label key={value} className="flex items-center gap-2">
-          <RadioGroupItem value={value} />
-          <span>{modeLabel(value)}</span>
-        </label>
-      ))}
+      {capability !== "*" && (() => {
+        const itemId = `${radioGroupId}-follow`;
+        return (
+          <div className="flex items-center gap-2">
+            <RadioGroupItem id={itemId} value="follow" />
+            <Label htmlFor={itemId} className="cursor-pointer font-normal">
+              {t("aiProviders.routing.modes.followGlobal", "Follow global")}
+            </Label>
+          </div>
+        );
+      })()}
+      {ROUTING_MODES.map(value => {
+        const itemId = `${radioGroupId}-${value}`;
+        return (
+          <div key={value} className="flex items-center gap-2">
+            <RadioGroupItem id={itemId} value={value} />
+            <Label htmlFor={itemId} className="cursor-pointer font-normal">
+              {modeLabel(value)}
+            </Label>
+          </div>
+        );
+      })}
     </RadioGroup>
     {usesKey && <>
       <div className="grid gap-3 sm:grid-cols-2">
         <Select dir={dir} value={provider} disabled={busy} onValueChange={value => { setProvider(value as ProviderCode); setModel(""); }}>
-          <SelectTrigger aria-label={t("aiProviders.routing.providerAria", "{{capability}} provider", { capability })}>
+          <SelectTrigger aria-label={t("aiProviders.routing.providerAria", "{{capability}} provider", { capability: capabilityName })}>
             <SelectValue placeholder={t("aiProviders.routing.chooseProvider", "Choose connected provider")} />
           </SelectTrigger>
           <SelectContent>{grouped ? <>
@@ -113,7 +135,7 @@ function RoutingForm({ capability, preference, keys, models, routing, grouped, o
           </> : connected.map(key => <SelectItem key={key.provider_code} value={key.provider_code}>{PROVIDERS[key.provider_code]}</SelectItem>)}</SelectContent>
         </Select>
         <Select dir={dir} value={model} disabled={!provider || busy} onValueChange={setModel}>
-          <SelectTrigger aria-label={t("aiProviders.routing.modelAria", "{{capability}} model", { capability })}>
+          <SelectTrigger aria-label={t("aiProviders.routing.modelAria", "{{capability}} model", { capability: capabilityName })}>
             <SelectValue placeholder={t("aiProviders.routing.chooseModel", "Choose model")} />
           </SelectTrigger>
           <SelectContent>{grouped ? <>
@@ -161,15 +183,17 @@ export function AiRoutingCard({
   const loading = routing.isPending || keys.isPending || models.isPending || policy.isPending;
   const error = routing.isError || keys.isError || models.isError || policy.isError;
 
-  const usesKeys = !loading && !error && CAPABILITIES.some(capability => {
-    const preference = routing.data?.find(row => row.capability === capability);
-    const prefSignature = JSON.stringify(preference ?? null);
-    const draft = draftModes[capability];
-    const effectiveMode = draft && draft.prefSignature === prefSignature
-      ? draft.mode
-      : (preference?.mode ?? (capability === "*" ? "postora_only" : "follow"));
-    return isKeyMode(effectiveMode);
-  });
+  const usesKeys = routing.isPending
+    ? false
+    : routing.isError || CAPABILITIES.some(capability => {
+        const preference = routing.data?.find(row => row.capability === capability);
+        const prefSignature = JSON.stringify(preference ?? null);
+        const draft = draftModes[capability];
+        const effectiveMode = draft && draft.prefSignature === prefSignature
+          ? draft.mode
+          : (preference?.mode ?? (capability === "*" ? "postora_only" : "follow"));
+        return isKeyMode(effectiveMode);
+      });
 
   useEffect(() => {
     onUsesKeysChange?.(usesKeys);

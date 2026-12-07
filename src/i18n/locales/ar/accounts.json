@@ -10,6 +10,7 @@
       "connectedCount": "{{connected}} من {{total}} متوصل",
       "inputAria": "مفتاح {{provider}} API",
       "inputPlaceholder": "اكتب مفتاح API",
+      "invalidCount": "{{count}} غير صالح",
       "lastVerified": "آخر تحقق: {{date}}",
       "loadError": "ما قدرناش نحمّل مفاتيح الذكاء الاصطناعي بتاعتك.",
       "loading": "جاري تحميل مفاتيح الذكاء الاصطناعي",
@@ -44,6 +45,11 @@
       "capabilities": {
         "agent": "ردود الوكيل",
         "chat": "الدردشة (الكابشنز والهاشتاجات)"
+      },
+      "capabilityLabels": {
+        "agent": "الوكيل",
+        "all": "الكل",
+        "chat": "الدردشة"
       },
       "chooseModel": "اختار الموديل",
       "chooseProvider": "اختار مزوّد متوصل",

@@ -1,11 +1,11 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useUserRole } from "@/hooks/useUserRole";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { AiProvidersGateway } from "../application/ports";
+import type { AiProvidersGateway, ProviderCode } from "../application/ports";
 import { createSupabaseAiProvidersGateway } from "../infrastructure/supabaseAiProvidersGateway";
 import { AiProviderKeysCard, type ConnectionMethod } from "./AiProviderKeysCard";
 import { AiRoutingCard } from "./AiRoutingCard";
@@ -14,6 +14,8 @@ import { CodexWaitlistCard } from "./CodexWaitlistCard";
 function AiProvidersPanelContent({ gateway, userId }: { gateway: AiProvidersGateway; userId: string }) {
   const [usesKeys, setUsesKeys] = useState(false);
   const [connectionMethod, setConnectionMethod] = useState<ConnectionMethod>("api_key");
+  const [apiKeysExpanded, setApiKeysExpanded] = useState(false);
+  const draftKeysRef = useRef<Partial<Record<ProviderCode, string>>>({});
 
   return (
     <div className="space-y-6">
@@ -24,6 +26,9 @@ function AiProvidersPanelContent({ gateway, userId }: { gateway: AiProvidersGate
           userId={userId}
           connectionMethod={connectionMethod}
           onConnectionMethodChange={setConnectionMethod}
+          apiKeysExpanded={apiKeysExpanded}
+          onApiKeysExpandedChange={setApiKeysExpanded}
+          draftKeysRef={draftKeysRef}
         />
       )}
       <CodexWaitlistCard gateway={gateway} userId={userId} />

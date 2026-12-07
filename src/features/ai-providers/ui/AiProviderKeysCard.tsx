@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { type MutableRefObject, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { ChevronDown, KeyRound } from "lucide-react";
@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -16,12 +17,16 @@ import { useAiProviderKeys } from "./useAiProviderKeys";
 
 export type ConnectionMethod = "api_key" | "sign_in";
 
-function ProviderRow({ provider, status, keys }: {
-  provider: ProviderCode; status?: KeyStatus; keys: ReturnType<typeof useAiProviderKeys>;
+function ProviderRow({ provider, status, keys, draftValue = "", onDraftChange }: {
+  provider: ProviderCode;
+  status?: KeyStatus;
+  keys: ReturnType<typeof useAiProviderKeys>;
+  draftValue?: string;
+  onDraftChange?: (provider: ProviderCode, value: string) => void;
 }) {
   const { t } = useTranslation("accounts");
   const input = useRef<HTMLInputElement>(null);
-  const [hasKey, setHasKey] = useState(false);
+  const [hasKey, setHasKey] = useState(() => Boolean(draftValue.trim()));
   const busy = keys.isSaving || keys.test.isPending || keys.remove.isPending;
   async function save() {
     const key = input.current?.value.trim();
@@ -29,6 +34,7 @@ function ProviderRow({ provider, status, keys }: {
     try {
       await keys.saveKey(provider, key);
       if (input.current) input.current.value = "";
+      onDraftChange?.(provider, "");
       setHasKey(false);
     } catch {
       // The hook reports a sanitized error; preserve the input for correction.
@@ -58,11 +64,15 @@ function ProviderRow({ provider, status, keys }: {
       <Input
         ref={input}
         type="password"
+        defaultValue={draftValue}
         aria-label={t("aiProviders.keys.inputAria", "{{provider}} API key", { provider: PROVIDERS[provider] })}
         autoComplete="new-password"
         placeholder={t("aiProviders.keys.inputPlaceholder", "Enter API key")}
         disabled={busy}
-        onChange={event => setHasKey(!!event.target.value.trim())}
+        onChange={event => {
+          onDraftChange?.(provider, event.target.value);
+          setHasKey(!!event.target.value.trim());
+        }}
       />
       <Button disabled={!hasKey || busy} onClick={() => void save()}>{t("aiProviders.keys.save", "Save")}</Button>
       {status && <>
@@ -90,26 +100,49 @@ export function AiProviderKeysCard({
   userId,
   connectionMethod: controlledMethod,
   onConnectionMethodChange,
+  apiKeysExpanded: controlledExpanded,
+  onApiKeysExpandedChange,
+  draftKeysRef: externalDraftsRef,
 }: {
   gateway: AiProvidersGateway;
   userId: string;
   connectionMethod?: ConnectionMethod;
   onConnectionMethodChange?: (method: ConnectionMethod) => void;
+  apiKeysExpanded?: boolean;
+  onApiKeysExpandedChange?: (expanded: boolean) => void;
+  draftKeysRef?: MutableRefObject<Partial<Record<ProviderCode, string>>>;
 }) {
   const { t } = useTranslation("accounts");
   const keys = useAiProviderKeys(gateway, userId);
-  const [localMethod, setLocalMethod] = useState<ConnectionMethod>("api_key");
-  const [apiKeysExpanded, setApiKeysExpanded] = useState(false);
+  const methodGroupId = useId();
+  const apiKeyMethodId = `${methodGroupId}-api-key`;
+  const signInMethodId = `${methodGroupId}-sign-in`;
 
-  const connectionMethod = controlledMethod ?? localMethod;
+  const isMethodControlled = controlledMethod !== undefined && onConnectionMethodChange !== undefined;
+  const [localMethod, setLocalMethod] = useState<ConnectionMethod>(controlledMethod ?? "api_key");
+  const connectionMethod = isMethodControlled ? controlledMethod : localMethod;
   const setConnectionMethod = (next: ConnectionMethod) => {
-    if (controlledMethod === undefined) setLocalMethod(next);
+    if (!isMethodControlled) setLocalMethod(next);
     onConnectionMethodChange?.(next);
   };
+
+  const isExpandedControlled = controlledExpanded !== undefined && onApiKeysExpandedChange !== undefined;
+  const [localExpanded, setLocalExpanded] = useState(controlledExpanded ?? false);
+  const apiKeysExpanded = isExpandedControlled ? controlledExpanded : localExpanded;
+  const setApiKeysExpanded = (next: boolean) => {
+    if (!isExpandedControlled) setLocalExpanded(next);
+    onApiKeysExpandedChange?.(next);
+  };
+
+  const fallbackDraftsRef = useRef<Partial<Record<ProviderCode, string>>>({});
+  const draftsRef = externalDraftsRef ?? fallbackDraftsRef;
 
   const providerCodes = Object.keys(PROVIDERS) as ProviderCode[];
   const connectedCount = providerCodes.filter(provider =>
     keys.data?.some(row => row.provider_code === provider && row.status === "active"),
+  ).length;
+  const invalidCount = providerCodes.filter(provider =>
+    keys.data?.some(row => row.provider_code === provider && row.status === "invalid"),
   ).length;
 
   return <Card>
@@ -128,29 +161,36 @@ export function AiProviderKeysCard({
           onValueChange={value => setConnectionMethod(value as ConnectionMethod)}
           className="grid grid-cols-1 gap-2 sm:grid-cols-2"
         >
-          <label
+          <div
             className={cn(
-              "flex cursor-pointer items-center gap-2 rounded-lg border p-3 text-sm font-medium transition-colors",
+              "flex items-center rounded-lg border transition-colors",
               connectionMethod === "api_key" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50",
             )}
           >
-            <RadioGroupItem value="api_key" />
-            <span>{t("aiProviders.keys.methods.apiKey", "API key")}</span>
-          </label>
-          <label
+            <RadioGroupItem id={apiKeyMethodId} value="api_key" className="ms-3 shrink-0" />
+            <Label htmlFor={apiKeyMethodId} className="flex-1 cursor-pointer p-3 ps-2">
+              {t("aiProviders.keys.methods.apiKey", "API key")}
+            </Label>
+          </div>
+          <div
             className={cn(
-              "flex cursor-pointer items-center gap-2 rounded-lg border p-3 text-sm font-medium transition-colors",
+              "flex items-center rounded-lg border transition-colors",
               connectionMethod === "sign_in" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50",
             )}
           >
-            <RadioGroupItem value="sign_in" />
-            <span>{t("aiProviders.keys.methods.signIn", "Sign in (authentication)")}</span>
-          </label>
+            <RadioGroupItem id={signInMethodId} value="sign_in" className="ms-3 shrink-0" />
+            <Label htmlFor={signInMethodId} className="flex-1 cursor-pointer p-3 ps-2">
+              {t("aiProviders.keys.methods.signIn", "Sign in (authentication)")}
+            </Label>
+          </div>
         </RadioGroup>
       </div>
 
-      {connectionMethod === "api_key" ? (
-        keys.isPending ? (
+      <div
+        hidden={connectionMethod !== "api_key"}
+        className={cn(connectionMethod !== "api_key" && "hidden")}
+      >
+        {keys.isPending ? (
           <Skeleton className="h-40" aria-label={t("aiProviders.keys.loading", "Loading AI keys")} />
         ) : keys.isError ? (
           <div role="alert">
@@ -176,6 +216,11 @@ export function AiProviderKeysCard({
                       total: providerCodes.length,
                     })}
                   </Badge>
+                  {invalidCount > 0 && (
+                    <Badge variant="destructive">
+                      {t("aiProviders.keys.invalidCount", "{{count}} invalid", { count: invalidCount })}
+                    </Badge>
+                  )}
                   <ChevronDown
                     className={cn("h-4 w-4 shrink-0 transition-transform duration-200", apiKeysExpanded && "rotate-180")}
                     aria-hidden="true"
@@ -183,28 +228,36 @@ export function AiProviderKeysCard({
                 </span>
               </Button>
             </CollapsibleTrigger>
-            <CollapsibleContent className="space-y-4 border-t p-4">
+            <CollapsibleContent
+              forceMount
+              hidden={!apiKeysExpanded}
+              className={cn("space-y-4 border-t p-4", !apiKeysExpanded && "hidden")}
+            >
               {providerCodes.map(provider => (
                 <ProviderRow
                   key={provider}
                   provider={provider}
                   status={keys.data?.find(row => row.provider_code === provider)}
                   keys={keys}
+                  draftValue={draftsRef.current[provider] ?? ""}
+                  onDraftChange={(code, value) => {
+                    draftsRef.current[code] = value;
+                  }}
                 />
               ))}
             </CollapsibleContent>
           </Collapsible>
-        )
-      ) : (
+        )}
+      </div>
+      {connectionMethod === "sign_in" && (
         <div className="space-y-3" role="region" aria-label={t("aiProviders.keys.signInRegion", "Sign in with provider")}>
           <p className="text-sm text-muted-foreground">
-            {t("aiProviders.keys.signInDescription", "Sign in with your own provider account or subscription is coming soon. Use an API key to connect right now.")}
+            {t("aiProviders.keys.signInDescription", "Signing in with your own provider account or subscription is coming soon. Use an API key to connect right now.")}
           </p>
           <ul className="space-y-2">
             {providerCodes.map(provider => (
               <li
                 key={provider}
-                aria-disabled="true"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed p-3 opacity-70"
               >
                 <div className="flex items-center gap-2">
