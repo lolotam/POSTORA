@@ -16,7 +16,10 @@ import {
 } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
-import { resetSetupQrReconnectStoreForTests } from "@/pages/whatsapp/setupQrReconnectStore";
+import {
+  readActiveSetupUserScope,
+  resetSetupQrReconnectStoreForTests,
+} from "@/pages/whatsapp/setupQrReconnectStore";
 import { LIVE_SESSION_READ_TIMEOUT_MS, QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
 import type { MessagingAccount } from "@/hooks/useMessaging";
 import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
@@ -5233,13 +5236,15 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
     const view = renderSetupFlow("/messaging/whatsapp/setup");
     await screen.findByTestId("reconnectable-account");
 
-    // The owner signs out and signs back in as the same owner, in one batch, while the
-    // page stays mounted. The sign-out clears the scope of the page, and the scope of
-    // the page never changes, so the page has to restore it itself.
+    // The owner signs out and signs back in as the same owner with a new session_id,
+    // in one batch, while the page stays mounted. The sign-out clears the scope of
+    // the page, and the scope of the page never changes, so the page has to restore it itself.
     await act(async () => {
       emitAuthStateChange("SIGNED_OUT", null);
-      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" } });
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
     });
+
+    expect(readActiveSetupUserScope()).toBe("user-1");
 
     const row = await screen.findByTestId("reconnectable-account");
     await userEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
@@ -5277,7 +5282,7 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
 
     await act(async () => {
       emitAuthStateChange("SIGNED_OUT", null);
-      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" } });
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
     });
 
     await act(async () => {
@@ -5291,6 +5296,141 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
     // The request belongs to the session that was signed out, so its answer is dropped.
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(toastSpy).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("invalidates a pre-signout 5s timeout reconciliation on batched sign-out + same-user sign-in while restoring post-signin reconnect", async () => {
+    const dbDeferred = makeDeferred<{
+      data: { id: string; is_active: boolean | null } | null;
+      error: { message: string } | null;
+    }>();
+    accountRead.resolveNext = () => dbDeferred.promise;
+
+    let reconnectAttempt = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectAttempt += 1;
+        if (reconnectAttempt === 1) {
+          return new Promise<never>(() => {});
+        }
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "post-signin-qr", state: "connecting" },
+          error: null,
+        });
+      }
+      if (action === "get_qr_status") {
+        return reconnectAttempt < 2
+          ? Promise.resolve({ data: { qr: "stale-reconciled-qr", state: "connecting" }, error: null })
+          : Promise.resolve({
+              data: { success: true, social_account_id: "qr-acc-1", qr: "post-signin-qr", state: "connecting" },
+              error: null,
+            });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    vi.useFakeTimers();
+    let view: ReturnType<typeof renderSetupFlow> | undefined;
+    try {
+      view = renderSetupFlow("/messaging/whatsapp/setup");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const row = screen.getByTestId("reconnectable-account");
+      fireEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
+
+      // Advance past the 120s reconnect deadline so the 5s timeout reconciliation begins.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Batched sign-out + same-user sign-in with a new session_id while reconciliation is in flight.
+      await act(async () => {
+        emitAuthStateChange("SIGNED_OUT", null);
+        emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+      });
+
+      expect(readActiveSetupUserScope()).toBe("user-1");
+
+      // Settle the pre-signout 5s reconciliation as qr_ready (or unknown): it must be dropped.
+      await act(async () => {
+        dbDeferred.resolve({ data: { id: "qr-acc-1", is_active: false }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      // Immediate post-signin reconnect works normally and opens WhatsAppQrScanner.
+      const postRow = screen.getByTestId("reconnectable-account");
+      fireEvent.click(within(postRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      dbDeferred.resolve({ data: null, error: null });
+      view?.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps activeSetupUserScope null on SIGNED_OUT without SIGNED_IN even across Setup re-renders until SIGNED_IN restores it", async () => {
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
+          error: null,
+        });
+      }
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: null, state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const view = renderSetupFlow("/messaging/whatsapp/setup");
+    await screen.findByTestId("reconnectable-account");
+    expect(readActiveSetupUserScope()).toBe("user-1");
+
+    // Sign out WITHOUT a matching SIGNED_IN.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+    });
+    expect(readActiveSetupUserScope()).toBeNull();
+
+    // Force a Setup re-render while useAuth still reports user-1 (hasn't cleared user yet).
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    expect(readActiveSetupUserScope()).toBeNull();
+
+    // A reconnect clicked while signed out cannot open the scanner while scope stays null.
+    const signedOutRow = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(signedOutRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    // Only a subsequent SIGNED_IN restores activeSetupUserScope so reconnect works again.
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+    });
+    expect(readActiveSetupUserScope()).toBe("user-1");
+
+    const restoredRow = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(restoredRow).getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
     view.unmount();
   });
 });

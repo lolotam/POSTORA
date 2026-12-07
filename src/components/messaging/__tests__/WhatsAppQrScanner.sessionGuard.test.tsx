@@ -101,11 +101,16 @@ describe("WhatsAppQrScanner session guard", () => {
       session: null,
     },
     {
+      scenario: "a different owner signed in",
+      event: "SIGNED_IN",
+      session: { user: { id: "user-2" }, session_id: "session-2" },
+    },
+    {
       scenario: "the same owner signed in again with a new session",
       event: "SIGNED_IN",
       session: { user: { id: "user-1" }, session_id: "session-2" },
     },
-  ])("drops a reconnect answer that lands after $scenario", async ({ event, session }) => {
+  ])("drops a stale reconnect QR answer that lands after $scenario", async ({ event, session }) => {
     const reconnectDeferred = makeDeferred<{
       data: { success: boolean; social_account_id: string; qr: string; state: string };
       error: null;
@@ -147,6 +152,237 @@ describe("WhatsAppQrScanner session guard", () => {
 
     // The answer belongs to a session nobody is in any more, so no code is shown.
     expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      scenario: "the owner signed out",
+      event: "SIGNED_OUT",
+      session: null,
+    },
+    {
+      scenario: "a different owner signed in",
+      event: "SIGNED_IN",
+      session: { user: { id: "user-2" }, session_id: "session-2" },
+    },
+    {
+      scenario: "the same owner signed in again with a new session",
+      event: "SIGNED_IN",
+      session: { user: { id: "user-1" }, session_id: "session-2" },
+    },
+  ])("drops a stale reconnect error toast that lands after $scenario", async ({ event, session }) => {
+    const reconnectDeferred = makeDeferred<{
+      data: null;
+      error: { message: string };
+    }>();
+
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") return reconnectDeferred.promise;
+      return Promise.resolve(mismatchAnswer);
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "acc-qr-1" },
+      });
+    });
+
+    await act(async () => {
+      emitAuthStateChange(event, session);
+    });
+
+    await act(async () => {
+      reconnectDeferred.resolve({
+        data: null,
+        error: { message: "Bridge timeout" },
+      });
+      await reconnectDeferred.promise;
+    });
+
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText("Bridge timeout")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeEnabled();
+  });
+
+  it("releases the rescan lock on sign-out while mounted so a retry after re-signin works", async () => {
+    const staleDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCount = 0;
+
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") {
+        reconnectCount += 1;
+        return reconnectCount === 1
+          ? staleDeferred.promise
+          : Promise.resolve({
+              data: { success: true, social_account_id: "acc-qr-1", qr: "resignin-qr", state: "connecting" },
+              error: null,
+            });
+      }
+      return Promise.resolve(mismatchAnswer);
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeDisabled();
+
+    await act(async () => {
+      emitAuthStateChange("SIGNED_OUT", null);
+    });
+
+    await act(async () => {
+      staleDeferred.resolve({
+        data: { success: true, social_account_id: "acc-qr-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      });
+      await staleDeferred.promise;
+    });
+
+    expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeEnabled();
+
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+        "src",
+        "data:image/png;base64,resignin-qr",
+      );
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      scenario: "the owner signed out",
+      event: "SIGNED_OUT",
+      session: null,
+    },
+    {
+      scenario: "a different owner signed in",
+      event: "SIGNED_IN",
+      session: { user: { id: "user-2" }, session_id: "session-2" },
+    },
+    {
+      scenario: "the same owner signed in again with a new session",
+      event: "SIGNED_IN",
+      session: { user: { id: "user-1" }, session_id: "session-2" },
+    },
+  ])("drops a locked onReconnectQr refusal when $scenario mid-refusal-decode", async ({ event, session }) => {
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const refusalStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    const onReconnectQr = vi.fn().mockResolvedValue({
+      data: null,
+      error: {
+        message: "Edge Function returned a non-2xx status code",
+        context: new Response(refusalStream, { status: 409 }),
+      },
+    });
+
+    invoke.mockResolvedValue(mismatchAnswer);
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    await waitFor(() => expect(onReconnectQr).toHaveBeenCalledTimes(1));
+
+    // Auth transitions while readBridgeRefusalCode is awaiting the response body stream.
+    await act(async () => {
+      emitAuthStateChange(event, session);
+    });
+
+    await act(async () => {
+      streamController.enqueue(new TextEncoder().encode(JSON.stringify({ error: "account_operation_in_progress" })));
+      streamController.close();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeEnabled();
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText("This number is busy with another action right now. Wait a minute and try again."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the reconnect working when a token refresh preserves the same owner and session", async () => {
+    const reconnectDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") return reconnectDeferred.promise;
+      return Promise.resolve(mismatchAnswer);
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: "acc-qr-1" },
+      });
+    });
+
+    await act(async () => {
+      emitAuthStateChange("TOKEN_REFRESHED", { user: { id: "user-1" }, session_id: "session-1" });
+    });
+
+    await act(async () => {
+      reconnectDeferred.resolve({
+        data: { success: true, social_account_id: "acc-qr-1", qr: "refreshed-qr", state: "connecting" },
+        error: null,
+      });
+      await reconnectDeferred.promise;
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,refreshed-qr",
+    );
     expect(toastSpy).not.toHaveBeenCalled();
   });
 

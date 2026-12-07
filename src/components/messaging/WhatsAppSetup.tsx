@@ -598,6 +598,7 @@ export function WhatsAppSetup({
   // gone".
   const observedAuthUserIdRef = useRef<string | null | undefined>(undefined);
   const observedAuthSessionIdRef = useRef<string | null | undefined>(undefined);
+  const authEventSeqRef = useRef(0);
   // Whether a parent owns the session guard. With a parent lock the parent answers
   // the session question, so this component does not watch the auth events itself.
   const hasParentSessionGuard = Boolean(qrReconnectLock?.captureSessionGuard);
@@ -607,6 +608,7 @@ export function WhatsAppSetup({
   // is known about the session.
   const applyAuthObservation = useCallback(
     (nextUserId: string | null, nextSessionId: string | null, event?: string) => {
+      authEventSeqRef.current += 1;
       const change = readAuthSessionChange(
         {
           userId: observedAuthUserIdRef.current,
@@ -624,6 +626,24 @@ export function WhatsAppSetup({
     },
     [],
   );
+
+  // Seeds the standalone session observation from the current live session so a
+  // same-user re-sign-in (new session_id) or owner switch without a prior auth event
+  // is still recognized as a session change.
+  const seedObservedAuthSession = useCallback(async () => {
+    const startSeq = authEventSeqRef.current;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!isMountedRef.current || authEventSeqRef.current !== startSeq) return;
+      const session = sessionData?.session ?? null;
+      if (!session) return;
+      observedAuthUserIdRef.current = readAuthSessionUserId(session);
+      observedAuthSessionIdRef.current = extractSupabaseSessionId(session);
+    } catch {
+      // A session that cannot be read leaves the fallback user observation intact;
+      // auth events still report transitions that arrive afterwards.
+    }
+  }, []);
 
   // The session the component works under, tracked in the layout phase.
   //
@@ -646,6 +666,9 @@ export function WhatsAppSetup({
     // With a parent lock the parent owns the session, so the parent answers the
     // session question and this component does not watch the auth events at all.
     if (hasParentSessionGuard) return;
+    if (observedAuthUserIdRef.current === undefined) {
+      observedAuthUserIdRef.current = latestOwnerIdRef.current;
+    }
     if (typeof supabase?.auth?.onAuthStateChange !== "function") return;
 
     const { data } = supabase.auth.onAuthStateChange((event, session) => {
@@ -656,10 +679,14 @@ export function WhatsAppSetup({
       );
     });
 
+    if (typeof supabase?.auth?.getSession === "function") {
+      void seedObservedAuthSession();
+    }
+
     return () => {
       data?.subscription?.unsubscribe?.();
     };
-  }, [applyAuthObservation, hasParentSessionGuard]);
+  }, [applyAuthObservation, hasParentSessionGuard, seedObservedAuthSession]);
   const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
   const tryAcquireQrReconnectLock =
     qrReconnectLock?.tryAcquire ??

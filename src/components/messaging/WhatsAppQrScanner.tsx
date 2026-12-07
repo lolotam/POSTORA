@@ -309,6 +309,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // gone".
   const observedAuthUserIdRef = useRef<string | null | undefined>(undefined);
   const observedAuthSessionIdRef = useRef<string | null | undefined>(undefined);
+  const authEventSeqRef = useRef(0);
   const pollTimerRef = useRef<OwnedTimer | null>(null);
   const countdownTimerRef = useRef<OwnedTimer | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
@@ -369,6 +370,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // is known about the session.
   const applyAuthObservation = useCallback(
     (nextUserId: string | null, nextSessionId: string | null, event?: string) => {
+      authEventSeqRef.current += 1;
       const change = readAuthSessionChange(
         {
           userId: observedAuthUserIdRef.current,
@@ -391,8 +393,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // read, never treated as a change, so mounting the scanner does not invalidate the
   // work that is already running.
   const seedObservedAuthSession = useCallback(async () => {
+    const startSeq = authEventSeqRef.current;
     try {
       const { data: sessionData } = await supabase.auth.getSession();
+      if (!isMounted.current || authEventSeqRef.current !== startSeq) return;
       const session = sessionData?.session ?? null;
       observedAuthUserIdRef.current = readAuthSessionUserId(session);
       observedAuthSessionIdRef.current = extractSupabaseSessionId(session);
