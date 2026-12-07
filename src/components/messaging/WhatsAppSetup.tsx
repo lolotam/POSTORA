@@ -391,7 +391,7 @@ async function readQrReconnectOutcome(
       // can confirm that, so the account is read back once more before the reconnect
       // is called a success.
       const confirmed = await readOwnedWhatsAppQrAccountState(accountId, ownerId, signal);
-      if (confirmed === "active") return { outcome: "connected" };
+      return confirmed === "active" ? { outcome: "connected" } : { outcome: "unknown" };
     }
 
     const qr = status.qr;

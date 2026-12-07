@@ -59,6 +59,16 @@ function fakeJwtWithSessionId(userId: string, sessionId: string): string {
 }
 
 const invokeMock = vi.hoisted(() => vi.fn());
+const accountRead = vi.hoisted(() => ({
+  data: null as { id: string; is_active: boolean | null } | null,
+  error: null as { message: string } | null,
+  resolveNext: null as
+    | (() => Promise<{
+        data: { id: string; is_active: boolean | null } | null;
+        error: { message: string } | null;
+      }>)
+    | null,
+}));
 /** The session an auth event carries. It exposes the Supabase session id when it has one. */
 type AuthEventSession = { user: { id: string }; session_id?: string } | null;
 const authStateListeners = vi.hoisted(
@@ -111,6 +121,18 @@ function liveSessionAnswer(
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke: invokeMock },
+    from: vi.fn(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      not: vi.fn().mockReturnThis(),
+      abortSignal: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn(() =>
+        accountRead.resolveNext
+          ? accountRead.resolveNext()
+          : Promise.resolve({ data: accountRead.data, error: accountRead.error }),
+      ),
+      order: vi.fn().mockResolvedValue({ data: [], error: null }),
+    })),
     auth: {
       onAuthStateChange: vi.fn((cb: (event: string, session: AuthEventSession) => void) => {
         authStateListeners.add(cb);
@@ -1757,6 +1779,10 @@ describe("WhatsApp Setup follow-ups (Issue #633)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     invokeMock.mockReset();
+    accountRead.data = null;
+    accountRead.error = null;
+    accountRead.resolveNext = null;
+    authOwner.id = "user-1";
     messagingState.isLoading = false;
     messagingState.userId = "user-1";
     messagingState.isError = false;
@@ -2389,6 +2415,10 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
   beforeEach(() => {
     vi.clearAllMocks();
     invokeMock.mockReset();
+    accountRead.data = null;
+    accountRead.error = null;
+    accountRead.resolveNext = null;
+    authOwner.id = "user-1";
     messagingState.isLoading = false;
     messagingState.userId = "user-1";
     messagingState.isError = false;
@@ -2705,6 +2735,101 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
       vi.useRealTimers();
     }
   });
+
+  it.each(["unknown", "connected"] as const)(
+    "drops Attempt #1 late %s reconciliation outcome via qrReconnectLock.captureAttemptGuard after Connect-tab unmount/remount and Attempt #2 start (PRRT_kwDOTBx00c7ACRVM)",
+    async (lateOutcome) => {
+      const dbDeferred = makeDeferred<{
+        data: { id: string; is_active: boolean | null } | null;
+        error: { message: string } | null;
+      }>();
+      const attempt1StatusDeferred = makeDeferred<{
+        data: { qr: string | null; state: string | null } | null;
+        error: { message: string } | null;
+      }>();
+      accountRead.resolveNext = () => dbDeferred.promise;
+
+      let reconnectCalls = 0;
+      invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+        const action = options?.body?.action;
+        if (action === "reconnect_qr") {
+          reconnectCalls += 1;
+          if (reconnectCalls === 1) {
+            return new Promise<never>(() => {});
+          }
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        if (action === "get_qr_status") {
+          // Only Attempt #1 calls get_qr_status when its DB read settles as inactive.
+          // Attempt #2's scanner polls get_qr_status too, so return connecting after Attempt #2 starts.
+          return reconnectCalls < 2
+            ? attempt1StatusDeferred.promise
+            : Promise.resolve({
+                data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+                error: null,
+              });
+        }
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      vi.useFakeTimers();
+      try {
+        renderSetupFlow("/messaging/whatsapp/setup");
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        const initialRow = screen.getByTestId("reconnectable-account");
+        fireEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        // Switch away to Webhooks (unmounts WhatsAppSetup) and back to Connect (remounts WhatsAppSetup under Setup's qrReconnectLock).
+        const webhooksTab = screen.getByRole("tab", { name: "Webhooks" });
+        fireEvent.mouseDown(webhooksTab, { button: 0 });
+        fireEvent.click(webhooksTab);
+        expect(screen.getByTestId("webhooks-manager")).toBeInTheDocument();
+
+        const connectTab = screen.getByRole("tab", { name: "Connect" });
+        fireEvent.mouseDown(connectTab, { button: 0 });
+        fireEvent.click(connectTab);
+
+        const remountedRow = screen.getByTestId("reconnectable-account");
+        const remountedReconnectBtn = within(remountedRow).getByRole("button", { name: "Reconnect" });
+        expect(remountedReconnectBtn).toBeEnabled();
+
+        // Start Attempt #2 while Attempt #1's reconciliation is still pending.
+        fireEvent.click(remountedReconnectBtn);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        // Settle Attempt #1's pending reconciliation; qrReconnectLock.captureAttemptGuard must drop it.
+        await act(async () => {
+          if (lateOutcome === "connected") {
+            dbDeferred.resolve({ data: { id: "qr-acc-1", is_active: true }, error: null });
+          } else {
+            dbDeferred.resolve({ data: null, error: { message: "late db fail" } });
+            attempt1StatusDeferred.resolve({ data: null, error: { message: "late bridge fail" } });
+          }
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(toastSpy).not.toHaveBeenCalled();
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+      } finally {
+        dbDeferred.resolve({ data: null, error: null });
+        attempt1StatusDeferred.resolve({ data: null, error: null });
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("scopes the route-level reconnect lock by authenticated user so switching users without reload never inherits or clobbers another user's lock (Issue #644)", async () => {
     const userADeferred = makeDeferred<{
@@ -3256,6 +3381,10 @@ describe("WhatsApp Setup reconnect races with cleanup and failed refreshes (Issu
   beforeEach(() => {
     vi.clearAllMocks();
     invokeMock.mockReset();
+    accountRead.data = null;
+    accountRead.error = null;
+    accountRead.resolveNext = null;
+    authOwner.id = "user-1";
     messagingState.isLoading = false;
     messagingState.userId = "user-1";
     messagingState.isError = false;
