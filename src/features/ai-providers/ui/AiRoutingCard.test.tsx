@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { connectedKey, fakeGateway, model, queryWrapper } from "../tests/fixtures";
 import { AiRoutingCard } from "./AiRoutingCard";
+import { useAiProviderKeys } from "./useAiProviderKeys";
 import type { AiProvidersGateway } from '../application/ports';
 
 async function select(label: string, option: string) {
@@ -53,6 +54,23 @@ describe("Routing", () => {
     ]);
     render(<AiRoutingCard gateway={gateway} userId="user-1" keysSlot={<div>Your AI keys slot</div>} />, queryWrapper());
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
+    expect(screen.getByText("Your AI keys slot")).toBeInTheDocument();
+  });
+  it("does not loop reads when the keys read keeps failing and the keys card retries on mount", async () => {
+    const gateway = fakeGateway();
+    gateway.listKeys.mockRejectedValue(new Error("keys failed"));
+    gateway.getPreferences.mockResolvedValue([
+      { capability: "*", mode: "user_only", preferred_provider_code: "openai", preferred_model_id: model.model_id, allow_platform_fallback: false },
+    ]);
+    function KeysProbe() {
+      useAiProviderKeys(gateway, "user-1");
+      return <div>Your AI keys slot</div>;
+    }
+    render(<AiRoutingCard gateway={gateway} userId="user-1" keysSlot={<KeysProbe />} />, queryWrapper());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
+    const calls = gateway.listKeys.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(gateway.listKeys.mock.calls.length).toBeLessThanOrEqual(calls + 1);
     expect(screen.getByText("Your AI keys slot")).toBeInTheDocument();
   });
   it("requires fallback consent and saves true only for user_first", async () => {

@@ -210,7 +210,9 @@ export function AiRoutingCard({
   return <Card>
     <CardHeader><CardTitle className="flex items-center gap-2"><Route className="h-5 w-5" aria-hidden="true" />{t("aiProviders.routing.title", "Routing")}</CardTitle></CardHeader>
     <CardContent className="space-y-6">
-      {loading ? <Skeleton className="h-40" aria-label={t("aiProviders.routing.loading", "Loading routing")} /> : error ? (<>
+      {/* Keep Your AI keys mounted while a read is pending or failed: unmounting
+          it on each state flip would restart its query's mount retry in a loop. */}
+      {loading ? <><Skeleton className="h-40" aria-label={t("aiProviders.routing.loading", "Loading routing")} />{keysSlot}</> : error ? (<>
         <div role="alert">
           {t("aiProviders.routing.loadError", "Could not load routing settings.")}{" "}
           <Button variant="outline" onClick={() => { void routing.refetch(); void keys.refetch(); void models.refetch(); }}>
