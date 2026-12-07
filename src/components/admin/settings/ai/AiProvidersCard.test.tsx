@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { FunctionsHttpError } from '@supabase/supabase-js';
 import { AiProvidersCard } from './AiProvidersCard';
 import i18n from '@/i18n';
 
@@ -334,7 +335,17 @@ describe('AiProvidersCard', () => {
     toast.success.mockClear();
     invoke.mockImplementation(async (fn: string) => {
       if (fn === 'ai-provider-auth') return { data: { enabled: true, providers: [claudeCapability] }, error: null };
-      if (fn === 'higgsfield-oauth') return { data: { error: 'HIGGSFIELD_NOT_CONNECTED' }, error: null };
+      if (fn === 'higgsfield-oauth') {
+        // The function refuses a sync that has no connected account with a 409
+        // and a body; supabase-js hands that back as a FunctionsHttpError whose
+        // context carries the response.
+        return {
+          data: null,
+          error: new FunctionsHttpError(
+            new Response(JSON.stringify({ error: 'HIGGSFIELD_NOT_CONNECTED' }), { status: 409 }),
+          ),
+        };
+      }
       return { data: { has_key: false }, error: null };
     });
     tables.ai_providers = [claudeProvider, { ...openaiProvider, id: 'prov-hf', provider_code: 'higgsfield', name: 'Higgsfield Hub' }];
