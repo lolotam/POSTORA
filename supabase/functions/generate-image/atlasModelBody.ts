@@ -1,6 +1,6 @@
 /**
  * The shape of an AtlasCloud image request: the aspect ratio, or the pixel
- * size, the model was asked for.
+ * size, the model was asked for, and whether its thinking pass is skipped.
  *
  * AtlasCloud has no single shape contract. Some models take an `aspect_ratio`
  * ("16:9") and some take a `size` ("1024x1024"), and a model refuses the field
@@ -8,7 +8,14 @@
  * test on 2026-12-06). The shape is therefore looked up per model id here, and
  * the request carries exactly the field that model takes.
  *
- * The module is pure: it turns a requested aspect ratio into the field the
+ * The thinking pass is the same problem one field over. A model whose schema
+ * declares a `thinking` field can be asked to skip it, and for a
+ * text-to-image call that pass is where the time goes: Seedream timed out on
+ * the gateway with it on (live test on 2026-12-07). A model that does not
+ * declare the field refuses it, so it is only ever sent to a model that
+ * declares it.
+ *
+ * The module is pure: it turns a requested aspect ratio into the fields the
  * model understands, and touches nothing else.
  */
 
@@ -31,12 +38,22 @@ import type { AtlasModelFacts } from "../_shared/atlasCloudCatalogue.ts";
 /**
  * The shape fields of an AtlasCloud image request.
  *
- * Exactly one of the two is set: a model takes either an aspect ratio or a
- * pixel size, never both.
+ * At most one of the two shape fields is set: a model takes either an aspect
+ * ratio or a pixel size, never both.
+ *
+ * The thinking field is not a shape: it is a separate switch, and a model
+ * that does not declare it must never receive it.
  */
 export interface AtlasModelBody {
   aspect_ratio?: string;
   size?: string;
+  /**
+   * Whether the model's thinking pass runs, when its schema declares one.
+   *
+   * "disabled" skips the pass, which is what makes a text-to-image call
+   * finish inside the request budget.
+   */
+  thinking?: string;
 }
 
 interface AtlasSizeModel {
@@ -54,6 +71,13 @@ interface AtlasSizeModel {
    * the shapes inside the band already cover every ratio we offer.
    */
   maxLongSide?: number;
+  /**
+   * Sizes with more pixels than this are not asked for.
+   *
+   * A model whose schema bills by the pixel count has a tier above this one,
+   * and the tier below it is faster.
+   */
+  maxPixels?: number;
 }
 
 /**
@@ -94,10 +118,18 @@ const GPT_IMAGE_2: AtlasSizeModel = {
  * The sizes are the ones the model's schema lists (live test on 2026-12-06):
  * https://static.atlascloud.ai/model/schema/bytedance-seedream-v5.0-pro-text-to-image.json
  *
- * This is the model's own set of resolutions, and it already carries a shape
- * for every ratio we offer (2368*1776 is 4:3, 1776*2368 is 3:4, 2496*1664 is
- * 3:2, 3136*1344 is 21:9), so the size asked for is the one that matches the
- * ratio rather than a smaller near-match.
+ * This is the model's own set of resolutions. It carries a shape for every
+ * ratio we offer, so the size asked for is the one that matches the ratio
+ * rather than a smaller near-match.
+ *
+ * The two limits keep the request in the 1.5K tier, which is the tier that
+ * bills at up to 2.61M pixels. Above it the model bills at the 2K tier and
+ * takes much longer, which is how a Seedream request came to time out on the
+ * gateway (live test on 2026-12-07). Inside the tier every ratio we offer
+ * still has a shape: 1536*1536 is 1:1, 1776*1328 is 4:3, 1328*1776 is 3:4,
+ * 2048*1152 is 16:9 and 1152*2048 is 9:16. The shapes of the 2K tier stay
+ * in the list on purpose: the limits, not the list, decide what is asked
+ * for, and the limits hold over the sizes a sync stores as well.
  */
 const SEEDREAM: AtlasSizeModel = {
   sizes: [
@@ -116,6 +148,19 @@ const SEEDREAM: AtlasSizeModel = {
     "2048*1152",
     "1152*2048",
   ],
+  maxLongSide: 2048,
+  maxPixels: 2_610_000,
+};
+
+/**
+ * The thinking value a model is asked for when its schema was never read.
+ *
+ * A row whose schema could not be read carries no facts, so the request has
+ * nothing to decide with. The models listed here are the ones whose own
+ * schema document was checked, and whose value is therefore known.
+ */
+const THINKING_MODELS: Record<string, string> = {
+  "bytedance/seedream-v5.0-pro/text-to-image": "disabled",
 };
 
 /**
@@ -205,8 +250,9 @@ function compareSizes(a: Size, b: Size, target: number): number {
  * The resolution limits of a model, when the per-model table defines them.
  *
  * The table holds the band the platform works with: the short side below
- * which the resolution is too low, and the long side above which the size
- * costs more than we pay for.
+ * which the resolution is too low, the long side above which the size costs
+ * more than we pay for, and the pixel count above which the model bills at
+ * its next tier.
  *
  * A sync stores the model's own size list, and that list holds sizes we never
  * ask for (a 768-wide shape, a 4K one). The limits are applied to the synced
@@ -214,9 +260,13 @@ function compareSizes(a: Size, b: Size, target: number): number {
  * move the request to a costlier size. A model with no table entry has no
  * limits of its own, so its schema list is used as it is.
  */
-function sizeLimits(modelId: string): { minShortSide?: number; maxLongSide?: number } {
+function sizeLimits(modelId: string): { minShortSide?: number; maxLongSide?: number; maxPixels?: number } {
   const entry = SIZE_MODELS[modelId];
-  return { minShortSide: entry?.minShortSide, maxLongSide: entry?.maxLongSide };
+  return {
+    minShortSide: entry?.minShortSide,
+    maxLongSide: entry?.maxLongSide,
+    maxPixels: entry?.maxPixels,
+  };
 }
 
 /** The size of the model that matches the requested ratio best. */
@@ -224,16 +274,25 @@ function sizeForRatio(model: AtlasSizeModel, ratio: string): string {
   const [width, height] = ratio.split(":").map(Number);
   const target = width / height;
   let best: Size | null = null;
+  // The smallest size the model offers, kept for the case where the limits
+  // leave nothing to choose from.
+  let smallest: Size | null = null;
   for (const text of model.sizes) {
     const size = readSize(text);
     // A size that is not a size at all cannot be compared, so it is not asked
     // for either.
     if (!size) continue;
+    if (!smallest || size.area < smallest.area) smallest = size;
     if (model.minShortSide !== undefined && Math.min(size.width, size.height) < model.minShortSide) continue;
     if (model.maxLongSide !== undefined && size.long > model.maxLongSide) continue;
+    if (model.maxPixels !== undefined && size.area > model.maxPixels) continue;
     if (best === null || compareSizes(size, best, target) < 0) best = size;
   }
-  return best?.text ?? "";
+  if (best) return best.text;
+  // Every size the model offers is outside the limits, so the request still
+  // has to name one: the smallest is the fastest the model can do, and it
+  // beats the provider's own default, which is not ours to choose.
+  return smallest?.text ?? "";
 }
 
 /**
@@ -267,6 +326,28 @@ function closestRatio(requested: string, candidates: string[]): string | null {
 }
 
 /**
+ * The thinking value the request asks for, when the model declares one.
+ *
+ * A model's own schema decides: a schema that declares a `thinking` enum
+ * holding "disabled" is asked for that value, because skipping the pass is
+ * what makes a text-to-image call finish inside the request budget (live
+ * test on 2026-12-07: Seedream timed out on the gateway with the pass on).
+ *
+ * A row whose schema was never read cannot answer that, so the per-model
+ * table does: the models listed there are the ones whose schema was read by
+ * hand. A schema that was read and declares no such field is believed: the
+ * request then carries no thinking field at all, because a field the model
+ * does not declare is refused by the provider.
+ */
+function thinkingFor(modelId: string, facts?: AtlasModelFacts | null): string | undefined {
+  const declared = facts?.thinking_values;
+  if (Array.isArray(declared)) {
+    return declared.includes("disabled") ? "disabled" : undefined;
+  }
+  return THINKING_MODELS[modelId];
+}
+
+/**
  * The shape fields the request carries for this model.
  *
  * The facts the sync stored win: they are the model's own schema, so they say
@@ -288,6 +369,23 @@ function closestRatio(requested: string, candidates: string[]): string | null {
  * A ratio we do not offer is left out, so the provider's own default applies.
  */
 export function buildAtlasModelBody(
+  modelId: string,
+  aspectRatio: string | undefined,
+  facts?: AtlasModelFacts | null,
+): AtlasModelBody {
+  const shape = buildAtlasShape(modelId, aspectRatio, facts);
+  const thinking = thinkingFor(modelId, facts);
+  return thinking ? { ...shape, thinking } : shape;
+}
+
+/**
+ * The shape fields of the request, without the thinking field.
+ *
+ * The thinking field does not belong here: it is not a shape, and it is
+ * decided by the schema rather than by the requested ratio. The caller
+ * merges the two.
+ */
+function buildAtlasShape(
   modelId: string,
   aspectRatio: string | undefined,
   facts?: AtlasModelFacts | null,

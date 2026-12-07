@@ -423,14 +423,17 @@ Deno.test("Atlas: a model that takes a size gets a size, and no aspect ratio", a
   assertEquals(body.aspect_ratio, undefined);
 });
 
-Deno.test("Atlas: Seedream gets its own size format, and no aspect ratio", async () => {
+Deno.test("Atlas: Seedream gets its own size format, skips its thinking pass, and no aspect ratio", async () => {
   // Seedream writes its sizes with an asterisk, and its outputs come from a
-  // Volcengine host (live test on 2026-12-06).
+  // Volcengine host (live test on 2026-12-06). The request stays in the
+  // 1.5K tier and asks for no thinking pass: both are what keep the call
+  // inside the request budget (live test on 2026-12-07).
   const seedream = { ...atlas, model_id: "bytedance/seedream-v5.0-pro/text-to-image" };
   const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlascloud.ai/out.png"));
   await generateWithAtlasCloud(seedream, "key", "a cat", "9:16", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
   const body = JSON.parse(bodies[0]);
   assertEquals(body.size, "1152*2048");
+  assertEquals(body.thinking, "disabled");
   assertEquals(body.aspect_ratio, undefined);
 });
 

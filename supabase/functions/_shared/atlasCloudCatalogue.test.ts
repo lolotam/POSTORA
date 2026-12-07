@@ -151,6 +151,30 @@ Deno.test("base64 output is recorded only when the schema declares it", () => {
   assertEquals(without?.allows_base64_output, false);
 });
 
+Deno.test("the thinking values are recorded, and an empty list means the schema declares no such field", () => {
+  // A model whose schema declares a thinking enum can be asked to skip the
+  // pass, so the values it accepts are a fact of the schema. The list is
+  // empty when the schema declares no such field, which is not the same as
+  // a schema that was never read.
+  const withThinking = parseAtlasSchemaFacts({
+    components: {
+      schemas: {
+        Input: {
+          properties: {
+            prompt: { type: "string" },
+            thinking: { type: "string", enum: ["enabled", "disabled"] },
+          },
+        },
+      },
+    },
+  });
+  assertEquals(withThinking?.thinking_values, ["enabled", "disabled"]);
+  const without = parseAtlasSchemaFacts({
+    components: { schemas: { Input: { properties: { prompt: { type: "string" } } } } },
+  });
+  assertEquals(without?.thinking_values, []);
+});
+
 Deno.test("a document without an Input schema says nothing", () => {
   assertEquals(parseAtlasSchemaFacts({}), null);
   assertEquals(parseAtlasSchemaFacts(null), null);
