@@ -90,6 +90,25 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable='']"));
 }
 
+function resolveWorkspaceLandingPath(workspace: NavWorkspace | undefined): string | null {
+  if (!workspace) return null;
+  for (const section of workspace.sections) {
+    for (const entry of section.entries) {
+      if (!entry.external && entry.isOverview) {
+        return entry.path;
+      }
+    }
+  }
+  for (const section of workspace.sections) {
+    for (const entry of section.entries) {
+      if (!entry.external) {
+        return entry.path;
+      }
+    }
+  }
+  return null;
+}
+
 export function ScheduledCountBadge({
   count,
   unavailable,
@@ -302,8 +321,24 @@ export function RailShell({
       return;
     }
 
-    setSelectedWorkspaceId(workspaceId);
-    setDesktopPanelOpen(true);
+    const targetWorkspace = visibleTree.find((ws) => ws.id === workspaceId);
+    const landingPath = resolveWorkspaceLandingPath(targetWorkspace);
+    const currentLocation = `${location.pathname}${location.search}`;
+    if (!landingPath || currentLocation === landingPath) {
+      setSelectedWorkspaceId(workspaceId);
+      setDesktopPanelOpen(true);
+      return;
+    }
+
+    const commitWorkspaceNavigation = () => {
+      setSelectedWorkspaceId(workspaceId);
+      setDesktopPanelOpen(true);
+      navigate(landingPath);
+    };
+
+    if (!interceptNavigation(commitWorkspaceNavigation, landingPath)) {
+      commitWorkspaceNavigation();
+    }
   };
 
   const openMobileDrawerFrom = (event: MouseEvent<HTMLElement>, workspaceId?: string) => {
