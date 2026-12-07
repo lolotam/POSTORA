@@ -99,11 +99,17 @@ export async function hydrateDeferredClaimLeases(
       throw new Error(`platform_posts lease read incomplete: missing row ${id}`);
     }
   }
-  return rows.map((row) => {
-    const platformPostId = deferredPlatformPostId(row);
-    if (platformPostId === null) return row;
-    return { ...row, claimed_until: leases.get(platformPostId) ?? null };
-  });
+  const hydrated: ClaimedRow[] = [];
+  for (const row of rows) {
+    if (row.kind === "notification_only" || row.kind === "youtube_upload_continuation" || typeof row.platform_post_id !== "string") {
+      hydrated.push(row);
+      continue;
+    }
+    const claimedUntil = leases.get(row.platform_post_id) ?? null;
+    if (!claimedUntil) continue;
+    hydrated.push({ ...row, claimed_until: claimedUntil });
+  }
+  return hydrated;
 }
 
 /** A terminal platform_posts row that carries a candidate-less notification retry. */
@@ -328,28 +334,22 @@ export async function discoverCandidateLessNotificationRetries(
 }
 
 export function createReconcilePorts(
-  config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null },
+  config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null; retryBackoffMs?: number[] },
 ): ReconcilePorts {
   const supabaseUrl = config?.supabaseUrl ?? Deno.env.get("SUPABASE_URL");
   const serviceRoleKey = config?.serviceRoleKey ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!supabaseUrl || !serviceRoleKey) throw new Error("reconcile backend unavailable");
   const admin: SupabaseClient = createClient(supabaseUrl, serviceRoleKey);
 
-  return {
-    async claim(limit) {
-      const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: limit });
-      if (error) {
-        throw new Error(`claim_post_completion_work failed: ${error.message}`);
-      }
-      if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
-        throw new Error("claim_post_completion_work returned malformed work");
-      }
-      const rows = await hydrateDeferredClaimLeases(admin, data as ClaimedRow[]);
-      if (rows.length >= limit) return rows;
-      // A terminal row nobody else will retry is still work this pass owes.
-      const retries = await discoverCandidateLessNotificationRetries(admin, {
-        limit: limit - rows.length,
-        excludedPostIds: rows.map((row) => row.post_id),
+  const discoverRetriesSafely = async (
+    slotLimit: number,
+    excludedPostIds: string[],
+  ): Promise<ClaimedRow[]> => {
+    if (slotLimit <= 0) return [];
+    try {
+      return await discoverCandidateLessNotificationRetries(admin, {
+        limit: slotLimit,
+        excludedPostIds,
         nowMs: Date.now(),
         onGiveUp: ({ post_id, platform_post_id, attempts }) =>
           logToDatabase(admin, {
@@ -365,20 +365,91 @@ export function createReconcilePorts(
             },
           }),
       });
-      return [...rows, ...retries];
+    } catch (error) {
+      await logToDatabase(admin, {
+        level: "error",
+        category: "post",
+        source: "reconcile-deferred-publishes",
+        message: "Candidate-less notification retry discovery failed",
+        metadata: {
+          event: "candidate_less_notification_discovery_failed",
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+      return [];
+    }
+  };
+
+  return {
+    async claim(limit) {
+      if (limit <= 0) return [];
+      // Reserve at most one slot when capacity > 1 and a due retry exists, so
+      // a sustained deferred backlog cannot starve candidate-less retries.
+      const reservedRetries = limit > 1 ? await discoverRetriesSafely(1, []) : [];
+      const rpcLimit = Math.max(0, limit - reservedRetries.length);
+      const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: rpcLimit });
+      if (error) {
+        throw new Error(`claim_post_completion_work failed: ${error.message}`);
+      }
+      if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
+        throw new Error("claim_post_completion_work returned malformed work");
+      }
+      const rows = await hydrateDeferredClaimLeases(admin, data as ClaimedRow[]);
+      const combined: ClaimedRow[] = [];
+      const seenPostIds = new Set<string>();
+      for (const row of rows) {
+        if (combined.length >= limit) break;
+        combined.push(row);
+        seenPostIds.add(row.post_id);
+      }
+      for (const retryRow of reservedRetries) {
+        if (combined.length >= limit) break;
+        if (seenPostIds.has(retryRow.post_id)) continue;
+        combined.push(retryRow);
+        seenPostIds.add(retryRow.post_id);
+      }
+      if (combined.length >= limit) return combined;
+      // Top up any remaining pass capacity with further candidate-less retries.
+      const extraRetries = await discoverRetriesSafely(
+        limit - combined.length,
+        Array.from(seenPostIds),
+      );
+      return [...combined, ...extraRetries];
     },
     async resume(row) {
       const payload = resumePayload(row);
-      const response = await fetch(`${supabaseUrl}/functions/v1/process-post`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceRoleKey}` },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(RESUME_TIMEOUT_MS),
-      });
-      const body = await response.json().catch(() => null) as { status?: string; error?: string } | null;
-      return response.ok
-        ? { ok: true, status: body?.status }
-        : { ok: false, error: `process-post HTTP ${response.status}: ${body?.error ?? "no body"}` };
+      const backoffs = config?.retryBackoffMs ?? [250, 750];
+      const startedAt = Date.now();
+      for (let attempt = 0;; attempt++) {
+        const elapsed = Date.now() - startedAt;
+        const remainingMs = RESUME_TIMEOUT_MS - elapsed;
+        if (remainingMs <= 1_000) {
+          return { ok: false, error: "process-post retry budget exhausted before notification persistence" };
+        }
+        const response = await fetch(`${supabaseUrl}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceRoleKey}` },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(remainingMs),
+        });
+        const body = await response.json().catch(() => null) as {
+          status?: string;
+          error?: string;
+          retryable_notification_unpersisted?: boolean;
+        } | null;
+        if (response.ok) {
+          return { ok: true, status: body?.status };
+        }
+        const shouldRetryUnpersisted =
+          response.status === 503 &&
+          body?.retryable_notification_unpersisted === true &&
+          attempt < backoffs.length &&
+          RESUME_TIMEOUT_MS - (Date.now() - startedAt) > backoffs[attempt] + 1_000;
+        if (!shouldRetryUnpersisted) {
+          return { ok: false, error: `process-post HTTP ${response.status}: ${body?.error ?? "no body"}` };
+        }
+        await new Promise((resolve) => setTimeout(resolve, backoffs[attempt]));
+      }
     },
     async sweep() {
       const { data, error } = await admin.rpc("sweep_stale_processing_posts");

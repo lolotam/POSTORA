@@ -701,7 +701,8 @@ export async function claimDeferredExecution(
   const db = supabase as PlatformPostsWriter;
   const MAX_ATTEMPTS = 3;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const leaseError = validateCheckpointLease(execution, getNow().getTime());
+    const nowMs = getNow().getTime();
+    const leaseError = validateCheckpointLease(execution, nowMs);
     if (leaseError) return leaseError;
     const { data: latestRow, error: readError } = await db
       .from("platform_posts")
@@ -714,11 +715,19 @@ export async function claimDeferredExecution(
     if (!freshResponseData || !freshDeferral || latestRow?.status !== "pending") {
       return { ok: false, reason: "ownership_lost", error: "Deferred row is no longer pending" };
     }
-    if (freshDeferral.execution_id) {
-      return { ok: false, reason: "already_owned", error: "Deferred row already has an execution owner" };
-    }
     if ((freshDeferral.claimed_until ?? null) !== (execution.claimed_until ?? null)) {
       return { ok: false, reason: "ownership_lost", error: "Deferred row lease changed before the execution claim" };
+    }
+    const ownerLeaseEndMs = Date.parse(freshDeferral.execution_claimed_until ?? "");
+    const hasLiveOwnerOnCurrentLease = Boolean(
+      freshDeferral.execution_id &&
+      freshDeferral.execution_claimed_until &&
+      freshDeferral.execution_claimed_until === freshDeferral.claimed_until &&
+      Number.isFinite(ownerLeaseEndMs) &&
+      ownerLeaseEndMs > nowMs,
+    );
+    if (hasLiveOwnerOnCurrentLease) {
+      return { ok: false, reason: "already_owned", error: "Deferred row already has an execution owner" };
     }
     const executionId = crypto.randomUUID();
     const cas = await casUpdatePendingResponseData(

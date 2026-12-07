@@ -6911,17 +6911,18 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
         }
       });
 
-      await test.step("PRRT_kwDOTBx00c7AIbMY: retry persistence read/write errors keep withheld notifications fail-closed (503)", async () => {
-        for (const mode of ["read_error", "write_error"] as const) {
+      await test.step("PRRT_kwDOTBx00c7AIbMY: retry persistence read/write errors keep withheld notifications fail-closed (503) and signal unpersisted retries", async () => {
+        for (const mode of ["read_error", "write_error", "read_and_write_error"] as const) {
           const nowMs = Date.now() - 600_000;
           const reelRowId = RESUME_ROW_ID;
           const webhooks: Array<Record<string, unknown>> = [];
+          const systemLogs: Array<Record<string, unknown>> = [];
           const postMetadata: Record<string, unknown> = {
             instagram_post_type: ["reel"],
             selected_account_ids: [ACCOUNT],
             webhook_url: WEBHOOK_URL,
           };
-          const reelRow: Record<string, unknown> = {
+          let reelRow: Record<string, unknown> = {
             id: reelRowId,
             post_id: POST,
             social_account_id: ACCOUNT,
@@ -6947,14 +6948,19 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               const table = url.pathname.replace("/rest/v1/", "");
               if (table === "platform_posts") {
                 if (req.method === "PATCH") {
-                  if (mode === "write_error") {
+                  if (mode === "write_error" || mode === "read_and_write_error") {
                     return Response.json({ message: "retry write failed" }, { status: 500 });
                   }
+                  if (!matchesPlatformPostsFilters(reelRow as { id: string; status: string; response_data: Record<string, unknown> }, url.searchParams)) {
+                    return Response.json([]);
+                  }
+                  const patchBody = await req.json() as { response_data?: Record<string, unknown> };
+                  if (patchBody.response_data) reelRow = { ...reelRow, response_data: patchBody.response_data };
                   return Response.json([reelRow]);
                 }
                 if (url.searchParams.get("id") === `eq.${reelRowId}`) {
                   singleRowReads += 1;
-                  if (mode === "read_error" && singleRowReads > 1) {
+                  if ((mode === "read_error" || mode === "read_and_write_error") && singleRowReads > 1) {
                     return Response.json({ message: "retry read failed" }, { status: 500 });
                   }
                   return Response.json(reelRow);
@@ -6974,7 +6980,10 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                   metadata: postMetadata,
                 });
               }
-              if (table === "system_logs") return new Response(null, { status: 201 });
+              if (table === "system_logs") {
+                systemLogs.push(await req.json() as Record<string, unknown>);
+                return new Response(null, { status: 201 });
+              }
               if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
               return Response.json([]);
             };
@@ -6988,7 +6997,21 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               { now: () => nowMs },
             );
             assertEquals(res.status, 503, `${mode}: must return 503 instead of silently dropping withheld notification`);
+            const body = await res.json() as { retryable_notification_unpersisted?: boolean };
             assertEquals(webhooks.length, 0);
+            if (mode === "read_error") {
+              assertEquals(typeof (reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY], "object");
+              assertEquals(body.retryable_notification_unpersisted, undefined);
+            } else {
+              assertEquals((reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY], undefined);
+              assertEquals(body.retryable_notification_unpersisted, true);
+              assert(
+                systemLogs.some((l) =>
+                  l.level === "error" &&
+                  (l.metadata as Record<string, unknown>)?.event === "candidate_less_notification_retry_unpersisted"
+                ),
+              );
+            }
           } finally {
             Date.now = realNow;
           }

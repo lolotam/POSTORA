@@ -13,7 +13,10 @@ import {
   hydrateDeferredClaimLeases,
   NOTIFICATION_RETRY_LEASE_MS,
 } from "./deps.ts";
-import { CANDIDATE_LESS_RETRY_KEY } from "../_shared/candidateLessNotification.ts";
+import {
+  CANDIDATE_LESS_RETRY_KEY,
+  isCandidateLessNotificationPostEligible,
+} from "../_shared/candidateLessNotification.ts";
 
 function ports(options: {
   claimed?: ClaimedRow[];
@@ -220,7 +223,7 @@ Deno.test("a deferred row is well formed with a lease, without one, or with none
   assert(!isWellFormedClaimRow({ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1", claimed_until: "" }));
 });
 
-Deno.test("the lease of every claimed deferred row is read back from its row", async () => {
+Deno.test("the lease of every claimed deferred row is read back and unleased rows are dropped", async () => {
   const admin = {
     from: () => ({
       select: () => ({
@@ -241,11 +244,12 @@ Deno.test("the lease of every claimed deferred row is read back from its row", a
     { kind: "deferred_publish", platform_post_id: "pp-2", post_id: "post-2" },
     { kind: "notification_only", post_id: "post-3", attempt_started_at: "a", candidate_id: "c", claim_id: "k" },
   ]);
-  const leased = rows[0] as { claimed_until?: string | null };
-  const unleased = rows[1] as { claimed_until?: string | null };
+  assertEquals(rows.length, 2);
+  const leased = rows[0] as { platform_post_id?: string | null; claimed_until?: string | null };
+  assertEquals(leased.platform_post_id, "pp-1");
   assertEquals(leased.claimed_until, "2026-11-19T12:00:00.000Z");
-  assertEquals(unleased.claimed_until, null);
-  assertEquals("claimed_until" in rows[2], false);
+  assertEquals(rows[1].post_id, "post-3");
+  assertEquals("claimed_until" in rows[1], false);
 });
 
 Deno.test("a failed lease read throws instead of dropping the lease", async () => {
@@ -716,5 +720,220 @@ Deno.test("discoverCandidateLessNotificationRetries retires obsolete terminal ma
   assertEquals(giveUps, []);
   const rowMap = new Map(getRows().map((r) => [r.id, r]));
   assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-expired-active-lease")!.response_data, true);
+});
+
+Deno.test("createReconcilePorts.claim reserves a slot so a full deferred backlog never starves due retries (PRRT_kwDOTBx00c7A6ftI/ft9)", async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    for (const hasDueRetry of [true, false]) {
+      const rpcLimits: number[] = [];
+      let retryRowLeased = false;
+      const now = Date.now();
+      const dueRetryRow = {
+        id: "pp-retry-1",
+        post_id: "post-retry-1",
+        status: "failed",
+        response_data: {
+          [CANDIDATE_LESS_RETRY_KEY]: {
+            first_withheld_at: new Date(now - 120_000).toISOString(),
+            give_up_at: new Date(now + 600_000).toISOString(),
+            next_check_at: new Date(now - 10_000).toISOString(),
+            claimed_until: null,
+            attempts: 1,
+          },
+        },
+      };
+      const deferredLease = new Date(now + 180_000).toISOString();
+      const deferredRows = ["1", "2", "3", "4", "5"].map((n) => ({
+        id: `pp-def-${n}`,
+        post_id: `post-def-${n}`,
+        status: "pending",
+        response_data: { deferred: { claimed_until: deferredLease } },
+      }));
+
+      globalThis.fetch = async (input, init) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
+          const payload = await req.json() as { p_limit: number };
+          rpcLimits.push(payload.p_limit);
+          return Response.json(
+            deferredRows.slice(0, payload.p_limit).map((r) => ({
+              kind: "deferred_publish",
+              platform_post_id: r.id,
+              post_id: r.post_id,
+            })),
+          );
+        }
+        if (url.pathname === "/rest/v1/platform_posts") {
+          if (req.method === "PATCH") {
+            retryRowLeased = true;
+            return Response.json([{ id: dueRetryRow.id }]);
+          }
+          if (url.searchParams.get("id")?.startsWith("in.")) {
+            return Response.json(deferredRows);
+          }
+          return Response.json(hasDueRetry && !retryRowLeased ? [dueRetryRow] : []);
+        }
+        if (url.pathname === "/rest/v1/posts") {
+          return Response.json([{
+            id: "post-retry-1",
+            status: "failed",
+            processing_started_at: new Date(now - 300_000).toISOString(),
+            metadata: {},
+          }]);
+        }
+        return Response.json([]);
+      };
+
+      const claimed = await createReconcilePorts({
+        supabaseUrl: "https://reconcile-slot-reserve.invalid",
+        serviceRoleKey: "svc-key",
+      }).claim(5);
+
+      if (hasDueRetry) {
+        assertEquals(rpcLimits, [4]);
+        assertEquals(claimed.length, 5);
+        assertEquals(claimed.some((r) => r.platform_post_id === "pp-retry-1"), true);
+      } else {
+        assertEquals(rpcLimits, [5]);
+        assertEquals(claimed.length, 5);
+      }
+    }
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("retry-discovery errors are logged and never discard rows already leased by claim RPC (PRRT_kwDOTBx00c7A6ftn)", async () => {
+  const previousFetch = globalThis.fetch;
+  const dispatchedIds: string[] = [];
+  const systemLogs: Array<Record<string, unknown>> = [];
+  let swept = false;
+  try {
+    const activeLease = new Date(Date.now() + 180_000).toISOString();
+    globalThis.fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/functions/v1/process-post") {
+        const body = await req.json() as { resume_platform_post_id?: string };
+        if (body.resume_platform_post_id) dispatchedIds.push(body.resume_platform_post_id);
+        return Response.json({ status: "completed" });
+      }
+      if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
+        return Response.json([
+          { kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" },
+        ]);
+      }
+      if (url.pathname === "/rest/v1/platform_posts") {
+        if (url.searchParams.get("id")?.startsWith("in.")) {
+          return Response.json([
+            { id: "pp-1", response_data: { deferred: { claimed_until: activeLease } } },
+          ]);
+        }
+        return Response.json({ message: "statement timeout on candidate_less scan" }, { status: 500 });
+      }
+      if (url.pathname === "/rest/v1/rpc/sweep_stale_processing_posts") {
+        swept = true;
+        return Response.json({ posts: 1, rows_failed: 0 });
+      }
+      if (url.pathname === "/rest/v1/system_logs") {
+        systemLogs.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 201 });
+      }
+      return Response.json([]);
+    };
+
+    const summary = await runReconcile(
+      createReconcilePorts({
+        supabaseUrl: "https://reconcile-discovery-isolated.invalid",
+        serviceRoleKey: "svc-key",
+      }),
+    );
+    assertEquals(summary.claimed, 1);
+    assertEquals(summary.resumed, { completed: 1 });
+    assertEquals(summary.swept_posts, 1);
+    assertEquals(dispatchedIds, ["pp-1"]);
+    assertEquals(swept, true);
+    assert(
+      systemLogs.some((l) =>
+        l.level === "error" &&
+        (l.metadata as Record<string, unknown>)?.event === "candidate_less_notification_discovery_failed"
+      ),
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("createReconcilePorts.resume immediately retries 503 only when retryable_notification_unpersisted is set (PRRT_kwDOTBx00c7A6ftT)", async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    let calls = 0;
+    globalThis.fetch = () => {
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve(
+          Response.json({ error: "transient", retryable_notification_unpersisted: true }, { status: 503 }),
+        );
+      }
+      return Promise.resolve(Response.json({ status: "completed" }));
+    };
+    const reconcilePorts = createReconcilePorts({
+      supabaseUrl: "https://reconcile-retry-503.invalid",
+      serviceRoleKey: "svc-key",
+      retryBackoffMs: [1, 1],
+    });
+    const okOutcome = await reconcilePorts.resume({
+      kind: "deferred_publish",
+      platform_post_id: "pp-1",
+      post_id: "post-1",
+    });
+    assertEquals(okOutcome, { ok: true, status: "completed" });
+    assertEquals(calls, 2);
+
+    calls = 0;
+    globalThis.fetch = () => {
+      calls += 1;
+      return Promise.resolve(Response.json({ error: "plain 503" }, { status: 503 }));
+    };
+    const plainOutcome = await reconcilePorts.resume({
+      kind: "deferred_publish",
+      platform_post_id: "pp-1",
+      post_id: "post-1",
+    });
+    assertEquals(plainOutcome, { ok: false, error: "process-post HTTP 503: plain 503" });
+    assertEquals(calls, 1);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("isCandidateLessNotificationPostEligible ignores stale-cycle intents and refuses active-cycle recovery", () => {
+  const startedAt = "2026-11-19T12:00:00.000Z";
+  assertEquals(
+    isCandidateLessNotificationPostEligible({
+      status: "failed",
+      processing_started_at: startedAt,
+      metadata: { final_notification_intent: { attempt_started_at: "2026-11-19T11:00:00.000Z" } },
+    }),
+    true,
+  );
+  assertEquals(
+    isCandidateLessNotificationPostEligible({
+      status: "completed",
+      processing_started_at: startedAt,
+      metadata: { legacy_notification_candidate: { attempt_started_at: "2026-11-19T11:00:00.000Z", candidate_id: "old" } },
+    }),
+    true,
+  );
+  assertEquals(
+    isCandidateLessNotificationPostEligible({
+      status: "completed",
+      processing_started_at: startedAt,
+      metadata: { legacy_notification_candidate: { attempt_started_at: startedAt, candidate_id: "cur" } },
+    }),
+    false,
+  );
 });
 

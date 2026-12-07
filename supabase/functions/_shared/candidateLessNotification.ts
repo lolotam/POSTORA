@@ -70,6 +70,40 @@ export function isCandidateLessNotificationRetryDue(
 }
 
 /**
+ * Whether a post's notification already has a managed recovery path or was
+ * already delivered for its current processing cycle.
+ *
+ * A managed intent or enrolled legacy candidate of the current attempt delivers
+ * the notification itself, and a marker of this attempt means the post was
+ * already told. Stale markers from earlier attempts do not block a new cycle.
+ */
+export function hasManagedNotificationRecovery(
+  post: { processing_started_at?: string | null; metadata?: object | null },
+): boolean {
+  const metadata = (post.metadata ?? {}) as Record<string, unknown>;
+  const attemptStartedAt = typeof post.processing_started_at === "string" && post.processing_started_at
+    ? post.processing_started_at
+    : null;
+  const coversCurrentAttempt = (value: unknown): boolean => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const attempt = (value as Record<string, unknown>).attempt_started_at;
+    if (typeof attempt !== "string" || !attempt || !attemptStartedAt) return true;
+    return attempt === attemptStartedAt;
+  };
+  if (coversCurrentAttempt(metadata.final_notification_intent)) return true;
+  if (coversCurrentAttempt(metadata.legacy_notification_candidate)) return true;
+  const marker = metadata.final_notified_at;
+  if (typeof marker === "string" && marker) {
+    const notified = Date.parse(marker);
+    const started = Date.parse(attemptStartedAt ?? "");
+    // A marker of an earlier cycle does not cover this attempt; an unreadable
+    // marker is treated as covering it, so a post is never notified twice.
+    if (!Number.isFinite(notified) || !Number.isFinite(started) || notified >= started) return true;
+  }
+  return false;
+}
+
+/**
  * Whether a post still needs a notification this reconciler can deliver.
  *
  * A post with a managed intent or an enrolled legacy candidate has its own
@@ -77,21 +111,10 @@ export function isCandidateLessNotificationRetryDue(
  * attempt has been told. Neither may be retried here.
  */
 export function isCandidateLessNotificationPostEligible(
-  post: { status?: string | null; processing_started_at?: string | null; metadata?: Record<string, unknown> | null },
+  post: { status?: string | null; processing_started_at?: string | null; metadata?: object | null },
 ): boolean {
   if (post.status !== "completed" && post.status !== "failed") return false;
-  const metadata = post.metadata ?? {};
-  if (metadata.legacy_notification_candidate != null) return false;
-  if (metadata.final_notification_intent != null) return false;
-  const marker = metadata.final_notified_at;
-  if (typeof marker === "string" && marker) {
-    const notified = Date.parse(marker);
-    const started = Date.parse(post.processing_started_at ?? "");
-    // A marker of an earlier cycle does not cover this attempt; an unreadable
-    // marker is treated as covering it, so a post is never notified twice.
-    if (!Number.isFinite(notified) || !Number.isFinite(started) || notified >= started) return false;
-  }
-  return true;
+  return !hasManagedNotificationRecovery(post);
 }
 
 /**

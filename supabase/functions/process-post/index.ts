@@ -91,6 +91,7 @@ import type { PlatformMetadata as CanonicalPlatformMetadata } from "../_shared/p
 import { classifyMetaFailure } from "../_shared/metaErrors.ts";
 import {
   CANDIDATE_LESS_RETRY_KEY,
+  hasManagedNotificationRecovery,
   nextCandidateLessNotificationRetry,
   readCandidateLessNotificationRetry,
 } from "../_shared/candidateLessNotification.ts";
@@ -2715,33 +2716,6 @@ async function logThreadsCarouselRefusal(
   if (checkpoint) console.error("Threads checkpoint refusal log failed:", checkpoint);
 }
 
-/**
- * Whether a post's notification has no other recovery path.
- *
- * A managed intent and an enrolled legacy candidate both deliver the
- * notification themselves, and a marker of this attempt means the post was
- * already told. Only what is left may be retried here.
- */
-function hasManagedNotificationRecovery(post: PostData): boolean {
-  const metadata = (post.metadata ?? {}) as Record<string, unknown>;
-  const attemptStartedAt = typeof post.processing_started_at === "string" ? post.processing_started_at : null;
-  const coversCurrentAttempt = (value: unknown): boolean => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const attempt = (value as Record<string, unknown>).attempt_started_at;
-    if (typeof attempt !== "string" || !attemptStartedAt) return true;
-    return attempt === attemptStartedAt;
-  };
-  if (coversCurrentAttempt(metadata.final_notification_intent)) return true;
-  if (coversCurrentAttempt(metadata.legacy_notification_candidate)) return true;
-  const marker = metadata.final_notified_at;
-  if (typeof marker === "string" && marker) {
-    const notified = Date.parse(marker);
-    const started = Date.parse(attemptStartedAt ?? "");
-    if (!Number.isFinite(notified) || !Number.isFinite(started) || notified >= started) return true;
-  }
-  return false;
-}
-
 function applyCandidateLessRetryCasFilters<
   T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
 >(query: T, responseData: Record<string, unknown>): T {
@@ -2767,18 +2741,24 @@ function applyCandidateLessRetryCasFilters<
  *
  * The state lives on the platform_posts row: posts.metadata is normalized by a
  * fixed key list, so a key of its own would be dropped on the next write.
- * Transient read/write failures fail closed (return true) so callers answer
- * 503 instead of silently dropping an undelivered terminal notification.
+ * Transient read/write failures retry briefly and fail closed (return withheld:
+ * true) so callers answer 503 instead of silently dropping an undelivered
+ * terminal notification; when no schedule could be confirmed stored, `unpersisted`
+ * tells a reconciler resume caller to re-POST immediately within the run.
  */
 async function persistCandidateLessNotificationRetry(
   supabase: SupabaseClient,
   post: PostData,
   platformPostId: string,
   nowMs: number,
-): Promise<boolean> {
-  if (hasManagedNotificationRecovery(post)) return false;
+  knownResponseData?: Record<string, unknown> | null,
+): Promise<{ withheld: boolean; unpersisted?: boolean }> {
+  if (hasManagedNotificationRecovery(post)) return { withheld: false };
   const MAX_ATTEMPTS = 3;
   let loggedGiveUp = false;
+  let observedExistingSchedule = Boolean(
+    knownResponseData && readCandidateLessNotificationRetry(knownResponseData) !== null,
+  );
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const { data: row, error: readError } = await supabase
       .from("platform_posts")
@@ -2787,12 +2767,34 @@ async function persistCandidateLessNotificationRetry(
       .maybeSingle();
     if (readError) {
       console.error("Candidate-less notification retry state could not be read:", readError.message);
-      return true;
+      if (attempt < MAX_ATTEMPTS - 1) {
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+        continue;
+      }
+      if (knownResponseData && typeof knownResponseData === "object" && !Array.isArray(knownResponseData)) {
+        const fallbackPrevious = readCandidateLessNotificationRetry(knownResponseData);
+        const fallbackNext = nextCandidateLessNotificationRetry(fallbackPrevious, nowMs);
+        if (Date.parse(fallbackNext.give_up_at) > nowMs) {
+          const { data: fallbackUpdated, error: fallbackWriteError } = await applyCandidateLessRetryCasFilters(
+            supabase
+              .from("platform_posts")
+              .update({ response_data: { ...knownResponseData, [CANDIDATE_LESS_RETRY_KEY]: fallbackNext } })
+              .eq("id", platformPostId)
+              .in("status", ["success", "failed"]),
+            knownResponseData,
+          ).select("id");
+          if (!fallbackWriteError && (fallbackUpdated ?? []).length === 1) {
+            return { withheld: true };
+          }
+        }
+      }
+      break;
     }
-    if (!row) return false;
-    if (row.status !== "success" && row.status !== "failed") return false;
+    if (!row) return { withheld: false };
+    if (row.status !== "success" && row.status !== "failed") return { withheld: false };
     const responseData = (row.response_data ?? {}) as Record<string, unknown>;
     const previous = readCandidateLessNotificationRetry(responseData);
+    if (previous !== null) observedExistingSchedule = true;
     const next = nextCandidateLessNotificationRetry(previous, nowMs);
     if (Date.parse(next.give_up_at) <= nowMs) {
       // Bounded: the notification is given up on and the schedule is cleared, so
@@ -2812,7 +2814,7 @@ async function persistCandidateLessNotificationRetry(
         loggedGiveUp = true;
       }
       const cleared = await clearCandidateLessNotificationRetry(supabase, platformPostId, responseData);
-      return !cleared;
+      return { withheld: !cleared };
     }
     const { data: updatedRows, error: writeError } = await applyCandidateLessRetryCasFilters(
       supabase
@@ -2824,12 +2826,32 @@ async function persistCandidateLessNotificationRetry(
     ).select("id");
     if (writeError) {
       console.error("Candidate-less notification retry state could not be stored:", writeError.message);
-      return true;
+      if (attempt < MAX_ATTEMPTS - 1) {
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+        continue;
+      }
+      break;
     }
-    if ((updatedRows ?? []).length === 1) return true;
+    if ((updatedRows ?? []).length === 1) return { withheld: true };
   }
-  console.error("Candidate-less notification retry state could not be stored after concurrent updates");
-  return true;
+  console.error("Candidate-less notification retry state could not be stored after retries");
+  if (!observedExistingSchedule) {
+    const logError = await writeLogRow(supabase, {
+      level: "error",
+      category: "post",
+      source: "process-post",
+      user_id: post.user_id,
+      message: "Withheld terminal notification retry marker could not be persisted",
+      metadata: {
+        event: "candidate_less_notification_retry_unpersisted",
+        post_id: post.id,
+        platform_post_id: platformPostId,
+      },
+    });
+    if (logError) console.error("Candidate-less notification unpersisted log failed:", logError);
+    return { withheld: true, unpersisted: true };
+  }
+  return { withheld: true };
 }
 
 /**
@@ -2881,11 +2903,14 @@ async function clearCandidateLessNotificationRetry(
 }
 
 function withheldNotificationResponse(
-  finished: { notified: boolean; notificationWithheld?: boolean },
+  finished: { notified: boolean; notificationWithheld?: boolean; notificationRetryUnpersisted?: boolean },
 ): Response | null {
   if (!finished.notified && finished.notificationWithheld) {
-    return createErrorResponse(
-      "Terminal notification is still withheld; the result set could not be read completely.",
+    return createJsonResponse(
+      {
+        error: "Terminal notification is still withheld; the result set could not be read completely.",
+        ...(finished.notificationRetryUnpersisted ? { retryable_notification_unpersisted: true } : {}),
+      },
       503,
     );
   }
@@ -2910,7 +2935,12 @@ async function finishDeferredPost(
     platformPostResponseData?: Record<string, unknown> | null;
     nowMs?: number;
   },
-): Promise<{ finalStatus: string; notified: boolean; notificationWithheld?: boolean }> {
+): Promise<{
+  finalStatus: string;
+  notified: boolean;
+  notificationWithheld?: boolean;
+  notificationRetryUnpersisted?: boolean;
+}> {
   const currentNowMs = options?.nowMs ?? Date.now();
   const imageFence = options?.imageFence;
   let imageFinalization: {
@@ -3020,10 +3050,21 @@ async function finishDeferredPost(
     console.error(`[process-post] ${outcome.error}`);
     const logError = await writeLogRow(supabase, unreadableOutcomeLog(post.user_id, post.id, platformPostId, outcome.error));
     if (logError) console.error("[process-post] could not log the unreadable post either:", logError);
-    const notificationWithheld = imageFinalization
-      ? false
-      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, currentNowMs);
-    return { finalStatus: "processing", notified: false, notificationWithheld };
+    const retryOutcome = imageFinalization
+      ? { withheld: false }
+      : await persistCandidateLessNotificationRetry(
+        supabase,
+        post,
+        platformPostId,
+        currentNowMs,
+        options?.platformPostResponseData,
+      );
+    return {
+      finalStatus: "processing",
+      notified: false,
+      notificationWithheld: retryOutcome.withheld,
+      ...(retryOutcome.unpersisted ? { notificationRetryUnpersisted: true } : {}),
+    };
   }
   if (outcome.degraded) {
     console.warn(`[process-post] notifying with a partial read: ${outcome.degraded}`);
@@ -3049,13 +3090,20 @@ async function finishDeferredPost(
       },
     });
     if (logError) console.error("[process-post] could not log degraded notification refusal:", logError);
-    const notificationWithheld = imageFinalization
-      ? false
-      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, currentNowMs);
+    const retryOutcome = imageFinalization
+      ? { withheld: false }
+      : await persistCandidateLessNotificationRetry(
+        supabase,
+        post,
+        platformPostId,
+        currentNowMs,
+        options?.platformPostResponseData,
+      );
     return {
       finalStatus: imageFinalization ? imageFinalization.status : outcome.status,
       notified: false,
-      notificationWithheld,
+      notificationWithheld: retryOutcome.withheld,
+      ...(retryOutcome.unpersisted ? { notificationRetryUnpersisted: true } : {}),
     };
   }
   if (imageFinalization) {
@@ -3083,13 +3131,19 @@ async function finishDeferredPost(
     await clearCandidateLessNotificationRetry(supabase, platformPostId, options?.platformPostResponseData);
     return { finalStatus: outcome.status, notified: announced.notified };
   }
-  const notificationWithheld = await persistCandidateLessNotificationRetry(
+  const retryOutcome = await persistCandidateLessNotificationRetry(
     supabase,
     post,
     platformPostId,
     currentNowMs,
+    options?.platformPostResponseData,
   );
-  return { finalStatus: outcome.status, notified: announced.notified, notificationWithheld };
+  return {
+    finalStatus: outcome.status,
+    notified: announced.notified,
+    notificationWithheld: retryOutcome.withheld,
+    ...(retryOutcome.unpersisted ? { notificationRetryUnpersisted: true } : {}),
+  };
 }
 
 /**

@@ -1890,16 +1890,52 @@ Deno.test("claimDeferredExecution takes the one execution owner of a pending row
     assertEquals((getRow().response_data as Record<string, unknown>).account_username, "th_user");
   });
 
-  await test.step("refuses a row another execution already owns", async () => {
+  await test.step("refuses a row another execution already owns on the current live lease", async () => {
     const { db, getCounts } = casRowDb({
       id: "pp-1",
       status: "pending",
-      response_data: { deferred: { ...execution, execution_id: "other-run" } },
+      response_data: {
+        deferred: {
+          ...execution,
+          execution_id: "other-run",
+          execution_claimed_until: leaseIso,
+        },
+      },
     });
     const res = await claimDeferredExecution(db, "pp-1", execution, NOW);
     assertEquals(res.ok, false);
     if (!res.ok) assertEquals(res.reason, "already_owned");
     assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+  });
+
+  await test.step("reclaims a stale execution_id when execution_claimed_until is missing, expired, or from an older lease (PRRT_kwDOTBx00c7A6ftQ)", async () => {
+    const staleVariants = [
+      undefined,
+      new Date(NOW.getTime() - 1_000).toISOString(),
+      new Date(NOW.getTime() + 60_000).toISOString(),
+    ];
+    for (const staleExecLease of staleVariants) {
+      const { db, getCounts, getRow } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: {
+            ...execution,
+            execution_id: "crashed-run",
+            ...(staleExecLease !== undefined ? { execution_claimed_until: staleExecLease } : {}),
+          },
+        },
+      });
+      const res = await claimDeferredExecution(db, "pp-1", execution, NOW);
+      assertEquals(res.ok, true);
+      assertEquals(getCounts(), { reads: 1, updateAttempt: 1 });
+      const stored = getRow().response_data.deferred as Record<string, unknown>;
+      assertEquals(stored.execution_claimed_until, leaseIso);
+      if (res.ok) {
+        assert(res.deferral.execution_id && res.deferral.execution_id !== "crashed-run");
+        assertEquals(stored.execution_id, res.deferral.execution_id);
+      }
+    }
   });
 
   await test.step("refuses a missing or expired lease without DB I/O", async () => {
