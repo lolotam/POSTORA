@@ -346,6 +346,14 @@ test("canonical owner and competitor screens retain exact outliers across period
   expect(ownerOriginal.outlier).toMatchObject({ baselineSize: 12, baselineMedian: 100, metricBasis: "views" });
   expect(ownerItems.find((item) => item.mediaId === `${account.providerId}_six_baseline_0`)?.outlier)
     .toMatchObject({ baselineSize: 6, baselineMedian: 100, metricBasis: "interactions" });
+  await expect(page.getByRole("button", { name: "1d", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "30d", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "All time", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "90d", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "365d", exact: true })).toHaveCount(0);
+  const oneDayReply = ownerResponse(1);
+  await page.getByRole("button", { name: "1d", exact: true }).click();
+  expect((await oneDayReply).status()).toBe(200);
   const allTimeReply = ownerResponse("all");
   await page.getByRole("button", { name: "All time", exact: true }).click();
   const allTimeResponse = await allTimeReply;

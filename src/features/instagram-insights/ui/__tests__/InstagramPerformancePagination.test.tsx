@@ -7,6 +7,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { OwnerReportCursor, OwnerReportPeriodDays } from "../../domain/types";
 import { mediaFixture, reportFixture } from "../../tests/reportFixture";
 import { InstagramPerformanceScreen } from "../InstagramPerformanceScreen";
+import { PeriodSelector } from "../PeriodSelector";
 
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: { functions: { invoke: vi.fn() } },
@@ -99,10 +100,9 @@ describe("Instagram performance pagination through the real gateway and report a
     expect(screen.getByRole("button", { name: /Load more/i })).toBeInTheDocument();
   });
 
-  it("offers only the periods the report can answer", async () => {
-    vi.mocked(supabase.functions.invoke).mockResolvedValue({ data: reportPage(), error: null });
-    renderPerformance();
-    expect(await screen.findByText("media-0")).toBeInTheDocument();
+  it("offers only the periods the report can answer and dispatches 1, 30, and all on click", async () => {
+    const onSelectPeriod = vi.fn();
+    const { unmount } = render(<PeriodSelector selectedPeriod={1} onSelectPeriod={onSelectPeriod} />);
 
     // 90 and 365 days have no exact unique reach and no media window the
     // owner can act on, so they are not offered. The report itself keeps
@@ -112,6 +112,41 @@ describe("Instagram performance pagination through the real gateway and report a
     expect(screen.getByRole("button", { name: /All time/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^90d$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^365d$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^1d$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^30d$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /All time/i }));
+    expect(onSelectPeriod.mock.calls).toEqual([[1], [30], ["all"]]);
+    unmount();
+
+    vi.mocked(supabase.functions.invoke).mockImplementation(async (_name, options) => {
+      const body = options?.body as { period_days: OwnerReportPeriodDays; cursor?: OwnerReportCursor };
+      return { data: reportPage(body.period_days, body.cursor ?? null), error: null };
+    });
+    renderPerformance();
+    expect(await screen.findByText("media-0")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^1d$/i }));
+    await waitFor(() => {
+      expect(supabase.functions.invoke).toHaveBeenCalledWith(
+        "instagram-insights-report",
+        expect.objectContaining({ body: expect.objectContaining({ period_days: 1 }) }),
+      );
+      expect(screen.getByRole("button", { name: /All time/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /All time/i }));
+    await waitFor(() => {
+      expect(supabase.functions.invoke).toHaveBeenCalledWith(
+        "instagram-insights-report",
+        expect.objectContaining({ body: expect.objectContaining({ period_days: "all" }) }),
+      );
+    });
+
+    const requestedPeriods = vi.mocked(supabase.functions.invoke).mock.calls.map(
+      ([, options]) => (options?.body as { period_days: OwnerReportPeriodDays }).period_days,
+    );
+    expect(requestedPeriods).toEqual([30, 1, "all"]);
   });
 
   it("keeps already loaded media visible when the next page fails", async () => {

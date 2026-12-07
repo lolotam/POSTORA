@@ -81,34 +81,77 @@ function recordWith(answer: Answer, receipt = receiptOf(), granted: string[] | n
 const echo: Answer = (payload) => ({ data: projectionOf(payload), error: null });
 
 Deno.test("the exchange response itself is the only source of the permission evidence", () => {
-  assertEquals(extractDirectExchangePermissions({ permissions: "instagram_business_basic,instagram_business_manage_insights" }), {
+  assertEquals(extractDirectExchangePermissions({
+    permissions: "instagram_business_manage_insights, instagram_business_basic, instagram_business_basic",
+  }), {
     grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
     permissionEvidenceShape: "string",
     evidence: { state: "ok", grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"] },
   });
-  assertEquals(extractDirectExchangePermissions({ data: [{ permissions: ["instagram_business_basic"] }] }), {
-    grantedScopes: ["instagram_business_basic"],
+  assertEquals(extractDirectExchangePermissions({
+    permissions: ["instagram_business_manage_insights", "instagram_business_basic", "instagram_business_basic"],
+  }), {
+    grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
     permissionEvidenceShape: "array",
-    evidence: { state: "ok", grantedScopes: ["instagram_business_basic"] },
+    evidence: { state: "ok", grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"] },
+  });
+  assertEquals(extractDirectExchangePermissions({
+    data: [{ permissions: "instagram_business_manage_insights,instagram_business_basic" }],
+  }), {
+    grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
+    permissionEvidenceShape: "string",
+    evidence: { state: "ok", grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"] },
+  });
+  assertEquals(extractDirectExchangePermissions({
+    data: [{ permissions: ["instagram_business_manage_insights", "instagram_business_basic", "instagram_business_basic"] }],
+  }), {
+    grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"],
+    permissionEvidenceShape: "array",
+    evidence: { state: "ok", grantedScopes: ["instagram_business_basic", "instagram_business_manage_insights"] },
   });
 });
 
 Deno.test("an exchange without a permission list stays unknown and never claims a refusal", () => {
-  for (const response of [{}, { permissions: undefined }, { permissions: null }, { data: [] }, null, "not a response"]) {
-    assertEquals(extractDirectExchangePermissions(response), {
+  for (const response of [{}, { permissions: undefined }, { permissions: null }, { data: [] }, { data: [{}] }, null, "not a response"]) {
+    const extracted = extractDirectExchangePermissions(response);
+    assertEquals(extracted, {
       grantedScopes: null,
       permissionEvidenceShape: "missing",
       evidence: { state: "unknown" },
     });
+    assertEquals(extracted.evidence.state === "failed", false);
   }
 });
 
-Deno.test("a permission list in an unusable shape is unknown, not a grant", () => {
-  for (const response of [{ permissions: "" }, { permissions: [] }, { permissions: 42 }, { permissions: ["not a name"] }, { permissions: ["has spaces"] }]) {
+Deno.test("a permission list in an unusable shape is unknown, not a grant or a failure", () => {
+  for (
+    const response of [
+      { permissions: "" },
+      { permissions: [] },
+      { permissions: 42 },
+      { permissions: ["instagram_business_basic", 123] },
+      { permissions: [null] },
+      { permissions: ["not a name"] },
+      { permissions: ["has spaces"] },
+      { permissions: ["UpperCase"] },
+      { permissions: ["bad-dash"] },
+      { permissions: "instagram_business_basic, bad;scope" },
+    ]
+  ) {
     const extracted = extractDirectExchangePermissions(response);
     assertEquals(extracted.grantedScopes, null);
     assertEquals(extracted.evidence, { state: "unknown" });
+    assertEquals(extracted.evidence.state === "failed", false);
   }
+});
+
+Deno.test("legacy direct OAuth never fetches graph.instagram.com/v22.0/me/permissions", async () => {
+  const source = await Deno.readTextFile(new URL("./index.ts", import.meta.url));
+  assertEquals(source.includes("graph.instagram.com/v22.0/me/permissions"), false);
+  assertEquals(source.includes("/me/permissions"), false);
+  assertEquals(source.includes("readMetaPermissionList"), false);
+  assertEquals(source.includes("permissions_http_error"), false);
+  assertEquals(/state:\s*"failed"/.test(source), false);
 });
 
 Deno.test("the exchange's grant set is written once, fenced on the committed generation", async () => {

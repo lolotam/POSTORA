@@ -27,8 +27,10 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 
 import {
+  buildBusinessDiscoveryUrl,
   GraphCompetitorProvider,
   normalizeCompetitorHandle,
+  parseBusinessDiscoveryProfile,
   parseUsagePercent,
   resolveGraphApiVersion,
 } from "./graphProvider.ts";
@@ -93,12 +95,45 @@ Deno.test("the request uses the documented business_discovery.username expansion
   assertEquals(url.pathname, `/v22.0/${VIEWER}`);
   assertEquals(fields.includes("business_discovery.username(competitor_brand){"), true);
   assertEquals(fields.includes("business_discovery.fields("), false);
+  const targetSection = fields.slice(0, fields.indexOf("media.limit("));
+  assertEquals(targetSection.includes("follows_count"), true);
   assertEquals(fields.includes("media.limit(25){"), true);
   assertEquals(fields.includes("view_count"), true);
   assertEquals(fields.includes("media_product_type"), true);
   assertEquals(fields.includes("video_view_count"), false);
   assertEquals(url.searchParams.get("access_token"), TOKEN);
   assertEquals(inits.every((init) => init.redirect === "error"), true);
+
+  const builtUrl = new URL(buildBusinessDiscoveryUrl({
+    apiVersion: "v22.0",
+    viewerIgUserId: VIEWER,
+    handle: "competitor_brand",
+    token: TOKEN,
+  }));
+  const builtFields = builtUrl.searchParams.get("fields") ?? "";
+  assertEquals(builtFields.slice(0, builtFields.indexOf("media.limit(")).includes("follows_count"), true);
+});
+
+Deno.test("absent, negative, or malformed follows_count is safely handled in profile parsing and discovery", async () => {
+  for (const rawFollows of [undefined, null, -1, "many", 0.5, {}]) {
+    const parsed = parseBusinessDiscoveryProfile({
+      followers_count: 54200,
+      follows_count: rawFollows,
+      media_count: 120,
+    });
+    assertEquals(parsed, { followers_count: 54200, media_count: 120 });
+
+    const provider = new GraphCompetitorProvider({
+      fetchFn: (async () => jsonResponse(targetPayload({ follows_count: rawFollows }, []))) as typeof fetch,
+    });
+    const result = await provider.fetch({
+      username: "competitor_brand",
+      viewerIgUserId: VIEWER,
+      token: TOKEN,
+      signal: new AbortController().signal,
+    });
+    assertEquals(result.capture.profile, { followers_count: 54200, media_count: 120 });
+  }
 });
 
 // ---------------------------------------------------------------------------
