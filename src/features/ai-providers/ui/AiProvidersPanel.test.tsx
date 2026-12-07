@@ -120,7 +120,7 @@ describe("AI providers panel gate", () => {
     expect(screen.getByRole("region", { name: "Sign in with provider" })).toBeInTheDocument();
   });
 
-  it("keeps Your AI keys visible when preferences are user_only and policy query fails", async () => {
+  it("ignores a failed list-policy read: routing still loads and Your AI keys shows for user_only", async () => {
     state.enabled = true;
     state.preferences = [
       {
@@ -139,8 +139,9 @@ describe("AI providers panel gate", () => {
       return { data: { ok: true, data: {} }, error: null };
     });
     render(<AiProvidersPanel />, queryWrapper());
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings.");
-    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    const global = await screen.findByRole("region", { name: "Global routing" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(global).getByText("Your AI keys")).toBeInTheDocument();
   });
 
   it("shows Your AI keys as a safe default when loading preferences fails", async () => {

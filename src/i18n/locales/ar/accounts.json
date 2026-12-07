@@ -39,9 +39,6 @@
     },
     "loading": "جاري تحميل إعدادات مزوّدي الذكاء الاصطناعي",
     "routing": {
-      "authClaudeDisabled": "اشتراك Claude — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
-      "authCodexDisabled": "اشتراك OpenAI Codex — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
-      "authModelDisabled": "بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
       "capabilities": {
         "agent": "ردود الوكيل",
         "chat": "الدردشة (الكابشنز والهاشتاجات)"
@@ -53,13 +50,8 @@
       },
       "chooseModel": "اختار الموديل",
       "chooseProvider": "اختار مزوّد متوصل",
-      "connectKeyHint": "وصّل مفتاح ذكاء اصطناعي تحت عشان تختار مزوّد.",
       "fallbackConsent": "لو مفتاحي فشل أو طلع غلط، شغّل الطلب على مزوّدي Postora وحصتي بدل كده.",
       "globalLabel": "التوجيه العام",
-      "groups": {
-        "api": "API",
-        "auth": "المصادقة"
-      },
       "loadError": "ما قدرناش نحمّل إعدادات التوجيه.",
       "loading": "جاري تحميل إعدادات التوجيه",
       "modeAria": "وضع التوجيه لـ {{capability}}",
@@ -71,10 +63,10 @@
       },
       "modelAria": "موديل {{capability}}",
       "noModels": "مفيش موديلات نشطة متاحة للمزوّد ده.",
-      "policyHint": "الـ API بيستخدم مفاتيحك. المصادقة (Auth): بتتدار من مسؤول Postora؛ استخدم مزوّدي Postora.",
       "providerAria": "مزوّد {{capability}}",
       "save": "حفظ التوجيه",
-      "title": "التوجيه"
+      "title": "التوجيه",
+      "connectKeyFirst": "احفظ مفتاح ذكاء اصطناعي عشان تختار المزوّد والموديل."
     }
   },
   "ai": {

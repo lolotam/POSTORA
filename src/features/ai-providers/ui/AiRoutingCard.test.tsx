@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { connectedKey, fakeGateway, model, queryWrapper } from "../tests/fixtures";
 import { AiRoutingCard } from "./AiRoutingCard";
+import { useAiProviderKeys } from "./useAiProviderKeys";
 import type { AiProvidersGateway } from '../application/ports';
 
 async function select(label: string, option: string) {
@@ -19,20 +20,58 @@ describe("Routing", () => {
   afterEach(async () => {
     await i18n.changeLanguage("en");
   });
-  it('separates API/Auth without letting user_only select platform subscriptions', async () => {
+  it("lists only connected providers, with no API/Auth headings or admin subscriptions, even when the list policy is on", async () => {
     const gateway = fakeGateway();
-    const routingListPolicy = async () => ({ enabled: true });
+    const routingListPolicy = vi.fn(async () => ({ enabled: true }));
     await mount({ ...gateway, routingListPolicy });
-    fireEvent.click(screen.getByRole('radio', { name: 'Use only my keys' }));
-    fireEvent.keyDown(screen.getByRole('combobox', { name: 'All provider' }), { key: 'Enter' });
-    expect(await screen.findByRole('group', { name: 'API' })).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Auth' })).toBeInTheDocument();
-    const auth = screen.getAllByRole('option').filter(option => option.textContent?.includes('subscription'));
-    expect(auth).toHaveLength(2);
-    for (const option of auth) expect(option).toHaveAttribute('data-disabled');
-    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' });
-    expect(screen.getByRole('button', { name: 'Save routing' })).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "All provider" }), { key: "Enter" });
+    await screen.findByRole("listbox");
+    expect(screen.queryByRole("group", { name: "API" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Auth" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["OpenAI"]);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    expect(screen.getByRole("button", { name: "Save routing" })).toBeDisabled();
     expect(gateway.upsertPreference).not.toHaveBeenCalled();
+    expect(routingListPolicy).not.toHaveBeenCalled();
+  });
+  it("shows Your AI keys under the overrides when only a Chat override uses keys", async () => {
+    const gateway = fakeGateway();
+    gateway.listKeys.mockResolvedValue([]);
+    gateway.getPreferences.mockResolvedValue([
+      { capability: "chat", mode: "user_first", preferred_provider_code: null, preferred_model_id: null, allow_platform_fallback: true },
+    ]);
+    render(<AiRoutingCard gateway={gateway} userId="user-1" keysSlot={<div>Your AI keys slot</div>} />, queryWrapper());
+    const global = await screen.findByRole("region", { name: "Global routing" });
+    expect(within(global).queryByText("Your AI keys slot")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Your AI keys slot")).toHaveLength(1);
+  });
+  it("keeps Your AI keys reachable when the models read fails", async () => {
+    const gateway = fakeGateway();
+    gateway.listModels.mockRejectedValue(new Error("models failed"));
+    gateway.getPreferences.mockResolvedValue([
+      { capability: "*", mode: "user_only", preferred_provider_code: "openai", preferred_model_id: model.model_id, allow_platform_fallback: false },
+    ]);
+    render(<AiRoutingCard gateway={gateway} userId="user-1" keysSlot={<div>Your AI keys slot</div>} />, queryWrapper());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
+    expect(screen.getByText("Your AI keys slot")).toBeInTheDocument();
+  });
+  it("does not loop reads when the keys read keeps failing and the keys card retries on mount", async () => {
+    const gateway = fakeGateway();
+    gateway.listKeys.mockRejectedValue(new Error("keys failed"));
+    gateway.getPreferences.mockResolvedValue([
+      { capability: "*", mode: "user_only", preferred_provider_code: "openai", preferred_model_id: model.model_id, allow_platform_fallback: false },
+    ]);
+    function KeysProbe() {
+      useAiProviderKeys(gateway, "user-1");
+      return <div>Your AI keys slot</div>;
+    }
+    render(<AiRoutingCard gateway={gateway} userId="user-1" keysSlot={<KeysProbe />} />, queryWrapper());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
+    const calls = gateway.listKeys.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(gateway.listKeys.mock.calls.length).toBeLessThanOrEqual(calls + 1);
+    expect(screen.getByText("Your AI keys slot")).toBeInTheDocument();
   });
   it("requires fallback consent and saves true only for user_first", async () => {
     const gateway = await mount();
@@ -83,17 +122,21 @@ describe("Routing", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
     expect(screen.queryByRole("button", { name: "Save routing" })).not.toBeInTheDocument();
   });
-  it("notifies onUsesKeysChange across routing mode changes and points empty key hint below", async () => {
+  it("notifies onUsesKeysChange, shows the keys slot above the pickers, and hides the pickers until a key is saved", async () => {
     const gateway = fakeGateway();
     gateway.listKeys.mockResolvedValue([]);
     const onUsesKeysChange = vi.fn();
-    render(<AiRoutingCard gateway={gateway} userId="user-1" onUsesKeysChange={onUsesKeysChange} />, queryWrapper());
-    await screen.findByRole("region", { name: "Global routing" });
+    render(<AiRoutingCard gateway={gateway} userId="user-1" onUsesKeysChange={onUsesKeysChange} keysSlot={<div>Your AI keys slot</div>} />, queryWrapper());
+    const global = await screen.findByRole("region", { name: "Global routing" });
     expect(onUsesKeysChange).toHaveBeenLastCalledWith(false);
+    expect(within(global).queryByText("Your AI keys slot")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
     expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
-    expect(screen.getByText("Connect an AI key below to choose a provider.")).toBeInTheDocument();
+    const slot = within(global).getByText("Your AI keys slot");
+    const hint = within(global).getByText("Save an AI key to choose a provider and model.");
+    expect(slot.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(global).queryByRole("combobox")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
     expect(onUsesKeysChange).toHaveBeenLastCalledWith(true);
@@ -120,16 +163,18 @@ describe("Routing", () => {
       },
     ]);
     const onPolicyFail = vi.fn();
+    const failingPolicy = vi.fn().mockRejectedValue(new Error("policy failed"));
     render(
       <AiRoutingCard
-        gateway={{ ...policyFailGateway, routingListPolicy: vi.fn().mockRejectedValue(new Error("policy failed")) }}
+        gateway={{ ...policyFailGateway, routingListPolicy: failingPolicy }}
         userId="user-1"
         onUsesKeysChange={onPolicyFail}
       />,
       queryWrapper(),
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings");
-    expect(onPolicyFail).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(onPolicyFail).toHaveBeenLastCalledWith(true));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(failingPolicy).not.toHaveBeenCalled();
 
     const prefsFailGateway = fakeGateway();
     prefsFailGateway.getPreferences.mockRejectedValue(new Error("prefs failed"));
