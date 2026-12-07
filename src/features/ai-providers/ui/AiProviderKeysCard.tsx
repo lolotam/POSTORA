@@ -1,23 +1,14 @@
-import { type MutableRefObject, useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
-import { ChevronDown, KeyRound } from "lucide-react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
-import { cn } from "@/lib/utils";
-import { PROVIDERS, type AiProvidersGateway, type KeyStatus, type ProviderCode } from "../application/ports";
+import { PROVIDERS, type KeyStatus, type ProviderCode } from "../application/ports";
 import { useAiProviderKeys } from "./useAiProviderKeys";
 
-export type ConnectionMethod = "api_key" | "sign_in";
-
-function ProviderRow({ provider, status, keys, draftValue = "", onDraftChange }: {
+export function ProviderRow({ provider, status, keys, draftValue = "", onDraftChange }: {
   provider: ProviderCode;
   status?: KeyStatus;
   keys: ReturnType<typeof useAiProviderKeys>;
@@ -74,11 +65,11 @@ function ProviderRow({ provider, status, keys, draftValue = "", onDraftChange }:
           setHasKey(!!event.target.value.trim());
         }}
       />
-      <Button disabled={!hasKey || busy} onClick={() => void save()}>{t("aiProviders.keys.save", "Save")}</Button>
+      <Button type="button" disabled={!hasKey || busy} onClick={() => void save()}>{t("aiProviders.keys.save", "Save")}</Button>
       {status && <>
-        <Button variant="outline" disabled={busy} onClick={() => keys.test.mutate(provider)}>{t("aiProviders.keys.test", "Test")}</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => keys.test.mutate(provider)}>{t("aiProviders.keys.test", "Test")}</Button>
         <AlertDialog>
-          <AlertDialogTrigger asChild><Button variant="outline" disabled={busy}>{t("aiProviders.keys.remove", "Remove")}</Button></AlertDialogTrigger>
+          <AlertDialogTrigger asChild><Button type="button" variant="outline" disabled={busy}>{t("aiProviders.keys.remove", "Remove")}</Button></AlertDialogTrigger>
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>{t("aiProviders.keys.removeTitle", "Remove {{provider}} key?", { provider: PROVIDERS[provider] })}</AlertDialogTitle>
@@ -93,185 +84,4 @@ function ProviderRow({ provider, status, keys, draftValue = "", onDraftChange }:
       </>}
     </div>
   </section>;
-}
-
-export function AiProviderKeysCard({
-  gateway,
-  userId,
-  connectionMethod: controlledMethod,
-  onConnectionMethodChange,
-  apiKeysExpanded: controlledExpanded,
-  onApiKeysExpandedChange,
-  draftKeysRef: externalDraftsRef,
-}: {
-  gateway: AiProvidersGateway;
-  userId: string;
-  connectionMethod?: ConnectionMethod;
-  onConnectionMethodChange?: (method: ConnectionMethod) => void;
-  apiKeysExpanded?: boolean;
-  onApiKeysExpandedChange?: (expanded: boolean) => void;
-  draftKeysRef?: MutableRefObject<Partial<Record<ProviderCode, string>>>;
-}) {
-  const { t } = useTranslation("accounts");
-  const keys = useAiProviderKeys(gateway, userId);
-  const methodGroupId = useId();
-  const apiKeyMethodId = `${methodGroupId}-api-key`;
-  const signInMethodId = `${methodGroupId}-sign-in`;
-
-  const isMethodControlled = controlledMethod !== undefined && onConnectionMethodChange !== undefined;
-  const [localMethod, setLocalMethod] = useState<ConnectionMethod>(controlledMethod ?? "api_key");
-  const connectionMethod = isMethodControlled ? controlledMethod : localMethod;
-  const setConnectionMethod = (next: ConnectionMethod) => {
-    if (!isMethodControlled) setLocalMethod(next);
-    onConnectionMethodChange?.(next);
-  };
-
-  const isExpandedControlled = controlledExpanded !== undefined && onApiKeysExpandedChange !== undefined;
-  const [localExpanded, setLocalExpanded] = useState(controlledExpanded ?? false);
-  const apiKeysExpanded = isExpandedControlled ? controlledExpanded : localExpanded;
-  const setApiKeysExpanded = (next: boolean) => {
-    if (!isExpandedControlled) setLocalExpanded(next);
-    onApiKeysExpandedChange?.(next);
-  };
-
-  const fallbackDraftsRef = useRef<Partial<Record<ProviderCode, string>>>({});
-  const draftsRef = externalDraftsRef ?? fallbackDraftsRef;
-
-  const providerCodes = Object.keys(PROVIDERS) as ProviderCode[];
-  const connectedCount = providerCodes.filter(provider =>
-    keys.data?.some(row => row.provider_code === provider && row.status === "active"),
-  ).length;
-  const invalidCount = providerCodes.filter(provider =>
-    keys.data?.some(row => row.provider_code === provider && row.status === "invalid"),
-  ).length;
-
-  return <Card>
-    <CardHeader>
-      <CardTitle className="flex items-center gap-2">
-        <KeyRound className="h-5 w-5" aria-hidden="true" />
-        {t("aiProviders.keys.title", "Your AI keys")}
-      </CardTitle>
-    </CardHeader>
-    <CardContent className="space-y-4">
-      <div className="space-y-2">
-        <p className="text-sm font-medium">{t("aiProviders.keys.methodLabel", "How would you like to connect?")}</p>
-        <RadioGroup
-          aria-label={t("aiProviders.keys.methodAria", "Connection method")}
-          value={connectionMethod}
-          onValueChange={value => setConnectionMethod(value as ConnectionMethod)}
-          className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-        >
-          <div
-            className={cn(
-              "flex items-center rounded-lg border transition-colors",
-              connectionMethod === "api_key" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50",
-            )}
-          >
-            <RadioGroupItem id={apiKeyMethodId} value="api_key" className="ms-3 shrink-0" />
-            <Label htmlFor={apiKeyMethodId} className="flex-1 cursor-pointer p-3 ps-2">
-              {t("aiProviders.keys.methods.apiKey", "API key")}
-            </Label>
-          </div>
-          <div
-            className={cn(
-              "flex items-center rounded-lg border transition-colors",
-              connectionMethod === "sign_in" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50",
-            )}
-          >
-            <RadioGroupItem id={signInMethodId} value="sign_in" className="ms-3 shrink-0" />
-            <Label htmlFor={signInMethodId} className="flex-1 cursor-pointer p-3 ps-2">
-              {t("aiProviders.keys.methods.signIn", "Sign in (authentication)")}
-            </Label>
-          </div>
-        </RadioGroup>
-      </div>
-
-      <div
-        hidden={connectionMethod !== "api_key"}
-        className={cn(connectionMethod !== "api_key" && "hidden")}
-      >
-        {keys.isPending ? (
-          <Skeleton className="h-40" aria-label={t("aiProviders.keys.loading", "Loading AI keys")} />
-        ) : keys.isError ? (
-          <div role="alert">
-            {t("aiProviders.keys.loadError", "Could not load your AI keys.")}{" "}
-            <Button variant="outline" onClick={() => void keys.refetch()}>{t("aiProviders.actions.retry", "Retry")}</Button>
-          </div>
-        ) : (
-          <Collapsible open={apiKeysExpanded} onOpenChange={setApiKeysExpanded} className="rounded-lg border">
-            <CollapsibleTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                className="flex h-auto w-full items-center justify-between gap-2 p-4 text-start font-medium hover:bg-muted/40"
-              >
-                <span className="flex items-center gap-2">
-                  <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{t("aiProviders.keys.accordionTitle", "API keys")}</span>
-                </span>
-                <span className="flex items-center gap-2">
-                  <Badge variant="secondary">
-                    {t("aiProviders.keys.connectedCount", "{{connected}} of {{total}} connected", {
-                      connected: connectedCount,
-                      total: providerCodes.length,
-                    })}
-                  </Badge>
-                  {invalidCount > 0 && (
-                    <Badge variant="destructive">
-                      {t("aiProviders.keys.invalidCount", "{{count}} invalid", { count: invalidCount })}
-                    </Badge>
-                  )}
-                  <ChevronDown
-                    className={cn("h-4 w-4 shrink-0 transition-transform duration-200", apiKeysExpanded && "rotate-180")}
-                    aria-hidden="true"
-                  />
-                </span>
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent
-              forceMount
-              hidden={!apiKeysExpanded}
-              className={cn("space-y-4 border-t p-4", !apiKeysExpanded && "hidden")}
-            >
-              {providerCodes.map(provider => (
-                <ProviderRow
-                  key={provider}
-                  provider={provider}
-                  status={keys.data?.find(row => row.provider_code === provider)}
-                  keys={keys}
-                  draftValue={draftsRef.current[provider] ?? ""}
-                  onDraftChange={(code, value) => {
-                    draftsRef.current[code] = value;
-                  }}
-                />
-              ))}
-            </CollapsibleContent>
-          </Collapsible>
-        )}
-      </div>
-      {connectionMethod === "sign_in" && (
-        <div className="space-y-3" role="region" aria-label={t("aiProviders.keys.signInRegion", "Sign in with provider")}>
-          <p className="text-sm text-muted-foreground">
-            {t("aiProviders.keys.signInDescription", "Signing in with your own provider account or subscription is coming soon. Use an API key to connect right now.")}
-          </p>
-          <ul className="space-y-2">
-            {providerCodes.map(provider => (
-              <li
-                key={provider}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed p-3 opacity-70"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">{PROVIDERS[provider]}</span>
-                  <Badge variant="secondary">{t("aiProviders.keys.comingSoon", "Coming soon")}</Badge>
-                </div>
-                <Button type="button" variant="outline" size="sm" disabled>
-                  {t("aiProviders.keys.signInButton", "Sign in")}
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </CardContent>
-  </Card>;
 }

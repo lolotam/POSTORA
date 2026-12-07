@@ -35,7 +35,6 @@ describe("AI providers panel gate", () => {
       const action = opts?.body?.action;
       if (action === "list") return { data: { ok: true, data: { keys: [] } }, error: null };
       if (action === "list_models") return { data: { ok: true, data: { models: [] } }, error: null };
-      if (action === "routing_list_policy") return { data: { ok: true, data: { enabled: false } }, error: null };
       return { data: { ok: true, data: {} }, error: null };
     });
   });
@@ -54,39 +53,50 @@ describe("AI providers panel gate", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("renders routing first and hides the keys section when routing is Postora only", async () => {
+  it("renders routing first and hides connection controls when routing is Postora only", async () => {
     state.enabled = true;
     render(<AiProvidersPanel />, queryWrapper());
     await screen.findByRole("region", { name: "Global routing" });
     const routingTitle = screen.getByText("Routing");
     const waitlistTitle = screen.getByText("Connect ChatGPT / Codex subscription (beta waitlist)");
     expect(routingTitle.compareDocumentPosition(waitlistTitle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.queryByText("Your AI keys")).not.toBeInTheDocument();
+    expect(screen.queryByText("How would you like to connect?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Connection method" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "All provider" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
   });
 
-  it("shows Your AI keys right under Routing for user_first and user_only, and hides it on postora_only", async () => {
+  it("renders one inline connection type and provider flow inside Routing for user_first and user_only without a duplicate keys card", async () => {
     state.enabled = true;
     render(<AiProvidersPanel />, queryWrapper());
     await screen.findByRole("region", { name: "Global routing" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
-    const routingTitle = screen.getByText("Routing");
-    const keysTitle = screen.getByText("Your AI keys");
-    const waitlistTitle = screen.getByText("Connect ChatGPT / Codex subscription (beta waitlist)");
-    expect(routingTitle.compareDocumentPosition(keysTitle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(keysTitle.compareDocumentPosition(waitlistTitle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getAllByText("How would you like to connect?")).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole("button", { name: /API keys/i }));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "All provider" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "OpenAI (Not connected)" }));
     expect(await screen.findByRole("region", { name: "OpenAI" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
-    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    expect(screen.getAllByText("How would you like to connect?")).toHaveLength(1);
+    expect(screen.getByRole("region", { name: "OpenAI" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
-    expect(screen.queryByText("Your AI keys")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Chat (captions & hashtags)" }));
+    const chat = within(screen.getByRole("region", { name: "Chat (captions & hashtags)" }));
+    fireEvent.click(chat.getByRole("radio", { name: "Use only my keys" }));
+    fireEvent.keyDown(chat.getByRole("combobox", { name: "Chat provider" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "OpenAI (Not connected)" }));
+    expect(screen.getAllByText("How would you like to connect?")).toHaveLength(1);
+    expect(screen.getAllByRole("region", { name: "OpenAI" })).toHaveLength(1);
+
+    fireEvent.click(chat.getByRole("radio", { name: "Follow global" }));
+    fireEvent.click(within(screen.getByRole("region", { name: "Global routing" })).getByRole("radio", { name: "Use POSTORA providers" }));
+    expect(screen.queryByText("How would you like to connect?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
   });
 
-  it("shows Your AI keys on initial load when persisted routing uses user keys", async () => {
+  it("shows inline connection controls and key row on initial load when persisted routing uses user keys", async () => {
     state.enabled = true;
     state.preferences = [
       {
@@ -99,28 +109,29 @@ describe("AI providers panel gate", () => {
     ];
     render(<AiProvidersPanel />, queryWrapper());
     await screen.findByRole("region", { name: "Global routing" });
-    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    expect(screen.getAllByText("How would you like to connect?")).toHaveLength(1);
+    expect(screen.getByRole("region", { name: "OpenAI" })).toBeInTheDocument();
   });
 
-  it("remembers API key vs Sign in choice when toggling routing modes", async () => {
+  it("remembers API vs Auth choice when toggling routing modes", async () => {
     state.enabled = true;
     render(<AiProvidersPanel />, queryWrapper());
     await screen.findByRole("region", { name: "Global routing" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
-    fireEvent.click(screen.getByRole("radio", { name: /Sign in/i }));
+    fireEvent.click(screen.getByRole("radio", { name: "Auth" }));
     const signInRegion = screen.getByRole("region", { name: "Sign in with provider" });
     expect(within(signInRegion).getAllByText("Coming soon")).toHaveLength(4);
 
     fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
-    expect(screen.queryByText("Your AI keys")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Sign in with provider" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
-    expect(screen.getByRole("radio", { name: /Sign in/i })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Auth" })).toBeChecked();
     expect(screen.getByRole("region", { name: "Sign in with provider" })).toBeInTheDocument();
   });
 
-  it("keeps Your AI keys visible when preferences are user_only and policy query fails", async () => {
+  it("keeps user key controls visible when preferences are user_only and list_models fails", async () => {
     state.enabled = true;
     state.preferences = [
       {
@@ -134,35 +145,52 @@ describe("AI providers panel gate", () => {
     invoke.mockImplementation(async (_fn: string, opts?: { body?: { action?: string } }) => {
       const action = opts?.body?.action;
       if (action === "list") return { data: { ok: true, data: { keys: [] } }, error: null };
-      if (action === "list_models") return { data: { ok: true, data: { models: [] } }, error: null };
-      if (action === "routing_list_policy") return { data: { ok: false, code: "POLICY_FAILED" }, error: null };
+      if (action === "list_models") return { data: { ok: false, code: "MODELS_FAILED" }, error: null };
       return { data: { ok: true, data: {} }, error: null };
     });
     render(<AiProvidersPanel />, queryWrapper());
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings.");
-    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save routing" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Connection method" })).toBeInTheDocument();
+    const row = within(screen.getByRole("region", { name: "OpenAI" }));
+    expect(row.getByLabelText("OpenAI API key")).toBeInTheDocument();
+    expect(row.getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(screen.queryByText(/Managed by POSTORA administrator/i)).not.toBeInTheDocument();
   });
 
-  it("shows Your AI keys as a safe default when loading preferences fails", async () => {
+  it("keeps key controls reachable as a safe default without writable routing defaults on preferences error", async () => {
     state.enabled = true;
     state.preferencesError = { code: "PREFS_READ_FAILED" };
     render(<AiProvidersPanel />, queryWrapper());
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load routing settings.");
-    expect(screen.getByText("Your AI keys")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save routing" })).not.toBeInTheDocument();
+    expect(screen.getByText("How would you like to connect?")).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Connection method" })).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Provider" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "OpenAI (Not connected)" }));
+    const row = within(screen.getByRole("region", { name: "OpenAI" }));
+    expect(row.getByLabelText("OpenAI API key")).toBeInTheDocument();
+    expect(row.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
-  it("preserves expanded accordion and partially typed key when toggling routing modes", async () => {
+  it("preserves partially typed key when switching connection types or toggling routing modes", async () => {
     state.enabled = true;
     render(<AiProvidersPanel />, queryWrapper());
     await screen.findByRole("region", { name: "Global routing" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Use my keys first, then POSTORA" }));
-    fireEvent.click(screen.getByRole("button", { name: /API keys/i }));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "All provider" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "OpenAI (Not connected)" }));
     const openAiInput = within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key");
     fireEvent.change(openAiInput, { target: { value: "sk-draft-value" } });
 
+    fireEvent.click(screen.getByRole("radio", { name: "Auth" }));
+    fireEvent.click(screen.getByRole("radio", { name: "API" }));
+    expect(within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key")).toHaveValue("sk-draft-value");
+
     fireEvent.click(screen.getByRole("radio", { name: "Use POSTORA providers" }));
-    expect(screen.queryByText("Your AI keys")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "OpenAI" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Use only my keys" }));
     expect(within(await screen.findByRole("region", { name: "OpenAI" })).getByLabelText("OpenAI API key")).toHaveValue("sk-draft-value");

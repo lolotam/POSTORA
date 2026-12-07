@@ -43,11 +43,6 @@ function safeStatus(row: KeyStatus): KeyStatus {
 
 export function createSupabaseAiProvidersGateway(userId: string): AiProvidersGateway {
   return {
-    async routingListPolicy() {
-      const data = await invoke<{ enabled: unknown }>({ action: 'routing_list_policy' });
-      if (typeof data?.enabled !== 'boolean') throw failure();
-      return { enabled: data.enabled };
-    },
     async listKeys() {
       const data = await invoke<{ keys: KeyStatus[] }>({ action: "list" });
       return data.keys.map(safeStatus);

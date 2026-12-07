@@ -4,22 +4,13 @@
       "retry": "إعادة المحاولة"
     },
     "keys": {
-      "accordionTitle": "مفاتيح API",
       "cancel": "إلغاء",
       "comingSoon": "قريباً",
-      "connectedCount": "{{connected}} من {{total}} متوصل",
       "inputAria": "مفتاح {{provider}} API",
       "inputPlaceholder": "اكتب مفتاح API",
-      "invalidCount": "{{count}} غير صالح",
       "lastVerified": "آخر تحقق: {{date}}",
-      "loadError": "ما قدرناش نحمّل مفاتيح الذكاء الاصطناعي بتاعتك.",
-      "loading": "جاري تحميل مفاتيح الذكاء الاصطناعي",
       "methodAria": "طريقة الربط",
       "methodLabel": "حابب توصل إزاي؟",
-      "methods": {
-        "apiKey": "مفتاح API",
-        "signIn": "تسجيل الدخول (مصادقة)"
-      },
       "remove": "إزالة",
       "removeConfirm": "إزالة المفتاح",
       "removeDesc": "الطلبات اللي بتستخدم المفتاح ده بس هتوقف. تفضيلات التوجيه بتاعتك هتفضل زي ما هي.",
@@ -34,14 +25,10 @@
         "invalid": "غير صالح — أعد الربط",
         "notConnected": "مش متوصل"
       },
-      "test": "اختبار",
-      "title": "مفاتيح الذكاء الاصطناعي بتاعتك"
+      "test": "اختبار"
     },
     "loading": "جاري تحميل إعدادات مزوّدي الذكاء الاصطناعي",
     "routing": {
-      "authClaudeDisabled": "اشتراك Claude — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
-      "authCodexDisabled": "اشتراك OpenAI Codex — بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
-      "authModelDisabled": "بيتدار من مسؤول Postora؛ استخدم مزوّدي Postora",
       "capabilities": {
         "agent": "ردود الوكيل",
         "chat": "الدردشة (الكابشنز والهاشتاجات)"
@@ -52,14 +39,15 @@
         "chat": "الدردشة"
       },
       "chooseModel": "اختار الموديل",
-      "chooseProvider": "اختار مزوّد متوصل",
-      "connectKeyHint": "وصّل مفتاح ذكاء اصطناعي تحت عشان تختار مزوّد.",
-      "fallbackConsent": "لو مفتاحي فشل أو طلع غلط، شغّل الطلب على مزوّدي Postora وحصتي بدل كده.",
-      "globalLabel": "التوجيه العام",
-      "groups": {
+      "chooseProvider": "اختار المزوّد",
+      "chooseProviderHint": "اختار مزوّد عشان تربط مفتاح API وتختار موديل.",
+      "connectionTypes": {
         "api": "API",
         "auth": "المصادقة"
       },
+      "fallbackConsent": "لو مفتاحي فشل أو طلع غلط، شغّل الطلب على مزوّدي Postora وحصتي بدل كده.",
+      "globalLabel": "التوجيه العام",
+      "keyProviderAria": "المزوّد",
       "loadError": "ما قدرناش نحمّل إعدادات التوجيه.",
       "loading": "جاري تحميل إعدادات التوجيه",
       "modeAria": "وضع التوجيه لـ {{capability}}",
@@ -71,9 +59,12 @@
       },
       "modelAria": "موديل {{capability}}",
       "noModels": "مفيش موديلات نشطة متاحة للمزوّد ده.",
-      "policyHint": "الـ API بيستخدم مفاتيحك. المصادقة (Auth): بتتدار من مسؤول Postora؛ استخدم مزوّدي Postora.",
       "providerAria": "مزوّد {{capability}}",
+      "providerStatus": {
+        "invalid": "غير صالح"
+      },
       "save": "حفظ التوجيه",
+      "saveKeyToSelectModel": "احفظ مفتاح {{provider}} API شغّال عشان تقدر تختار موديل.",
       "title": "التوجيه"
     }
   },
