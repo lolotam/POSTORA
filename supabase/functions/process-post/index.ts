@@ -89,6 +89,11 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 // See: supabase/functions/_shared/platforms/ for reusable platform utilities
 import type { PlatformMetadata as CanonicalPlatformMetadata } from "../_shared/platforms/metadata.ts";
 import { classifyMetaFailure } from "../_shared/metaErrors.ts";
+import {
+  CANDIDATE_LESS_RETRY_KEY,
+  nextCandidateLessNotificationRetry,
+  readCandidateLessNotificationRetry,
+} from "../_shared/candidateLessNotification.ts";
 import { graphId, type GraphResponse } from "./graphResponse.ts";
 import {
   ALREADY_LIVE_MESSAGE,
@@ -166,6 +171,7 @@ import {
   type ContainerWait,
   ContainerStillProcessing,
   claimFollowUps,
+  claimDeferredExecution,
   type Deferral,
   deferrableDeadline,
   type DeferredKind,
@@ -320,6 +326,10 @@ const ProcessPostSchema = z.object({
   // Sent by reconcile-deferred-publishes (service role only): finish the pending row
   // a Meta container was deferred on, instead of publishing the post afresh.
   resume_platform_post_id: z.string().uuid().optional(),
+  // Sent by reconcile-deferred-publishes (service role only): the lease its claim
+  // holds on the pending row. A resume whose lease changed is refused before any
+  // polling or provider work, so two dispatches on one lease cannot both publish.
+  expected_claimed_until: z.string().max(64).optional(),
   // Sent by reconcile-deferred-publishes (service role only): notification recovery only mode
   notification_only: z.boolean().optional(),
   attempt_started_at: z.string().max(64).optional(),
@@ -2327,6 +2337,15 @@ async function scrubSettledPostCaptionForPost(
   );
 }
 
+/**
+ * Announce a final post once. Every path that makes a post final (the first run, a resumed run,
+ * a given-up account) goes through here: the claim is atomic, so two runs that settle the last
+ * rows at the same moment cannot both send.
+ *
+ * `settled` says the notification is delivered, was already delivered, or is owned by a managed
+ * or legacy path, so nobody has to deliver it again. It is false when the notification was
+ * neither sent nor owned: that notification still has to be delivered later.
+ */
 async function announceFinalPost(
   supabase: SupabaseClient,
   post: PostData,
@@ -2334,7 +2353,7 @@ async function announceFinalPost(
   platformResults: PlatformResultSummary[],
   hasFailed: boolean,
   imageFence?: { processingStartedAt: string; content: Record<string, unknown> },
-): Promise<boolean> {
+): Promise<{ notified: boolean; settled: boolean }> {
   if (imageFence) {
     const claim = await claimThreadsImageNotification(
       supabase,
@@ -2349,7 +2368,7 @@ async function announceFinalPost(
         message: "Threads image final notification claim was refused; no notice was sent",
         metadata: { event: "threads_image_notification_claim_refused", post_id: post.id, reason: claim.error ?? "already claimed" },
       });
-      return false;
+      return { notified: false, settled: false };
     }
     try {
       if (!claim.authorizedPlatformPostIds?.length || !claim.authorizedPlatformPostStatuses) {
@@ -2358,7 +2377,7 @@ async function announceFinalPost(
           message: "Threads image notification withheld because its leased result scope is missing",
           metadata: { event: "threads_image_notification_invalid_scope", post_id: post.id },
         });
-        return false;
+        return { notified: false, settled: false };
       }
       {
         const outcome = await readPostOutcome(
@@ -2372,7 +2391,7 @@ async function announceFinalPost(
             message: "Threads image notification withheld because its leased result rows changed or could not be completely read",
             metadata: { event: "threads_image_notification_read_degraded", post_id: post.id },
           });
-          return false;
+          return { notified: false, settled: false };
         }
         platformResults = outcome.results;
         hasFailed = outcome.hasFailed;
@@ -2405,10 +2424,10 @@ async function announceFinalPost(
           message: "Threads image notification delivery could not be confirmed; intent retained",
           metadata: { event: "threads_image_notification_confirmation_refused", post_id: post.id, reason: confirmed.error },
         });
-        return false;
+        return { notified: false, settled: false };
       }
       await scrubSettledPostCaptionForPost(supabase, post.id);
-      return true;
+      return { notified: true, settled: true };
     } catch (err) {
       const deliveryError = (err instanceof Error ? err.message : "Unknown notification delivery failure")
         .replace(/https?:\/\/\S+/gi, "[redacted URL]")
@@ -2424,7 +2443,7 @@ async function announceFinalPost(
         },
       });
       if (logError) console.error("Threads image notification diagnostic could not be persisted:", logError);
-      return false;
+      return { notified: false, settled: false };
     }
   }
 
@@ -2432,7 +2451,7 @@ async function announceFinalPost(
   if (claim.reason === "legacy_candidate") {
     const response = await handleNotificationOnly(supabase, post.id);
     const receipt = await response.json();
-    return response.ok && receipt.notification_scheduled === true;
+    return { notified: response.ok && receipt.notification_scheduled === true, settled: true };
   }
   if (claim.reason) {
     await writeLogRow(supabase, {
@@ -2440,7 +2459,9 @@ async function announceFinalPost(
       message: claim.reason === "managed_intent" ? "Managed image notification remains owned by its fenced reconciler" : "Final notification withheld because its current ownership could not be established",
       metadata: { event: "final_notification_claim_refused", post_id: post.id, reason: claim.reason, error: claim.error },
     });
-    return false;
+    // A managed intent owns the notification; an unreadable or missing post does not.
+    const settled = claim.reason === "managed_intent";
+    return { notified: false, settled };
   }
   if (claim.error) {
     // Only marker UPDATE errors follow a successful legacy ownership read.
@@ -2453,11 +2474,11 @@ async function announceFinalPost(
   } else if (!claim.claimed) {
     console.log(`[process-post] post ${post.id} was already announced; not sending again`);
     await scrubSettledPostCaptionForPost(supabase, post.id);
-    return false;
+    return { notified: false, settled: true };
   }
   await scrubSettledPostCaptionForPost(supabase, post.id);
   sendFinalNotifications(supabase, post, finalStatus, platformResults, hasFailed);
-  return true;
+  return { notified: true, settled: true };
 }
 
 /** The reads readPostOutcome needs, against the service-role client. */
@@ -2576,6 +2597,233 @@ function imageAttemptFence(
 }
 
 /**
+ * Whether two lease strings name the same instant.
+ *
+ * PostgreSQL renders a timestamp with an offset and the worker renders one in
+ * UTC, so the same lease can arrive in two spellings. The comparison accepts
+ * either the exact string or the same moment in time.
+ */
+function sameDeferredLease(expected: string, actual: string | null | undefined): boolean {
+  if (typeof actual !== "string" || !actual) return false;
+  if (expected === actual) return true;
+  const expectedMs = Date.parse(expected);
+  const actualMs = Date.parse(actual);
+  return Number.isFinite(expectedMs) && Number.isFinite(actualMs) && expectedMs === actualMs;
+}
+
+/**
+ * Takes the exclusive execution owner of a Threads carousel resume.
+ *
+ * Two resumes that share one reconciliation lease would both publish the
+ * container, so the row is claimed before any container is created or polled.
+ * A lease that is gone, a row another run owns, and an unreadable row all end
+ * the run before it reaches the provider.
+ */
+async function claimThreadsCarouselExecution(
+  supabase: SupabaseClient,
+  args: {
+    userId: string;
+    postId: string;
+    platformPostId: string;
+    deferral: Deferral;
+    now: () => Date;
+  },
+): Promise<
+  | { ok: true; deferral: Deferral; responseData: Record<string, unknown> }
+  | { ok: false; response: Response }
+> {
+  const leaseEndMs = Date.parse(args.deferral.claimed_until ?? "");
+  if (!args.deferral.claimed_until || !Number.isFinite(leaseEndMs) || leaseEndMs <= args.now().getTime()) {
+    await logThreadsCarouselRefusal(supabase, {
+      userId: args.userId,
+      postId: args.postId,
+      platformPostId: args.platformPostId,
+      event: "threads_carousel_lease_missing",
+      message: "Threads carousel resume refused without an active reconciliation lease",
+      phase: "carousel_execution_claim",
+    });
+    return {
+      ok: false,
+      response: createErrorResponse("Threads carousel checkpoint has no active reconciliation lease; retry shortly.", 503),
+    };
+  }
+  const claim = await claimDeferredExecution(supabase, args.platformPostId, args.deferral, args.now);
+  if (claim.ok) return { ok: true, deferral: claim.deferral, responseData: claim.responseData };
+  if (claim.reason === "already_owned") {
+    // Another run owns this lease. It keeps going, so this one waits.
+    const logError = await writeLogRow(supabase, {
+      level: "info", category: "post", source: "process-post", user_id: args.userId,
+      message: "Threads carousel resume refused because the execution lease is already owned",
+      metadata: { event: "threads_carousel_execution_refused", post_id: args.postId, platform_post_id: args.platformPostId },
+    });
+    if (logError) console.error("Threads carousel execution refusal log failed:", logError);
+    return {
+      ok: false,
+      response: createJsonResponse({ success: true, status: "processing", reason: "another execution owns this lease" }),
+    };
+  }
+  await logThreadsCarouselRefusal(supabase, {
+    userId: args.userId,
+    postId: args.postId,
+    platformPostId: args.platformPostId,
+    event: claim.reason === "ownership_lost" ? "threads_carousel_lease_missing" : "threads_carousel_execution_unavailable",
+    message: claim.reason === "ownership_lost"
+      ? "Threads carousel resume refused because the reconciliation lease is no longer its own"
+      : "Threads carousel execution claim unavailable; no provider call was made",
+    phase: "carousel_execution_claim",
+  });
+  return {
+    ok: false,
+    response: createErrorResponse("Threads carousel execution could not be claimed. Retry shortly.", 503),
+  };
+}
+
+/**
+ * The log rows of a refused Threads carousel resume.
+ *
+ * The specific event says why the run stopped, the ownership row says the row
+ * is now another worker's to finish, and the checkpoint row is the audit trail
+ * that no publish was started and the pending state was retained.
+ */
+async function logThreadsCarouselRefusal(
+  supabase: SupabaseClient,
+  args: {
+    userId: string;
+    postId: string;
+    platformPostId: string;
+    event: string;
+    message: string;
+    phase: string;
+  },
+): Promise<void> {
+  const refusal = await writeLogRow(supabase, {
+    level: "warn", category: "post", source: "process-post", user_id: args.userId,
+    message: args.message,
+    metadata: { event: args.event, post_id: args.postId, platform_post_id: args.platformPostId },
+  });
+  if (refusal) console.error(`${args.event} log failed:`, refusal);
+  const ownership = await writeLogRow(
+    supabase,
+    deferredSettlementOwnershipLostLog(args.userId, args.postId, args.platformPostId, { phase: args.phase }),
+  );
+  if (ownership) console.error("Threads carousel ownership refusal log failed:", ownership);
+  const checkpoint = await writeLogRow(supabase, {
+    level: "error", category: "post", source: "process-post", user_id: args.userId,
+    message: "Threads container checkpoint unavailable; no new publish was started and pending state was retained",
+    metadata: { event: "threads_checkpoint_refused", post_id: args.postId, platform_post_id: args.platformPostId },
+  });
+  if (checkpoint) console.error("Threads checkpoint refusal log failed:", checkpoint);
+}
+
+/**
+ * Whether a post's notification has no other recovery path.
+ *
+ * A managed intent and an enrolled legacy candidate both deliver the
+ * notification themselves, and a marker of this attempt means the post was
+ * already told. Only what is left may be retried here.
+ */
+function hasManagedNotificationRecovery(post: PostData): boolean {
+  const metadata = (post.metadata ?? {}) as Record<string, unknown>;
+  const attemptStartedAt = typeof post.processing_started_at === "string" ? post.processing_started_at : null;
+  const coversCurrentAttempt = (value: unknown): boolean => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const attempt = (value as Record<string, unknown>).attempt_started_at;
+    if (typeof attempt !== "string" || !attemptStartedAt) return true;
+    return attempt === attemptStartedAt;
+  };
+  if (coversCurrentAttempt(metadata.final_notification_intent)) return true;
+  if (coversCurrentAttempt(metadata.legacy_notification_candidate)) return true;
+  const marker = metadata.final_notified_at;
+  if (typeof marker === "string" && marker) {
+    const notified = Date.parse(marker);
+    const started = Date.parse(attemptStartedAt ?? "");
+    if (!Number.isFinite(notified) || !Number.isFinite(started) || notified >= started) return true;
+  }
+  return false;
+}
+
+/**
+ * Records a withheld terminal notification so a later pass can deliver it.
+ *
+ * The state lives on the platform_posts row: posts.metadata is normalized by a
+ * fixed key list, so a key of its own would be dropped on the next write.
+ */
+async function persistCandidateLessNotificationRetry(
+  supabase: SupabaseClient,
+  post: PostData,
+  platformPostId: string,
+  nowMs: number,
+): Promise<boolean> {
+  if (hasManagedNotificationRecovery(post)) return false;
+  const { data: row, error: readError } = await supabase
+    .from("platform_posts")
+    .select("id, status, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError || !row) return false;
+  if (row.status !== "success" && row.status !== "failed") return false;
+  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  const previous = readCandidateLessNotificationRetry(responseData);
+  const next = nextCandidateLessNotificationRetry(previous, nowMs);
+  if (Date.parse(next.give_up_at) <= nowMs) {
+    // Bounded: the notification is given up on and the schedule is cleared, so
+    // the row cannot spin forever.
+    const logError = await writeLogRow(supabase, {
+      level: "error", category: "post", source: "process-post", user_id: post.user_id,
+      message: "Terminal notification was withheld for too long and is given up on",
+      metadata: {
+        event: "candidate_less_notification_given_up",
+        post_id: post.id,
+        platform_post_id: platformPostId,
+        attempts: next.attempts,
+      },
+    });
+    if (logError) console.error("Candidate-less notification give-up log failed:", logError);
+    await clearCandidateLessNotificationRetry(supabase, platformPostId, responseData);
+    return false;
+  }
+  const { error: writeError } = await supabase
+    .from("platform_posts")
+    .update({ response_data: { ...responseData, [CANDIDATE_LESS_RETRY_KEY]: next } })
+    .eq("id", platformPostId)
+    .in("status", ["success", "failed"]);
+  if (writeError) {
+    console.error("Candidate-less notification retry state could not be stored:", writeError.message);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Clears the retry state of a notification that no longer has to be delivered.
+ *
+ * The row is only read when it is known to carry the state, so a delivered
+ * notification costs no extra read.
+ */
+async function clearCandidateLessNotificationRetry(
+  supabase: SupabaseClient,
+  platformPostId: string,
+  knownResponseData: Record<string, unknown> | null | undefined,
+): Promise<void> {
+  if (!knownResponseData || readCandidateLessNotificationRetry(knownResponseData) === null) return;
+  const { data: row, error: readError } = await supabase
+    .from("platform_posts")
+    .select("id, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError || !row) return;
+  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  if (readCandidateLessNotificationRetry(responseData) === null) return;
+  const nextResponseData = { ...responseData };
+  delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
+  const { error: writeError } = await supabase
+    .from("platform_posts")
+    .update({ response_data: nextResponseData })
+    .eq("id", platformPostId);
+  if (writeError) console.error("Candidate-less notification retry state could not be cleared:", writeError.message);
+}
+
+/**
  * After a resumed run settled a deferred account (or gave it up): where the post stands, and,
  * when this settle made it final, its notifications. A post that cannot be read is logged as an
  * error, never treated as unfinished, so a lost notification leaves a trace.
@@ -2589,8 +2837,10 @@ async function finishDeferredPost(
     imageFence?: { processingStartedAt: string; content: Record<string, unknown> };
     requireReadableResults?: boolean;
     knownTerminalPlatformPostIds?: string[];
+    /** The row as it was read, so a retry state can be cleared without another read. */
+    platformPostResponseData?: Record<string, unknown> | null;
   },
-): Promise<{ finalStatus: string; notified: boolean }> {
+): Promise<{ finalStatus: string; notified: boolean; notificationWithheld?: boolean }> {
   const imageFence = options?.imageFence;
   let imageFinalization: {
     status: string;
@@ -2699,7 +2949,10 @@ async function finishDeferredPost(
     console.error(`[process-post] ${outcome.error}`);
     const logError = await writeLogRow(supabase, unreadableOutcomeLog(post.user_id, post.id, platformPostId, outcome.error));
     if (logError) console.error("[process-post] could not log the unreadable post either:", logError);
-    return { finalStatus: "processing", notified: false };
+    const notificationWithheld = imageFinalization
+      ? false
+      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, Date.now());
+    return { finalStatus: "processing", notified: false, notificationWithheld };
   }
   if (outcome.degraded) {
     console.warn(`[process-post] notifying with a partial read: ${outcome.degraded}`);
@@ -2725,10 +2978,17 @@ async function finishDeferredPost(
       },
     });
     if (logError) console.error("[process-post] could not log degraded notification refusal:", logError);
-    return { finalStatus: imageFinalization ? imageFinalization.status : outcome.status, notified: false };
+    const notificationWithheld = imageFinalization
+      ? false
+      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, Date.now());
+    return {
+      finalStatus: imageFinalization ? imageFinalization.status : outcome.status,
+      notified: false,
+      notificationWithheld,
+    };
   }
   if (imageFinalization) {
-    const notified = await announceFinalPost(
+    const announced = await announceFinalPost(
       supabase,
       post,
       imageFinalization.status,
@@ -2736,16 +2996,22 @@ async function finishDeferredPost(
       outcome.hasFailed || imageFinalization.status === "failed",
       imageFence,
     );
-    return { finalStatus: imageFinalization.status, notified };
+    if (announced.settled) {
+      await clearCandidateLessNotificationRetry(supabase, platformPostId, options?.platformPostResponseData);
+    }
+    return { finalStatus: imageFinalization.status, notified: announced.notified };
   }
-  const notified = await announceFinalPost(
+  const announced = await announceFinalPost(
     supabase,
     post,
     outcome.status,
     outcome.results,
     outcome.hasFailed || outcome.status === "failed",
   );
-  return { finalStatus: outcome.status, notified };
+  if (announced.settled) {
+    await clearCandidateLessNotificationRetry(supabase, platformPostId, options?.platformPostResponseData);
+  }
+  return { finalStatus: outcome.status, notified: announced.notified };
 }
 
 /**
@@ -2879,6 +3145,7 @@ export async function handleProcessPostRequest(
       expected_publish_requested_at: expectedPublishRequestedAt,
       action_claim_id: actionClaimId,
       resume_platform_post_id: resumePlatformPostId,
+      expected_claimed_until: expectedClaimedUntil,
       notification_only: notificationOnly,
       attempt_started_at: attemptStartedAt,
       candidate_id: candidateId,
@@ -3131,7 +3398,16 @@ export async function handleProcessPostRequest(
           imageFence: fence,
           requireReadableResults: !fence,
           knownTerminalPlatformPostIds: [row.id],
+          platformPostResponseData: rowResponseData,
         });
+        if (!finished.notified && finished.notificationWithheld) {
+          // The notification is still owed and nobody else will deliver it, so
+          // this pass has to be retried rather than recorded as done.
+          return createErrorResponse(
+            "Terminal notification is still withheld; the result set could not be read completely.",
+            503,
+          );
+        }
         return createJsonResponse({
           success: true,
           status: "skipped",
@@ -3142,6 +3418,26 @@ export async function handleProcessPostRequest(
       }
       if (!row || !initialDeferral || !row.social_account_id) {
         return createJsonResponse({ success: true, status: "skipped", reason: "nothing deferred on this row" });
+      }
+      // The reconciler carries the lease its claim holds. A lease that changed
+      // before this run started belongs to another dispatch, so this one stops
+      // before it polls or publishes anything.
+      if (expectedClaimedUntil && !sameDeferredLease(expectedClaimedUntil, initialDeferral.claimed_until)) {
+        const logError = await writeLogRow(supabase, {
+          level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+          message: "Deferred resume refused because the reconciliation lease changed before the resume",
+          metadata: {
+            event: "deferred_resume_lease_mismatch",
+            post_id,
+            platform_post_id: row.id,
+          },
+        });
+        if (logError) console.error("Deferred resume lease mismatch log failed:", logError);
+        return createJsonResponse({
+          success: true,
+          status: "processing",
+          reason: "reconciliation lease changed before resume",
+        });
       }
       let deferral: Deferral = initialDeferral;
       // Image expiry/edit/cancel abandonment needs the same execution owner as a
@@ -3189,6 +3485,21 @@ export async function handleProcessPostRequest(
           }),
         };
       }
+      // A Threads carousel publishes one container. Two resumes that share one
+      // lease would both publish it, so the run takes an exclusive execution
+      // owner on the pending row before it creates or polls any container.
+      if (deferral.kind === "threads_carousel") {
+        const claim = await claimThreadsCarouselExecution(supabase, {
+          userId: post.user_id,
+          postId: post_id,
+          platformPostId: row.id,
+          deferral,
+          now: nowDate,
+        });
+        if (!claim.ok) return claim.response;
+        deferral = claim.deferral;
+        resumeResponseData = claim.responseData;
+      }
       // Bounded whatever happens later in this request: a row past its deadline, or on
       // a post someone has since changed, is settled now rather than checked forever.
       const rowData = (row.response_data as Record<string, unknown> | null) ?? {};
@@ -3235,6 +3546,7 @@ export async function handleProcessPostRequest(
             }, {
               requireReadableResults: true,
               knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
+              platformPostResponseData: row.response_data as Record<string, unknown> | null,
             });
             return recovery.errorResponse;
           }
@@ -3244,7 +3556,7 @@ export async function handleProcessPostRequest(
               results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
               hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
               hasFailed: storedSummary.hasFailed,
-            });
+            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null });
             return createJsonResponse({
               success: true,
               status: stored.status,
@@ -3272,7 +3584,7 @@ export async function handleProcessPostRequest(
               results: finishResults,
               hasSuccess: isStoryOnReel || extraStories.length > 0,
               hasFailed: true,
-            })
+            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null })
             : { finalStatus: post.status as string, notified: false };
           return createJsonResponse({
             success: true,
@@ -3327,6 +3639,7 @@ export async function handleProcessPostRequest(
               imageFence: imageAttemptFence(deferral, row.response_data),
               requireReadableResults: true,
               knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
+              platformPostResponseData: row.response_data as Record<string, unknown> | null,
             });
             return resolved.errorResponse;
           }
@@ -3335,7 +3648,10 @@ export async function handleProcessPostRequest(
             results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
             hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
             hasFailed: storedSummary.hasFailed,
-          }, { imageFence: imageAttemptFence(deferral, row.response_data) });
+          }, {
+            imageFence: imageAttemptFence(deferral, row.response_data),
+            platformPostResponseData: row.response_data as Record<string, unknown> | null,
+          });
           return createJsonResponse({
             success: true,
             status: stored.status,
@@ -3349,7 +3665,10 @@ export async function handleProcessPostRequest(
             results: [{ platform: row.platform, status: "failed", error_message: abandon }, ...recordedStoryResults(carried.recorded)],
             hasSuccess: carried.recorded.length > 0,
             hasFailed: true,
-          }, { imageFence: imageAttemptFence(deferral, row.response_data) })
+          }, {
+            imageFence: imageAttemptFence(deferral, row.response_data),
+            platformPostResponseData: row.response_data as Record<string, unknown> | null,
+          })
           : { finalStatus: post.status as string, notified: false };
         return createJsonResponse({ success: true, status: "failed", reason: abandon, post_status: finished.finalStatus, notified: finished.notified });
       }
@@ -3389,6 +3708,46 @@ export async function handleProcessPostRequest(
           const expectedDeferral = resume?.deferral ?? deferral;
           const result = await ensureCarouselPublishLease(supabase, row.id, expectedDeferral, containerId, nowDate);
           await applyCarouselLeaseResult(result, "carousel_publish_guard");
+        },
+        // Releases only the marker this run took, so a send that never reached
+        // the provider does not fence the container against every later attempt.
+        releasePublishUnsent: async () => {
+          const expectedDeferral = resume?.deferral ?? deferral;
+          const publishAttemptId = expectedDeferral.publish_attempt_id;
+          if (!publishAttemptId) return true;
+          const MAX_ATTEMPTS = 3;
+          for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            const { data: latestRow, error: readError } = await supabase
+              .from("platform_posts")
+              .select("status, response_data")
+              .eq("id", row.id)
+              .maybeSingle();
+            if (readError) {
+              throw new ThreadsCheckpointUnavailable("Threads carousel unsent-marker release could not be read");
+            }
+            const owned = readOwnedDeferredRow(latestRow, expectedDeferral);
+            if (!owned || owned.freshDeferral.publish_attempt_id !== publishAttemptId) return false;
+            const cas = await casUpdatePendingResponseData(
+              supabase,
+              row.id,
+              owned.freshResponseData,
+              owned.freshDeferral,
+              {
+                ...owned.freshResponseData,
+                deferred: mergeDeferredFields(owned.freshResponseData, { publish_attempt_id: undefined }),
+              },
+            );
+            if (cas.error) {
+              throw new ThreadsCheckpointUnavailable("Threads carousel unsent-marker release was not acknowledged");
+            }
+            if (!cas.updated) continue;
+            resumeResponseData = cas.responseData;
+            const updatedDeferral = readDeferral(cas.responseData);
+            if (resume && updatedDeferral) resume.deferral = updatedDeferral;
+            if (updatedDeferral) deferral = updatedDeferral;
+            return true;
+          }
+          return false;
         },
         // Compare-and-set: only a pending row owned by this execution and not yet marked.
         markFollowUpsStarted: async () => {
@@ -3641,7 +4000,8 @@ export async function handleProcessPostRequest(
       if (!failedThreadsError) {
         for (const row of failedThreads ?? []) {
           const deferred = (row.response_data as { deferred?: Record<string, unknown> } | null)?.deferred;
-          if (deferred?.media_type === "IMAGE" && deferred.publish_outcome === "uncertain" && row.social_account_id) {
+          const isUnresolvedSend = deferred?.media_type === "IMAGE" || deferred?.kind === "threads_carousel";
+          if (isUnresolvedSend && deferred.publish_outcome === "uncertain" && row.social_account_id) {
             blocked.add(row.social_account_id);
           }
         }
@@ -4830,6 +5190,7 @@ export async function handleProcessPostRequest(
           imageFence: imageAttemptFence(resume.deferral, resumeResponseData),
           requireReadableResults: Boolean(unconfirmedTerminalReadResponse),
           knownTerminalPlatformPostIds: [resume.platformPostId, ...exactPlatformPostIds],
+          platformPostResponseData: resumeResponseData,
         },
       );
       if (unconfirmedTerminalReadResponse) {
@@ -10353,7 +10714,7 @@ export async function postToThreads(
   const resumedImage = timing.resume?.deferral.media_type === "IMAGE" ? timing.resume : null;
   const resumedCarousel = !resumedImage && timing.resume?.deferral.kind === "threads_carousel" ? timing.resume : null;
   // FINISHED or a readable status failure after an unanswered send still cannot prove non-acceptance.
-  if (resumedImage && hasUnresolvedThreadsPublish(resumedImage.deferral)) {
+  if ((resumedImage || resumedCarousel) && hasUnresolvedThreadsPublish((resumedImage ?? resumedCarousel)!.deferral)) {
     throw new ContainerStillProcessing("threads", containerId);
   }
 
@@ -10374,10 +10735,16 @@ export async function postToThreads(
         await resumedCarousel.ensureCarouselPublishLease?.(containerId);
       }
       : undefined,
-    onDefinitelyUnsent: resumedImage?.releasePublishUnsent,
-    onUnknown: resumedImage ? () => {
-      resumedImage.deferral = withUnresolvedThreadsPublish(resumedImage.deferral);
-    } : undefined,
+    onDefinitelyUnsent: resumedImage?.releasePublishUnsent ?? resumedCarousel?.releasePublishUnsent,
+    onUnknown: resumedImage
+      ? () => {
+        resumedImage.deferral = withUnresolvedThreadsPublish(resumedImage.deferral);
+      }
+      : resumedCarousel
+      ? () => {
+        resumedCarousel.deferral = withUnresolvedThreadsPublish(resumedCarousel.deferral);
+      }
+      : undefined,
   });
   tLocationDebug.publish_success = true;
 

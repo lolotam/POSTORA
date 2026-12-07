@@ -7,6 +7,12 @@ import {
   resumePayload,
   runReconcile,
 } from "./run.ts";
+import {
+  discoverCandidateLessNotificationRetries,
+  hydrateDeferredClaimLeases,
+  NOTIFICATION_RETRY_LEASE_MS,
+} from "./deps.ts";
+import { CANDIDATE_LESS_RETRY_KEY } from "../_shared/candidateLessNotification.ts";
 
 function ports(options: {
   claimed?: ClaimedRow[];
@@ -189,5 +195,223 @@ Deno.test("a claimed row that carries a public row id it should not have is refu
 Deno.test("a row of an unknown kind is refused", () => {
   assert(!isWellFormedClaimRow({ kind: "something_else", post_id: "post-1", platform_post_id: "pp-1" }));
   assert(!isWellFormedClaimRow(null));
+});
+
+Deno.test("the claimed lease travels with the resume so a changed lease is refused", () => {
+  assertEquals(resumePayload({
+    kind: "deferred_publish",
+    platform_post_id: "pp-1",
+    post_id: "post-1",
+    claimed_until: "2026-11-19T12:00:00.000Z",
+  }), {
+    post_id: "post-1",
+    resume_platform_post_id: "pp-1",
+    expected_claimed_until: "2026-11-19T12:00:00.000Z",
+  });
+  // A row claimed before it carried a lease still resumes.
+  assertEquals(resumePayload(ROW("pp-1")), { post_id: "post-pp-1", resume_platform_post_id: "pp-1" });
+});
+
+Deno.test("a deferred row is well formed with a lease, without one, or with none", () => {
+  assert(isWellFormedClaimRow({ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1", claimed_until: "2026-11-19T12:00:00.000Z" }));
+  assert(isWellFormedClaimRow({ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" }));
+  assert(isWellFormedClaimRow({ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1", claimed_until: null }));
+  assert(!isWellFormedClaimRow({ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1", claimed_until: "" }));
+});
+
+Deno.test("the lease of every claimed deferred row is read back from its row", async () => {
+  const admin = {
+    from: () => ({
+      select: () => ({
+        in: () => ({
+          limit: () => Promise.resolve({
+            data: [
+              { id: "pp-1", response_data: { deferred: { claimed_until: "2026-11-19T12:00:00.000Z" } } },
+              { id: "pp-2", response_data: { deferred: {} } },
+            ],
+            error: null,
+          }),
+        }),
+      }),
+    }),
+  };
+  const rows = await hydrateDeferredClaimLeases(admin, [
+    { kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" },
+    { kind: "deferred_publish", platform_post_id: "pp-2", post_id: "post-2" },
+    { kind: "notification_only", post_id: "post-3", attempt_started_at: "a", candidate_id: "c", claim_id: "k" },
+  ]);
+  const leased = rows[0] as { claimed_until?: string | null };
+  const unleased = rows[1] as { claimed_until?: string | null };
+  assertEquals(leased.claimed_until, "2026-11-19T12:00:00.000Z");
+  assertEquals(unleased.claimed_until, null);
+  assertEquals("claimed_until" in rows[2], false);
+});
+
+Deno.test("a failed lease read throws instead of dropping the lease", async () => {
+  const admin = {
+    from: () => ({
+      select: () => ({
+        in: () => ({
+          limit: () => Promise.resolve({ data: null, error: { message: "permission denied" } }),
+        }),
+      }),
+    }),
+  };
+  await assertRejects(
+    () => hydrateDeferredClaimLeases(admin, [{ kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" }]),
+    Error,
+    "permission denied",
+  );
+});
+
+interface RetryRow {
+  id: string;
+  post_id: string;
+  status: string;
+  response_data: Record<string, unknown>;
+}
+
+/** A service-role client stand-in that answers only the reads and writes the discovery makes. */
+function retryAdmin(options: { platformPosts: RetryRow[]; posts: Record<string, unknown>[] }) {
+  const leases: Array<{ id: string; response_data: Record<string, unknown> }> = [];
+  const admin = {
+    from: (table: string) => {
+      if (table === "posts") {
+        return {
+          select: () => ({
+            in: () => ({ limit: () => Promise.resolve({ data: options.posts, error: null }) }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          in: () => ({
+            not: () => ({ limit: () => Promise.resolve({ data: options.platformPosts, error: null }) }),
+          }),
+        }),
+        update: (values: { response_data: Record<string, unknown> }) => {
+          const filters: Array<[string, string | null]> = [];
+          const chain: Record<string, unknown> = {};
+          chain.eq = (column: string, value: string) => {
+            filters.push([column, value]);
+            return chain;
+          };
+          chain.in = (column: string, value: string) => {
+            filters.push([column, value]);
+            return chain;
+          };
+          chain.is = (column: string, value: null) => {
+            filters.push([column, value]);
+            return chain;
+          };
+          chain.select = () => {
+            const id = filters.find(([column]) => column === "id")?.[1];
+            const row = options.platformPosts.find((candidate) => candidate.id === id);
+            if (!row) return Promise.resolve({ data: [], error: null });
+            leases.push({ id: row.id, response_data: values.response_data });
+            return Promise.resolve({ data: [{ id: row.id }], error: null });
+          };
+          return chain;
+        },
+      };
+    },
+  };
+  return { admin, leases };
+}
+
+const NOW_MS = Date.parse("2026-11-19T12:00:00.000Z");
+
+function retryState(overrides: Record<string, unknown> = {}) {
+  return {
+    first_withheld_at: "2026-11-19T11:40:00.000Z",
+    give_up_at: "2026-11-19T12:10:00.000Z",
+    next_check_at: "2026-11-19T11:59:00.000Z",
+    claimed_until: null,
+    attempts: 2,
+    ...overrides,
+  };
+}
+
+Deno.test("a due candidate-less notification retry is discovered and leased", async () => {
+  const due: RetryRow = {
+    id: "pp-retry",
+    post_id: "post-retry",
+    status: "failed",
+    response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+  };
+  const { admin, leases } = retryAdmin({
+    platformPosts: [due],
+    posts: [{ id: "post-retry", status: "failed", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} }],
+  });
+  const claimed = await discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS });
+  assertEquals(claimed, [{ kind: "deferred_publish", platform_post_id: "pp-retry", post_id: "post-retry" }]);
+  assertEquals(leases.length, 1);
+  const stored = leases[0].response_data[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown>;
+  assertEquals(stored.claimed_until, new Date(NOW_MS + NOTIFICATION_RETRY_LEASE_MS).toISOString());
+  assertEquals(stored.attempts, 2);
+});
+
+Deno.test("a retry that is not due, or whose post has its own recovery path, is left alone", async () => {
+  const { admin, leases } = retryAdmin({
+    platformPosts: [
+      {
+        id: "pp-later",
+        post_id: "post-later",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ next_check_at: "2026-11-19T12:05:00.000Z" }) },
+      },
+      {
+        id: "pp-leased",
+        post_id: "post-leased",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ claimed_until: "2026-11-19T12:02:00.000Z" }) },
+      },
+      {
+        id: "pp-given-up",
+        post_id: "post-given-up",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState({ give_up_at: "2026-11-19T11:50:00.000Z" }) },
+      },
+      {
+        id: "pp-enrolled",
+        post_id: "post-enrolled",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+      },
+    ],
+    posts: [
+      { id: "post-later", status: "failed", processing_started_at: null, metadata: {} },
+      { id: "post-leased", status: "failed", processing_started_at: null, metadata: {} },
+      { id: "post-given-up", status: "failed", processing_started_at: null, metadata: {} },
+      {
+        id: "post-enrolled",
+        status: "failed",
+        processing_started_at: "2026-11-19T11:00:00.000Z",
+        metadata: { legacy_notification_candidate: { candidate_id: "cand-1" } },
+      },
+    ],
+  });
+  const claimed = await discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS });
+  assertEquals(claimed, []);
+  assertEquals(leases.length, 0);
+});
+
+Deno.test("a post already claimed in the same pass is not claimed again", async () => {
+  const { admin, leases } = retryAdmin({
+    platformPosts: [{
+      id: "pp-retry",
+      post_id: "post-retry",
+      status: "failed",
+      response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+    }],
+    posts: [{ id: "post-retry", status: "failed", processing_started_at: null, metadata: {} }],
+  });
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 5,
+    excludedPostIds: ["post-retry"],
+    nowMs: NOW_MS,
+  });
+  assertEquals(claimed, []);
+  assertEquals(leases.length, 0);
 });
 

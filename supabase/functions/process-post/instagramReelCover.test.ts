@@ -25,6 +25,8 @@ import {
   WORKER_LIFETIME_MS,
 } from "./deferredPublish.ts";
 import { type ClaimedRow, resumePayload, runReconcile } from "../reconcile-deferred-publishes/run.ts";
+import { createReconcilePorts } from "../reconcile-deferred-publishes/deps.ts";
+import { CANDIDATE_LESS_RETRY_KEY } from "../_shared/candidateLessNotification.ts";
 
 const OWNER = "e1000000-0000-4000-8000-000000000001";
 const ACCOUNT = "e2000000-0000-4000-8000-000000000001";
@@ -6329,6 +6331,198 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
             ["instagram:failed", "instagram:success"],
           );
         } finally {
+          if (previousWaitUntil) {
+            (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
+          } else {
+            delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
+          }
+        }
+      });
+
+      await test.step("PRRT_kwDOTBx00c7AIbMj: a candidate-less terminal notification is retried by the reconciler after an exact-count truncation", async () => {
+        // The clock sits well behind the worker so the retry can come due
+        // without the worker looking spent to the reconciler's own resume.
+        let nowMs = Date.now() - 600_000;
+        const reelRowId = RESUME_ROW_ID;
+        const storyRowId = "pp-story-candidate-less-1";
+        const story1 = { id: "story-candidate-less-1", url: "https://www.instagram.com/stories/fixture/candidate-less/" };
+        const webhooks: Array<Record<string, unknown>> = [];
+        const systemLogs: Array<Record<string, unknown>> = [];
+        const postMetadata: Record<string, unknown> = {
+          instagram_post_type: ["reel", "story"],
+          selected_account_ids: [ACCOUNT],
+          webhook_url: WEBHOOK_URL,
+        };
+        // The Reel row is already terminal and the Story row already exists:
+        // there is no unrecorded_story, so nothing may be recorded again.
+        let reelRow: Record<string, unknown> = {
+          id: reelRowId,
+          post_id: POST,
+          social_account_id: ACCOUNT,
+          platform: "instagram",
+          status: "failed",
+          platform_post_url: null,
+          error_message: "Winner reel failed",
+          response_data: { account_username: "fixture", account_metadata: {} },
+        };
+        let includeStoryInList = false;
+        let recordStoryCalls = 0;
+        let finalNotifiedClaims = 0;
+
+        const previousWaitUntil = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime?.waitUntil;
+        const waitUntilPromises: Promise<unknown>[] = [];
+        (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = {
+          waitUntil: (p: Promise<unknown>) => { waitUntilPromises.push(p); },
+        };
+        const realNow = Date.now;
+        Date.now = () => nowMs;
+
+        try {
+          globalThis.fetch = async (input, init) => {
+            const req = new Request(input, init);
+            const url = new URL(req.url);
+            if (url.origin === "https://webhook.fixture.invalid") {
+              webhooks.push(await req.json() as Record<string, unknown>);
+              return new Response("ok", { status: 200 });
+            }
+            if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+            // The reconciler dispatches the retry through this very function.
+            if (url.pathname === "/functions/v1/process-post") return await handleProcessPostRequest(req);
+            const table = url.pathname.replace("/rest/v1/", "");
+            if (table === "platform_posts") {
+              if (req.method === "PATCH") {
+                const body = await req.json() as { response_data?: Record<string, unknown> };
+                if (!matchesPlatformPostsFilters(reelRow as { id: string; status: string; response_data: Record<string, unknown> }, url.searchParams)) {
+                  return Response.json([]);
+                }
+                if (body.response_data) reelRow = { ...reelRow, response_data: body.response_data };
+                return Response.json([reelRow]);
+              }
+              if (url.searchParams.get("id") === `eq.${reelRowId}`) return Response.json(reelRow);
+              // The reconciler's discovery read carries no post filter.
+              if (!url.searchParams.get("post_id")) {
+                const retry = (reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY];
+                return Response.json(retry ? [reelRow] : []);
+              }
+              // The outcome read: the Story row is missing until the truncation heals.
+              const list: Array<Record<string, unknown>> = [];
+              if (includeStoryInList) {
+                list.push({
+                  id: storyRowId,
+                  post_id: POST,
+                  social_account_id: ACCOUNT,
+                  platform: "instagram",
+                  status: "success",
+                  platform_post_url: story1.url,
+                  error_message: null,
+                  response_data: {},
+                });
+              }
+              list.push({ ...reelRow });
+              return platformPostListResponse(req, list, 2);
+            }
+            if (table === "posts") {
+              if (req.method === "PATCH") {
+                const body = await req.json() as { metadata?: Record<string, unknown> };
+                if (url.searchParams.get("metadata->>final_notified_at") === "is.null" &&
+                    postMetadata.final_notified_at != null) {
+                  return Response.json([]);
+                }
+                finalNotifiedClaims += 1;
+                if (body.metadata) Object.assign(postMetadata, body.metadata);
+                return Response.json([{ id: POST }]);
+              }
+              // The reconciler reads the parent post by id to check it is eligible.
+              if (url.searchParams.get("id")?.startsWith("in.")) {
+                return Response.json([{
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "Candidate-less retry test",
+                  status: "completed",
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  processing_started_at: new Date(nowMs - 120_000).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: postMetadata,
+                }]);
+              }
+              return Response.json({
+                id: POST,
+                user_id: OWNER,
+                caption: "Candidate-less retry test",
+                status: "completed",
+                platforms: ["instagram"],
+                created_at: new Date(nowMs).toISOString(),
+                processing_started_at: new Date(nowMs - 120_000).toISOString(),
+                media_file_ids: ["media-1"],
+                metadata: postMetadata,
+              });
+            }
+            if (table === "rpc/record_published_story") {
+              recordStoryCalls += 1;
+              return Response.json({ platform_post_id: storyRowId });
+            }
+            if (table === "rpc/claim_post_completion_work") return Response.json([]);
+            if (table === "rpc/sweep_stale_processing_posts") return Response.json({ posts: 0, rows_failed: 0 });
+            if (table === "system_logs") {
+              systemLogs.push(await req.json() as Record<string, unknown>);
+              return new Response(null, { status: 201 });
+            }
+            if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+            return Response.json([]);
+          };
+
+          // The first resume reads an incomplete result set (Story row omitted,
+          // Content-Range: 0-0/2), so the notification is withheld and recorded
+          // for a later pass.
+          const res = await handleProcessPostRequest(
+            new Request(`${ORIGIN}/functions/v1/process-post`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+              body: JSON.stringify({ post_id: POST, resume_platform_post_id: reelRowId }),
+            }),
+            { now: () => nowMs },
+          );
+          await Promise.allSettled(waitUntilPromises);
+          assertEquals(res.status, 503);
+          assertEquals(webhooks.length, 0);
+          assertEquals(postMetadata.final_notified_at, undefined);
+          assertEquals(recordStoryCalls, 0, "an existing Story row must never be recorded again");
+          const withheld = (reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown> | undefined;
+          assertEquals(typeof withheld, "object", "the withheld notification must be recorded on the Reel row");
+          assertEquals(typeof withheld?.first_withheld_at, "string");
+          assertEquals(typeof withheld?.give_up_at, "string");
+          assertEquals(withheld?.attempts, 1);
+
+          // The reconciler finds that row by itself and dispatches it.
+          includeStoryInList = true;
+          nowMs += 60_001;
+          const summary = await runReconcile(createReconcilePorts());
+          await Promise.allSettled(waitUntilPromises);
+          for (let i = 0; i < 20 && webhooks.filter((w) => w.event === "post.completed").length === 0; i++) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          assertEquals(summary.claimed, 1, "the reconciler must discover the withheld notification on its own");
+          assertEquals(summary.resume_errors, 0);
+          assertEquals(finalNotifiedClaims, 1, "the notification must be claimed exactly once");
+          assertEquals(typeof postMetadata.final_notified_at, "string");
+          assertEquals(
+            (reelRow.response_data as Record<string, unknown>)[CANDIDATE_LESS_RETRY_KEY],
+            undefined,
+            "a delivered notification must clear its retry state",
+          );
+          assertEquals(recordStoryCalls, 0, "an existing Story row must never be recorded again");
+          const completedHooks = webhooks.filter((w) => w.event === "post.completed");
+          assertEquals(completedHooks.length, 1);
+          const completedData = completedHooks[0].data as {
+            platform_results_list?: Array<{ platform: string; status: string }>;
+          };
+          assertEquals(
+            [...(completedData?.platform_results_list ?? [])].map((r) => `${r.platform}:${r.status}`).sort(),
+            ["instagram:failed", "instagram:success"],
+          );
+        } finally {
+          Date.now = realNow;
           if (previousWaitUntil) {
             (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
           } else {

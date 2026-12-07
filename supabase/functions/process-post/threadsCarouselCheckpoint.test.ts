@@ -291,10 +291,12 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
       const stats1 = harness.getStats();
       assertEquals(stats1.parentCreates, 1);
       assertEquals(stats1.publishedCreationIds, [], "must not publish during first resume while parent is still processing");
-      assert(stats1.patchedDeferreds.length >= 2, "expected parent checkpoint PATCH and still-processing reschedule PATCH");
-      assertEquals(stats1.patchedDeferreds[0].container_id, "parent-1");
-      assertEquals("carousel_children" in stats1.patchedDeferreds[0], false, "checkpointContainer must delete obsolete carousel_children");
-      assertEquals(stats1.patchedDeferreds[0].custom_preserve, customPreserve);
+      assert(stats1.patchedDeferreds.length >= 3, "expected execution claim PATCH, parent checkpoint PATCH and still-processing reschedule PATCH");
+      assertEquals(stats1.patchedDeferreds[0].container_id, "child-1");
+      assertEquals(typeof stats1.patchedDeferreds[0].execution_id, "string");
+      assertEquals(stats1.patchedDeferreds[1].container_id, "parent-1");
+      assertEquals("carousel_children" in stats1.patchedDeferreds[1], false, "checkpointContainer must delete obsolete carousel_children");
+      assertEquals(stats1.patchedDeferreds[1].custom_preserve, customPreserve);
 
       const finalDeferred = harness.getRow().response_data.deferred as Record<string, unknown>;
       assertEquals(finalDeferred.container_id, "parent-1");
@@ -352,7 +354,7 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
         const row = harness.getRow();
         if (mode === "lease_renewed") {
           assertEquals(res.status, 503);
-          assertEquals(stats.patchAttempts, 0);
+          assertEquals(stats.patchAttempts, 1, "only the execution claim wrote before the lease was found stolen");
           assertEquals(stats.publishedCreationIds, []);
           assertEquals((row.response_data.deferred as Record<string, unknown>).container_id, "child-1");
           assert(stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost"));
@@ -425,10 +427,16 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
       assertEquals(stats.publishedCreationIds, ["parent-1"]);
       assertEquals(stats.settleCalls, 1);
       assertEquals(harness.getRow().status, "success");
-      assertEquals(stats.patchedDeferreds.length, 2, "checkpoint PATCH + markFollowUpsStarted PATCH");
-      assertEquals(stats.patchedDeferreds[0].claimed_until, expectedRenewedLease);
+      assertEquals(
+        stats.patchedDeferreds.length,
+        4,
+        "execution claim PATCH + checkpoint PATCH + publish claim PATCH + markFollowUpsStarted PATCH",
+      );
+      assertEquals(stats.patchedDeferreds[0].claimed_until, shortLease, "the execution claim takes the lease it was given");
       assertEquals(stats.patchedDeferreds[1].claimed_until, expectedRenewedLease);
-      assertEquals(typeof stats.patchedDeferreds[1].followups_started_at, "string");
+      assertEquals(stats.patchedDeferreds[2].claimed_until, expectedRenewedLease);
+      assertEquals(stats.patchedDeferreds[3].claimed_until, expectedRenewedLease);
+      assertEquals(typeof stats.patchedDeferreds[3].followups_started_at, "string");
     });
 
     await test.step("transient DB read/write errors and 3-attempt CAS exhaustion return 503 without settling failed (PRRT_kwDOTBx00c7AGRLG)", async () => {
@@ -550,8 +558,111 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
       assertEquals(stats.publishedCreationIds, ["parent-1"], "must publish once after renewing short lease");
       assertEquals(stats.settleCalls, 1);
       assertEquals(harness.getRow().status, "success");
-      assertEquals(stats.patchAttempts, 1, "beforeSend guard must renew short lease once via CAS PATCH");
-      assertEquals(stats.patchedDeferreds[0].claimed_until, expectedRenewedLease);
+      assertEquals(stats.patchAttempts, 2, "execution claim PATCH + beforeSend publish claim PATCH");
+      assertEquals(stats.patchedDeferreds[1].claimed_until, expectedRenewedLease);
+      assertEquals(typeof stats.patchedDeferreds[1].publish_attempt_id, "string");
+    });
+
+    await test.step("a dispatch whose reconciliation lease changed never reaches the provider (#681)", async () => {
+      const nowMs = Date.now();
+      const harness = createCarouselHarness(
+        nowMs,
+        { container_id: "parent-1", carousel_children: undefined },
+        { finishParentImmediately: true },
+      );
+      const res = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({
+            post_id: POST,
+            resume_platform_post_id: ROW_ID,
+            expected_claimed_until: new Date(nowMs - 60_000).toISOString(),
+          }),
+        }),
+        { now: () => nowMs },
+      );
+      const stats = harness.getStats();
+      assertEquals(res.status, 200);
+      assertEquals(stats.publishedCreationIds, [], "a stale lease must never reach the provider");
+      assertEquals(stats.parentCreates, 0);
+      assertEquals(stats.settleCalls, 0);
+      assert(
+        stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_resume_lease_mismatch"),
+        "a changed lease must be audited",
+      );
+    });
+
+    await test.step("two resumes that share one lease publish the container only once (#681)", async () => {
+      const nowMs = Date.now();
+      const harness = createCarouselHarness(
+        nowMs,
+        { container_id: "parent-1", carousel_children: undefined },
+        { finishParentImmediately: true },
+      );
+      const lease = new Date(nowMs + 120_000).toISOString();
+      const body = JSON.stringify({
+        post_id: POST,
+        resume_platform_post_id: ROW_ID,
+        expected_claimed_until: lease,
+      });
+      const first = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body,
+        }),
+        { now: () => nowMs },
+      );
+      assertEquals(first.status, 200);
+      assertEquals(harness.getStats().publishedCreationIds, ["parent-1"]);
+
+      const second = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body,
+        }),
+        { now: () => nowMs },
+      );
+      const stats = harness.getStats();
+      assertEquals(second.status, 200);
+      assertEquals(stats.publishedCreationIds, ["parent-1"], "the container must be published exactly once");
+      assertEquals(stats.settleCalls, 1, "the row must be settled exactly once");
+    });
+
+    await test.step("a resume whose row another execution owns waits instead of publishing (#681)", async () => {
+      const nowMs = Date.now();
+      const harness = createCarouselHarness(
+        nowMs,
+        {
+          container_id: "parent-1",
+          carousel_children: undefined,
+          execution_id: "other-execution",
+          execution_claimed_until: new Date(nowMs + 120_000).toISOString(),
+        },
+        { finishParentImmediately: true },
+      );
+      const res = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({
+            post_id: POST,
+            resume_platform_post_id: ROW_ID,
+            expected_claimed_until: new Date(nowMs + 120_000).toISOString(),
+          }),
+        }),
+        { now: () => nowMs },
+      );
+      const stats = harness.getStats();
+      assertEquals(res.status, 200);
+      assertEquals(stats.publishedCreationIds, [], "another execution owns this lease, so this run publishes nothing");
+      assertEquals(stats.settleCalls, 0);
+      assert(
+        stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "threads_carousel_execution_refused"),
+        "a refused execution claim must be audited",
+      );
     });
   } finally {
     globalThis.fetch = previousFetch;
