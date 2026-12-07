@@ -31,6 +31,51 @@ Deno.test("a Codex entry this parser cannot read no longer costs the whole catal
   assertEquals(result.incomplete, true);
 });
 
+Deno.test("a null entry in the Codex catalogue keeps the catalogue incomplete", async () => {
+  const result = await listLiveOAuthModels(
+    "openai-codex",
+    "codex-tok",
+    async () => Response.json({
+      models: [
+        null,
+        { slug: "gpt-5.6-luna", display_name: "GPT-5.6 Luna", visibility: "list", priority: 1 },
+      ],
+    }),
+  );
+
+  // An entry that is not an object at all cannot be read either, so it counts
+  // as unreadable: the catalogue stays incomplete and nothing is retired on
+  // the strength of it.
+  assertEquals(result.source, "fallback");
+  assertEquals(result.partial, true);
+  assertEquals(result.error, "Invalid model catalogue response");
+  assertEquals(result.incomplete, true);
+  // The model that could be read still reaches the catalogue.
+  assertEquals(result.models.map((m) => m.id), ["gpt-5.6-luna"]);
+});
+
+Deno.test("two entries that name the same model are synced once", async () => {
+  const result = await listLiveOAuthModels(
+    "openai-codex",
+    "codex-tok",
+    async () => Response.json({
+      models: [
+        { slug: "gpt-5.6-luna", display_name: "GPT-5.6 Luna", visibility: "list", priority: 1 },
+        { id: "gpt-5.6-luna", display_name: "GPT-5.6 Luna again", visibility: "list", priority: 2 },
+      ],
+    }),
+  );
+
+  // A duplicated model_id fails the whole sync, so the first entry keeps it.
+  assertEquals(result.models.map((m) => m.id), ["gpt-5.6-luna"]);
+
+  const mapped = toMappedOAuthCatalog([
+    { id: "gpt-5.6-luna", name: "Luna", description: null, contextWindow: null },
+    { id: "gpt-5.6-luna", name: "Luna again", description: null, contextWindow: null },
+  ]);
+  assertEquals(mapped.models.map((m) => m.model_id), ["gpt-5.6-luna"]);
+});
+
 Deno.test("a Codex payload that names no model at all is still refused", async () => {
   const result = await listLiveOAuthModels(
     "openai-codex",

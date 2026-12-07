@@ -70,6 +70,21 @@ function codexModelArray(body: unknown): unknown[] | null {
   return null;
 }
 
+/**
+ * The catalogue names a model by one id, and two entries can carry the same
+ * one under different keys (the Codex catalogue is read from four of them).
+ * A duplicated id fails the whole sync, so the first entry keeps the id and
+ * the rest are dropped.
+ */
+function dedupeById(models: ListedOAuthModel[]): ListedOAuthModel[] {
+  const seen = new Set<string>();
+  return models.filter((model) => {
+    if (seen.has(model.id)) return false;
+    seen.add(model.id);
+    return true;
+  });
+}
+
 function codexModelId(entry: Record<string, unknown>): string {
   // The Codex catalogue names a model by slug. Every known spelling is read,
   // because an entry this parser cannot name must not cost the catalogue: a
@@ -113,8 +128,13 @@ function parseCodexModelsPayload(body: unknown): { models: ListedOAuthModel[]; u
     .filter((m) => !m.hidden && m.id.length > 0)
     .sort((a, b) => a.priority - b.priority)
     .map(({ priority: _p, hidden: _h, ...rest }) => rest);
-  const unreadable = items.filter((m) => !isHidden(m) && !codexModelId(m)).length;
-  return { models, unreadable };
+  // An entry that is not an object at all cannot be read either: a null or a
+  // primitive in the list is an entry nobody could name, so it counts as
+  // unreadable. A list that carries one stays incomplete, and an incomplete
+  // catalogue never retires a row.
+  const unreadableNames = items.filter((m) => !isHidden(m) && !codexModelId(m)).length;
+  const unreadable = unreadableNames + (rawList.length - items.length);
+  return { models: dedupeById(models), unreadable };
 }
 
 /**
@@ -492,8 +512,11 @@ export async function listLiveOAuthModels(
  * provider dropped it.
  */
 export function toMappedOAuthCatalog(models: ListedOAuthModel[], options: { addOnly?: boolean } = {}): MappedCatalog {
-  const base = mapIdOnlyChatCatalog(models.map((m) => ({ id: m.id, name: m.name })));
-  const sourceById = new Map(models.map((m) => [m.id, m]));
+  // Two entries can name the same model. A duplicated model_id fails the whole
+  // sync, so the catalogue is deduplicated before it is planned.
+  const unique = dedupeById(models);
+  const base = mapIdOnlyChatCatalog(unique.map((m) => ({ id: m.id, name: m.name })));
+  const sourceById = new Map(unique.map((m) => [m.id, m]));
   const catalogModels: CatalogModel[] = base.models.map((cm) => {
     const src = sourceById.get(cm.model_id);
     const metadata: Record<string, unknown> = { ...cm.metadata };
@@ -545,6 +568,12 @@ export interface ModelListSnapshot {
   models: string[];
   syncedAt: string | null;
   error: string | null;
+  /**
+   * A read problem the sync still absorbed. The catalogue was written, so
+   * this is a warning and not a failure: a caller that reads it as an error
+   * throws on a sync that did happen.
+   */
+  warning?: string | null;
 }
 
 export interface OAuthModelStatusDeps {
@@ -809,7 +838,10 @@ export async function listOAuthModelsWithStatus(
         return {
           models: postSync.models.map((m) => m.id),
           syncedAt: report?.synced_at ?? postSync.syncedAt ?? new Date(now).toISOString(),
-          error: live.error,
+          // The catalogue was written. A read problem the sync absorbed is a
+          // warning, so the caller does not read a completed sync as a failure.
+          error: null,
+          warning: live.error,
         };
       } catch (syncErr) {
         let refreshed: Awaited<ReturnType<typeof readSyncedOAuthModels>>;

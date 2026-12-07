@@ -1339,6 +1339,8 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: a malformed catalogue is refused as a whole, a
       // the whole catalogue being frozen at the models it already had.
       mixedSource: "fallback" as const,
       mixedError: "Invalid model catalogue response" as string | null,
+      // The catalogue was written, so the read problem travels as a warning.
+      mixedWarning: "Invalid model catalogue response" as string | null,
       mixedIncomplete: true as boolean | undefined,
       syncsCatalogue: true,
     },
@@ -1354,6 +1356,7 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: a malformed catalogue is refused as a whole, a
       // not at all, so a malformed payload never reaches the catalogue.
       mixedSource: "fallback" as const,
       mixedError: "Invalid model catalogue response" as string | null,
+      mixedWarning: null as string | null,
       mixedIncomplete: undefined as boolean | undefined,
       syncsCatalogue: false,
     },
@@ -1391,7 +1394,11 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: a malformed catalogue is refused as a whole, a
       true,
       true,
     );
-    assertEquals(snap.error, c.mixedError, c.provider);
+    // A catalogue that was written is not a failure: the read problem travels
+    // as a warning, and the error stays empty. A client that reads it as an
+    // error throws on a sync that did happen.
+    assertEquals(snap.error, c.syncsCatalogue ? null : c.mixedError, c.provider);
+    assertEquals(snap.warning ?? null, c.syncsCatalogue ? c.mixedWarning : null, c.provider);
     if (c.syncsCatalogue) {
       // A partly read catalogue is written additively: the models it names are
       // added and refreshed, and nothing is retired on the strength of an entry
