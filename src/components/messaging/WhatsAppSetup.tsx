@@ -431,6 +431,14 @@ export interface WhatsAppQrReconnectLock {
   /** Takes the owner's QR slot for an onboarding, or null when the slot is taken. */
   tryAcquireOnboarding?: () => (() => void) | null;
   /**
+   * Moves the owner's attempt counter.
+   *
+   * A scanner that is opened without a request of its own is an attempt too: it
+   * supersedes the attempt whose result is still on its way, so that result is
+   * dropped instead of racing the scanner that is already open.
+   */
+  bumpAttempt?: () => void;
+  /**
    * The provisioned account id that is still waiting to be scanned, or null.
    *
    * It stays until the scanner completes, the owner dismisses it, or the session ends,
@@ -993,6 +1001,12 @@ export function WhatsAppSetup({
     opener: HTMLElement | null,
     isCurrentAttempt: () => boolean,
   ) => {
+    // A newer attempt, an ended session or another owner already took over: this
+    // timeout belongs to an attempt that has been superseded, so it neither shows a
+    // toast for an owner who is not looking at it nor spends a read under the owner
+    // who took over.
+    if (!isCurrentAttempt() || latestOwnerIdRef.current !== ownerId) return;
+
     // The component is gone: there is nobody to show a scanner to, and the account
     // lists are all that is left to refresh. The owner is told right away instead of
     // waiting out a reconciliation whose result nobody could act on.
@@ -1078,6 +1092,11 @@ export function WhatsAppSetup({
       if ((live.qrReconnectLock?.onboardingBusy ?? false)) return;
       if (live.focusedAccountId && live.focusedAccountId !== provisionedAccountId) return;
       if (live.qrReconnectLock?.pendingProvisionedAccountId !== provisionedAccountId) return;
+      // Opening the scanner is an attempt of its own: it supersedes a reconnect whose
+      // reconciliation has not settled yet, so that reconciliation is dropped instead
+      // of reporting a failure over the scanner that is already open.
+      live.qrReconnectLock?.bumpAttempt?.();
+      internalQrAttemptSeqRef.current += 1;
       resumedProvisionedAccountRef.current = provisionedAccountId;
       openQrScanner(provisionedAccountId);
     };

@@ -263,6 +263,17 @@ type SetupQrOperationLock =
 
 const setupQrReconnectLocksByUser = new Map<string, SetupQrOperationLock>();
 const userSessionEpochs = new Map<string, number>();
+/**
+ * How many QR attempts each owner has started, per owner scope.
+ *
+ * The counter lives above the component because an attempt outlives the component that
+ * started it: the owner can leave the Setup route and come back while the attempt's
+ * reconciliation is still running, and the attempt that comes back has to be able to
+ * tell that the result it is waiting for belongs to an attempt that has been
+ * superseded. A counter kept inside the component would be reset by the remount, and
+ * the superseded attempt would look current again.
+ */
+const userQrAttemptSeqs = new Map<string, number>();
 const setupQrReconnectListeners = new Set<() => void>();
 /**
  * A `create_and_get_qr` that provisioned an account while its component was unmounted.
@@ -292,11 +303,26 @@ function notifyQrReconnectListeners(): void {
   }
 }
 
+/**
+ * Moves the attempt counter of one owner scope.
+ *
+ * Every attempt moves it, so a guard that was captured for an earlier attempt stops
+ * answering "yes" as soon as a newer attempt starts, no matter which component
+ * instance the newer attempt was started from.
+ */
+function bumpSetupQrAttemptSeq(userScopeKey: string): void {
+  userQrAttemptSeqs.set(userScopeKey, (userQrAttemptSeqs.get(userScopeKey) ?? 0) + 1);
+}
+
 function invalidateUserSetupSession(
   userScopeKey: string,
   options?: { clearActiveIfMatching?: boolean },
 ): void {
   userSessionEpochs.set(userScopeKey, (userSessionEpochs.get(userScopeKey) ?? 0) + 1);
+  // Every attempt that ran under the ended session is dead, so the attempt counter of
+  // this scope moves with the epoch. A new session starts its attempts from a counter
+  // no earlier capture can match.
+  bumpSetupQrAttemptSeq(userScopeKey);
   if (options?.clearActiveIfMatching && activeSetupUserScope === userScopeKey) {
     activeSetupUserScope = null;
   }
@@ -418,6 +444,10 @@ function tryAcquireSetupQrReconnectLock(
   if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
   const token = Symbol(accountId);
   setupQrReconnectLocksByUser.set(userScopeKey, { kind: "reconnect", accountId, token });
+  // Taking the slot starts an attempt, so the attempt counter of this owner moves: a
+  // result that belongs to an earlier attempt can no longer be applied, not even when
+  // the earlier attempt was started by a component instance that has been unmounted.
+  bumpSetupQrAttemptSeq(userScopeKey);
   notifyQrReconnectListeners();
   return () => {
     const current = setupQrReconnectLocksByUser.get(userScopeKey);
@@ -436,6 +466,9 @@ function tryAcquireSetupQrOnboardingLock(userScopeKey: string): (() => void) | n
   if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
   const token = Symbol("qr-onboarding");
   setupQrReconnectLocksByUser.set(userScopeKey, { kind: "onboarding", token });
+  // An onboarding is an attempt of its own, so it moves the attempt counter too: the
+  // result of a reconnect that is still running must not be applied after it.
+  bumpSetupQrAttemptSeq(userScopeKey);
   notifyQrReconnectListeners();
   return () => {
     const current = setupQrReconnectLocksByUser.get(userScopeKey);
@@ -699,44 +732,15 @@ export default function Setup() {
     getSessionEpochSnapshot,
     getSessionEpochSnapshot,
   );
-  // The sequence of QR attempts under the scope this page renders for. Every attempt
-  // moves it, so a result that arrives after a newer attempt started can be told
-  // apart from the one it belongs to.
-  const qrAttemptSeqRef = useRef(0);
-  const qrAttemptScopeRef = useRef<string | null>(null);
-  const qrAttemptEpochRef = useRef<number | null>(null);
-  // A scope change or a new session epoch invalidates every attempt that was captured
-  // under the old one, so the counter moves and the old captures stop matching.
-  const syncQrAttemptScope = useCallback((scope: string, epoch: number) => {
-    if (qrAttemptScopeRef.current !== scope || qrAttemptEpochRef.current !== epoch) {
-      qrAttemptScopeRef.current = scope;
-      qrAttemptEpochRef.current = epoch;
-      qrAttemptSeqRef.current += 1;
-    }
-  }, []);
+  // The QR attempts of the scope this page renders for are counted above the
+  // component, so a route remount does not hand a superseded attempt a fresh counter.
   const tryAcquireQrReconnectLock = useCallback(
-    (accountId: string) => {
-      const release = tryAcquireSetupQrReconnectLock(userScopeKey, accountId);
-      if (!release) return null;
-      // Taking the lock starts an attempt, so the attempt counter moves: a result
-      // that belongs to an earlier attempt can no longer be applied.
-      syncQrAttemptScope(userScopeKey, sessionEpoch);
-      qrAttemptSeqRef.current += 1;
-      return release;
-    },
-    [userScopeKey, sessionEpoch, syncQrAttemptScope],
+    (accountId: string) => tryAcquireSetupQrReconnectLock(userScopeKey, accountId),
+    [userScopeKey],
   );
   const tryAcquireQrOnboardingLock = useCallback(
-    () => {
-      const release = tryAcquireSetupQrOnboardingLock(userScopeKey);
-      if (!release) return null;
-      // An onboarding supersedes a reconnect that may still be running, so it moves
-      // the attempt counter as well.
-      syncQrAttemptScope(userScopeKey, sessionEpoch);
-      qrAttemptSeqRef.current += 1;
-      return release;
-    },
-    [userScopeKey, sessionEpoch, syncQrAttemptScope],
+    () => tryAcquireSetupQrOnboardingLock(userScopeKey),
+    [userScopeKey],
   );
   const getPendingProvisionedAccountIdSnapshot = useCallback(
     () => readPendingProvisionedOnboarding(userScopeKey),
@@ -769,17 +773,30 @@ export default function Setup() {
    * are all the ones the attempt started under. A newer reconnect, a newer onboarding
    * or a scope that moved on makes it answer "no", so a superseded result is dropped
    * instead of shown.
+   *
+   * The attempt counter is read from the store above the component, so an attempt that
+   * was started before the owner left the route is still recognised as superseded
+   * after the owner comes back and starts a new one.
    */
   const captureAttemptGuard = useCallback(() => {
-    syncQrAttemptScope(userScopeKey, sessionEpoch);
     const startUserScope = userScopeKey;
-    const startUserEpoch = sessionEpoch;
-    const startAttemptSeq = qrAttemptSeqRef.current;
+    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
+    const startAttemptSeq = userQrAttemptSeqs.get(startUserScope) ?? 0;
     return () =>
       activeSetupUserScope === startUserScope &&
       (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch &&
-      qrAttemptSeqRef.current === startAttemptSeq;
-  }, [userScopeKey, sessionEpoch, syncQrAttemptScope]);
+      (userQrAttemptSeqs.get(startUserScope) ?? 0) === startAttemptSeq;
+  }, [userScopeKey]);
+  /**
+   * Moves the attempt counter of the owner this page renders for.
+   *
+   * A scanner that is opened for a provisioned account is an attempt of its own, so it
+   * has to supersede the attempt whose result is still on its way.
+   */
+  const bumpQrAttempt = useCallback(
+    () => bumpSetupQrAttemptSeq(userScopeKey),
+    [userScopeKey],
+  );
   /**
    * A guard for a request whose result must not outlive the session that started it.
    *
@@ -837,11 +854,13 @@ export default function Setup() {
       captureLiveSessionGuard,
       onboardingBusy: qrOnboardingBusy,
       tryAcquireOnboarding: tryAcquireQrOnboardingLock,
+      bumpAttempt: bumpQrAttempt,
       pendingProvisionedAccountId,
       clearProvisionedAccount: clearProvisionedAccountId,
       sessionEpoch,
     }),
     [
+      bumpQrAttempt,
       captureAttemptGuard,
       captureLiveSessionGuard,
       captureSessionGuard,

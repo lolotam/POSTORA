@@ -347,6 +347,20 @@ function makeDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+/**
+ * The owner and the owner-scoped read are shared by every suite in this file.
+ *
+ * They are reset before every test, whatever the previous test left behind, so a suite
+ * that does not care about the owner cannot inherit another suite's owner, and a
+ * pending read cannot answer a later test.
+ */
+beforeEach(() => {
+  authOwner.id = "user-1";
+  accountRead.data = null;
+  accountRead.error = null;
+  accountRead.resolveNext = null;
+});
+
 function LocationObserver({ onChange }: { onChange: (loc: { pathname: string; search: string }) => void }) {
   const location = useLocation();
   onChange({ pathname: location.pathname, search: location.search });
@@ -2830,6 +2844,199 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
       }
     },
   );
+
+  it("drops Attempt #1 late connected reconciliation outcome after a full Setup route unmount/remount and an Attempt #2 start (PRRT_kwDOTBx00c7AbJnn)", async () => {
+    const dbDeferred = makeDeferred<{
+      data: { id: string; is_active: boolean | null } | null;
+      error: { message: string } | null;
+    }>();
+    accountRead.resolveNext = () => dbDeferred.promise;
+
+    // The list of numbers is read again whenever the account lists are refreshed, so a
+    // refresh that belongs to a dropped attempt is visible here.
+    const qrListFetch = vi.fn(() => Promise.resolve(reconnectableState.qr));
+    reconnectableState.fetchQr = qrListFetch;
+
+    let reconnectCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return new Promise<never>(() => {});
+        }
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+          error: null,
+        });
+      }
+      if (action === "get_qr_status") {
+        return reconnectCalls < 2
+          ? Promise.resolve({ data: { qr: null, state: null }, error: null })
+          : Promise.resolve({
+              data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+              error: null,
+            });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const initialRow = screen.getByTestId("reconnectable-account");
+      fireEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Leave the Setup route entirely: the page that owns the attempt counter is
+      // unmounted, so a counter kept inside it would start over.
+      fireEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Come back to the Setup route.
+      fireEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const remountedRow = screen.getByTestId("reconnectable-account");
+      const remountedReconnectBtn = within(remountedRow).getByRole("button", { name: "Reconnect" });
+      expect(remountedReconnectBtn).toBeEnabled();
+
+      // Start Attempt #2 while Attempt #1's reconciliation is still pending.
+      fireEvent.click(remountedReconnectBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      const fetchesBefore = qrListFetch.mock.calls.length;
+
+      // Attempt #1's reconciliation settles as connected, but Attempt #2 superseded it.
+      await act(async () => {
+        dbDeferred.resolve({ data: { id: "qr-acc-1", is_active: true }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      // A dropped attempt does not refresh the account lists either.
+      expect(qrListFetch.mock.calls.length).toBe(fetchesBefore);
+    } finally {
+      dbDeferred.resolve({ data: null, error: null });
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops Attempt #1 late unknown reconciliation outcome after a full Setup route unmount/remount and an Attempt #2 start (PRRT_kwDOTBx00c7AbJnn)", async () => {
+    const dbDeferred = makeDeferred<{
+      data: { id: string; is_active: boolean | null } | null;
+      error: { message: string } | null;
+    }>();
+    const attempt1StatusDeferred = makeDeferred<{
+      data: { qr: string | null; state: string | null } | null;
+      error: { message: string } | null;
+    }>();
+    accountRead.resolveNext = () => dbDeferred.promise;
+
+    let reconnectCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return new Promise<never>(() => {});
+        }
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+          error: null,
+        });
+      }
+      if (action === "get_qr_status") {
+        // Only Attempt #1 reads the bridge status while it is still reconciling; the
+        // scanner of Attempt #2 polls it too, so it answers from then on.
+        return reconnectCalls < 2
+          ? attempt1StatusDeferred.promise
+          : Promise.resolve({
+              data: { success: true, social_account_id: "qr-acc-1", qr: "attempt-2-qr", state: "connecting" },
+              error: null,
+            });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const initialRow = screen.getByTestId("reconnectable-account");
+      fireEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // The account is not active, so Attempt #1 asks the bridge for the code it
+      // holds, and that read stays pending.
+      await act(async () => {
+        dbDeferred.resolve({ data: { id: "qr-acc-1", is_active: false }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Leave the Setup route entirely: the page that owns the attempt counter is
+      // unmounted, so a counter kept inside it would start over.
+      fireEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Come back to the Setup route.
+      fireEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const remountedRow = screen.getByTestId("reconnectable-account");
+      const remountedReconnectBtn = within(remountedRow).getByRole("button", { name: "Reconnect" });
+      expect(remountedReconnectBtn).toBeEnabled();
+
+      // Start Attempt #2 while Attempt #1's reconciliation is still pending.
+      fireEvent.click(remountedReconnectBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      // Attempt #1's reconciliation finds nothing, but Attempt #2 superseded it, so no
+      // failure is reported over the scanner that is already open.
+      await act(async () => {
+        attempt1StatusDeferred.resolve({ data: null, error: { message: "late bridge fail" } });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    } finally {
+      dbDeferred.resolve({ data: null, error: null });
+      attempt1StatusDeferred.resolve({ data: null, error: null });
+      vi.useRealTimers();
+    }
+  });
 
   it("scopes the route-level reconnect lock by authenticated user so switching users without reload never inherits or clobbers another user's lock (Issue #644)", async () => {
     const userADeferred = makeDeferred<{

@@ -1809,6 +1809,91 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     }
   });
 
+  it("drops an in-flight timeout reconciliation when a pending provisioned scanner is opened (PRRT_kwDOTBx00c7AbJnn)", async () => {
+    mockMetaAccounts.current = [];
+    const dbDeferred = makeDeferred<{
+      data: { id: string; is_active: boolean | null } | null;
+      error: { message: string } | null;
+    }>();
+    accountRead.resolveNext = () => dbDeferred.promise;
+
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({ data: { qr: null, state: null }, error: null });
+      }
+      // The reconnect never settles on its own: only the client deadline ends it.
+      return new Promise<never>(() => {});
+    });
+
+    // The attempt counter of the owner. Taking the QR slot starts an attempt, and a
+    // scanner that is opened for a provisioned account is an attempt too, so both move
+    // it and a guard captured for an earlier attempt stops matching.
+    let attemptSeq = 0;
+    const bumpAttempt = vi.fn(() => {
+      attemptSeq += 1;
+    });
+    const makeLock = (pendingProvisionedAccountId: string | null): WhatsAppQrReconnectLock => ({
+      reconnectingId: null,
+      tryAcquire: () => {
+        attemptSeq += 1;
+        return () => {};
+      },
+      captureAttemptGuard: () => {
+        const captured = attemptSeq;
+        return () => attemptSeq === captured;
+      },
+      bumpAttempt,
+      onboardingBusy: false,
+      pendingProvisionedAccountId,
+    });
+
+    const onReconnected = vi.fn();
+
+    vi.useFakeTimers();
+    try {
+      const view = renderSetup(makeLock(null));
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // A provisioned account is waiting to be scanned, so its scanner opens while the
+      // timed-out attempt's reconciliation is still running.
+      view.rerender(
+        <QueryClientProvider client={currentQueryClient}>
+          <MemoryRouter>
+            <WhatsAppSetup
+              connectedAccounts={[]}
+              onReconnected={onReconnected}
+              qrReconnectLock={makeLock("wa-new-1")}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1");
+
+      // The late reconciliation settles as connected, but the scanner that is already
+      // open superseded that attempt, so the outcome is dropped.
+      await act(async () => {
+        dbDeferred.resolve({ data: { id: "qr-acc-1", is_active: true }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(onReconnected).not.toHaveBeenCalled();
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1");
+    } finally {
+      dbDeferred.resolve({ data: null, error: null });
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["connected", "qr_ready"] as const)(
     "drops Attempt #1 late %s reconciliation outcome when the owner switches before it settles (PRRT_kwDOTBx00c7ACRVM)",
     async (lateOutcome) => {
