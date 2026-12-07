@@ -24,6 +24,8 @@ export interface ModelListSnapshot {
   models: string[];
   syncedAt: string | null;
   error: string | null;
+  /** A read problem the sync absorbed: the catalogue was written anyway. */
+  warning?: string | null;
 }
 
 /** Everything the handler touches, injected so the boundary stays testable. */
@@ -344,10 +346,31 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
       if ((row?.status ?? "not_connected") !== "connected") {
         return refusal(deps, "sync_models", "not_connected", userId, 409);
       }
+      // A provider the admin switched off is refused like a disconnected one:
+      // its catalogue must not be refreshed behind the admin's back.
+      const info = await deps.providerInfo(OAUTH_PROVIDER_CODE[request.oauth_provider]);
+      if (!info.active) {
+        return refusal(deps, "sync_models", "provider_inactive", userId, 409);
+      }
+      // A failed list is answered with its stable code, never with the raw
+      // provider output, and it never throws out of the handler.
       const snapshot = deps.listModelsWithStatus
-        ? await deps.listModelsWithStatus(request.oauth_provider, true, true)
+        ? await deps.listModelsWithStatus(request.oauth_provider, true, true).catch(
+          (err): ModelListSnapshot => ({
+            models: [],
+            syncedAt: null,
+            error: err instanceof AiOAuthError ? err.code : "model_list_failed",
+          }),
+        )
         : { models: [], syncedAt: null, error: "model_list_failed" };
-      return json({ models: snapshot.models.length, synced_at: snapshot.syncedAt, error: snapshot.error });
+      return json({
+        models: snapshot.models.length,
+        synced_at: snapshot.syncedAt,
+        error: snapshot.error,
+        // A read problem the sync absorbed travels as a warning: the client
+        // shows it, but it does not read a written catalogue as a failure.
+        ...(snapshot.warning ? { warning: snapshot.warning } : {}),
+      });
     }
     case "test": {
       const result = await deps.test(request.oauth_provider, request.model_id);

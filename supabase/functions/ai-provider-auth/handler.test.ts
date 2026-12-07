@@ -242,6 +242,79 @@ Deno.test("disconnect calls delete and works regardless of the flag", async () =
   assertEquals(deleted, "anthropic");
 });
 
+Deno.test("sync_models refuses a non-admin with 403 and a refusal log row", async () => {
+  const refusals: Array<{ action: string; reason: string; userId: string | null }> = [];
+  const response = await callHandler({ action: "sync_models", oauth_provider: "anthropic" }, baseDeps({
+    isAdmin: async () => false,
+    logRefusal: async (details) => {
+      refusals.push(details);
+    },
+  }));
+  assertEquals(response.status, 403);
+  assertEquals((await response.json()).error, "not_admin");
+  assertEquals(refusals, [{ action: "sync_models", reason: "not_admin", userId: USER_ID }]);
+});
+
+Deno.test("sync_models refuses a provider the admin switched off with 409 provider_inactive", async () => {
+  const refusals: Array<{ action: string; reason: string; userId: string | null }> = [];
+  const response = await callHandler({ action: "sync_models", oauth_provider: "anthropic" }, baseDeps({
+    providerInfo: async (providerCode) => ({
+      name: "Anthropic API",
+      active: providerCode !== "claude",
+    }),
+    logRefusal: async (details) => {
+      refusals.push(details);
+    },
+  }));
+  assertEquals(response.status, 409);
+  assertEquals((await response.json()).error, "provider_inactive");
+  assertEquals(refusals, [{ action: "sync_models", reason: "provider_inactive", userId: USER_ID }]);
+});
+
+Deno.test("sync_models refuses a provider that is not connected with 409 not_connected", async () => {
+  const refusals: Array<{ action: string; reason: string; userId: string | null }> = [];
+  const response = await callHandler({ action: "sync_models", oauth_provider: "openai-codex" }, baseDeps({
+    logRefusal: async (details) => {
+      refusals.push(details);
+    },
+  }));
+  assertEquals(response.status, 409);
+  assertEquals((await response.json()).error, "not_connected");
+  assertEquals(refusals, [{ action: "sync_models", reason: "not_connected", userId: USER_ID }]);
+});
+
+Deno.test("sync_models answers with the synced catalogue and carries a read problem as a warning", async () => {
+  const response = await callHandler({ action: "sync_models", oauth_provider: "anthropic" }, baseDeps({
+    listModelsWithStatus: async () => ({
+      models: ["claude-sonnet-4-5", "claude-opus-5"],
+      syncedAt: "2026-12-01T00:00:00.000Z",
+      error: null,
+      warning: "Invalid model catalogue response",
+    }),
+  }));
+  assertEquals(response.status, 200);
+  // A catalogue that was written is not a failure: the read problem travels
+  // as a warning, and the error stays empty.
+  assertEquals(await response.json(), {
+    models: 2,
+    synced_at: "2026-12-01T00:00:00.000Z",
+    error: null,
+    warning: "Invalid model catalogue response",
+  });
+});
+
+Deno.test("sync_models answers a failed listing with its stable code and no provider output", async () => {
+  const response = await callHandler({ action: "sync_models", oauth_provider: "anthropic" }, baseDeps({
+    listModelsWithStatus: async () => {
+      throw new AiOAuthError("refresh_failed", "the stored token expired at 12:00");
+    },
+  }));
+  assertEquals(response.status, 200);
+  const body = await response.json();
+  assertEquals(body.error, "refresh_failed");
+  assertEquals(body.models, 0);
+});
+
 Deno.test("test returns ok and latency when the provider answers", async () => {
   const response = await callHandler(
     { action: "test", oauth_provider: "anthropic", model_id: "claude-sonnet-4-5" },
