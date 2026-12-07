@@ -65,9 +65,14 @@ import {
   WHATSAPP_OPERATION_IN_PROGRESS,
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
+import {
+  readBridgeWhatsAppQrStatus,
+  readOwnedWhatsAppQrAccountState,
+} from "@/lib/whatsappQrReconnect";
 import { WhatsAppAccountName, WhatsAppIsolatedLabel } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
 import { useUserRole } from "@/hooks/useUserRole";
+import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useWhatsAppTpStatus } from "@/hooks/useWhatsAppTpStatus";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -97,6 +102,16 @@ const QR_RECONNECT_NETWORK_SLACK_MS = 20_000;
  */
 export const QR_RECONNECT_TIMEOUT_MS =
   SERVER_EVOLUTION_WORST_CASE_MS + QR_RECONNECT_NETWORK_SLACK_MS;
+
+/**
+ * Upper bound on the reconciliation that follows a timed-out QR reconnect.
+ *
+ * A reconnect that runs past the client deadline often finished on the server: the
+ * account is either connected already, or the bridge stored a fresh QR for it. Both
+ * answers are worth reading back, but the owner must not wait for them forever, so
+ * the reconciliation gets its own short budget and fails closed when it runs out.
+ */
+export const QR_RECONNECT_RECONCILE_TIMEOUT_MS = 5_000;
 
 /**
  * Upper bound on the live-session read that guards a QR onboarding.
@@ -300,10 +315,112 @@ async function requestQrOnboarding(
   }
 }
 
+/**
+ * What a post-timeout reconciliation concluded about the account.
+ *
+ * `connected` means a fresh owner-scoped read proved the account is active, and
+ * `qr_ready` means the bridge holds a code the owner can still scan. `unknown` means
+ * nothing could be proven, so the owner is told the reconnect did not start.
+ */
+type QrReconnectReconcileOutcome =
+  | { outcome: "connected" }
+  | { outcome: "qr_ready" }
+  | { outcome: "unknown" };
+
+/**
+ * Reads back what actually happened to an account whose reconnect ran past the
+ * client deadline.
+ *
+ * The deadline says nothing about the server: the request may well have finished
+ * there. So the account is read back with a fresh, owner-scoped query, and when it
+ * is still not active the bridge is asked for the code it holds. Nothing is
+ * concluded from a cached or stale answer, and the whole read runs under one short
+ * budget: when the budget runs out the reads are aborted and the outcome stays
+ * unknown, which is the same answer as a reconciliation that found nothing.
+ */
+async function reconcileQrReconnectAfterTimeout(
+  accountId: string,
+  ownerId: string | null,
+): Promise<QrReconnectReconcileOutcome> {
+  // Without an owner there is no owner-scoped read to make, and an unscoped read
+  // could answer for somebody else's account, so the reconciliation fails closed.
+  if (!ownerId) return { outcome: "unknown" };
+
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<QrReconnectReconcileOutcome>((resolve) => {
+    timeoutId = setTimeout(() => {
+      controller.abort();
+      resolve({ outcome: "unknown" });
+    }, QR_RECONNECT_RECONCILE_TIMEOUT_MS);
+  });
+
+  try {
+    return await Promise.race([
+      readQrReconnectOutcome(accountId, ownerId, controller.signal),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * What one reconciliation run concluded.
+ *
+ * A read that fails proves nothing about the account, so it leaves the outcome
+ * unknown rather than reporting a state the server never confirmed.
+ */
+async function readQrReconnectOutcome(
+  accountId: string,
+  ownerId: string,
+  signal: AbortSignal,
+): Promise<QrReconnectReconcileOutcome> {
+  try {
+    const state = await readOwnedWhatsAppQrAccountState(accountId, ownerId, signal);
+    if (state === "active") return { outcome: "connected" };
+
+    // The account is not confirmed active, so the bridge is asked for the code it
+    // holds. It stored one before the client deadline whenever the provider answered
+    // in time, and that code is still the one the owner can scan.
+    const status = await readBridgeWhatsAppQrStatus(accountId, signal);
+    if (status.failed) return { outcome: "unknown" };
+
+    if (status.state?.toLowerCase() === "open") {
+      // The bridge reconciled the session on its side. Only a fresh owner-scoped read
+      // can confirm that, so the account is read back once more before the reconnect
+      // is called a success.
+      const confirmed = await readOwnedWhatsAppQrAccountState(accountId, ownerId, signal);
+      return confirmed === "active" ? { outcome: "connected" } : { outcome: "unknown" };
+    }
+
+    const qr = status.qr;
+    if (
+      typeof qr === "string" &&
+      qr.trim().length > 0 &&
+      status.state !== "instance_not_found" &&
+      status.state !== "number_mismatch"
+    ) {
+      return { outcome: "qr_ready" };
+    }
+    return { outcome: "unknown" };
+  } catch {
+    // An aborted or failed read proves nothing, so the outcome stays unknown.
+    return { outcome: "unknown" };
+  }
+}
+
 export interface WhatsAppQrReconnectLock {
   reconnectingId: string | null;
   tryAcquire: (accountId: string) => (() => void) | null;
   captureSessionGuard?: () => () => boolean;
+  /**
+   * A guard for a result that belongs to one attempt and to no later one.
+   *
+   * Every attempt bumps a counter, so the guard stops answering "yes" as soon as a
+   * newer reconnect or onboarding starts, or the session the attempt ran under ends.
+   */
+  captureAttemptGuard?: () => () => boolean;
   /**
    * A guard for a request whose result must not outlive the session that started it.
    * It verifies the live authenticated session on top of the scope and epoch.
@@ -313,6 +430,14 @@ export interface WhatsAppQrReconnectLock {
   onboardingBusy?: boolean;
   /** Takes the owner's QR slot for an onboarding, or null when the slot is taken. */
   tryAcquireOnboarding?: () => (() => void) | null;
+  /**
+   * Moves the owner's attempt counter.
+   *
+   * A scanner that is opened without a request of its own is an attempt too: it
+   * supersedes the attempt whose result is still on its way, so that result is
+   * dropped instead of racing the scanner that is already open.
+   */
+  bumpAttempt?: () => void;
   /**
    * The provisioned account id that is still waiting to be scanned, or null.
    *
@@ -367,6 +492,7 @@ export function WhatsAppSetup({
   qrReconnectLock,
 }: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
+  const { user } = useAuth();
   const whatsappAccounts = connectedAccounts.filter(
     (a) => a.platform === "whatsapp" && (!focusedAccountId || a.id === focusedAccountId),
   );
@@ -424,6 +550,20 @@ export function WhatsAppSetup({
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [internalQrReconnectingId, setInternalQrReconnectingId] = useState<string | null>(null);
   const internalQrReconnectLockRef = useRef<symbol | null>(null);
+  // Whether this component holds the owner's QR slot right now. The rendered state is
+  // one render behind, so the slot is tracked here as well: a check that runs after an
+  // await has to see the operation that was started or finished in the meantime, and
+  // not the one the render it was created in carried.
+  const qrSlotHeldRef = useRef(false);
+  // The component-local fallback for the attempt token. It only exists when no parent
+  // lock owns the attempt, and it moves whenever an attempt starts here, so a result
+  // that belongs to a superseded attempt is dropped instead of applied.
+  const internalQrAttemptSeqRef = useRef(0);
+  // The owner this component currently renders for. A check that runs after an await
+  // reads it instead of the value it was closed over, so a user switch is seen even
+  // though the running handler still holds the old owner.
+  const latestOwnerIdRef = useRef<string | null>(user?.id ?? null);
+  latestOwnerIdRef.current = user?.id ?? null;
   const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
   const tryAcquireQrReconnectLock =
     qrReconnectLock?.tryAcquire ??
@@ -431,6 +571,7 @@ export function WhatsAppSetup({
       if (isQrOnboardingLocked() || internalQrReconnectLockRef.current !== null) return null;
       const token = Symbol(accountId);
       internalQrReconnectLockRef.current = token;
+      internalQrAttemptSeqRef.current += 1;
       setInternalQrReconnectingId(accountId);
       return () => {
         if (internalQrReconnectLockRef.current !== token) return;
@@ -453,6 +594,17 @@ export function WhatsAppSetup({
   const isQrReconnectLocked = () =>
     internalQrReconnectLockRef.current !== null || qrReconnectingId !== null;
   const isQrOperationLocked = () => isQrOnboardingLocked() || isQrReconnectLocked();
+  /**
+   * Whether a QR operation holds the owner's slot right now.
+   *
+   * It answers for the moment it is called, not for the render the caller was
+   * created in, so an operation that started or finished while the caller waited is
+   * taken into account.
+   */
+  const isQrSlotBusy = () =>
+    qrSlotHeldRef.current ||
+    qrOnboardingLockRef.current ||
+    (qrReconnectLock?.onboardingBusy ?? false);
   const qrOperationBusy = qrConnecting || qrReconnectingId !== null || onboardingBusy;
 
   // The session epoch the open scanner was opened under. A scanner that outlives the
@@ -499,6 +651,22 @@ export function WhatsAppSetup({
     }
     if (qrOnboardingLockRef.current) return null;
     return () => {};
+  };
+
+  /**
+   * Takes the owner's QR slot and keeps track of it.
+   *
+   * The slot is released as soon as the attempt that took it is over, so the owner is
+   * never locked out of a retry while the reconciliation that follows a timeout runs.
+   */
+  const acquireQrSlot = (take: () => (() => void) | null): (() => void) | null => {
+    const release = take();
+    if (!release) return null;
+    qrSlotHeldRef.current = true;
+    return () => {
+      qrSlotHeldRef.current = false;
+      release();
+    };
   };
 
   // Mirrors the bridge's validation (trim, non-empty, <= 60) so an invalid name is
@@ -569,6 +737,21 @@ export function WhatsAppSetup({
   };
 
   /**
+   * The guard for a result that belongs to one attempt and to no later one.
+   *
+   * The parent owns the counter when there is a parent lock, because only the parent
+   * survives a remount. Without one, the component keeps its own, and the attempt
+   * that is running is the only one that can still be current.
+   */
+  const captureQrAttemptGuard = () => {
+    if (qrReconnectLock?.captureAttemptGuard) {
+      return qrReconnectLock.captureAttemptGuard();
+    }
+    const attemptSeq = internalQrAttemptSeqRef.current;
+    return () => internalQrAttemptSeqRef.current === attemptSeq && isMountedRef.current;
+  };
+
+  /**
    * The guard for a request whose result must not outlive the session that started it.
    * Without a parent lock it falls back to the mounted check the reconnect uses.
    */
@@ -593,17 +776,31 @@ export function WhatsAppSetup({
   // Both list-initiated reconnects and mismatch retries inside the scanner share this lock
   // so closing the scanner mid-request keeps the row (and other lists' delete icons) locked
   // until the request settles.
-  const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
-    if (isQrOnboardingLocked()) return null;
-    const releaseLock = tryAcquireQrReconnectLock(accountId);
-    if (!releaseLock) return null;
+  //
+  // The attempt token is captured after the lock is taken, because taking the lock is
+  // what starts the attempt: a newer reconnect or onboarding makes this one stale.
+  const runReconnectQrAttempt = async (
+    accountId: string,
+  ): Promise<{
+    result: QrReconnectResponse | null;
+    isAttemptCurrent: (() => boolean) | null;
+  }> => {
+    if (isQrOnboardingLocked()) return { result: null, isAttemptCurrent: null };
+    const releaseLock = acquireQrSlot(() => tryAcquireQrReconnectLock(accountId));
+    if (!releaseLock) return { result: null, isAttemptCurrent: null };
     const isSessionActive = captureQrSessionGuard();
+    const isAttemptCurrent = captureQrAttemptGuard();
     try {
       const result = await requestQrReconnect(accountId);
-      return isSessionActive() ? result : null;
+      return { result: isSessionActive() ? result : null, isAttemptCurrent };
     } finally {
       releaseLock();
     }
+  };
+
+  const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
+    const { result } = await runReconnectQrAttempt(accountId);
+    return result;
   };
 
   const showQrReconnectErrorToast = (refusalCode: string | null | undefined) => {
@@ -627,12 +824,22 @@ export function WhatsAppSetup({
   };
 
   const handleQrReconnect = async (accountId: string, opener?: HTMLElement | null) => {
+    // The owner this attempt runs for. It is captured once, here, so every read that
+    // follows is scoped to the same owner the reconnect was started for.
+    const ownerId = user?.id ?? null;
     const isSessionActive = captureQrSessionGuard();
-    const result = await invokeReconnectQr(accountId);
-    if (!result || !isSessionActive()) return;
+    const { result, isAttemptCurrent } = await runReconnectQrAttempt(accountId);
+    if (!result) return;
     const { data, error, refusalCode, timedOut } = result;
-    if (timedOut || error || data?.error) {
-      showQrReconnectErrorToast(timedOut ? null : refusalCode);
+    if (timedOut) {
+      // A result only belongs to this attempt while the session it ran under is the
+      // owner's and no newer attempt has taken over.
+      const isCurrentAttempt = () => isSessionActive() && (isAttemptCurrent?.() ?? false);
+      await handleTimedOutQrReconnect(accountId, ownerId, opener ?? null, isCurrentAttempt);
+      return;
+    }
+    if (error || data?.error) {
+      showQrReconnectErrorToast(refusalCode);
       return;
     }
     if (!isMountedRef.current) return;
@@ -708,8 +915,11 @@ export function WhatsAppSetup({
   const handleQrOnboardingProceed = async () => {
     setQrDisclaimerOpen(false);
     if (isQrOperationLocked()) return;
-    const releaseOnboardingLock = tryAcquireQrOnboardingLock();
+    const releaseOnboardingLock = acquireQrSlot(tryAcquireQrOnboardingLock);
     if (!releaseOnboardingLock) return;
+    // An onboarding supersedes a reconnect that is still running, so the reconnect's
+    // result must not be applied once this attempt started.
+    internalQrAttemptSeqRef.current += 1;
     qrOnboardingLockRef.current = true;
     setQrConnecting(true);
     const session = captureQrLiveSessionGuard();
@@ -779,6 +989,60 @@ export function WhatsAppSetup({
     isQrOperationLocked,
   };
 
+  /**
+   * Reports what a timed-out reconnect turned out to be.
+   *
+   * The reconnect lock is already released by the time this runs, so the owner is
+   * never locked out of a retry while the reconciliation reads.
+   */
+  const handleTimedOutQrReconnect = async (
+    accountId: string,
+    ownerId: string | null,
+    opener: HTMLElement | null,
+    isCurrentAttempt: () => boolean,
+  ) => {
+    // A newer attempt, an ended session or another owner already took over: this
+    // timeout belongs to an attempt that has been superseded, so it neither shows a
+    // toast for an owner who is not looking at it nor spends a read under the owner
+    // who took over.
+    if (!isCurrentAttempt() || latestOwnerIdRef.current !== ownerId) return;
+
+    // The component is gone: there is nobody to show a scanner to, and the account
+    // lists are all that is left to refresh. The owner is told right away instead of
+    // waiting out a reconciliation whose result nobody could act on.
+    if (!isMountedRef.current) {
+      refreshAccountLists();
+      showQrReconnectErrorToast(null);
+      return;
+    }
+
+    const outcome = await reconcileQrReconnectAfterTimeout(accountId, ownerId);
+
+    // A newer attempt, or another owner, may have taken over while the reconciliation
+    // ran. A stale result is dropped instead of shown.
+    if (!isCurrentAttempt()) return;
+    if (latestOwnerIdRef.current !== ownerId) return;
+
+    if (outcome.outcome === "connected") {
+      refreshAccountLists();
+      if (isMountedRef.current) onReconnected?.(accountId);
+      return;
+    }
+
+    if (outcome.outcome === "qr_ready") {
+      if (!isMountedRef.current) return;
+      const live = latestResumeContextRef.current;
+      if (live.qrAccountId !== null) return;
+      if (isQrSlotBusy()) return;
+      qrOpenerRef.current = opener;
+      refreshAccountLists();
+      openQrScanner(accountId);
+      return;
+    }
+
+    showQrReconnectErrorToast(null);
+  };
+
   // An onboarding that resolved while this component was unmounted provisioned an account
   // the owner still has to scan, so the scanner is opened for it as soon as the component
   // mounts again for the same owner.
@@ -828,6 +1092,11 @@ export function WhatsAppSetup({
       if ((live.qrReconnectLock?.onboardingBusy ?? false)) return;
       if (live.focusedAccountId && live.focusedAccountId !== provisionedAccountId) return;
       if (live.qrReconnectLock?.pendingProvisionedAccountId !== provisionedAccountId) return;
+      // Opening the scanner is an attempt of its own: it supersedes a reconnect whose
+      // reconciliation has not settled yet, so that reconciliation is dropped instead
+      // of reporting a failure over the scanner that is already open.
+      live.qrReconnectLock?.bumpAttempt?.();
+      internalQrAttemptSeqRef.current += 1;
       resumedProvisionedAccountRef.current = provisionedAccountId;
       openQrScanner(provisionedAccountId);
     };
