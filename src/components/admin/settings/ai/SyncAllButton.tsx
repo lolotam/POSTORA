@@ -22,11 +22,27 @@ export function SyncAllButton() {
   const { data: aiConfig } = useAIConfiguration();
   const [results, setResults] = useState<SyncAllResult[] | null>(null);
 
+  // A provider the admin switched off is not a target: there is nothing to
+  // sync behind the admin's back.
+  const inactiveCodes = new Set(
+    (aiConfig?.providers ?? []).filter(provider => !provider.is_active).map(provider => provider.provider_code),
+  );
+  const apiKeyTargets: SyncAllTarget[] = SYNCABLE_PROVIDER_CODES
+    .filter(code => !inactiveCodes.has(code))
+    .map(code => ({ code, kind: 'api_key' as const }));
+
+  // A subscription is a target only while the flag is on, the provider is
+  // switched on and the login is connected. The others are skipped by the
+  // hook, and it says why next to the row.
+  const oauthTargets: SyncAllTarget[] = capabilities?.enabled
+    ? (capabilities.providers ?? [])
+        .filter(provider => provider.active && provider.status === 'connected')
+        .map(provider => ({ code: provider.provider_code, kind: 'oauth' as const, oauthProvider: provider.oauth_provider }))
+    : [];
+
   const targets: SyncAllTarget[] = [
-    ...SYNCABLE_PROVIDER_CODES.map(code => ({ code, kind: 'api_key' as const })),
-    ...(capabilities?.providers ?? [])
-      .filter(provider => provider.status === 'connected')
-      .map(provider => ({ code: provider.provider_code, kind: 'oauth' as const, oauthProvider: provider.oauth_provider })),
+    ...apiKeyTargets,
+    ...oauthTargets,
     ...((aiConfig?.providers ?? []).some(provider => provider.provider_code === 'higgsfield')
       ? [{ code: 'higgsfield', kind: 'higgsfield' as const }]
       : []),
@@ -36,15 +52,16 @@ export function SyncAllButton() {
     onSuccess: (done) => {
       setResults(done);
       const failed = done.filter(result => result.status === 'error');
+      const synced = done.filter(result => result.status === 'ok').length;
       if (failed.length) {
         toast.error(t('adminai:syncAllFailed', 'Synced {{ok}} of {{total}}. Failed: {{failed}}', {
-          ok: done.length - failed.length,
+          ok: synced,
           total: done.length,
           failed: failed.map(result => result.code).join(', '),
         }));
         return;
       }
-      toast.success(t('adminai:syncAllDone', 'Synced {{total}} providers.', { total: done.length }));
+      toast.success(t('adminai:syncAllDone', 'Synced {{total}} providers.', { total: synced }));
     },
     onError: (error: Error) => toast.error(error.message),
   });
@@ -59,8 +76,8 @@ export function SyncAllButton() {
         <ul className="space-y-0.5 text-[10px] text-muted-foreground" aria-label={t('adminai:syncAllResults', 'Sync all results')}>
           {results.map(result => (
             <li key={`${result.kind}:${result.code}`} data-status={result.status}>
-              <span aria-hidden="true">{result.status === 'ok' ? '🟢' : '🔴'}</span>
-              {' '}{result.code}{result.message ? ` — ${result.message}` : ''}
+              <span aria-hidden="true">{result.status === 'ok' ? '🟢' : result.status === 'skipped' ? '⚪' : '🔴'}</span>
+              {' '}{result.label}{result.message ? ` — ${result.message}` : ''}{result.warning ? ` — ${result.warning}` : ''}
             </li>
           ))}
         </ul>
