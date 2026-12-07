@@ -60,6 +60,18 @@ export interface AtlasModelFacts {
   size_values?: string[];
   /** How those sizes are written. */
   size_format?: AtlasSizeFormat;
+  /**
+   * The values the model's `thinking` field accepts.
+   *
+   * A model that declares the field can be asked for the fast pass: the
+   * value "disabled" skips the deep-thinking phase of prompt optimization,
+   * which is what makes a text-to-image call slow.
+   *
+   * An empty list means the schema was read and declares no such field, so
+   * the request must not carry one. An absent field means the schema was
+   * never read for this row, which is not the same thing.
+   */
+  thinking_values?: string[];
   /** The field the input image goes in, when the model takes one. */
   input_image_field?: AtlasImageField;
   /** Whether that field takes an array of images or a single one. */
@@ -102,6 +114,7 @@ export const ATLAS_FACT_FIELDS = [
   "aspect_ratio_values",
   "size_values",
   "size_format",
+  "thinking_values",
   "input_image_field",
   "input_image_is_array",
   "input_image_max",
@@ -188,6 +201,16 @@ export function parseAtlasSchemaFacts(schema: unknown): AtlasModelFacts | null {
       facts.size_format = pixels.some((v) => v.includes("*")) ? "W*H" : "WxH";
     }
   }
+
+  // The thinking field. A model that declares it can be asked for the fast
+  // pass: "disabled" skips the deep-thinking phase of prompt optimization,
+  // which is what makes a text-to-image call slow (live test on 2026-12-07).
+  //
+  // The list is empty when the schema declares no such field, which is not
+  // the same as a schema that was never read: a field the model does not
+  // declare is refused by the provider.
+  const thinking = property(properties, "thinking");
+  facts.thinking_values = thinking ? stringList(thinking.enum) : [];
 
   // The input image field. A field the schema REQUIRES is the one the model
   // was designed around; without such a field the array fields come first,

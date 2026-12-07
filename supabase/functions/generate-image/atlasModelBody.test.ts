@@ -29,18 +29,51 @@ const GPT_IMAGE_2_SIZES: Record<string, string> = {
   "21:9": "2048x1152",
 };
 
+/**
+ * The size each ratio resolves to for Seedream.
+ *
+ * The model's schema bills by the pixel count: up to 2.61M pixels is the
+ * 1.5K tier, and above it the model bills at the 2K tier and takes much
+ * longer, which is how a Seedream request came to time out on the gateway
+ * (live test on 2026-12-07).
+ *
+ * The tier is a preference, not a cap. A ratio the 1.5K tier holds stays
+ * there, and a ratio it does not hold is asked for in the 2K tier rather
+ * than answered with a shape of another ratio: 3:2 is 2496*1664, 2:3 is
+ * 1664*2496 and 21:9 is 3136*1344, all of them the exact shape of the
+ * ratio that was asked for. The 1.5K tier's own 3:4 and 4:3 shapes stay
+ * within two percent of the ratio, so they answer 3:4 and 4:3.
+ */
 const SEEDREAM_SIZES: Record<string, string> = {
   "1:1": "1536*1536",
   "3:2": "2496*1664",
   "2:3": "1664*2496",
-  "3:4": "1776*2368",
-  "4:3": "2368*1776",
+  "3:4": "1328*1776",
+  "4:3": "1776*1328",
   "4:5": "1776*2368",
   "5:4": "2368*1776",
   "9:16": "1152*2048",
   "16:9": "2048*1152",
   "21:9": "3136*1344",
 };
+
+/** Every size the Seedream schema lists, in the order it lists them. */
+const SEEDREAM_ALL_SIZES = [
+  "2048*2048",
+  "2368*1776",
+  "1776*2368",
+  "2816*1584",
+  "1584*2816",
+  "2496*1664",
+  "1664*2496",
+  "3136*1344",
+  "1024*1024",
+  "1536*1536",
+  "1776*1328",
+  "1328*1776",
+  "2048*1152",
+  "1152*2048",
+];
 
 Deno.test("gpt-image-2 gets a size for every ratio, and never an aspect ratio", () => {
   // gpt-image-2 refused "aspect_ratio" outright ("Unknown parameter:
@@ -54,10 +87,186 @@ Deno.test("gpt-image-2 gets a size for every ratio, and never an aspect ratio", 
 Deno.test("seedream gets a size for every ratio, and never an aspect ratio", () => {
   // Seedream has no aspect_ratio either: it takes a size written with an
   // asterisk, and its output comes from a Volcengine host (live test on
-  // 2026-12-06).
+  // 2026-12-06). Its thinking pass is skipped on the way, because that
+  // pass is where the time goes (live test on 2026-12-07).
   for (const ratio of ATLAS_ASPECT_RATIOS) {
     const body = buildAtlasModelBody(SEEDREAM, ratio);
-    assertEquals(body, { size: SEEDREAM_SIZES[ratio] }, ratio);
+    assertEquals(body, { size: SEEDREAM_SIZES[ratio], thinking: "disabled" }, ratio);
+  }
+});
+
+// ── The thinking pass ──────────────────────────────────────────────────────
+
+Deno.test("seedream is asked to skip its thinking pass on every request", () => {
+  // The pass is where the time goes for a text-to-image call: Seedream timed
+  // out on the gateway with it on (live test on 2026-12-07). The request
+  // therefore always asks for it to be off, whatever shape it carries.
+  for (const ratio of ATLAS_ASPECT_RATIOS) {
+    assertEquals(buildAtlasModelBody(SEEDREAM, ratio).thinking, "disabled", ratio);
+  }
+  assertEquals(buildAtlasModelBody(SEEDREAM, undefined).thinking, "disabled");
+});
+
+Deno.test("a model on the fast list is asked to skip its thinking pass", () => {
+  // The fast list is small on purpose: skipping the pass is a statement about
+  // one model's own latency, so only a model that was measured that way is
+  // asked for it. A model added later keeps its own default.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: SEEDREAM_ALL_SIZES,
+    size_format: "W*H",
+    thinking_values: ["enabled", "disabled"],
+  };
+  assertEquals(buildAtlasModelBody(SEEDREAM, "16:9", facts), {
+    size: "2048*1152",
+    thinking: "disabled",
+  });
+});
+
+Deno.test("a model that is not on the fast list is asked for no thinking field", () => {
+  // Its schema declares the value, but the model was never measured, so the
+  // request leaves the model's own default alone.
+  const facts: AtlasModelFacts = {
+    ratio_field: "aspect_ratio",
+    aspect_ratio_values: ["1:1", "16:9"],
+    thinking_values: ["enabled", "disabled"],
+  };
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "16:9", facts), {
+    aspect_ratio: "16:9",
+  });
+});
+
+Deno.test("an edit is asked for no thinking field, so the model keeps its default", () => {
+  // The pass is where a text-to-image call spends its time; an edit is barely
+  // faster without it, so it keeps the default the provider applies.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: SEEDREAM_ALL_SIZES,
+    size_format: "W*H",
+    thinking_values: ["enabled", "disabled"],
+  };
+  assertEquals(buildAtlasModelBody(SEEDREAM, "16:9", facts, { editing: true }), {
+    size: "2048*1152",
+  });
+});
+
+Deno.test("a schema whose thinking enum holds no disabled value gets no thinking field", () => {
+  // The schema was read and says which values it takes, so the request
+  // carries nothing: a value the model does not accept is refused.
+  const facts: AtlasModelFacts = {
+    ratio_field: "aspect_ratio",
+    aspect_ratio_values: ["1:1", "16:9"],
+    thinking_values: ["enabled"],
+  };
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "16:9", facts), {
+    aspect_ratio: "16:9",
+  });
+});
+
+Deno.test("a schema that declares no thinking field gets no thinking field", () => {
+  // The schema was read and declares no such field, which is not the same
+  // as a schema that was never read: a field the model does not declare is
+  // refused by the provider.
+  const facts: AtlasModelFacts = {
+    ratio_field: "aspect_ratio",
+    aspect_ratio_values: ["1:1", "16:9"],
+    thinking_values: [],
+  };
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "16:9", facts), {
+    aspect_ratio: "16:9",
+  });
+});
+
+Deno.test("a model that declares no thinking field of its own is asked for none", () => {
+  // None of these models declares the field, so the request must not carry
+  // it for them.
+  for (const model of [GPT_IMAGE_2, NANO_BANANA_2, NANO_BANANA_PRO, FLUX_2_PRO, "some-vendor/some-model/text-to-image"]) {
+    for (const ratio of ATLAS_ASPECT_RATIOS) {
+      assertEquals(buildAtlasModelBody(model, ratio).thinking, undefined, model);
+    }
+  }
+});
+
+Deno.test("a row whose schema was never read falls back to the per-model table", () => {
+  // A row synced before the facts existed carries no facts at all, so the
+  // table answers for it: Seedream still runs without the pass.
+  const old: AtlasModelFacts = { ratio_field: "size", size_values: ["1536*1536"], size_format: "W*H" };
+  assertEquals(buildAtlasModelBody(SEEDREAM, "1:1", old).thinking, "disabled");
+  assertEquals(buildAtlasModelBody(SEEDREAM, "1:1").thinking, "disabled");
+});
+
+// ── The size tier ──────────────────────────────────────────────────────────
+
+Deno.test("seedream answers every ratio with the shape that was asked for", () => {
+  // The fidelity the request path owes the user: the picture that comes back
+  // has the ratio that was asked for, or the closest shape the model has.
+  // The 1.5K tier is a preference, not a cap, so a ratio the tier does not
+  // hold is asked for in the 2K tier rather than answered with another shape.
+  const ratioOf = (size: string): number => {
+    const [width, height] = size.split("*").map(Number);
+    return width / height;
+  };
+  const requested = (ratio: string): number => {
+    const [width, height] = ratio.split(":").map(Number);
+    return width / height;
+  };
+  for (const ratio of ATLAS_ASPECT_RATIOS) {
+    const target = requested(ratio);
+    const size = buildAtlasModelBody(SEEDREAM, ratio).size ?? "";
+    const chosen = ratioOf(size);
+    // The closest shape the model has at all: the one the request must not
+    // do better than.
+    let nearest = Infinity;
+    for (const candidate of SEEDREAM_ALL_SIZES) {
+      nearest = Math.min(nearest, Math.abs(Math.log(ratioOf(candidate) / target)));
+    }
+    const distance = Math.abs(Math.log(chosen / target));
+    // Within two percent of the ratio that was asked for, or within two
+    // percent of the closest shape the model has.
+    const withinTwoPercent = distance <= Math.log(1.02);
+    const atTheNearest = Math.abs(Math.log(chosen / target)) <= nearest + Math.log(1.02);
+    assertEquals(withinTwoPercent || atTheNearest, true, `${ratio} ${size}`);
+  }
+});
+
+Deno.test("seedream keeps the 1.5K tier for the ratios the tier holds", () => {
+  // The tier is the cheap one, so a request stays in it whenever the tier
+  // holds the shape that was asked for.
+  for (const ratio of ["1:1", "3:4", "4:3", "9:16", "16:9"]) {
+    const size = buildAtlasModelBody(SEEDREAM, ratio).size ?? "";
+    const [width, height] = size.split("*").map(Number);
+    assertEquals(Math.max(width, height) <= 2048, true, `${ratio} ${size}`);
+    assertEquals(width * height <= 2_610_000, true, `${ratio} ${size}`);
+  }
+});
+
+Deno.test("the tier preference holds over the sizes a sync stored", () => {
+  // A sync stores the model's own size list, which holds the 2K shapes too.
+  // The tier is a preference of ours rather than of the schema, so it holds
+  // over the synced list as well: a sync must not move the request to a
+  // shape of another ratio.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: [
+      "2048*2048",
+      "2368*1776",
+      "1776*2368",
+      "2816*1584",
+      "1584*2816",
+      "2496*1664",
+      "1664*2496",
+      "3136*1344",
+      "1024*1024",
+      "1536*1536",
+      "1776*1328",
+      "1328*1776",
+      "2048*1152",
+      "1152*2048",
+    ],
+    size_format: "W*H",
+  };
+  for (const ratio of ATLAS_ASPECT_RATIOS) {
+    assertEquals(buildAtlasModelBody(SEEDREAM, ratio, facts).size, SEEDREAM_SIZES[ratio], ratio);
   }
 });
 
@@ -90,14 +299,24 @@ Deno.test("a model we do not know keeps the aspect ratio it always had", () => {
 Deno.test("a ratio we do not offer is left out, so the provider's own default applies", () => {
   for (const model of [GPT_IMAGE_2, SEEDREAM, NANO_BANANA_2]) {
     for (const ratio of ["2:1", "free", "", "16:10", "1:1 "]) {
-      assertEquals(buildAtlasModelBody(model, ratio), {}, `${model} ${ratio}`);
+      const body = buildAtlasModelBody(model, ratio);
+      assertEquals(body.size, undefined, `${model} ${ratio}`);
+      assertEquals(body.aspect_ratio, undefined, `${model} ${ratio}`);
+      // The thinking switch is not a shape, so it stays: a model whose
+      // schema declares the field is still asked to skip its pass.
+      assertEquals(body.thinking, model === SEEDREAM ? "disabled" : undefined, `${model} ${ratio}`);
     }
   }
 });
 
 Deno.test("a request with no ratio at all carries no shape", () => {
   for (const model of [GPT_IMAGE_2, SEEDREAM, NANO_BANANA_2, "some-vendor/some-model/text-to-image"]) {
-    assertEquals(buildAtlasModelBody(model, undefined), {}, model);
+    const body = buildAtlasModelBody(model, undefined);
+    assertEquals(body.size, undefined, model);
+    assertEquals(body.aspect_ratio, undefined, model);
+    // The thinking switch is not a shape, so it survives a request that
+    // names no ratio.
+    assertEquals(body.thinking, model === SEEDREAM ? "disabled" : undefined, model);
   }
 });
 
