@@ -127,7 +127,7 @@ function RoutingForm({ capability, preference, keys, models, routing, keysSlot, 
           <SelectContent>{availableModels.map(row => <SelectItem key={row.id} value={row.model_id}>{row.name}</SelectItem>)}</SelectContent>
         </Select>
       </div> : <p className="text-sm text-muted-foreground">{t("aiProviders.routing.connectKeyFirst", "Save an AI key to choose a provider and model.")}</p>}
-      {provider && !availableModels.length && <p className="text-sm text-muted-foreground">{t("aiProviders.routing.noModels", "No active models are available for this provider.")}</p>}
+      {connected.length > 0 && provider && !availableModels.length && <p className="text-sm text-muted-foreground">{t("aiProviders.routing.noModels", "No active models are available for this provider.")}</p>}
     </>}
     {mode === "user_first" && (
       <label className="flex items-start gap-2 text-sm">
@@ -159,17 +159,20 @@ export function AiRoutingCard({
   const loading = routing.isPending || keys.isPending || models.isPending;
   const error = routing.isError || keys.isError || models.isError;
 
+  const effectiveMode = (capability: Capability): RoutingMode | "follow" => {
+    const preference = routing.data?.find(row => row.capability === capability);
+    const prefSignature = JSON.stringify(preference ?? null);
+    const draft = draftModes[capability];
+    return draft && draft.prefSignature === prefSignature
+      ? draft.mode
+      : (preference?.mode ?? (capability === "*" ? "postora_only" : "follow"));
+  };
   const usesKeys = routing.isPending
     ? false
-    : routing.isError || CAPABILITIES.some(capability => {
-        const preference = routing.data?.find(row => row.capability === capability);
-        const prefSignature = JSON.stringify(preference ?? null);
-        const draft = draftModes[capability];
-        const effectiveMode = draft && draft.prefSignature === prefSignature
-          ? draft.mode
-          : (preference?.mode ?? (capability === "*" ? "postora_only" : "follow"));
-        return isKeyMode(effectiveMode);
-      });
+    : routing.isError || CAPABILITIES.some(capability => isKeyMode(effectiveMode(capability)));
+  // Your AI keys sits inside the global form when it uses keys; when only a
+  // Chat/Agent override uses keys, it sits under the overrides instead.
+  const globalUsesKeys = !routing.isPending && !routing.isError && isKeyMode(effectiveMode("*"));
 
   useEffect(() => {
     onUsesKeysChange?.(usesKeys);
@@ -214,13 +217,14 @@ export function AiRoutingCard({
             {t("aiProviders.actions.retry", "Retry")}
           </Button>
         </div>
-        {routing.isError && keysSlot}
+        {keysSlot}
       </>) : <>
         <section aria-label={t("aiProviders.routing.globalLabel", "Global routing")}>{form("*")}</section>
         {overrideCapabilities.map(({ capability, label }) => <Collapsible key={capability} className="rounded-lg border p-4">
           <CollapsibleTrigger asChild><Button variant="ghost" className="w-full justify-between">{label}<ChevronDown className="h-4 w-4" aria-hidden="true" /></Button></CollapsibleTrigger>
           <CollapsibleContent className="pt-4"><section aria-label={label}>{form(capability)}</section></CollapsibleContent>
         </Collapsible>)}
+        {!globalUsesKeys && usesKeys && keysSlot}
       </>}
     </CardContent>
   </Card>;
