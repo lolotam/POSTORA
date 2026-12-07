@@ -3,7 +3,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REFUSAL_BODY_TIMEOUT_MS } from "@/lib/whatsappOperationCodes";
-import { QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup, type WhatsAppQrReconnectLock } from "../WhatsAppSetup";
+import {
+  QR_ONBOARDING_TIMEOUT_MS,
+  QR_RECONNECT_RECONCILE_TIMEOUT_MS,
+  QR_RECONNECT_TIMEOUT_MS,
+  WhatsAppSetup,
+  type WhatsAppQrReconnectLock,
+} from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 
 const translate = vi.hoisted(() => (
@@ -38,6 +44,13 @@ const fakeAuthorization = ["Bearer", fakeJwt].join(" ");
 const invoke = vi.hoisted(() => vi.fn());
 const discardPendingQr = vi.hoisted(() => vi.fn());
 const metaReconnect = vi.hoisted(() => vi.fn());
+// The owner-scoped read of `social_accounts` a post-timeout reconciliation makes.
+// It answers with whatever the test put here, so a test can prove that a connected
+// account is only reported when a fresh read says so.
+const accountRead = vi.hoisted(() => ({
+  data: null as { id: string; is_active: boolean | null } | null,
+  error: null as { message: string } | null,
+}));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke },
@@ -45,9 +58,23 @@ vi.mock("@/integrations/supabase/client", () => ({
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
       not: vi.fn().mockReturnThis(),
+      abortSignal: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: accountRead.data, error: accountRead.error }),
       order: vi.fn().mockResolvedValue({ data: [], error: null }),
     })),
   },
+}));
+
+// The authenticated owner the component renders for. It is the scope every
+// owner-scoped read is made for.
+const authOwner = vi.hoisted(() => ({ id: "owner-1" as string | null }));
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({
+    user: authOwner.id ? { id: authOwner.id } : null,
+    session: null,
+    profile: null,
+    isLoading: false,
+  }),
 }));
 
 const mockQrAccounts = vi.hoisted(() => ({
@@ -193,6 +220,14 @@ function makeDeferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+// The owner-scoped read and the rendered owner are shared by every suite in this file,
+// so they start from a clean state whatever the previous test left behind.
+beforeEach(() => {
+  accountRead.data = null;
+  accountRead.error = null;
+  authOwner.id = "owner-1";
+});
 
 /** Walks the owner through the name dialog and the risk disclaimer into an onboarding. */
 async function startQrOnboarding() {
@@ -1098,15 +1133,23 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     mockMetaAccounts.current = [];
     let capturedSignal: AbortSignal | undefined;
 
-    invoke
-      .mockImplementationOnce((_fn: string, options?: { signal?: AbortSignal }) => {
-        capturedSignal = options?.signal;
-        return new Promise<never>(() => {});
-      })
-      .mockResolvedValueOnce({
-        data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
-        error: null,
-      });
+    invoke.mockImplementation(
+      (_fn: string, options?: { signal?: AbortSignal; body?: { action?: string } }) => {
+        // The reconciliation that follows the timeout asks the bridge what it holds,
+        // and it holds nothing, so the owner is told the reconnect did not start.
+        if (options?.body?.action === "get_qr_status") {
+          return Promise.resolve({ data: { qr: null, state: null }, error: null });
+        }
+        if (!capturedSignal) {
+          capturedSignal = options?.signal;
+          return new Promise<never>(() => {});
+        }
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
+          error: null,
+        });
+      },
+    );
 
     vi.useFakeTimers();
     try {
@@ -1135,9 +1178,12 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1);
+        await vi.advanceTimersByTimeAsync(0);
       });
 
       expect(capturedSignal?.aborted).toBe(true);
+      // The reconciliation that follows the timeout proved nothing, so the owner is
+      // told the reconnect did not start and the row is left ready for another try.
       expect(toastSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Couldn't start the reconnect. Try again in a minute.",
@@ -1151,8 +1197,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       vi.useRealTimers();
     }
 
+    // Confirm the underlying ref lock was also released, allowing a fresh reconnect attempt.
     fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByTestId("qr-scanner")).toBeInTheDocument());
   });
 
   it("disables delete icons on both lists while a deferred QR reconnect response is pending", async () => {
@@ -1285,8 +1332,10 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     }
   });
 
-  it("shows the generic reconnect error on timeout without running post-timeout account refetches", async () => {
+  it("falls back to the generic reconnect error when the post-timeout reconciliation finds nothing", async () => {
     mockMetaAccounts.current = [];
+    // Neither the reconnect nor the reconciliation that follows it ever settles, so
+    // the reconciliation runs into its own budget.
     invoke.mockImplementation(() => new Promise<never>(() => {}));
     const onReconnected = vi.fn();
     mockQrAccounts.refetch = vi.fn();
@@ -1311,10 +1360,16 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       fireEvent.click(reconnectBtn);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_RECONCILE_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
       });
 
+      // The reconciliation ran out of its budget without proving anything, so the
+      // owner is told the reconnect did not start and the row is left ready for
+      // another try.
       expect(mockQrAccounts.refetch).not.toHaveBeenCalled();
       expect(onReconnected).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
       expect(toastSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Couldn't start the reconnect. Try again in a minute.",
@@ -1323,6 +1378,93 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       );
       expect(reconnectBtn).toBeEnabled();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a reconnected account that a fresh owner-scoped read proves active after the reconnect timed out", async () => {
+    mockMetaAccounts.current = [];
+    // The server finished the reconnect, so a fresh owner-scoped read proves the
+    // account is active even though the client gave up on it.
+    accountRead.data = { id: "qr-acc-1", is_active: true };
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({ data: { qr: null, state: null }, error: null });
+      }
+      return new Promise<never>(() => {});
+    });
+    const onReconnected = vi.fn();
+
+    vi.useFakeTimers();
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+            })
+          }
+        >
+          <MemoryRouter>
+            <WhatsAppSetup connectedAccounts={[]} onReconnected={onReconnected} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(onReconnected).toHaveBeenCalledWith("qr-acc-1");
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the scanner for a saved QR the bridge still holds when the account is not active after the reconnect timed out", async () => {
+    mockMetaAccounts.current = [];
+    // The account is still inactive, but the bridge stored a code before the client
+    // deadline, so the owner can still scan it.
+    accountRead.data = { id: "qr-acc-1", is_active: false };
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({ data: { qr: "saved-qr", state: "connecting" }, error: null });
+      }
+      return new Promise<never>(() => {});
+    });
+    const onReconnected = vi.fn();
+
+    vi.useFakeTimers();
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+            })
+          }
+        >
+          <MemoryRouter>
+            <WhatsAppSetup connectedAccounts={[]} onReconnected={onReconnected} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "qr-acc-1");
+      // The account is not connected, so the owner is not told it is, and there is no
+      // failure to report either: the scanner is the outcome.
+      expect(onReconnected).not.toHaveBeenCalled();
+      expect(toastSpy).not.toHaveBeenCalled();    } finally {
       vi.useRealTimers();
     }
   });

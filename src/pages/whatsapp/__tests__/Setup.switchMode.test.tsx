@@ -147,6 +147,18 @@ function emitAuthStateChange(event: string, session: AuthEventSession) {
   }
 }
 
+// The authenticated owner the Connect tab renders for. It is the scope every
+// owner-scoped read is made for.
+const authOwner = vi.hoisted(() => ({ id: "user-1" as string | null }));
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({
+    user: authOwner.id ? { id: authOwner.id } : null,
+    session: null,
+    profile: null,
+    isLoading: false,
+  }),
+}));
+
 type TestMessagingAccount = MessagingAccount & { is_active?: boolean };
 
 const messagingState = vi.hoisted(() => ({

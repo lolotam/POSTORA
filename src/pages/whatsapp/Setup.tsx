@@ -699,13 +699,44 @@ export default function Setup() {
     getSessionEpochSnapshot,
     getSessionEpochSnapshot,
   );
+  // The sequence of QR attempts under the scope this page renders for. Every attempt
+  // moves it, so a result that arrives after a newer attempt started can be told
+  // apart from the one it belongs to.
+  const qrAttemptSeqRef = useRef(0);
+  const qrAttemptScopeRef = useRef<string | null>(null);
+  const qrAttemptEpochRef = useRef<number | null>(null);
+  // A scope change or a new session epoch invalidates every attempt that was captured
+  // under the old one, so the counter moves and the old captures stop matching.
+  const syncQrAttemptScope = useCallback((scope: string, epoch: number) => {
+    if (qrAttemptScopeRef.current !== scope || qrAttemptEpochRef.current !== epoch) {
+      qrAttemptScopeRef.current = scope;
+      qrAttemptEpochRef.current = epoch;
+      qrAttemptSeqRef.current += 1;
+    }
+  }, []);
   const tryAcquireQrReconnectLock = useCallback(
-    (accountId: string) => tryAcquireSetupQrReconnectLock(userScopeKey, accountId),
-    [userScopeKey],
+    (accountId: string) => {
+      const release = tryAcquireSetupQrReconnectLock(userScopeKey, accountId);
+      if (!release) return null;
+      // Taking the lock starts an attempt, so the attempt counter moves: a result
+      // that belongs to an earlier attempt can no longer be applied.
+      syncQrAttemptScope(userScopeKey, sessionEpoch);
+      qrAttemptSeqRef.current += 1;
+      return release;
+    },
+    [userScopeKey, sessionEpoch, syncQrAttemptScope],
   );
   const tryAcquireQrOnboardingLock = useCallback(
-    () => tryAcquireSetupQrOnboardingLock(userScopeKey),
-    [userScopeKey],
+    () => {
+      const release = tryAcquireSetupQrOnboardingLock(userScopeKey);
+      if (!release) return null;
+      // An onboarding supersedes a reconnect that may still be running, so it moves
+      // the attempt counter as well.
+      syncQrAttemptScope(userScopeKey, sessionEpoch);
+      qrAttemptSeqRef.current += 1;
+      return release;
+    },
+    [userScopeKey, sessionEpoch, syncQrAttemptScope],
   );
   const getPendingProvisionedAccountIdSnapshot = useCallback(
     () => readPendingProvisionedOnboarding(userScopeKey),
@@ -731,6 +762,24 @@ export default function Setup() {
       activeSetupUserScope === startUserScope &&
       (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
   }, [userScopeKey]);
+  /**
+   * A guard for a result that belongs to one attempt and to no later one.
+   *
+   * It answers "yes" only while the scope, the session epoch and the attempt counter
+   * are all the ones the attempt started under. A newer reconnect, a newer onboarding
+   * or a scope that moved on makes it answer "no", so a superseded result is dropped
+   * instead of shown.
+   */
+  const captureAttemptGuard = useCallback(() => {
+    syncQrAttemptScope(userScopeKey, sessionEpoch);
+    const startUserScope = userScopeKey;
+    const startUserEpoch = sessionEpoch;
+    const startAttemptSeq = qrAttemptSeqRef.current;
+    return () =>
+      activeSetupUserScope === startUserScope &&
+      (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch &&
+      qrAttemptSeqRef.current === startAttemptSeq;
+  }, [userScopeKey, sessionEpoch, syncQrAttemptScope]);
   /**
    * A guard for a request whose result must not outlive the session that started it.
    *
@@ -784,6 +833,7 @@ export default function Setup() {
       reconnectingId: qrReconnectingId,
       tryAcquire: tryAcquireQrReconnectLock,
       captureSessionGuard,
+      captureAttemptGuard,
       captureLiveSessionGuard,
       onboardingBusy: qrOnboardingBusy,
       tryAcquireOnboarding: tryAcquireQrOnboardingLock,
@@ -792,6 +842,7 @@ export default function Setup() {
       sessionEpoch,
     }),
     [
+      captureAttemptGuard,
       captureLiveSessionGuard,
       captureSessionGuard,
       clearProvisionedAccountId,
