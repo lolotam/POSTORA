@@ -19,8 +19,11 @@ function AiProvidersPanelContent({ gateway, userId }: { gateway: AiProvidersGate
 
   return (
     <div className="space-y-6">
-      <AiRoutingCard gateway={gateway} userId={userId} onUsesKeysChange={setUsesKeys} />
-      {usesKeys && (
+      <AiRoutingCard
+        gateway={gateway}
+        userId={userId}
+        onUsesKeysChange={setUsesKeys}
+        keysSlot={usesKeys && (
         <AiProviderKeysCard
           gateway={gateway}
           userId={userId}
@@ -30,7 +33,8 @@ function AiProvidersPanelContent({ gateway, userId }: { gateway: AiProvidersGate
           onApiKeysExpandedChange={setApiKeysExpanded}
           draftKeysRef={draftKeysRef}
         />
-      )}
+        )}
+      />
       <CodexWaitlistCard gateway={gateway} userId={userId} />
     </div>
   );

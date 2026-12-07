@@ -1,12 +1,11 @@
-import { useEffect, useId, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { ChevronDown, Route } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Select, SelectContent, SelectGroup, SelectLabel, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -23,10 +22,10 @@ function isKeyMode(mode: RoutingMode | "follow"): boolean {
   return mode === "user_first" || mode === "user_only";
 }
 
-function RoutingForm({ capability, preference, keys, models, routing, grouped, onModeChange }: {
+function RoutingForm({ capability, preference, keys, models, routing, keysSlot, onModeChange }: {
   capability: Capability; preference?: RoutingPreference; keys: KeyStatus[]; models: ProviderModel[];
   routing: ReturnType<typeof useAiRoutingPreferences>;
-  grouped: boolean;
+  keysSlot?: ReactNode;
   onModeChange?: (mode: RoutingMode | "follow") => void;
 }) {
   const { t, i18n } = useTranslation("accounts");
@@ -112,47 +111,22 @@ function RoutingForm({ capability, preference, keys, models, routing, grouped, o
         );
       })}
     </RadioGroup>
+    {usesKey && keysSlot}
     {usesKey && <>
-      <div className="grid gap-3 sm:grid-cols-2">
+      {connected.length > 0 ? <div className="grid gap-3 sm:grid-cols-2">
         <Select dir={dir} value={provider} disabled={busy} onValueChange={value => { setProvider(value as ProviderCode); setModel(""); }}>
           <SelectTrigger aria-label={t("aiProviders.routing.providerAria", "{{capability}} provider", { capability: capabilityName })}>
             <SelectValue placeholder={t("aiProviders.routing.chooseProvider", "Choose connected provider")} />
           </SelectTrigger>
-          <SelectContent>{grouped ? <>
-            <SelectGroup>
-              <SelectLabel>{t("aiProviders.routing.groups.api", "API")}</SelectLabel>
-              {connected.map(key => <SelectItem key={key.provider_code} value={key.provider_code}>{PROVIDERS[key.provider_code]}</SelectItem>)}
-            </SelectGroup>
-            <SelectGroup>
-              <SelectLabel>{t("aiProviders.routing.groups.auth", "Auth")}</SelectLabel>
-              <SelectItem value="disabled:Claude subscription" disabled>
-                {t("aiProviders.routing.authClaudeDisabled", "Claude subscription — Managed by POSTORA administrator; use POSTORA providers")}
-              </SelectItem>
-              <SelectItem value="disabled:OpenAI Codex subscription" disabled>
-                {t("aiProviders.routing.authCodexDisabled", "OpenAI Codex subscription — Managed by POSTORA administrator; use POSTORA providers")}
-              </SelectItem>
-            </SelectGroup>
-          </> : connected.map(key => <SelectItem key={key.provider_code} value={key.provider_code}>{PROVIDERS[key.provider_code]}</SelectItem>)}</SelectContent>
+          <SelectContent>{connected.map(key => <SelectItem key={key.provider_code} value={key.provider_code}>{PROVIDERS[key.provider_code]}</SelectItem>)}</SelectContent>
         </Select>
         <Select dir={dir} value={model} disabled={!provider || busy} onValueChange={setModel}>
           <SelectTrigger aria-label={t("aiProviders.routing.modelAria", "{{capability}} model", { capability: capabilityName })}>
             <SelectValue placeholder={t("aiProviders.routing.chooseModel", "Choose model")} />
           </SelectTrigger>
-          <SelectContent>{grouped ? <>
-            <SelectGroup>
-              <SelectLabel>{t("aiProviders.routing.groups.api", "API")}</SelectLabel>
-              {availableModels.map(row => <SelectItem key={row.id} value={row.model_id}>{row.name}</SelectItem>)}
-            </SelectGroup>
-            <SelectGroup>
-              <SelectLabel>{t("aiProviders.routing.groups.auth", "Auth")}</SelectLabel>
-              <SelectItem value="disabled:auth" disabled>
-                {t("aiProviders.routing.authModelDisabled", "Managed by POSTORA administrator; use POSTORA providers")}
-              </SelectItem>
-            </SelectGroup>
-          </> : availableModels.map(row => <SelectItem key={row.id} value={row.model_id}>{row.name}</SelectItem>)}</SelectContent>
+          <SelectContent>{availableModels.map(row => <SelectItem key={row.id} value={row.model_id}>{row.name}</SelectItem>)}</SelectContent>
         </Select>
-      </div>
-      {!connected.length && <p className="text-sm text-muted-foreground">{t("aiProviders.routing.connectKeyHint", "Connect an AI key below to choose a provider.")}</p>}
+      </div> : <p className="text-sm text-muted-foreground">{t("aiProviders.routing.connectKeyFirst", "Save an AI key to choose a provider and model.")}</p>}
       {provider && !availableModels.length && <p className="text-sm text-muted-foreground">{t("aiProviders.routing.noModels", "No active models are available for this provider.")}</p>}
     </>}
     {mode === "user_first" && (
@@ -169,19 +143,21 @@ export function AiRoutingCard({
   gateway,
   userId,
   onUsesKeysChange,
+  keysSlot,
 }: {
   gateway: AiProvidersGateway;
   userId: string;
   onUsesKeysChange?: (usesKeys: boolean) => void;
+  /** "Your AI keys" — rendered inside the global form, above the provider/model pickers. */
+  keysSlot?: ReactNode;
 }) {
   const { t } = useTranslation("accounts");
   const routing = useAiRoutingPreferences(gateway, userId);
   const keys = useAiProviderKeys(gateway, userId);
   const models = useAiProviderModels(gateway);
-  const policy = useQuery({ queryKey: ["ai-routing-list-policy"], queryFn: () => gateway.routingListPolicy?.() ?? Promise.resolve({ enabled: false }), retry: false });
   const [draftModes, setDraftModes] = useState<Partial<Record<Capability, { prefSignature: string; mode: RoutingMode | "follow" }>>>({});
-  const loading = routing.isPending || keys.isPending || models.isPending || policy.isPending;
-  const error = routing.isError || keys.isError || models.isError || policy.isError;
+  const loading = routing.isPending || keys.isPending || models.isPending;
+  const error = routing.isError || keys.isError || models.isError;
 
   const usesKeys = routing.isPending
     ? false
@@ -212,7 +188,7 @@ export function AiRoutingCard({
         keys={keys.data ?? []}
         models={models.data ?? []}
         routing={routing}
-        grouped={policy.data?.enabled === true}
+        keysSlot={capability === "*" ? keysSlot : undefined}
         onModeChange={nextMode =>
           setDraftModes(prev => ({
             ...prev,
@@ -231,15 +207,15 @@ export function AiRoutingCard({
   return <Card>
     <CardHeader><CardTitle className="flex items-center gap-2"><Route className="h-5 w-5" aria-hidden="true" />{t("aiProviders.routing.title", "Routing")}</CardTitle></CardHeader>
     <CardContent className="space-y-6">
-      {loading ? <Skeleton className="h-40" aria-label={t("aiProviders.routing.loading", "Loading routing")} /> : error ? (
+      {loading ? <Skeleton className="h-40" aria-label={t("aiProviders.routing.loading", "Loading routing")} /> : error ? (<>
         <div role="alert">
           {t("aiProviders.routing.loadError", "Could not load routing settings.")}{" "}
-          <Button variant="outline" onClick={() => { void routing.refetch(); void keys.refetch(); void models.refetch(); void policy.refetch(); }}>
+          <Button variant="outline" onClick={() => { void routing.refetch(); void keys.refetch(); void models.refetch(); }}>
             {t("aiProviders.actions.retry", "Retry")}
           </Button>
         </div>
-      ) : <>
-        {policy.data?.enabled && <p className="text-sm text-muted-foreground">{t("aiProviders.routing.policyHint", "API uses your own keys. Auth: Managed by POSTORA administrator; use POSTORA providers.")}</p>}
+        {routing.isError && keysSlot}
+      </>) : <>
         <section aria-label={t("aiProviders.routing.globalLabel", "Global routing")}>{form("*")}</section>
         {overrideCapabilities.map(({ capability, label }) => <Collapsible key={capability} className="rounded-lg border p-4">
           <CollapsibleTrigger asChild><Button variant="ghost" className="w-full justify-between">{label}<ChevronDown className="h-4 w-4" aria-hidden="true" /></Button></CollapsibleTrigger>
