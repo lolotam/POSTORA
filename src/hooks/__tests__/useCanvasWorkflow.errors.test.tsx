@@ -2722,6 +2722,8 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     foundRow: { id: string; status: string; scheduled_at: string | null } | null;
     // The media rows a cleanup delete removed.
     mediaDeletes: number;
+    // Whether an AbortSignal firing rejects the pending query promise (like real fetch).
+    rejectOnAbort: boolean;
   }
 
   interface PendingInsert {
@@ -2736,6 +2738,9 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     const postInserts: Array<Record<string, unknown>> = [];
     const mediaInserts: Array<Record<string, unknown>> = [];
     const pendingInserts: PendingInsert[] = [];
+    const postInsertSignals: AbortSignal[] = [];
+    const postReadSignals: AbortSignal[] = [];
+    const mediaSignals: AbortSignal[] = [];
     let mediaCounter = 0;
     const state: AttemptStoreState = {
       insertCall: 0,
@@ -2748,6 +2753,28 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       mediaBarrier: null,
       foundRow: null,
       mediaDeletes: 0,
+      rejectOnAbort: false,
+    };
+
+    const raceBarrierWithAbort = async (barrier: Promise<void>, signal?: AbortSignal) => {
+      if (!signal || !state.rejectOnAbort) {
+        await barrier;
+        return;
+      }
+      await Promise.race([
+        barrier,
+        new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+            return;
+          }
+          signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("The operation was aborted.", "AbortError")),
+            { once: true },
+          );
+        }),
+      ]);
     };
 
     (supabase.from as Mock).mockImplementation((table: string) => {
@@ -2758,7 +2785,11 @@ describe("Canvas shared attempt settlement and store fencing", () => {
             state.mediaCall += 1;
             mediaInserts.push(...rows);
             const failure = state.failMedia(state.mediaCall);
-            return {
+            const builder = {
+              abortSignal: (signal: AbortSignal) => {
+                mediaSignals.push(signal);
+                return builder;
+              },
               select: async () => {
                 if (state.mediaBarrier) await state.mediaBarrier;
                 return {
@@ -2767,6 +2798,7 @@ describe("Canvas shared attempt settlement and store fencing", () => {
                 };
               },
             };
+            return builder;
           },
           delete: () => {
             state.mediaDeletes += 1;
@@ -2774,20 +2806,44 @@ describe("Canvas shared attempt settlement and store fencing", () => {
           },
         };
       }
+      if (table === "workflows") {
+        return {
+          insert: () => ({
+            select: () => ({ single: async () => ({ data: { id: "wf-saved" }, error: null }) }),
+          }),
+          update: () => ({
+            eq: () => ({
+              select: () => ({ single: async () => ({ data: { id: "wf-saved" }, error: null }) }),
+            }),
+          }),
+        };
+      }
       return {
         insert: (payload: Record<string, unknown>) => {
           postInserts.push(payload);
           state.insertCall += 1;
           const call = state.insertCall;
-          return {
+          let attachedSignal: AbortSignal | undefined;
+          const builder = {
+            abortSignal: (signal: AbortSignal) => {
+              attachedSignal = signal;
+              postInsertSignals.push(signal);
+              return builder;
+            },
             select: () => ({
               single: async () => {
                 if (state.hangInsert(call)) {
-                  return new Promise((resolve) => {
+                  return new Promise((resolve, reject) => {
                     pendingInserts.push({
                       payloadId: String(payload.id),
                       resolve: (outcome) => resolve(outcome),
                     });
+                    if (attachedSignal && state.rejectOnAbort) {
+                      const onAbort = () =>
+                        reject(new DOMException("The operation was aborted.", "AbortError"));
+                      if (attachedSignal.aborted) onAbort();
+                      else attachedSignal.addEventListener("abort", onAbort, { once: true });
+                    }
                   });
                 }
                 const failure = state.failInsert(call);
@@ -2797,15 +2853,27 @@ describe("Canvas shared attempt settlement and store fencing", () => {
               },
             }),
           };
+          return builder;
         },
         select: () => ({
-          eq: () => ({
-            maybeSingle: async () => {
-              state.readCalls += 1;
-              if (state.readBarrier) await state.readBarrier;
-              return { data: state.foundRow, error: null };
-            },
-          }),
+          eq: () => {
+            let attachedSignal: AbortSignal | undefined;
+            const query = {
+              abortSignal: (signal: AbortSignal) => {
+                attachedSignal = signal;
+                postReadSignals.push(signal);
+                return query;
+              },
+              maybeSingle: async () => {
+                state.readCalls += 1;
+                if (state.readBarrier) {
+                  await raceBarrierWithAbort(state.readBarrier, attachedSignal);
+                }
+                return { data: state.foundRow, error: null };
+              },
+            };
+            return query;
+          },
         }),
       };
     });
@@ -2813,6 +2881,9 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     return {
       postInserts,
       mediaInserts,
+      postInsertSignals,
+      postReadSignals,
+      mediaSignals,
       state,
       releaseInserts: (mode: "success" | "unknown" = "success") => {
         const resolvers = pendingInserts.splice(0, pendingInserts.length);
@@ -3768,6 +3839,414 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       expect(store.postInserts).toHaveLength(2);
       expect(String(store.postInserts[1].id)).toBe(postId);
       expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      step: "canCreatePost",
+      expectedOutcome: { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] } as WorkflowOutcome,
+      expectedPostInserts: 0,
+      expectedMediaInserts: 0,
+      setupHang: () => {
+        quotaState.canCreatePost.mockImplementation(() => new Promise<{ allowed: boolean }>(() => {}));
+      },
+    },
+    {
+      step: "persistWorkflowMediaFiles",
+      expectedOutcome: { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] } as WorkflowOutcome,
+      expectedPostInserts: 0,
+      expectedMediaInserts: 1,
+      setupHang: (store: ReturnType<typeof createAttemptStore>) => {
+        store.state.mediaBarrier = new Promise<void>(() => {});
+      },
+    },
+    {
+      step: "insertPendingPost",
+      expectedOutcome: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] } as WorkflowOutcome,
+      expectedPostInserts: 1,
+      expectedMediaInserts: 1,
+      setupHang: (store: ReturnType<typeof createAttemptStore>) => {
+        store.state.hangInsert = () => true;
+      },
+    },
+    {
+      step: "enqueuePostPublish",
+      expectedOutcome: {
+        status: "failed",
+        errors: ["Could not confirm the publish request. Check History for its status."],
+      } as WorkflowOutcome,
+      expectedPostInserts: 1,
+      expectedMediaInserts: 1,
+      setupHang: () => {
+        (supabase.functions.invoke as Mock).mockImplementation(() => new Promise(() => {}));
+      },
+    },
+  ])(
+    "settles both primary caller and remounted joiner identically when $step times out (#705)",
+    async ({ step, expectedOutcome, expectedPostInserts, expectedMediaInserts, setupHang }) => {
+      vi.useFakeTimers();
+      try {
+        const store = createAttemptStore();
+        setupHang(store);
+
+        const firstVisit = renderWorkflow();
+        let primaryRun!: ReturnType<typeof firstVisit.result.current.executeWorkflow>;
+        act(() => {
+          primaryRun = firstVisit.result.current.executeWorkflow(
+            publishNodes(`joiner-${step}`),
+            publishEdges,
+            undefined,
+            "p-1",
+          );
+        });
+        await flushPendingPromises();
+
+        // A remounted canvas joins the in-flight attempt while the step is hanging.
+        firstVisit.unmount();
+        const secondVisit = renderWorkflow();
+        let joinerSettled = false;
+        let joinerRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+        act(() => {
+          joinerRun = secondVisit.result.current
+            .executeWorkflow(publishNodes(`joiner-${step}`), publishEdges, undefined, "p-1")
+            .then((outcome) => {
+              joinerSettled = true;
+              return outcome;
+            });
+        });
+        await flushPendingPromises();
+        expect(joinerSettled).toBe(false);
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+        });
+
+        let primaryOutcome!: WorkflowOutcome;
+        let joinerOutcome!: WorkflowOutcome;
+        await act(async () => {
+          [primaryOutcome, joinerOutcome] = await Promise.all([primaryRun, joinerRun]);
+        });
+        expect(joinerSettled).toBe(true);
+        expect(primaryOutcome).toEqual(expectedOutcome);
+        expect(joinerOutcome).toEqual(expectedOutcome);
+        expect(store.postInserts).toHaveLength(expectedPostInserts);
+        expect(store.mediaInserts).toHaveLength(expectedMediaInserts);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("settles both reconciling caller and remounted joiner identically when readPostRow times out (#705)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.failInsert = (call) => (call === 1 ? { message: "504 Gateway Time-out" } : null);
+
+      const firstVisit = renderWorkflow();
+      await act(async () => {
+        expect(
+          await firstVisit.result.current.executeWorkflow(publishNodes("joiner-read"), publishEdges, undefined, "p-1"),
+        ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+      firstVisit.unmount();
+
+      // Reconciling the unresolved attempt hangs in readPostRow.
+      store.state.readBarrier = new Promise<void>(() => {});
+      const secondVisit = renderWorkflow();
+      let reconcileRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+      act(() => {
+        reconcileRun = secondVisit.result.current.executeWorkflow(
+          publishNodes("joiner-read"),
+          publishEdges,
+          undefined,
+          "p-1",
+        );
+      });
+      await flushPendingPromises();
+      expect(store.state.readCalls).toBe(1);
+
+      // A third mount joins the in-flight reconciliation claim.
+      secondVisit.unmount();
+      const thirdVisit = renderWorkflow();
+      let joinerSettled = false;
+      let joinerRun!: ReturnType<typeof thirdVisit.result.current.executeWorkflow>;
+      act(() => {
+        joinerRun = thirdVisit.result.current
+          .executeWorkflow(publishNodes("joiner-read"), publishEdges, undefined, "p-1")
+          .then((outcome) => {
+            joinerSettled = true;
+            return outcome;
+          });
+      });
+      await flushPendingPromises();
+      expect(joinerSettled).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+
+      let reconcileOutcome!: WorkflowOutcome;
+      let joinerOutcome!: WorkflowOutcome;
+      await act(async () => {
+        [reconcileOutcome, joinerOutcome] = await Promise.all([reconcileRun, joinerRun]);
+      });
+      expect(joinerSettled).toBe(true);
+      expect(reconcileOutcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(joinerOutcome).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(store.state.readCalls).toBe(1);
+      expect(store.postInserts).toHaveLength(1);
+      expect(store.mediaInserts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      step: "canCreatePost",
+      expectedOutcome: { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] } as WorkflowOutcome,
+      setupHang: () => {
+        quotaState.canCreatePost.mockImplementation(() => new Promise<{ allowed: boolean }>(() => {}));
+        return () => {
+          quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+        };
+      },
+    },
+    {
+      step: "persistWorkflowMediaFiles",
+      expectedOutcome: { status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] } as WorkflowOutcome,
+      setupHang: (store: ReturnType<typeof createAttemptStore>) => {
+        let releaseMedia!: () => void;
+        store.state.mediaBarrier = new Promise<void>((resolve) => {
+          releaseMedia = resolve;
+        });
+        return () => {
+          store.state.mediaBarrier = null;
+          releaseMedia();
+        };
+      },
+    },
+    {
+      step: "insertPendingPost",
+      expectedOutcome: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] } as WorkflowOutcome,
+      setupHang: (store: ReturnType<typeof createAttemptStore>) => {
+        store.state.hangInsert = () => true;
+        return () => {
+          store.state.hangInsert = () => false;
+        };
+      },
+    },
+  ])(
+    "keeps signed-out owner store empty and skips late media delete when SIGNED_OUT fires before $step timeout (#705)",
+    async ({ step, expectedOutcome, setupHang }) => {
+      vi.useFakeTimers();
+      try {
+        const store = createAttemptStore();
+        const releaseHang = setupHang(store);
+
+        const { result } = renderWorkflow();
+        let run!: ReturnType<typeof result.current.executeWorkflow>;
+        act(() => {
+          run = result.current.executeWorkflow(publishNodes(`signout-${step}`), publishEdges, undefined, "p-1");
+        });
+        await flushPendingPromises();
+
+        // Owner signs out at 10_000ms while the network step is still pending.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+          authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+          authListenerState.handler?.("SIGNED_OUT", null);
+        });
+
+        // Step reaches CANVAS_PUBLISH_STEP_TIMEOUT_MS (30_000ms).
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS - 10_000);
+        });
+
+        let outcome!: WorkflowOutcome;
+        await act(async () => {
+          outcome = await run;
+        });
+        expect(outcome).toEqual(expectedOutcome);
+
+        // Release any late server response (e.g. media_files.insert resolving late):
+        // cleanupLateMediaRows must NOT delete rows under a replaced authSessionGeneration.
+        releaseHang();
+        await flushPendingPromises();
+        expect(store.state.mediaDeletes).toBe(0);
+
+        // Even if the same user signs back in, the signed-out store was not
+        // repopulated by the timeout handler, so publishing starts a fresh post.
+        await act(async () => {
+          authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+        });
+        const priorPostCount = store.postInserts.length;
+        const priorPostId = priorPostCount > 0 ? String(store.postInserts[0].id) : null;
+        if (priorPostId) {
+          store.state.foundRow = { id: priorPostId, status: "processing", scheduled_at: null };
+        }
+        await act(async () => {
+          const freshOutcome = await result.current.executeWorkflow(
+            publishNodes(`signout-${step}`),
+            publishEdges,
+            undefined,
+            "p-1",
+          );
+          expect(freshOutcome.status).toBe("submitted");
+          if (priorPostId) {
+            expect(freshOutcome.postId).not.toBe(priorPostId);
+          }
+        });
+        expect(store.postInserts).toHaveLength(priorPostCount + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("reconciles an aliased unsaved draft across saveWorkflow even when all 32 capacity slots are unresolved (#705)", async () => {
+    const store = createAttemptStore();
+    store.state.failInsert = (call) => (call <= 32 ? { message: "504 Gateway Time-out" } : null);
+
+    const draftVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await draftVisit.result.current.executeWorkflow(publishNodes("aliased-draft"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    const originalPostId = String(store.postInserts[0].id);
+    expect(store.mediaInserts).toHaveLength(1);
+
+    // Fill the remaining 31 slots in the owner's store with unresolved attempts.
+    const fillerVisit = renderWorkflow();
+    for (let index = 0; index < 31; index += 1) {
+      await act(async () => {
+        expect(
+          await fillerVisit.result.current.executeWorkflow(
+            publishNodes(`capacity-filler-${index}`),
+            publishEdges,
+            undefined,
+            "p-1",
+          ),
+        ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+    }
+    expect(store.postInserts).toHaveLength(32);
+    expect(store.mediaInserts).toHaveLength(32);
+
+    // New distinct submission is blocked at capacity_unresolved.
+    await act(async () => {
+      expect(
+        await fillerVisit.result.current.executeWorkflow(publishNodes("over-capacity"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "failed", errors: [CANVAS_TOO_MANY_UNRESOLVED_SUBMISSIONS_MESSAGE] });
+    });
+
+    // Save the unsaved draft so its scope aliases to "wf-saved" while the store is at 32/32.
+    await act(async () => {
+      expect(
+        await draftVisit.result.current.saveWorkflow({
+          name: "Saved from draft",
+          nodes: publishNodes("aliased-draft") as never,
+          edges: publishEdges as never,
+        }),
+      ).toBe("wf-saved");
+    });
+
+    // Retrying the saved workflow matches the aliased entry instead of hitting capacity_unresolved,
+    // reuses the original postId and mediaFileIds, and frees the slot.
+    await act(async () => {
+      expect(
+        await draftVisit.result.current.executeWorkflow(publishNodes("aliased-draft"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: originalPostId });
+    });
+    expect(store.postInserts).toHaveLength(33);
+    expect(String(store.postInserts[32].id)).toBe(originalPostId);
+    expect(store.postInserts[32].media_file_ids).toEqual(["media-row-1"]);
+    expect(store.mediaInserts).toHaveLength(32);
+
+    // A new distinct submission now succeeds in the freed slot.
+    await act(async () => {
+      expect(
+        await fillerVisit.result.current.executeWorkflow(publishNodes("over-capacity"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[33].id) });
+    });
+    expect(store.postInserts).toHaveLength(34);
+    expect(store.mediaInserts).toHaveLength(33);
+  });
+
+  it("aborts AbortSignal on insertPendingPost and readPostRow timeouts while keeping persistWorkflowMediaFiles un-aborted for late cleanup (#705)", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createAttemptStore();
+      store.state.rejectOnAbort = true;
+
+      // 1) insertPendingPost timeout aborts its AbortSignal at CANVAS_PUBLISH_STEP_TIMEOUT_MS.
+      store.state.hangInsert = () => true;
+      const { result } = renderWorkflow();
+      let insertRun!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        insertRun = result.current.executeWorkflow(publishNodes("abort-proof"), publishEdges, undefined, "p-1");
+      });
+      await flushPendingPromises();
+      expect(store.postInsertSignals).toHaveLength(1);
+      expect(store.postInsertSignals[0].aborted).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+      expect(store.postInsertSignals[0].aborted).toBe(true);
+      await act(async () => {
+        expect(await insertRun).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+
+      // 2) readPostRow timeout aborts its AbortSignal at CANVAS_PUBLISH_STEP_TIMEOUT_MS.
+      store.state.hangInsert = () => false;
+      store.state.readBarrier = new Promise<void>(() => {});
+      let readRun!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        readRun = result.current.executeWorkflow(publishNodes("abort-proof"), publishEdges, undefined, "p-1");
+      });
+      await flushPendingPromises();
+      expect(store.postReadSignals).toHaveLength(1);
+      expect(store.postReadSignals[0].aborted).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+      expect(store.postReadSignals[0].aborted).toBe(true);
+      await act(async () => {
+        expect(await readRun).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+
+      // 3) persistWorkflowMediaFiles does NOT attach/abort an AbortSignal so a late response triggers cleanupLateMediaRows.
+      store.state.readBarrier = null;
+      let releaseMedia!: () => void;
+      store.state.mediaBarrier = new Promise<void>((resolve) => {
+        releaseMedia = resolve;
+      });
+      let mediaRun!: ReturnType<typeof result.current.executeWorkflow>;
+      act(() => {
+        mediaRun = result.current.executeWorkflow(publishNodes("media-no-abort"), publishEdges, undefined, "p-1");
+      });
+      await flushPendingPromises();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CANVAS_PUBLISH_STEP_TIMEOUT_MS);
+      });
+      await act(async () => {
+        expect(await mediaRun).toEqual({ status: "failed", errors: [CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE] });
+      });
+      expect(store.mediaSignals).toHaveLength(0);
+      expect(store.mediaSignals.every((signal) => !signal.aborted)).toBe(true);
+      expect(store.state.mediaDeletes).toBe(0);
+
+      store.state.mediaBarrier = null;
+      releaseMedia();
+      await flushPendingPromises();
+      expect(store.state.mediaDeletes).toBe(1);
     } finally {
       vi.useRealTimers();
     }

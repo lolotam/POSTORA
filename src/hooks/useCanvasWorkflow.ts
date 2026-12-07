@@ -58,18 +58,21 @@ export const CANVAS_PUBLISH_STEP_TIMEOUT_MESSAGE =
 
 const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
+interface StepTimeoutOptions {
+  timeoutMs?: number;
+  abortOnTimeout?: boolean;
+}
+
 // Waits for a network step of a publish attempt without waiting forever. The
-// step receives an abort signal, and a step that is abandoned still settles
-// later: its rejection is swallowed, because nobody awaits it any more.
-//
-// The step is not cancelled when the timeout wins. It may already have
-// reached the server, and cancelling it would only hide the outcome that the
-// reconciliation of the attempt depends on. The reservation is bounded
-// instead, and a late result is cleaned up where it leaves rows behind.
+// step receives an abort signal that is aborted on timeout unless
+// `abortOnTimeout` is `false` (used when a late response is still needed for
+// orphan cleanup). A step that rejects after the timeout has its rejection
+// swallowed, because nobody awaits it any more.
 async function raceWithStepTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number = CANVAS_PUBLISH_STEP_TIMEOUT_MS,
+  options: StepTimeoutOptions = {},
 ): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  const { timeoutMs = CANVAS_PUBLISH_STEP_TIMEOUT_MS, abortOnTimeout = true } = options;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -77,7 +80,10 @@ async function raceWithStepTimeout<T>(
     // The step may reject after the timeout, and nobody awaits it then.
     pending.catch(() => {});
     const timeout = new Promise<{ timedOut: true }>((resolve) => {
-      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+      timer = setTimeout(() => {
+        resolve({ timedOut: true });
+        if (abortOnTimeout) controller.abort();
+      }, timeoutMs);
     });
     return await Promise.race([
       pending.then((value) => ({ timedOut: false, value }) as const),
@@ -784,12 +790,16 @@ async function persistWorkflowMediaFiles(
   }));
 
   let pendingInsert: Promise<MediaInsertOutcome> | null = null;
-  const outcome = await raceWithStepTimeout((signal) => {
-    const builder = attachAbortSignal(supabase.from("media_files").insert(rows), signal);
-    const pending = Promise.resolve(builder.select("id")) as Promise<MediaInsertOutcome>;
-    pendingInsert = pending;
-    return pending;
-  });
+  const outcome = await raceWithStepTimeout(
+    () => {
+      const pending = Promise.resolve(
+        supabase.from("media_files").insert(rows).select("id"),
+      ) as Promise<MediaInsertOutcome>;
+      pendingInsert = pending;
+      return pending;
+    },
+    { abortOnTimeout: false },
+  );
 
   if (outcome.timedOut === true) {
     // The insert may still commit after the timeout, so its late result is
