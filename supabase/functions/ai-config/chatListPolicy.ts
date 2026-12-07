@@ -3,7 +3,7 @@ import type { AiTextFlags } from "../_shared/aiOAuth/textFlags.ts";
 import { normalizeStoredTextTier } from "../_shared/textTierValue.ts";
 import { supportsOutputCap } from "../_shared/textLadders.ts";
 
-export type ChatListReason = "flag_off" | "inactive" | "not_connected" | "reauth_required" | "disconnected" | "api_key_absent" | "no_compatible_models" | "no_compatible_triage_models" | "oauth_max_tokens_unsupported" | "triage_api_unsupported" | "oauth_tools_unsupported" | "oauth_tools_disabled" | "no_compatible_agent_models" | "search_transport_unsupported";
+export type ChatListReason = "flag_off" | "inactive" | "not_connected" | "reauth_required" | "disconnected" | "api_key_absent" | "no_compatible_models" | "no_compatible_triage_models" | "no_compatible_category_models" | "oauth_max_tokens_unsupported" | "triage_api_unsupported" | "oauth_tools_unsupported" | "oauth_tools_disabled" | "no_compatible_agent_models" | "search_transport_unsupported";
 export interface ChatListModel { model_id: string; name: string; provisional: boolean; reason: "inactive" | "unsupported_model" | "tools_unsupported" | null }
 export interface ChatListGroup {
   provider_code: string; auth_method: "api_key" | "oauth"; name: string;
@@ -80,6 +80,9 @@ export function buildChatListPolicy(source: ChatPolicySnapshot, category: "chat"
   for (const group of groups) {
     group.reason = availability(source, group);
     if (category === 'search' && group.auth_method === 'oauth') group.reason = 'search_transport_unsupported';
+    // The Search category is not the Chat one, and a group with no compatible
+    // model says so in words that name no category at all.
+    if (category === "search" && group.reason === "no_compatible_models") group.reason = "no_compatible_category_models";
     if (category === "agent_triage") {
       if (group.reason === "no_compatible_models") group.reason = "no_compatible_triage_models";
       if (group.auth_method === "oauth" && !supportsOutputCap({ provider: group.provider_code, authMethod: "oauth" })) group.reason = "oauth_max_tokens_unsupported";

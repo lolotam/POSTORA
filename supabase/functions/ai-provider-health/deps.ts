@@ -111,7 +111,7 @@ export function createHealthRunPorts(
   let higgsfieldClient: HiggsfieldMcpClient | undefined;
   const discoveryResults = new Map<
     OAuthProviderId,
-    { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }
+    { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean; incomplete?: boolean }
   >();
   const preflightCachedRows = new Map<
     OAuthProviderId,
@@ -183,7 +183,7 @@ export function createHealthRunPorts(
     oauthProvider: OAuthProviderId,
     apiKey: string,
     signal: AbortSignal,
-  ): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }> {
+  ): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean; incomplete?: boolean }> {
     const existing = discoveryResults.get(oauthProvider);
     if (existing) return existing;
 
@@ -473,8 +473,19 @@ export function createHealthRunPorts(
         }
         const live = await discoverOAuthModels(oauthProvider, apiKey, signal);
         let models: ListedOAuthModel[];
+        // A catalogue that could only be read in part is synced additively: it
+        // adds and refreshes the models it names and retires none, because a
+        // model missing from a partly read catalogue is not evidence that the
+        // provider dropped it.
+        let addOnly = false;
         if (live.source === "live" && live.partial !== true && live.models.length > 0) {
           models = live.models;
+          addOnly = live.incomplete === true;
+        } else if (live.incomplete === true && live.models.length > 0) {
+          // A partly read catalogue is synced additively: the models it names
+          // are added and refreshed, and nothing is retired.
+          models = live.models;
+          addOnly = true;
         } else if (live.source !== "live" && live.error !== null) {
           // Do not persist fallback models or write a sync stamp when discovery failed
           // (timeout/auth/outage), even on an unsynced first run.
@@ -495,7 +506,7 @@ export function createHealthRunPorts(
         if (models.length === 0) {
           throw new ProviderConfigurationError("No subscription models could be listed");
         }
-        catalogue = toMappedOAuthCatalog(models);
+        catalogue = toMappedOAuthCatalog(models, { addOnly });
       }
 
       const report = await runCatalogSync(admin as never, target.provider_code, boundedFetch(signal), {

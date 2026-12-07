@@ -70,20 +70,45 @@ function codexModelArray(body: unknown): unknown[] | null {
   return null;
 }
 
-function codexModelId(entry: Record<string, unknown>): string {
-  const raw = typeof entry.slug === "string"
-    ? entry.slug
-    : typeof entry.id === "string"
-      ? entry.id
-      : "";
-  return raw.trim();
+/**
+ * The catalogue names a model by one id, and two entries can carry the same
+ * one under different keys (the Codex catalogue is read from four of them).
+ * A duplicated id fails the whole sync, so the first entry keeps the id and
+ * the rest are dropped.
+ */
+function dedupeById(models: ListedOAuthModel[]): ListedOAuthModel[] {
+  const seen = new Set<string>();
+  return models.filter((model) => {
+    if (seen.has(model.id)) return false;
+    seen.add(model.id);
+    return true;
+  });
 }
 
-function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
+function codexModelId(entry: Record<string, unknown>): string {
+  // The Codex catalogue names a model by slug. Every known spelling is read,
+  // because an entry this parser cannot name must not cost the catalogue: a
+  // newly published model that arrives under another key would otherwise be
+  // dropped with the whole payload.
+  for (const key of ["slug", "id", "model", "model_slug"]) {
+    const value = entry[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+/**
+ * The Codex catalogue, and the number of entries this parser could not name.
+ *
+ * An entry it cannot read is counted, never fatal: one unknown entry must not
+ * cost the whole catalogue, because the cost is that every newer model stops
+ * reaching the picker while the older ones stay.
+ */
+function parseCodexModelsPayload(body: unknown): { models: ListedOAuthModel[]; unreadable: number } {
   const rawList = codexModelArray(body) ?? [];
   const items = rawList.filter(isRecord);
   const isHidden = (m: Record<string, unknown>) => m.visibility === "hide" || m.visibility === "none";
-  return items
+  const models = items
     .map((m) => {
       const id = codexModelId(m);
       const hidden = isHidden(m);
@@ -103,16 +128,35 @@ function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
     .filter((m) => !m.hidden && m.id.length > 0)
     .sort((a, b) => a.priority - b.priority)
     .map(({ priority: _p, hidden: _h, ...rest }) => rest);
+  // An entry that is not an object at all cannot be read either: a null or a
+  // primitive in the list is an entry nobody could name, so it counts as
+  // unreadable. A list that carries one stays incomplete, and an incomplete
+  // catalogue never retires a row.
+  const unreadableNames = items.filter((m) => !isHidden(m) && !codexModelId(m)).length;
+  const unreadable = unreadableNames + (rawList.length - items.length);
+  return { models: dedupeById(models), unreadable };
 }
 
-function parseValidatedCodexModels(body: unknown): { models: ListedOAuthModel[]; error: string | null } {
+/**
+ * The Codex catalogue, validated.
+ *
+ * The payload is invalid only when it is not a model list at all, or when no
+ * entry in it can be read. A payload that is readable but incomplete is
+ * reported as incomplete, and the caller then syncs it additively: the models
+ * it names are added and refreshed, and nothing is retired on the strength of
+ * an entry this parser could not read.
+ */
+function parseValidatedCodexModels(body: unknown): { models: ListedOAuthModel[]; error: string | null; incomplete: boolean } {
   const rawList = codexModelArray(body);
-  if (rawList === null) return { models: [], error: "Invalid model catalogue response" };
-  const models = parseCodexModelsPayload(body);
-  if (rawList.some((entry) => !isRecord(entry) || !codexModelId(entry))) {
-    return { models, error: "Invalid model catalogue response" };
-  }
-  return { models, error: null };
+  if (rawList === null) return { models: [], error: "Invalid model catalogue response", incomplete: false };
+  const { models, unreadable } = parseCodexModelsPayload(body);
+  if (models.length === 0) return { models, error: "Invalid model catalogue response", incomplete: false };
+  // A payload with an entry this parser cannot read stays a partial answer: the
+  // readable models are returned with it, and the caller syncs them additively
+  // so a newly published model reaches the picker, while nothing is retired on
+  // the strength of an entry nobody could read.
+  if (unreadable > 0) return { models, error: "Invalid model catalogue response", incomplete: true };
+  return { models, error: null, incomplete: false };
 }
 
 function anthropicModelId(entry: Record<string, unknown>): string {
@@ -320,18 +364,24 @@ async function fetchJsonModels(
 }
 
 function validatedDiscoveryResult(
-  parsed: { models: ListedOAuthModel[]; error: string | null },
+  parsed: { models: ListedOAuthModel[]; error: string | null; incomplete?: boolean },
   accessToken: string,
-): { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean } {
+): { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean; incomplete?: boolean } {
   if (parsed.error) {
     return {
       models: parsed.models,
       source: "fallback",
       error: redactProviderError(parsed.error, accessToken, 200),
       ...(parsed.models.length > 0 ? { partial: true } : {}),
+      ...(parsed.incomplete ? { incomplete: true } : {}),
     };
   }
-  return { models: parsed.models, source: "live", error: null };
+  return {
+    models: parsed.models,
+    source: "live",
+    error: null,
+    ...(parsed.incomplete ? { incomplete: true } : {}),
+  };
 }
 
 /**
@@ -344,7 +394,7 @@ export async function listLiveOAuthModels(
   accessToken: string,
   fetchImpl: typeof fetch = globalThis.fetch,
   options: { accountId?: string; signal?: AbortSignal } = {},
-): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }> {
+): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean; incomplete?: boolean }> {
 
   try {
     if (provider === "openai-codex") {
@@ -449,10 +499,26 @@ export async function listLiveOAuthModels(
   }
 }
 
-export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog {
-  const base = mapIdOnlyChatCatalog(models.map((m) => ({ id: m.id, name: m.name })));
-  const catalogModels: CatalogModel[] = base.models.map((cm, idx) => {
-    const src = models[idx];
+/**
+ * The OAuth catalogue as catalogue rows.
+ *
+ * The rows are matched to their source model by id, not by position: the
+ * mapper skips an entry it cannot name, and a positional match would hand
+ * that model the previous model's name, description and context window.
+ *
+ * addOnly is set when the provider's catalogue could only be read in part.
+ * Such a catalogue adds and refreshes models but never retires one, because
+ * a model missing from a partly read catalogue is not evidence that the
+ * provider dropped it.
+ */
+export function toMappedOAuthCatalog(models: ListedOAuthModel[], options: { addOnly?: boolean } = {}): MappedCatalog {
+  // Two entries can name the same model. A duplicated model_id fails the whole
+  // sync, so the catalogue is deduplicated before it is planned.
+  const unique = dedupeById(models);
+  const base = mapIdOnlyChatCatalog(unique.map((m) => ({ id: m.id, name: m.name })));
+  const sourceById = new Map(unique.map((m) => [m.id, m]));
+  const catalogModels: CatalogModel[] = base.models.map((cm) => {
+    const src = sourceById.get(cm.model_id);
     const metadata: Record<string, unknown> = { ...cm.metadata };
     if (src?.supportedParameters !== undefined) {
       metadata.supported_parameters = src.supportedParameters;
@@ -473,7 +539,7 @@ export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog 
   return {
     ...base,
     models: catalogModels,
-    managedCapabilities: ["chat"],
+    managedCapabilities: options.addOnly ? [] : ["chat"],
   };
 }
 
@@ -485,11 +551,11 @@ export async function syncOAuthModelsCatalog(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   models: ListedOAuthModel[],
-  options: { fetchImpl?: typeof fetch; signal?: AbortSignal; leaseHolder?: string } = {},
+  options: { fetchImpl?: typeof fetch; signal?: AbortSignal; leaseHolder?: string; addOnly?: boolean } = {},
 ): Promise<SyncReport | null> {
   if (models.length === 0) return null;
   const providerCode = OAUTH_PROVIDER_CODE[provider];
-  const catalogue = toMappedOAuthCatalog(models);
+  const catalogue = toMappedOAuthCatalog(models, { addOnly: options.addOnly === true });
   return await runCatalogSync(admin as never, providerCode, options.fetchImpl ?? globalThis.fetch, {
     authMethod: "oauth",
     catalogue,
@@ -502,6 +568,12 @@ export interface ModelListSnapshot {
   models: string[];
   syncedAt: string | null;
   error: string | null;
+  /**
+   * A read problem the sync still absorbed. The catalogue was written, so
+   * this is a warning and not a failure: a caller that reads it as an error
+   * throws on a sync that did happen.
+   */
+  warning?: string | null;
 }
 
 export interface OAuthModelStatusDeps {
@@ -747,10 +819,11 @@ export async function listOAuthModelsWithStatus(
   try {
     const apiKey = await deps.getAccessToken(oauthProvider);
     const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
-    const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
+    const syncAndReturn = async (models: ListedOAuthModel[], addOnly = false): Promise<ModelListSnapshot> => {
       try {
         const report = await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
           fetchImpl: deps.fetchImpl,
+          addOnly,
         });
         let postSync: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
         try {
@@ -765,7 +838,10 @@ export async function listOAuthModelsWithStatus(
         return {
           models: postSync.models.map((m) => m.id),
           syncedAt: report?.synced_at ?? postSync.syncedAt ?? new Date(now).toISOString(),
-          error: live.error,
+          // The catalogue was written. A read problem the sync absorbed is a
+          // warning, so the caller does not read a completed sync as a failure.
+          error: null,
+          warning: live.error,
         };
       } catch (syncErr) {
         let refreshed: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
@@ -793,7 +869,15 @@ export async function listOAuthModelsWithStatus(
       }
     };
     if (live.source === "live" && live.partial !== true && live.models.length > 0) {
-      return await syncAndReturn(live.models);
+      return await syncAndReturn(live.models, live.incomplete === true);
+    }
+    if (live.incomplete === true && live.models.length > 0) {
+      // The catalogue could only be read in part. The models it names are
+      // added and refreshed; nothing is retired, because a model missing from
+      // a partly read catalogue is not evidence that the provider dropped it.
+      // Without this the catalogue stays frozen at the models it already had,
+      // and every newer model stays invisible.
+      return await syncAndReturn(live.models, true);
     }
     if (live.source === "fallback" && live.models.length > 0) {
       // Only seed the fallback list as synced when no outage/auth error occurred;

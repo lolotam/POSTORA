@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Link2, Loader2, RefreshCw, Unlink } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { higgsfieldGateway } from "@/features/ai-providers/infrastructure/higgsfieldGateway";
 import { HIGGSFIELD_CALLBACK_PATH } from "@/lib/higgsfieldOAuthReturn";
 import { useToast } from "@/hooks/use-toast";
 import { Badge } from "@/components/ui/badge";
@@ -38,14 +39,7 @@ export function HiggsfieldIntegrationCard({ onCatalogChanged }: { onCatalogChang
   // than silencing exhaustive-deps: `invoke` closes over nothing that changes.
   const load = useCallback(async () => {
     try {
-      const data = await invoke({ action: "status", scope_kind: "platform" });
-      const platform = data?.platform ?? data;
-      setStatus({
-        connected: !!(data?.connected ?? platform?.connected),
-        account_id: data?.account_id ?? platform?.account_id ?? null,
-        expires_at: data?.expires_at ?? platform?.expires_at ?? null,
-        scope: data?.scope ?? platform?.scope ?? null,
-      });
+      setStatus(await higgsfieldGateway.platformStatus());
     } catch {
       setStatus({ connected: false });
     }

@@ -127,6 +127,14 @@ const finishSchema = z.object({ status: z.literal("connected"), account_label: z
 const cancelDeviceSchema = z.object({ status: z.literal("cancelled") });
 const disconnectSchema = z.object({ status: z.literal("not_connected") });
 const testSchema = z.object({ ok: z.boolean(), latency_ms: z.number(), error: z.string().optional() });
+const syncModelsSchema = z.object({
+  models: z.number().default(0),
+  synced_at: z.string().nullable().optional(),
+  // A failed refresh answers with its stable code and no catalogue.
+  error: z.string().nullable().optional(),
+  // A read problem the refresh absorbed: the catalogue was written anyway.
+  warning: z.string().nullable().optional(),
+});
 
 /** One provider's subscription-login state, as the admin UI needs it. */
 export type AiOAuthCapability = z.infer<typeof capabilitySchema>;
@@ -136,6 +144,7 @@ export type AiOAuthStartDeviceResult = z.infer<typeof startDeviceSchema>;
 export type AiOAuthPollDeviceResult = z.infer<typeof pollDeviceSchema>;
 export type AiOAuthFinishResult = z.infer<typeof finishSchema>;
 export type AiOAuthTestResult = z.infer<typeof testSchema>;
+export type AiOAuthSyncModelsResult = z.infer<typeof syncModelsSchema>;
 
 const GENERIC_FAILURE = "AI_PROVIDER_AUTH_REQUEST_FAILED";
 export const INVALID_RESPONSE = "AI_PROVIDER_AUTH_INVALID_RESPONSE";
@@ -178,6 +187,7 @@ export const aiProviderAuthGateway: {
   cancelDevice(provider: OAuthProviderId, attemptId?: string): Promise<void>;
   disconnect(provider: OAuthProviderId): Promise<void>;
   test(provider: OAuthProviderId, modelId: string): Promise<AiOAuthTestResult>;
+  syncModels(provider: OAuthProviderId): Promise<AiOAuthSyncModelsResult>;
 } = {
   capabilities(options) {
     return invoke(
@@ -212,5 +222,12 @@ export const aiProviderAuthGateway: {
   },
   test(provider, modelId) {
     return invoke({ action: "test", oauth_provider: provider, model_id: modelId }, testSchema);
+  },
+  async syncModels(provider) {
+    const result = await invoke({ action: "sync_models", oauth_provider: provider }, syncModelsSchema);
+    // The function answers 200 with the stable code when the refresh failed.
+    // A warning is not a failure, so it travels with the result instead.
+    if (result.error) throw new Error(result.error);
+    return result;
   },
 };

@@ -5,7 +5,7 @@ import { normalizeStoredTextTier } from '../../../../supabase/functions/_shared/
 
 export const groupSchema = z.object({
   provider_code: z.string(), auth_method: z.enum(['api_key', 'oauth']), name: z.string(),
-  reason: z.enum(['flag_off', 'inactive', 'not_connected', 'reauth_required', 'disconnected', 'api_key_absent', 'no_compatible_models', 'no_compatible_triage_models', 'oauth_max_tokens_unsupported', 'triage_api_unsupported', 'oauth_tools_unsupported', 'oauth_tools_disabled', 'no_compatible_agent_models', 'search_transport_unsupported']).nullable(),
+  reason: z.enum(['flag_off', 'inactive', 'not_connected', 'reauth_required', 'disconnected', 'api_key_absent', 'no_compatible_models', 'no_compatible_triage_models', 'no_compatible_category_models', 'oauth_max_tokens_unsupported', 'triage_api_unsupported', 'oauth_tools_unsupported', 'oauth_tools_disabled', 'no_compatible_agent_models', 'search_transport_unsupported']).nullable(),
   synced_at: z.string().nullable(),
   models: z.array(z.object({ model_id: z.string(), name: z.string(), provisional: z.boolean(), reason: z.enum(['inactive', 'unsupported_model', 'tools_unsupported']).nullable() })),
 });

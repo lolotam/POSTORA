@@ -22,6 +22,7 @@ import {
 import type { AIProvider, SystemSettingRow, TestConnectionResult } from '@/hooks/useAIConfiguration';
 import { SyncModelsButton } from './SyncModelsButton';
 import { HiggsfieldSyncModelsButton } from './HiggsfieldSyncModelsButton';
+import { SyncAllButton } from './SyncAllButton';
 import { ProviderHealthButton } from './ProviderHealthButton';
 import { SubscriptionLoginSection } from './SubscriptionLoginSection';
 import { SubscriptionLoginsStrip } from './SubscriptionLoginsStrip';
@@ -255,9 +256,12 @@ export function AiProvidersCard() {
     <div className="space-y-6">
       <Card>
         <CardHeader className="space-y-0">
-          <div>
-            <CardTitle>AI Providers</CardTitle>
-            <CardDescription>Manage AI providers and their connection status</CardDescription>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <CardTitle>AI Providers</CardTitle>
+              <CardDescription>Manage AI providers and their connection status</CardDescription>
+            </div>
+            <SyncAllButton />
           </div>
         </CardHeader>
         <CardContent className="space-y-6">
