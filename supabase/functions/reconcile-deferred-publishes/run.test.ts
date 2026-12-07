@@ -8,6 +8,7 @@ import {
   runReconcile,
 } from "./run.ts";
 import {
+  createReconcilePorts,
   discoverCandidateLessNotificationRetries,
   hydrateDeferredClaimLeases,
   NOTIFICATION_RETRY_LEASE_MS,
@@ -271,44 +272,66 @@ interface RetryRow {
   response_data: Record<string, unknown>;
 }
 
-/** A service-role client stand-in that answers only the reads and writes the discovery makes. */
-function retryAdmin(options: { platformPosts: RetryRow[]; posts: Record<string, unknown>[] }) {
+/** A service-role client stand-in that enforces CAS predicates on candidate-less retry leases. */
+function retryAdmin(
+  options: { platformPosts: RetryRow[]; posts: Record<string, unknown>[] },
+  hooks: { onBeforeLeaseUpdate?: (row: RetryRow) => void } = {},
+) {
+  const rows = options.platformPosts.map((r) => structuredClone(r));
   const leases: Array<{ id: string; response_data: Record<string, unknown> }> = [];
+  const matchesRetryFilter = (row: RetryRow, op: "eq" | "in" | "is", column: string, value: unknown): boolean => {
+    if (column === "id") return op === "eq" && row.id === value;
+    if (column === "status") return op === "in" && Array.isArray(value) && value.includes(row.status);
+    const retry = row.response_data[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown> | undefined;
+    if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`) {
+      return op === "eq" && String(retry?.attempts ?? "") === value;
+    }
+    if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`) {
+      const current = retry?.claimed_until ?? null;
+      return op === "is" ? current === null : current === value;
+    }
+    return true;
+  };
   const admin = {
     from: (table: string) => {
       if (table === "posts") {
         return {
           select: () => ({
-            in: () => ({ limit: () => Promise.resolve({ data: options.posts, error: null }) }),
+            in: () => ({ limit: () => Promise.resolve({ data: structuredClone(options.posts), error: null }) }),
           }),
         };
       }
       return {
         select: () => ({
           in: () => ({
-            not: () => ({ limit: () => Promise.resolve({ data: options.platformPosts, error: null }) }),
+            not: () => ({ limit: () => Promise.resolve({ data: structuredClone(rows), error: null }) }),
           }),
         }),
         update: (values: { response_data: Record<string, unknown> }) => {
-          const filters: Array<[string, string | null]> = [];
+          const filters: Array<{ op: "eq" | "in" | "is"; column: string; value: unknown }> = [];
           const chain: Record<string, unknown> = {};
           chain.eq = (column: string, value: string) => {
-            filters.push([column, value]);
+            filters.push({ op: "eq", column, value });
             return chain;
           };
-          chain.in = (column: string, value: string) => {
-            filters.push([column, value]);
+          chain.in = (column: string, value: string[]) => {
+            filters.push({ op: "in", column, value });
             return chain;
           };
           chain.is = (column: string, value: null) => {
-            filters.push([column, value]);
+            filters.push({ op: "is", column, value });
             return chain;
           };
           chain.select = () => {
-            const id = filters.find(([column]) => column === "id")?.[1];
-            const row = options.platformPosts.find((candidate) => candidate.id === id);
+            const id = filters.find((f) => f.column === "id")?.value;
+            const row = rows.find((candidate) => candidate.id === id);
             if (!row) return Promise.resolve({ data: [], error: null });
-            leases.push({ id: row.id, response_data: values.response_data });
+            hooks.onBeforeLeaseUpdate?.(row);
+            if (!filters.every((f) => matchesRetryFilter(row, f.op, f.column, f.value))) {
+              return Promise.resolve({ data: [], error: null });
+            }
+            row.response_data = structuredClone(values.response_data);
+            leases.push({ id: row.id, response_data: row.response_data });
             return Promise.resolve({ data: [{ id: row.id }], error: null });
           };
           return chain;
@@ -316,7 +339,7 @@ function retryAdmin(options: { platformPosts: RetryRow[]; posts: Record<string, 
       };
     },
   };
-  return { admin, leases };
+  return { admin, leases, getRows: () => rows };
 }
 
 const NOW_MS = Date.parse("2026-11-19T12:00:00.000Z");
@@ -413,5 +436,95 @@ Deno.test("a post already claimed in the same pass is not claimed again", async 
   });
   assertEquals(claimed, []);
   assertEquals(leases.length, 0);
+});
+
+Deno.test("concurrent reconciler passes racing on one candidate-less retry obey CAS lease exclusion", async () => {
+  const due: RetryRow = {
+    id: "pp-retry",
+    post_id: "post-retry",
+    status: "failed",
+    response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+  };
+  const { admin, leases } = retryAdmin({
+    platformPosts: [due],
+    posts: [{ id: "post-retry", status: "failed", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} }],
+  });
+  const [passA, passB] = await Promise.all([
+    discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS }),
+    discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS + 1 }),
+  ]);
+  const claims = [passA, passB];
+  assertEquals(claims.filter((c) => c.length === 1).length, 1);
+  assertEquals(claims.filter((c) => c.length === 0).length, 1);
+  assertEquals(leases.length, 1);
+});
+
+Deno.test("a claimed_until mismatch during candidate-less retry lease loses cleanly without overwriting", async () => {
+  const competingLease = new Date(NOW_MS + NOTIFICATION_RETRY_LEASE_MS + 5_000).toISOString();
+  const { admin, leases, getRows } = retryAdmin(
+    {
+      platformPosts: [{
+        id: "pp-retry",
+        post_id: "post-retry",
+        status: "failed",
+        response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+      }],
+      posts: [{ id: "post-retry", status: "failed", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} }],
+    },
+    {
+      onBeforeLeaseUpdate: (row) => {
+        // Another pass took the lease between discovery read and CAS update.
+        (row.response_data[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown>).claimed_until = competingLease;
+      },
+    },
+  );
+  const claimed = await discoverCandidateLessNotificationRetries(admin, { limit: 5, nowMs: NOW_MS });
+  assertEquals(claimed, []);
+  assertEquals(leases.length, 0);
+  const stored = getRows()[0].response_data[CANDIDATE_LESS_RETRY_KEY] as Record<string, unknown>;
+  assertEquals(stored.claimed_until, competingLease);
+});
+
+Deno.test("runReconcile with createReconcilePorts fails claim when hydrateDeferredClaimLeases errors instead of dispatching un-leased rows", async () => {
+  const envSnapshot = new Map(
+    ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"].map((k) => [k, Deno.env.get(k)]),
+  );
+  const previousFetch = globalThis.fetch;
+  Deno.env.set("SUPABASE_URL", "https://reconcile-lease-fail.invalid");
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "svc-key");
+  let processPostDispatches = 0;
+
+  try {
+    globalThis.fetch = (input) => {
+      const req = new Request(input);
+      const url = new URL(req.url);
+      if (url.pathname === "/functions/v1/process-post") {
+        processPostDispatches += 1;
+        return Promise.resolve(Response.json({ success: true }));
+      }
+      if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
+        return Promise.resolve(Response.json([
+          { kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" },
+        ]));
+      }
+      if (url.pathname === "/rest/v1/platform_posts") {
+        return Promise.resolve(Response.json({ message: "lease query timeout" }, { status: 500 }));
+      }
+      return Promise.resolve(Response.json([]));
+    };
+
+    await assertRejects(
+      () => runReconcile(createReconcilePorts()),
+      Error,
+      "platform_posts lease read failed",
+    );
+    assertEquals(processPostDispatches, 0);
+  } finally {
+    globalThis.fetch = previousFetch;
+    for (const [k, v] of envSnapshot) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
 });
 

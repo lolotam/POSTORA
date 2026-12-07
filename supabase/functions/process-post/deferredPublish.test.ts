@@ -1885,4 +1885,46 @@ Deno.test("claimDeferredExecution takes the one execution owner of a pending row
       assertEquals(getCounts(), { reads: 0, updateAttempt: 0 });
     }
   });
+
+  await test.step("concurrent claimDeferredExecution calls on one lease admit at most one execution owner", async () => {
+    const { db, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const [a, b] = await Promise.all([
+      claimDeferredExecution(db, "pp-1", execution, NOW),
+      claimDeferredExecution(db, "pp-1", execution, NOW),
+    ]);
+    const winners = [a, b].filter((r) => r.ok);
+    const losers = [a, b].filter((r) => !r.ok);
+    assertEquals(winners.length, 1);
+    assertEquals(losers.length, 1);
+    if (!losers[0].ok) assertEquals(losers[0].reason, "already_owned");
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    if (winners[0].ok) {
+      assertEquals(stored.execution_id, winners[0].deferral.execution_id);
+    }
+  });
+
+  await test.step("concurrent ensureCarouselPublishLease calls on one lease admit at most one publish_attempt_id", async () => {
+    const { db, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const [a, b] = await Promise.all([
+      ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW),
+      ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW),
+    ]);
+    const winners = [a, b].filter((r) => r.ok);
+    const losers = [a, b].filter((r) => !r.ok);
+    assertEquals(winners.length, 1);
+    assertEquals(losers.length, 1);
+    if (!losers[0].ok) assertEquals(losers[0].reason, "ownership_lost");
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    if (winners[0].ok) {
+      assertEquals(stored.publish_attempt_id, winners[0].deferral.publish_attempt_id);
+    }
+  });
 });

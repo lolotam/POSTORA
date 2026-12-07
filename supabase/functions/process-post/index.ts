@@ -2823,6 +2823,18 @@ async function clearCandidateLessNotificationRetry(
   if (writeError) console.error("Candidate-less notification retry state could not be cleared:", writeError.message);
 }
 
+function withheldNotificationResponse(
+  finished: { notified: boolean; notificationWithheld?: boolean },
+): Response | null {
+  if (!finished.notified && finished.notificationWithheld) {
+    return createErrorResponse(
+      "Terminal notification is still withheld; the result set could not be read completely.",
+      503,
+    );
+  }
+  return null;
+}
+
 /**
  * After a resumed run settled a deferred account (or gave it up): where the post stands, and,
  * when this settle made it final, its notifications. A post that cannot be read is logged as an
@@ -2839,8 +2851,10 @@ async function finishDeferredPost(
     knownTerminalPlatformPostIds?: string[];
     /** The row as it was read, so a retry state can be cleared without another read. */
     platformPostResponseData?: Record<string, unknown> | null;
+    nowMs?: number;
   },
 ): Promise<{ finalStatus: string; notified: boolean; notificationWithheld?: boolean }> {
+  const currentNowMs = options?.nowMs ?? Date.now();
   const imageFence = options?.imageFence;
   let imageFinalization: {
     status: string;
@@ -2951,7 +2965,7 @@ async function finishDeferredPost(
     if (logError) console.error("[process-post] could not log the unreadable post either:", logError);
     const notificationWithheld = imageFinalization
       ? false
-      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, Date.now());
+      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, currentNowMs);
     return { finalStatus: "processing", notified: false, notificationWithheld };
   }
   if (outcome.degraded) {
@@ -2980,7 +2994,7 @@ async function finishDeferredPost(
     if (logError) console.error("[process-post] could not log degraded notification refusal:", logError);
     const notificationWithheld = imageFinalization
       ? false
-      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, Date.now());
+      : await persistCandidateLessNotificationRetry(supabase, post, platformPostId, currentNowMs);
     return {
       finalStatus: imageFinalization ? imageFinalization.status : outcome.status,
       notified: false,
@@ -3010,8 +3024,15 @@ async function finishDeferredPost(
   );
   if (announced.settled) {
     await clearCandidateLessNotificationRetry(supabase, platformPostId, options?.platformPostResponseData);
+    return { finalStatus: outcome.status, notified: announced.notified };
   }
-  return { finalStatus: outcome.status, notified: announced.notified };
+  const notificationWithheld = await persistCandidateLessNotificationRetry(
+    supabase,
+    post,
+    platformPostId,
+    currentNowMs,
+  );
+  return { finalStatus: outcome.status, notified: announced.notified, notificationWithheld };
 }
 
 /**
@@ -3399,15 +3420,10 @@ export async function handleProcessPostRequest(
           requireReadableResults: !fence,
           knownTerminalPlatformPostIds: [row.id],
           platformPostResponseData: rowResponseData,
+          nowMs: nowMs(),
         });
-        if (!finished.notified && finished.notificationWithheld) {
-          // The notification is still owed and nobody else will deliver it, so
-          // this pass has to be retried rather than recorded as done.
-          return createErrorResponse(
-            "Terminal notification is still withheld; the result set could not be read completely.",
-            503,
-          );
-        }
+        const withheldResponse = withheldNotificationResponse(finished);
+        if (withheldResponse) return withheldResponse;
         return createJsonResponse({
           success: true,
           status: "skipped",
@@ -3547,6 +3563,7 @@ export async function handleProcessPostRequest(
               requireReadableResults: true,
               knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
               platformPostResponseData: row.response_data as Record<string, unknown> | null,
+              nowMs: nowMs(),
             });
             return recovery.errorResponse;
           }
@@ -3556,7 +3573,9 @@ export async function handleProcessPostRequest(
               results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
               hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
               hasFailed: storedSummary.hasFailed,
-            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null });
+            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null, nowMs: nowMs() });
+            const withheldResponse = withheldNotificationResponse(finished);
+            if (withheldResponse) return withheldResponse;
             return createJsonResponse({
               success: true,
               status: stored.status,
@@ -3584,8 +3603,10 @@ export async function handleProcessPostRequest(
               results: finishResults,
               hasSuccess: isStoryOnReel || extraStories.length > 0,
               hasFailed: true,
-            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null })
+            }, { platformPostResponseData: row.response_data as Record<string, unknown> | null, nowMs: nowMs() })
             : { finalStatus: post.status as string, notified: false };
+          const withheldResponse = withheldNotificationResponse(finished);
+          if (withheldResponse) return withheldResponse;
           return createJsonResponse({
             success: true,
             status: "failed",
@@ -3640,6 +3661,7 @@ export async function handleProcessPostRequest(
               requireReadableResults: true,
               knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
               platformPostResponseData: row.response_data as Record<string, unknown> | null,
+              nowMs: nowMs(),
             });
             return resolved.errorResponse;
           }
@@ -3651,7 +3673,10 @@ export async function handleProcessPostRequest(
           }, {
             imageFence: imageAttemptFence(deferral, row.response_data),
             platformPostResponseData: row.response_data as Record<string, unknown> | null,
+            nowMs: nowMs(),
           });
+          const withheldResponse = withheldNotificationResponse(finished);
+          if (withheldResponse) return withheldResponse;
           return createJsonResponse({
             success: true,
             status: stored.status,
@@ -3668,8 +3693,11 @@ export async function handleProcessPostRequest(
           }, {
             imageFence: imageAttemptFence(deferral, row.response_data),
             platformPostResponseData: row.response_data as Record<string, unknown> | null,
+            nowMs: nowMs(),
           })
           : { finalStatus: post.status as string, notified: false };
+        const withheldResponse = withheldNotificationResponse(finished);
+        if (withheldResponse) return withheldResponse;
         return createJsonResponse({ success: true, status: "failed", reason: abandon, post_status: finished.finalStatus, notified: finished.notified });
       }
       const applyCarouselLeaseResult = async (
@@ -5191,10 +5219,15 @@ export async function handleProcessPostRequest(
           requireReadableResults: Boolean(unconfirmedTerminalReadResponse),
           knownTerminalPlatformPostIds: [resume.platformPostId, ...exactPlatformPostIds],
           platformPostResponseData: resumeResponseData,
+          nowMs: nowMs(),
         },
       );
       if (unconfirmedTerminalReadResponse) {
         return unconfirmedTerminalReadResponse;
+      }
+      const withheldResponse = withheldNotificationResponse(finished);
+      if (withheldResponse) {
+        return withheldResponse;
       }
       finalStatus = finished.finalStatus;
       notify = false;
