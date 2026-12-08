@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { createWhatsAppAccountOperationClaim } from "../_shared/whatsappAccountOperationClaim.ts";
-import type { EvolutionApi } from "../_shared/evolutionApi.ts";
+import { createEvolutionApi, type EvolutionApi } from "../_shared/evolutionApi.ts";
 
 type GetQrStatusResultFn = (deps: any, input: any) => Promise<any>;
 
@@ -603,15 +603,22 @@ interface RecordedFrom {
 
 function createMockAdminForDeps(options: {
   rpcResult?: { data: unknown; error: unknown };
+  /** An answer per rpc name, for a request that calls more than one. */
+  rpcResults?: Record<string, { data: unknown; error: unknown }>;
   selectResult?: { data: unknown; error: unknown };
+  /** An answer per table, for a request that reads more than one table. */
+  selectResults?: Record<string, { data: unknown; error: unknown }>;
 } = {}) {
   const rpcCalls: RecordedRpc[] = [];
   const fromCalls: RecordedFrom[] = [];
+  const insertedLogs: Array<Record<string, unknown>> = [];
 
   const admin = {
     rpc(name: string, args: Record<string, unknown>) {
       rpcCalls.push({ name, args });
-      return Promise.resolve(options.rpcResult ?? { data: true, error: null });
+      return Promise.resolve(
+        options.rpcResults?.[name] ?? options.rpcResult ?? { data: true, error: null },
+      );
     },
     from(table: string) {
       const entry: RecordedFrom = { table, eqFilters: [] };
@@ -622,7 +629,9 @@ function createMockAdminForDeps(options: {
           return selectBuilder;
         },
         maybeSingle() {
-          return Promise.resolve(options.selectResult ?? { data: null, error: null });
+          return Promise.resolve(
+            options.selectResults?.[table] ?? options.selectResult ?? { data: null, error: null },
+          );
         },
       };
       return {
@@ -637,11 +646,15 @@ function createMockAdminForDeps(options: {
             },
           };
         },
+        insert(row: Record<string, unknown>) {
+          if (table === "system_logs") insertedLogs.push(row);
+          return Promise.resolve({ error: null });
+        },
       };
     },
   };
 
-  return { admin, rpcCalls, fromCalls };
+  return { admin, rpcCalls, fromCalls, insertedLogs };
 }
 
 Deno.test("buildQrStatusDeps: saveConnectionState makes exactly one admin.rpc('save_owned_evolution_state') with user scope and no .from('whatsapp_evolution_instances')", async () => {
@@ -1296,3 +1309,387 @@ Deno.test("getQrStatusResult: a missing instance row still answers instance_not_
 
   assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
 });
+
+// ---- Issue #682: the Evolution client is built on demand, and the account and
+// ---- its pairing row are read in one owner-scoped query.
+
+/** Runs the body with no Evolution configuration, then puts the environment back. */
+async function withMissingEvolutionConfig<T>(fn: () => Promise<T>): Promise<T> {
+  const previousUrl = Deno.env.get("EVOLUTION_API_URL");
+  const previousKey = Deno.env.get("EVOLUTION_API_KEY");
+  Deno.env.delete("EVOLUTION_API_URL");
+  Deno.env.delete("EVOLUTION_API_KEY");
+  try {
+    return await fn();
+  } finally {
+    if (previousUrl !== undefined) Deno.env.set("EVOLUTION_API_URL", previousUrl);
+    if (previousKey !== undefined) Deno.env.set("EVOLUTION_API_KEY", previousKey);
+  }
+}
+
+/** The claim and the state RPCs the poll calls, answered the way it expects. */
+const POLL_RPC_RESULTS: Record<string, { data: unknown; error: unknown }> = {
+  acquire_whatsapp_account_operation_claim: {
+    data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
+    error: null,
+  },
+  release_whatsapp_account_operation_claim: { data: true, error: null },
+  save_whatsapp_pairing_with_claim: { data: { ok: true }, error: null },
+  save_owned_evolution_state: { data: true, error: null },
+};
+
+/**
+ * The poll's deps, with the Evolution client built on demand and counted.
+ *
+ * The count is what proves the client was not built for a database-only answer:
+ * with the configuration missing, building it would have thrown.
+ */
+async function pollWithCountedClient() {
+  const { buildQrStatusDeps } = await import("./qrStatus.ts");
+  const { admin, rpcCalls } = createMockAdminForDeps({ rpcResults: POLL_RPC_RESULTS });
+  let clientBuilds = 0;
+  const deps = buildQrStatusDeps(admin, { userId: "user-123" }, () => {
+    clientBuilds += 1;
+    return createEvolutionApi();
+  });
+  return { admin, deps, rpcCalls, clientBuilds: () => clientBuilds };
+}
+
+/** The owner's Direct QR account, as the single owner-scoped query answers it. */
+function ownedQrAccountRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "acc-1",
+    user_id: "user-123",
+    workspace_id: null,
+    platform: "whatsapp",
+    connection_mode: "evolution_qr",
+    platform_user_id: "pending_acc-1",
+    platform_username: null,
+    is_active: false,
+    account_metadata: {},
+    whatsapp_evolution_instances: null,
+    ...overrides,
+  };
+}
+
+/** The pairing row, as the embed answers it. */
+function embeddedInstanceRow(overrides: Record<string, unknown> = {}) {
+  return {
+    social_account_id: "acc-1",
+    instance_name: "postora_acc-1",
+    jwt_key: "jwt-1",
+    last_qr: "existing-qr",
+    last_sync_at: "2026-11-30T00:00:00.000Z",
+    sync_started_at: null,
+    last_sync_outcome: null,
+    ...overrides,
+  };
+}
+
+function createQrLookupApi(state = "connecting") {
+  const calls: string[] = [];
+  const api = {
+    connect: (instanceName: string) => {
+      calls.push(`connect:${instanceName}`);
+      return Promise.resolve({ qrcode: { base64: "qr-data" } });
+    },
+    connectionState: (instanceName: string) => {
+      calls.push(`connectionState:${instanceName}`);
+      return Promise.resolve({ instance: { state } });
+    },
+    deleteInstance: (instanceName: string) => {
+      calls.push(`deleteInstance:${instanceName}`);
+      return Promise.resolve({ status: "SUCCESS" });
+    },
+  } as unknown as EvolutionApi;
+  return { api, calls };
+}
+
+Deno.test("buildQrStatusDeps: a missing pairing row answers instance_not_found without building the Evolution client (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { getQrStatusResult } = await import("./qrStatus.ts");
+    const { deps, clientBuilds } = await pollWithCountedClient();
+
+    const result = await getQrStatusResult({ ...deps, autoImport: () => Promise.resolve() }, {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+      instance: null,
+      refreshQr: false,
+    });
+
+    assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
+    // The Evolution configuration is missing, so building the client would have
+    // thrown. The database-only answer must never reach for it.
+    assertEquals(clientBuilds(), 0);
+  });
+});
+
+Deno.test("buildQrStatusDeps: a durable number_mismatch answers without building the Evolution client (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { getQrStatusResult } = await import("./qrStatus.ts");
+    const { deps, clientBuilds } = await pollWithCountedClient();
+
+    const result = await getQrStatusResult({ ...deps, autoImport: () => Promise.resolve() }, {
+      account: {
+        id: "acc-1",
+        platform_user_id: "96597950350",
+        is_active: true,
+        account_metadata: { number_mismatch: true },
+      },
+      instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+      refreshQr: false,
+    });
+
+    assertEquals(result.state, "number_mismatch");
+    assertEquals(clientBuilds(), 0);
+  });
+});
+
+Deno.test("buildQrStatusDeps: a provider call builds the Evolution client on demand and reports the missing configuration (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { getQrStatusResult } = await import("./qrStatus.ts");
+    const { deps, clientBuilds } = await pollWithCountedClient();
+
+    await assertRejects(
+      () =>
+        getQrStatusResult({ ...deps, autoImport: () => Promise.resolve() }, {
+          account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+          refreshQr: false,
+        }),
+      Error,
+      "EVOLUTION_API_URL is not configured",
+    );
+    assertEquals(clientBuilds(), 1);
+  });
+});
+
+Deno.test("buildQrStatusDeps: a QR refresh builds the Evolution client on demand and releases the claim when it fails (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { getQrStatusResult } = await import("./qrStatus.ts");
+    const { deps, rpcCalls, clientBuilds } = await pollWithCountedClient();
+
+    await assertRejects(
+      () =>
+        getQrStatusResult({ ...deps, autoImport: () => Promise.resolve() }, {
+          account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+          refreshQr: true,
+        }),
+      Error,
+      "EVOLUTION_API_URL is not configured",
+    );
+    assertEquals(clientBuilds(), 1);
+    assertEquals(
+      rpcCalls.some((call) => call.name === "release_whatsapp_account_operation_claim"),
+      true,
+      "the claim must be released when the provider call fails",
+    );
+  });
+});
+
+Deno.test("runGetQrStatus: the account and its pairing row are read in one owner-scoped query (issue #682)", async () => {
+  const { buildQrStatusDeps, runGetQrStatus } = await import("./qrStatus.ts");
+  const { admin, fromCalls } = createMockAdminForDeps({
+    rpcResults: POLL_RPC_RESULTS,
+    selectResults: { social_accounts: { data: ownedQrAccountRow(), error: null } },
+  });
+  const { api } = createQrLookupApi();
+  const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+  const result = await runGetQrStatus(admin, deps, {
+    userId: "user-123",
+    socialAccountId: "acc-1",
+    refreshQr: false,
+  });
+
+  assertEquals(result.state, "instance_not_found");
+  const accountReads = fromCalls.filter((call) => call.table === "social_accounts");
+  assertEquals(accountReads.length, 1, "the account must be read exactly once");
+  assertEquals(accountReads[0].eqFilters, [
+    ["id", "acc-1"],
+    ["user_id", "user-123"],
+    ["platform", "whatsapp"],
+  ]);
+  assert(
+    accountReads[0].selectColumns?.includes("whatsapp_evolution_instances(") === true,
+    "the pairing row must be embedded in the same query",
+  );
+  assertEquals(
+    fromCalls.filter((call) => call.table === "whatsapp_evolution_instances").length,
+    0,
+    "the pairing row must not be read in a second query",
+  );
+});
+
+Deno.test("runGetQrStatus: an account that is gone answers 404, never instance_not_found (issue #682)", async () => {
+  const { buildQrStatusDeps, runGetQrStatus, QrStatusError } = await import("./qrStatus.ts");
+  const { admin } = createMockAdminForDeps({
+    rpcResults: POLL_RPC_RESULTS,
+    selectResults: { social_accounts: { data: null, error: null } },
+  });
+  const { api } = createQrLookupApi();
+  const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+  const error = await assertRejects(
+    () => runGetQrStatus(admin, deps, { userId: "user-123", socialAccountId: "acc-1", refreshQr: false }),
+    QrStatusError,
+  );
+  assertEquals((error as { status?: number }).status, 404);
+});
+
+Deno.test("runGetQrStatus: an account that is not a Direct QR account answers 404 (issue #682)", async () => {
+  const { buildQrStatusDeps, runGetQrStatus, QrStatusError } = await import("./qrStatus.ts");
+  const { admin } = createMockAdminForDeps({
+    rpcResults: POLL_RPC_RESULTS,
+    selectResults: {
+      social_accounts: { data: ownedQrAccountRow({ connection_mode: "cloud_api" }), error: null },
+    },
+  });
+  const { api } = createQrLookupApi();
+  const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+  const error = await assertRejects(
+    () => runGetQrStatus(admin, deps, { userId: "user-123", socialAccountId: "acc-1", refreshQr: false }),
+    QrStatusError,
+  );
+  assertEquals((error as { status?: number }).status, 404);
+});
+
+for (
+  const embedded of [
+    { label: "a null embed", value: null },
+    { label: "an empty array", value: [] },
+  ] as const
+) {
+  Deno.test(`runGetQrStatus: an owned account with ${embedded.label} for its pairing row answers instance_not_found (issue #682)`, async () => {
+    const { buildQrStatusDeps, runGetQrStatus } = await import("./qrStatus.ts");
+    const { admin } = createMockAdminForDeps({
+      rpcResults: POLL_RPC_RESULTS,
+      selectResults: {
+        social_accounts: {
+          data: ownedQrAccountRow({ whatsapp_evolution_instances: embedded.value }),
+          error: null,
+        },
+      },
+    });
+    const { api, calls } = createQrLookupApi();
+    const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+    const result = await runGetQrStatus(admin, deps, {
+      userId: "user-123",
+      socialAccountId: "acc-1",
+      refreshQr: false,
+    });
+
+    assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
+    assertEquals(calls, [], "no provider call may run without a pairing row");
+  });
+}
+
+for (
+  const embedded of [
+    { label: "an object", value: embeddedInstanceRow() },
+    { label: "a one-element array", value: [embeddedInstanceRow()] },
+  ] as const
+) {
+  Deno.test(`runGetQrStatus: the pairing row comes from ${embedded.label} in the embed (issue #682)`, async () => {
+    const { buildQrStatusDeps, runGetQrStatus } = await import("./qrStatus.ts");
+    const { admin } = createMockAdminForDeps({
+      rpcResults: POLL_RPC_RESULTS,
+      selectResults: {
+        social_accounts: {
+          data: ownedQrAccountRow({ whatsapp_evolution_instances: embedded.value }),
+          error: null,
+        },
+      },
+    });
+    const { api, calls } = createQrLookupApi();
+    const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+    const result = await runGetQrStatus(admin, deps, {
+      userId: "user-123",
+      socialAccountId: "acc-1",
+      refreshQr: false,
+    });
+
+    assertEquals(result.success, true);
+    assertEquals(result.state, "connecting");
+    assertEquals(result.qr, "existing-qr");
+    assertEquals(calls, ["connectionState:postora_acc-1"]);
+  });
+}
+
+Deno.test("runGetQrStatus: a failed read throws instead of answering as an empty account (issue #682)", async () => {
+  const { buildQrStatusDeps, runGetQrStatus, QrStatusError } = await import("./qrStatus.ts");
+  const dbError = new Error("statement timeout");
+  const { admin } = createMockAdminForDeps({
+    rpcResults: POLL_RPC_RESULTS,
+    selectResults: { social_accounts: { data: null, error: dbError } },
+  });
+  const { api } = createQrLookupApi();
+  const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+  const error = await assertRejects(
+    () => runGetQrStatus(admin, deps, { userId: "user-123", socialAccountId: "acc-1", refreshQr: false }),
+    Error,
+    "statement timeout",
+  );
+  assertEquals(
+    error instanceof QrStatusError,
+    false,
+    "a failed read must not be reported as a missing account",
+  );
+});
+
+Deno.test("buildQrStatusDeps: reading a method property or symbol on deps.api without invoking it does not build the Evolution client (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { deps, clientBuilds } = await pollWithCountedClient();
+
+    const connectMethod = deps.api.connect;
+    const tag = Reflect.get(deps.api, Symbol.toStringTag);
+    const jsonProp = Reflect.get(deps.api, "toJSON");
+
+    assertEquals(typeof connectMethod, "function");
+    assertEquals(tag, undefined);
+    assertEquals(jsonProp, undefined);
+    assertEquals(clientBuilds(), 0);
+  });
+});
+
+for (
+  const badEmbed of [
+    { label: "empty instance_name", value: { instance_name: "" }, expected: "Invalid Evolution instance payload" },
+    { label: "empty object", value: {}, expected: "Invalid Evolution instance payload" },
+    {
+      label: "multiple instance rows",
+      value: [embeddedInstanceRow(), embeddedInstanceRow({ instance_name: "postora_acc-2" })],
+      expected: "Multiple Evolution instances returned for social account",
+    },
+  ] as const
+) {
+  Deno.test(`runGetQrStatus: malformed embedded pairing row (${badEmbed.label}) throws instead of answering instance_not_found (issue #682)`, async () => {
+    const { buildQrStatusDeps, runGetQrStatus, QrStatusError } = await import("./qrStatus.ts");
+    const { admin } = createMockAdminForDeps({
+      rpcResults: POLL_RPC_RESULTS,
+      selectResults: {
+        social_accounts: {
+          data: ownedQrAccountRow({ whatsapp_evolution_instances: badEmbed.value }),
+          error: null,
+        },
+      },
+    });
+    const { api } = createQrLookupApi();
+    const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+    const error = await assertRejects(
+      () => runGetQrStatus(admin, deps, { userId: "user-123", socialAccountId: "acc-1", refreshQr: false }),
+      Error,
+      badEmbed.expected,
+    );
+    assertEquals(
+      error instanceof QrStatusError,
+      false,
+      "malformed instance embed must fail loudly rather than return 404 or instance_not_found",
+    );
+  });
+}

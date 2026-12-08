@@ -22,7 +22,7 @@ import { logToDatabase } from "../_shared/logging.ts";
 import { logTheAccountOperationRefusal } from "../_shared/whatsappOperationRefusalLog.ts";
 import { removeProvisionedAccount } from "./provisionedAccount.ts";
 import { extractQr, extractState } from "./qr.ts";
-import { buildQrStatusDeps, getQrStatusResult, QrStatusError } from "./qrStatus.ts";
+import { buildQrStatusDeps, QrStatusError, runGetQrStatus } from "./qrStatus.ts";
 import { reconnectQr, ReconnectError } from "./reconnect.ts";
 import { buildReconnectDeps, EVOLUTION_EVENTS } from "./reconnectDeps.ts";
 import {
@@ -443,18 +443,22 @@ async function resubscribeWebhook(context: Awaited<ReturnType<typeof authenticat
 // stays in one place.
 async function getQrStatus(admin: any, userId: string, body: BridgeBody) {
   if (!body.social_account_id) throw new BridgeError("social_account_id is required", 400);
-  const account = await findOwnedAccount(admin, userId, body.social_account_id);
-  // Ownership first: an unknown or foreign account is still a 404. A missing pairing
-  // row is answered by getQrStatusResult as instance_not_found (issue #663).
-  const instance = await findInstanceOrNull(admin, body.social_account_id);
-  const api = createEvolutionApi();
   try {
-    return await getQrStatusResult({
-      ...buildQrStatusDeps(admin, { userId }, api),
-      autoImport: (linked, instanceRow) =>
-        // instanceRow is the same row passed in as input; qrStatus only narrows its type.
-        runInBackground("whatsapp history sync", () => autoImportHistory(admin, linked, instanceRow as EvolutionInstanceRow)),
-    }, { account, instance, refreshQr: body.refresh_qr === true });
+    return await runGetQrStatus(
+      admin,
+      {
+        ...buildQrStatusDeps(admin, { userId }, () => createEvolutionApi()),
+        autoImport: (linked, instanceRow) =>
+          // The Evolution client is built inside this callback, so a poll that never
+          // reaches an open session never reads the provider configuration.
+          runInBackground("whatsapp history sync", () => autoImportHistory(admin, linked, instanceRow as EvolutionInstanceRow)),
+      },
+      {
+        userId,
+        socialAccountId: body.social_account_id,
+        refreshQr: body.refresh_qr === true,
+      },
+    );
   } catch (error) {
     // A refusal the poll must answer with a status, not a 500: the account the
     // poll was watching is gone.
