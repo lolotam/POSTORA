@@ -727,6 +727,7 @@ Deno.test("createReconcilePorts.claim reserves a slot so a full deferred backlog
   try {
     for (const hasDueRetry of [true, false]) {
       const rpcLimits: number[] = [];
+      let rpcOffset = 0;
       let retryRowLeased = false;
       const now = Date.now();
       const dueRetryRow = {
@@ -757,8 +758,10 @@ Deno.test("createReconcilePorts.claim reserves a slot so a full deferred backlog
         if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
           const payload = await req.json() as { p_limit: number };
           rpcLimits.push(payload.p_limit);
+          const slice = deferredRows.slice(rpcOffset, rpcOffset + payload.p_limit);
+          rpcOffset += slice.length;
           return Response.json(
-            deferredRows.slice(0, payload.p_limit).map((r) => ({
+            slice.map((r) => ({
               kind: "deferred_publish",
               platform_post_id: r.id,
               post_id: r.post_id,
@@ -796,7 +799,7 @@ Deno.test("createReconcilePorts.claim reserves a slot so a full deferred backlog
         assertEquals(claimed.length, 5);
         assertEquals(claimed.some((r) => r.platform_post_id === "pp-retry-1"), true);
       } else {
-        assertEquals(rpcLimits, [5]);
+        assertEquals(rpcLimits, [4, 1]);
         assertEquals(claimed.length, 5);
       }
     }
@@ -935,5 +938,81 @@ Deno.test("isCandidateLessNotificationPostEligible ignores stale-cycle intents a
     }),
     false,
   );
+});
+
+Deno.test("createReconcilePorts.claim never leases candidate-less retries when claim RPC fails (PRRT_kwDOTBx00c7A7goz)", async () => {
+  const previousFetch = globalThis.fetch;
+  let patchCalls = 0;
+  try {
+    globalThis.fetch = (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "PATCH") patchCalls += 1;
+      if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
+        return Promise.resolve(Response.json({ message: "rpc down" }, { status: 500 }));
+      }
+      return Promise.resolve(Response.json([]));
+    };
+    await assertRejects(
+      () =>
+        createReconcilePorts({
+          supabaseUrl: "https://reconcile-rpc-fail.invalid",
+          serviceRoleKey: "svc-key",
+        }).claim(5),
+      Error,
+      "claim_post_completion_work failed",
+    );
+    assertEquals(patchCalls, 0);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("createReconcilePorts.claim logs deferred_claim_lease_missing when a claimed deferred row lacks a stored lease (PRRT_kwDOTBx00c7A7gow)", async () => {
+  const previousFetch = globalThis.fetch;
+  const systemLogs: Array<Record<string, unknown>> = [];
+  try {
+    const activeLease = new Date(Date.now() + 180_000).toISOString();
+    globalThis.fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/rest/v1/rpc/claim_post_completion_work") {
+        return Response.json([
+          { kind: "deferred_publish", platform_post_id: "pp-1", post_id: "post-1" },
+          { kind: "deferred_publish", platform_post_id: "pp-no-lease", post_id: "post-2" },
+        ]);
+      }
+      if (url.pathname === "/rest/v1/platform_posts") {
+        if (url.searchParams.get("id")?.startsWith("in.")) {
+          return Response.json([
+            { id: "pp-1", response_data: { deferred: { claimed_until: activeLease } } },
+            { id: "pp-no-lease", response_data: { deferred: {} } },
+          ]);
+        }
+        return Response.json([]);
+      }
+      if (url.pathname === "/rest/v1/system_logs" && req.method === "POST") {
+        systemLogs.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 201 });
+      }
+      return Response.json([]);
+    };
+    const claimed = await createReconcilePorts({
+      supabaseUrl: "https://reconcile-missing-lease.invalid",
+      serviceRoleKey: "svc-key",
+    }).claim(5);
+    assertEquals(claimed.map((r) => r.platform_post_id), ["pp-1"]);
+    assert(
+      systemLogs.some((entry) => {
+        const meta = entry.metadata as Record<string, unknown> | undefined;
+        return entry.level === "warn" &&
+          meta?.event === "deferred_claim_lease_missing" &&
+          meta?.platform_post_id === "pp-no-lease" &&
+          meta?.post_id === "post-2";
+      }),
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
 });
 

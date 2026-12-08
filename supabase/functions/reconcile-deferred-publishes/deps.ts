@@ -77,6 +77,9 @@ function deferredLeaseClaimedUntil(responseData: unknown): string | null {
 export async function hydrateDeferredClaimLeases(
   admin: unknown,
   rows: ClaimedRow[],
+  options?: {
+    onMissingLease?: (dropped: { post_id: string; platform_post_id: string }) => Promise<void> | void;
+  },
 ): Promise<ClaimedRow[]> {
   const deferredIds = Array.from(
     new Set(
@@ -106,7 +109,13 @@ export async function hydrateDeferredClaimLeases(
       continue;
     }
     const claimedUntil = leases.get(row.platform_post_id) ?? null;
-    if (!claimedUntil) continue;
+    if (!claimedUntil) {
+      await options?.onMissingLease?.({
+        post_id: row.post_id,
+        platform_post_id: row.platform_post_id,
+      });
+      continue;
+    }
     hydrated.push({ ...row, claimed_until: claimedUntil });
   }
   return hydrated;
@@ -380,41 +389,86 @@ export function createReconcilePorts(
     }
   };
 
+  const claimRowKey = (row: ClaimedRow): string =>
+    typeof row.platform_post_id === "string"
+      ? `dp:${row.platform_post_id}`
+      : `${row.kind}:${row.post_id}:${row.candidate_id}`;
+
+  const claimRpcBatch = async (
+    batchLimit: number,
+  ): Promise<{ rows: ClaimedRow[]; rawCount: number }> => {
+    const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: batchLimit });
+    if (error) {
+      throw new Error(`claim_post_completion_work failed: ${error.message}`);
+    }
+    if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
+      throw new Error("claim_post_completion_work returned malformed work");
+    }
+    const rows = await hydrateDeferredClaimLeases(admin, data as ClaimedRow[], {
+      onMissingLease: ({ post_id, platform_post_id }) =>
+        logToDatabase(admin, {
+          level: "warn",
+          category: "post",
+          source: "reconcile-deferred-publishes",
+          message: "Claimed deferred row had no stored lease and was skipped",
+          metadata: {
+            event: "deferred_claim_lease_missing",
+            post_id,
+            platform_post_id,
+          },
+        }),
+    });
+    return { rows, rawCount: data.length };
+  };
+
   return {
     async claim(limit) {
       if (limit <= 0) return [];
-      // Reserve at most one slot when capacity > 1 and a due retry exists, so
-      // a sustained deferred backlog cannot starve candidate-less retries.
-      const reservedRetries = limit > 1 ? await discoverRetriesSafely(1, []) : [];
-      const rpcLimit = Math.max(0, limit - reservedRetries.length);
-      const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: rpcLimit });
-      if (error) {
-        throw new Error(`claim_post_completion_work failed: ${error.message}`);
-      }
-      if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
-        throw new Error("claim_post_completion_work returned malformed work");
-      }
-      const rows = await hydrateDeferredClaimLeases(admin, data as ClaimedRow[]);
+      // Claim and hydrate primary RPC work first while holding back 1 slot when
+      // limit > 1, so candidate-less retries are never leased before a failing
+      // RPC or hydration pass and sustained deferred backlogs cannot starve them.
+      const primaryRpcLimit = limit > 1 ? limit - 1 : limit;
+      const primary = await claimRpcBatch(primaryRpcLimit);
       const combined: ClaimedRow[] = [];
       const seenPostIds = new Set<string>();
-      for (const row of rows) {
-        if (combined.length >= limit) break;
-        combined.push(row);
-        seenPostIds.add(row.post_id);
+      const seenRowKeys = new Set<string>();
+      const appendRows = (rows: ClaimedRow[], deduplicateByPostId = false) => {
+        for (const row of rows) {
+          if (combined.length >= limit) break;
+          if (deduplicateByPostId && seenPostIds.has(row.post_id)) continue;
+          const key = claimRowKey(row);
+          if (seenRowKeys.has(key)) continue;
+          combined.push(row);
+          seenPostIds.add(row.post_id);
+          seenRowKeys.add(key);
+        }
+      };
+      appendRows(primary.rows);
+      if (combined.length < limit) {
+        const retries = await discoverRetriesSafely(
+          limit - combined.length,
+          Array.from(seenPostIds),
+        );
+        appendRows(retries, true);
       }
-      for (const retryRow of reservedRetries) {
-        if (combined.length >= limit) break;
-        if (seenPostIds.has(retryRow.post_id)) continue;
-        combined.push(retryRow);
-        seenPostIds.add(retryRow.post_id);
+      if (limit > 1 && combined.length < limit && primary.rawCount >= primaryRpcLimit) {
+        try {
+          const topUp = await claimRpcBatch(limit - combined.length);
+          appendRows(topUp.rows);
+        } catch (error) {
+          await logToDatabase(admin, {
+            level: "warn",
+            category: "post",
+            source: "reconcile-deferred-publishes",
+            message: "Secondary RPC top-up failed after primary claim succeeded",
+            metadata: {
+              event: "deferred_claim_top_up_failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
       }
-      if (combined.length >= limit) return combined;
-      // Top up any remaining pass capacity with further candidate-less retries.
-      const extraRetries = await discoverRetriesSafely(
-        limit - combined.length,
-        Array.from(seenPostIds),
-      );
-      return [...combined, ...extraRetries];
+      return combined;
     },
     async resume(row) {
       const payload = resumePayload(row);
