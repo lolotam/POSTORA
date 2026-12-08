@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   HIGGSFIELD_CALLBACK_PATH,
+  USER_OPENROUTER_CALLBACK_PATH,
   higgsfieldCallbackRescuePath,
   isHiggsfieldOAuthCallback,
   shouldForwardSocialOAuthToProfiles,
@@ -44,6 +45,12 @@ describe("shouldForwardSocialOAuthToProfiles", () => {
     expect(
       shouldForwardSocialOAuthToProfiles(
         "/admin/settings/ai/oauth/openrouter/callback",
+        search("code=or-code&state=or-state"),
+      ),
+    ).toBe(false);
+    expect(
+      shouldForwardSocialOAuthToProfiles(
+        USER_OPENROUTER_CALLBACK_PATH,
         search("code=or-code&state=or-state"),
       ),
     ).toBe(false);

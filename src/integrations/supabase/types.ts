@@ -2099,6 +2099,54 @@ export type Database = {
           },
         ]
       }
+      user_ai_oauth_connections: {
+        Row: {
+          account_label: string | null
+          connected_at: string
+          credentials_secret_id: string
+          expires_at: string | null
+          last_refresh_error: string | null
+          oauth_provider: string
+          provider_code: string
+          refresh_lease_token: string | null
+          refresh_lock_until: string | null
+          revision: number
+          status: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          account_label?: string | null
+          connected_at?: string
+          credentials_secret_id: string
+          expires_at?: string | null
+          last_refresh_error?: string | null
+          oauth_provider: string
+          provider_code: string
+          refresh_lease_token?: string | null
+          refresh_lock_until?: string | null
+          revision?: number
+          status?: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          account_label?: string | null
+          connected_at?: string
+          credentials_secret_id?: string
+          expires_at?: string | null
+          last_refresh_error?: string | null
+          oauth_provider?: string
+          provider_code?: string
+          refresh_lease_token?: string | null
+          refresh_lock_until?: string | null
+          revision?: number
+          status?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       user_ai_routing_preferences: {
         Row: {
           user_id: string
@@ -2106,6 +2154,7 @@ export type Database = {
           mode: string
           preferred_provider_code: string | null
           preferred_model_id: string | null
+          preferred_auth_method: string
           allow_platform_fallback: boolean
           updated_at: string
         }
@@ -2115,6 +2164,7 @@ export type Database = {
           mode: string
           preferred_provider_code?: string | null
           preferred_model_id?: string | null
+          preferred_auth_method?: string
           allow_platform_fallback?: boolean
           updated_at?: string
         }
@@ -2124,6 +2174,7 @@ export type Database = {
           mode?: string
           preferred_provider_code?: string | null
           preferred_model_id?: string | null
+          preferred_auth_method?: string
           allow_platform_fallback?: boolean
           updated_at?: string
         }
@@ -14625,6 +14676,114 @@ export type Database = {
           p_auth_method: string
         }
         Returns: undefined
+      }
+      begin_user_ai_oauth_state: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_state: string
+          p_code_verifier: string
+          p_redirect_uri: string
+          p_return_to: string | null
+          p_expires_at: string | null
+        }
+        Returns: boolean
+      }
+      consume_state_and_save_user_ai_oauth_credentials: {
+        Args: {
+          p_state: string
+          p_oauth_provider: string
+          p_provider_code: string
+          p_user_id: string
+          p_expected_return_to: string | null
+          p_expected_code_verifier: string | null
+          p_credentials: Json
+          p_account_label: string | null
+          p_expires_at: string | null
+          p_now?: string | null
+        }
+        Returns: boolean
+      }
+      get_user_ai_oauth_credentials: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+        }
+        Returns: Json
+      }
+      claim_user_ai_oauth_refresh: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_lease_seconds: number
+          p_lease_token: string
+        }
+        Returns: boolean
+      }
+      complete_user_ai_oauth_refresh: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_lease_token: string
+          p_credentials: Json
+          p_expires_at: string | null
+        }
+        Returns: boolean
+      }
+      fail_user_ai_oauth_refresh: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_lease_token: string
+          p_error: string | null
+          p_reauth: boolean
+        }
+        Returns: boolean
+      }
+      release_user_ai_oauth_refresh: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_lease_token: string
+        }
+        Returns: boolean
+      }
+      mark_user_ai_oauth_reauth: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+          p_expected_revision: number
+          p_error: string | null
+        }
+        Returns: boolean
+      }
+      delete_user_ai_oauth_connection: {
+        Args: {
+          p_user_id: string
+          p_oauth_provider: string
+        }
+        Returns: boolean
+      }
+      get_user_ai_oauth_statuses: {
+        Args: {
+          p_user_id: string
+        }
+        Returns: {
+          oauth_provider: string
+          provider_code: string
+          status: string
+          account_label: string | null
+          expires_at: string | null
+          revision: number
+          connected_at: string
+          updated_at: string
+        }[]
+      }
+      purge_expired_oauth_states: {
+        Args: {
+          p_now?: string
+        }
+        Returns: number
       }
     }
     Enums: {

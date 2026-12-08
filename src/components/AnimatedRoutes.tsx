@@ -117,6 +117,7 @@ const BrandIntelligencePost = lazyWithRetry(() => import("@/pages/BrandIntellige
 const OAuthCallback = lazyWithRetry(() => import("@/pages/OAuthCallback"), "OAuthCallback");
 const AdminHiggsfieldCallback = lazyWithRetry(() => import("@/pages/AdminHiggsfieldCallback"), "AdminHiggsfieldCallback");
 const AdminAiOpenRouterCallback = lazyWithRetry(() => import("@/pages/admin/AiOpenRouterCallback"), "AdminAiOpenRouterCallback");
+const UserAiOpenRouterCallback = lazyWithRetry(() => import("@/pages/UserAiOpenRouterCallback"), "UserAiOpenRouterCallback");
 const ApiDocumentation = lazyWithRetry(() => import("@/pages/ApiDocumentation"), "ApiDocumentation");
 const EcommerceWhatsAppApi = lazyWithRetry(() => import("@/pages/docs/EcommerceWhatsAppApi"), "EcommerceWhatsAppApi");
 const AutomationHub = lazyWithRetry(() => import("@/pages/automation/AutomationHub"), "AutomationHub");
@@ -256,6 +257,7 @@ export function AnimatedRoutes() {
           <Route path="/post" element={<AnimatedPage><CreatePost /></AnimatedPage>} />
           <Route path="/history" element={<AnimatedPage><History /></AnimatedPage>} />
           <Route path="/settings" element={<AnimatedPage><Settings /></AnimatedPage>} />
+          <Route path="/settings/ai/oauth/openrouter/callback" element={<AnimatedPage><UserAiOpenRouterCallback /></AnimatedPage>} />
           {/* Profile route aliases Settings */}
           <Route path="/profile" element={<AnimatedPage><Settings /></AnimatedPage>} />
           <Route path="/media" element={<AnimatedPage><MediaLibrary /></AnimatedPage>} />

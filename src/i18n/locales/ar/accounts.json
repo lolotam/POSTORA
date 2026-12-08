@@ -6,7 +6,6 @@
     "keys": {
       "accordionTitle": "مفاتيح API",
       "cancel": "إلغاء",
-      "comingSoon": "قريباً",
       "connectedCount": "{{connected}} من {{total}} متوصل",
       "inputAria": "مفتاح {{provider}} API",
       "inputPlaceholder": "اكتب مفتاح API",
@@ -20,13 +19,16 @@
         "apiKey": "مفتاح API",
         "signIn": "تسجيل الدخول (مصادقة)"
       },
+      "placeholders": {
+        "minimax": "اكتب مفتاح MiniMax Coding Plan",
+        "moonshot": "اكتب مفتاح Kimi Code API",
+        "zai": "اكتب مفتاح GLM Coding Plan"
+      },
       "remove": "إزالة",
       "removeConfirm": "إزالة المفتاح",
       "removeDesc": "الطلبات اللي بتستخدم المفتاح ده بس هتوقف. تفضيلات التوجيه بتاعتك هتفضل زي ما هي.",
       "removeTitle": "تشيل مفتاح {{provider}}؟",
       "save": "حفظ",
-      "signInButton": "تسجيل الدخول",
-      "signInDescription": "تسجيل الدخول بحسابك أو اشتراكك الشخصي عند المزوّد هيتاح قريب. استخدم مفتاح API للربط دلوقتي.",
       "signInRegion": "تسجيل الدخول بالمزوّد",
       "status": {
         "connected": "متوصل",
@@ -35,10 +37,41 @@
         "notConnected": "مش متوصل"
       },
       "test": "اختبار",
-      "title": "مفاتيح الذكاء الاصطناعي بتاعتك"
+      "title": "مفاتيح الذكاء الاصطناعي بتاعتك",
+      "toasts": {
+        "connectionRequired": "وصّل مفتاح للمزوّد ده الأول.",
+        "errorTitle": "ما قدرناش نحدّث إعدادات الذكاء الاصطناعي",
+        "genericError": "جرّب تاني. تغييراتك ما اتحفظتش.",
+        "invalidKey": "مفتاح الـ API ده مش صالح. اتأكد منه وجرّب تاني.",
+        "invalidRouting": "اختار مزوّد وطريقة ربط وموديل صالحين.",
+        "providerUnreachable": "المزوّد مش متاح مؤقتاً. جرّب تاني بعدين.",
+        "rateLimited": "طلبات كتير جداً. استنى شوية قبل ما تجرّب تاني.",
+        "removed": "تمت إزالة مفتاح الذكاء الاصطناعي",
+        "saved": "تم حفظ مفتاح الذكاء الاصطناعي",
+        "verified": "تم التحقق من مفتاح الذكاء الاصطناعي"
+      }
     },
     "loading": "جاري تحميل إعدادات مزوّدي الذكاء الاصطناعي",
+    "openrouterCallback": {
+      "backToSettings": "الرجوع للإعدادات",
+      "connectingMessage": "جاري ربط OpenRouter…",
+      "connectingTitle": "جاري ربط OpenRouter",
+      "connectedMessage": "تم ربط OpenRouter.",
+      "connectedTitle": "تم ربط OpenRouter",
+      "failedMessage": "ما قدرناش نربط OpenRouter.",
+      "failedTitle": "فشل الربط",
+      "missingCode": "رابط العودة ما فيهوش كود تسجيل دخول. ابدأ تسجيل الدخول تاني."
+    },
     "routing": {
+      "authLabels": {
+        "apiKey": "مفتاح API",
+        "chatgptSubscription": "OpenAI — اشتراك ChatGPT",
+        "claudeSubscription": "Anthropic — اشتراك Claude",
+        "kimiSubscription": "Kimi Code (kimi.ai) — اشتراك",
+        "minimaxSubscription": "MiniMax Coding Plan — تسجيل دخول",
+        "openrouterSignIn": "OpenRouter — تسجيل دخول",
+        "zaiSubscription": "GLM Coding Plan (Z.ai) — تسجيل دخول"
+      },
       "capabilities": {
         "agent": "ردود الوكيل",
         "chat": "الدردشة (الكابشنز والهاشتاجات)"
@@ -50,23 +83,91 @@
       },
       "chooseModel": "اختار الموديل",
       "chooseProvider": "اختار مزوّد متوصل",
+      "connectKeyFirst": "احفظ مفتاح ذكاء اصطناعي أو سجّل دخول بمزوّد عشان تختار المزوّد والموديل.",
       "fallbackConsent": "لو مفتاحي فشل أو طلع غلط، شغّل الطلب على مزوّدي Postora وحصتي بدل كده.",
       "globalLabel": "التوجيه العام",
       "loadError": "ما قدرناش نحمّل إعدادات التوجيه.",
       "loading": "جاري تحميل إعدادات التوجيه",
+      "loadingModels": "جاري تحميل الموديلات…",
       "modeAria": "وضع التوجيه لـ {{capability}}",
+      "modelAria": "موديل {{capability}}",
+      "modelsLoadError": "ما قدرناش نحمّل موديلات المزوّد ده.",
       "modes": {
         "followGlobal": "اتّبع الإعداد العام",
         "postoraOnly": "استخدام مزوّدي Postora",
         "userFirst": "استخدام مفاتيحي الأول، وبعدين Postora",
         "userOnly": "استخدام مفاتيحي بس"
       },
-      "modelAria": "موديل {{capability}}",
       "noModels": "مفيش موديلات نشطة متاحة للمزوّد ده.",
       "providerAria": "مزوّد {{capability}}",
       "save": "حفظ التوجيه",
-      "title": "التوجيه",
-      "connectKeyFirst": "احفظ مفتاح ذكاء اصطناعي عشان تختار المزوّد والموديل."
+      "savedToast": "تم حفظ التوجيه",
+      "title": "التوجيه"
+    },
+    "signIn": {
+      "actions": {
+        "connect": "ربط",
+        "disconnect": "فصل",
+        "disconnectConfirm": "فصل",
+        "reconnect": "إعادة الربط"
+      },
+      "device": {
+        "codeLabel": "كود التحقق",
+        "copied": "تم النسخ",
+        "copy": "نسخ الكود",
+        "descriptionNoCode": "افتح صفحة التحقق ووافق على تسجيل الدخول من متصفحك.",
+        "descriptionWithCode": "افتح صفحة التحقق، واكتب الكود ده، ووافق على الوصول.",
+        "expiresIn": "بينتهي خلال {{time}}",
+        "openVerification": "فتح صفحة التحقق",
+        "title": "تسجيل الدخول عبر {{provider}}",
+        "usePasteFallback": "استخدم كود منسوخ بدل كده",
+        "waiting": "في انتظار التأكيد…"
+      },
+      "disconnectDesc": "بيانات الاعتماد المحفوظة في Postora هتتمسح. الطلبات اللي بتستخدم تسجيل الدخول ده هتوقف إلا لو مفعّل الرجوع للمنصة.",
+      "disconnectTitle": "تفصل {{provider}}؟",
+      "disconnectZaiDesc": "بيانات الاعتماد المحفوظة في Postora هتتمسح. لازم تمسح مفتاح المشروع اللي اتعمل في حساب Z.ai يدوياً من لوحة تحكم Z.ai.",
+      "errors": {
+        "denied": "تم رفض تسجيل الدخول أو إلغاؤه عند المزوّد.",
+        "exchangeFailed": "ما قدرناش نكمّل تسجيل الدخول مع المزوّد. ابدأ تاني.",
+        "flagOff": "تسجيل الدخول بالمزوّد مقفول حالياً.",
+        "generic": "ما قدرناش نكمّل تسجيل الدخول بالمزوّد. جرّب تاني.",
+        "notConnected": "المزوّد ده مش متوصل.",
+        "providerDisabled": "تسجيل الدخول للمزوّد ده مقفول حالياً.",
+        "rateLimited": "طلبات كتير جداً. استنى شوية قبل ما تجرّب تاني.",
+        "readFailed": "ما قدرناش نتأكد من توفر تسجيل الدخول. جرّب تاني.",
+        "reauthRequired": "انتهت صلاحية تسجيل الدخول أو اتلغى. أعد ربط المزوّد ده.",
+        "stateExpired": "انتهت صلاحية جلسة تسجيل الدخول قبل ما تكمل. ابدأ تاني.",
+        "stateMismatch": "جلسة تسجيل الدخول دي مش صالحة أو اتستخدمت قبل كده. ابدأ تاني.",
+        "tooManyPending": "عندك محاولات تسجيل دخول كتير معلّقة. استنى أو الغِ واحدة الأول."
+      },
+      "loadError": "ما قدرناش نحمّل خيارات تسجيل الدخول بالمزوّد.",
+      "loading": "جاري تحميل خيارات تسجيل الدخول",
+      "paste": {
+        "anthropicDesc": "افتح صفحة تسجيل الدخول، ووافق على الوصول، وبعدين الصق كود التفويض اللي هيظهر من Anthropic تحت.",
+        "finish": "إنهاء",
+        "inputLabel": "كود التفويض أو رابط إعادة التوجيه",
+        "openSignIn": "فتح صفحة تسجيل الدخول",
+        "placeholder": "الصق الكود أو رابط إعادة التوجيه بالكامل",
+        "redirectDesc": "افتح صفحة تسجيل الدخول، ووافق على الوصول، وبعدين انسخ رابط إعادة التوجيه بالكامل (أو الكود) والصقه تحت.",
+        "title": "إنهاء تسجيل الدخول عبر {{provider}}"
+      },
+      "riskNotice": "أنت بتربط اشتراك مزوّد الذكاء الاصطناعي الخاص بك تحت شروط خدمة المزوّد نفسه. أي قيود أو حدود من جهة المزوّد على الحساب هي مسؤوليتك.",
+      "status": {
+        "connected": "متوصل",
+        "notConnected": "مش متوصل",
+        "reauthRequired": "محتاج تسجيل دخول تاني",
+        "unavailable": "غير متاح"
+      },
+      "textOnly": "نص فقط",
+      "toasts": {
+        "connected": "تم ربط المزوّد",
+        "disconnectFailed": "ما قدرناش نفصل المزوّد",
+        "disconnected": "تم فصل المزوّد",
+        "finishFailed": "ما قدرناش نكمّل تسجيل الدخول",
+        "startFailed": "ما قدرناش نبدأ تسجيل الدخول",
+        "testFailed": "فشل اختبار المزوّد",
+        "testOk": "تم التحقق من اتصال المزوّد"
+      }
     }
   },
   "ai": {
