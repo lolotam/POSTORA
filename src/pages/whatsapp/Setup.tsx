@@ -9,6 +9,7 @@ import {
   useLocation,
   useNavigate,
   useSearchParams,
+  type RouterState,
 } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
@@ -75,6 +76,16 @@ type CleanupNavigation = {
   restoreOnCommit: boolean;
   /** True once a blocker let the cleanup through: it then commits under a new location key. */
   blockerProceeding: boolean;
+  /**
+   * The location key of the navigation a blocker let through: the pending key while the
+   * resumed cleanup waits on a loader, and the committed key once that cleanup lands.
+   * Only a commit under this key is the resumed cleanup's own.
+   */
+  proceedingNavigationKey: string | null;
+  /** The committed location key the cleanup sat on before a blocker let it through. */
+  preProceedCommittedKey: string | null;
+  /** The navigation key that was already in flight before a blocker let the cleanup through. */
+  preProceedPendingKey: string | null;
 };
 
 /** Strips a router basename prefix on path boundaries, returning null when outside it. */
@@ -191,6 +202,39 @@ function findBlockedNavigationKey(
     if (!previousKeys.has(key)) return key;
   }
   return null;
+}
+
+/**
+ * Records the location key of the navigation a blocker let through.
+ *
+ * `blocker.proceed()` navigates again, so the resumed cleanup commits under a key of its
+ * own: the pending key while its loader runs, and the committed key for a loaderless
+ * route that commits right away. The first key wins, because an external navigation that
+ * supersedes the resumed cleanup must not take over its identity — only a commit under
+ * the recorded key proves that the commit is the resumed cleanup's own.
+ */
+function trackProceedingNavigationKey(
+  cleanup: CleanupNavigation,
+  nextState: Pick<RouterState, "navigation" | "location">,
+  activeBlocker: RouterBlockerLike | null,
+): void {
+  if (cleanup.proceedingNavigationKey) return;
+  const pendingKey = nextState.navigation.location?.key ?? null;
+  if (
+    nextState.navigation.state === "loading" &&
+    pendingKey &&
+    pendingKey !== cleanup.preProceedPendingKey
+  ) {
+    cleanup.proceedingNavigationKey = pendingKey;
+    return;
+  }
+  // A loaderless route commits the resumed cleanup without a loading state in between, so
+  // its key only shows up in the committed location of the commit that ends the blocker.
+  const committedKey = nextState.location.key ?? null;
+  if (!committedKey) return;
+  if (committedKey === cleanup.preProceedCommittedKey) return;
+  if (activeBlocker) return;
+  cleanup.proceedingNavigationKey = committedKey;
 }
 
 function isDataRouterBusy(dataContext: React.ContextType<typeof UNSAFE_DataRouterContext>): boolean {
@@ -740,6 +784,9 @@ export default function Setup() {
               // marked it for restoration still applies.
               restoreOnCommit: supersededCleanup?.restoreOnCommit ?? false,
               blockerProceeding: false,
+              proceedingNavigationKey: null,
+              preProceedCommittedKey: null,
+              preProceedPendingKey: null,
             }
           : null;
       return trackedKey;
@@ -1021,6 +1068,10 @@ export default function Setup() {
         // A cleanup a blocker let through commits under a new location key, so its own
         // destination is the only identity that commit has.
         if (nextParams.toString() !== finishedCleanup.destinationSearch) return;
+        // Only the navigation the blocker let through owns that commit. An external
+        // navigation that superseded it committed under a key of its own, and that
+        // destination never carried the filter this cleanup removed.
+        if (liveLocation.key !== finishedCleanup.proceedingNavigationKey) return;
       } else if (liveLocation.key !== finishedCleanup.key) {
         // A cleanup that was cancelled or superseded committed under a different key, and
         // that navigation is not this page's to change.
@@ -1053,14 +1104,25 @@ export default function Setup() {
       let finishedCleanup: CleanupNavigation | null = null;
       if (cleanupNavigation) {
         const blocker = findActiveBlockerForKey(nextState.blockers, cleanupNavigation.key);
-        const stillLoading =
-          nextState.navigation.state === "loading" &&
-          nextState.navigation.location?.key === cleanupNavigation.key;
         // A cleanup a blocker let through commits under a new location key: the router
         // navigates again instead of committing the blocked one.
-        if (blocker?.state === "proceeding") {
+        if (blocker?.state === "proceeding" && !cleanupNavigation.blockerProceeding) {
           cleanupNavigation.blockerProceeding = true;
+          cleanupNavigation.preProceedCommittedKey = nextState.location.key ?? null;
+          cleanupNavigation.preProceedPendingKey =
+            nextState.navigation.state === "loading"
+              ? nextState.navigation.location?.key ?? null
+              : null;
         }
+        if (cleanupNavigation.blockerProceeding) {
+          trackProceedingNavigationKey(cleanupNavigation, nextState, blocker);
+        }
+        // The cleanup waits for its own write, or for the navigation a blocker let
+        // through once that one took over.
+        const trackedKey = cleanupNavigation.proceedingNavigationKey ?? cleanupNavigation.key;
+        const stillLoading =
+          nextState.navigation.state === "loading" &&
+          nextState.navigation.location?.key === trackedKey;
         if (!stillLoading && !blocker) {
           finishedCleanup = cleanupNavigation;
           cleanupNavigationRef.current = null;
