@@ -393,9 +393,12 @@ One Deno test proves a non-Higgsfield state is not consumed.
 - `AiTier` gains a third member:
   `{ provider; model; credentialSource: "user"; authMethod: "oauth"; oauthProvider: OAuthProviderId; userId: string }`.
   It carries no credential. `callAiChain` keeps requiring `apiKey` for a user tier whose `authMethod` is not `oauth`.
-- New constant table `USER_PROVIDER_ENDPOINTS` for `moonshot`, `zai` and `minimax` (the coding endpoints of section
-  3.1). `getAiEndpoint` uses it whenever `credentialSource === "user"`. `loadOpenAiCompatibleBase` (the admin-editable
-  `ai_providers.api_endpoint`) is never consulted for a user credential, so an admin edit cannot redirect user keys.
+- One endpoint source for `moonshot`, `zai` and `minimax`: the map the bearer transport already owns
+  (`piCall.ts:22-24`, keyed by OAuth provider id; an API key tier reaches it through `oauthProviderForCode`). Both
+  credential kinds of these three providers go to that transport, so `getAiEndpoint` is never asked about them.
+  Invariant: a user tier whose provider is not a built-in of `getAiEndpoint` never reaches `loadOpenAiCompatibleBase`
+  (the admin-editable `ai_providers.api_endpoint`); `getAiEndpoint` throws for that combination instead. An admin edit
+  therefore cannot redirect a user credential.
 - Dispatch of a user tier:
 
   | tier | transport |
@@ -407,6 +410,19 @@ One Deno test proves a non-Higgsfield state is not consumed.
 
 - A request that carries `tools` for a text-only provider is skipped before any network call (section 3.2).
 - `ProviderHttpError` gains `authMethod` and `credentialRevision`, filled from the credential actually used for the call.
+- How a sign-in rejection surfaces: `callPiOAuth` returns a synthetic response whose `x-oauth-upstream-status` header
+  carries the provider's status (`chainTier.ts:157` already reads it). For the user scope, `callOAuthTier` turns an
+  upstream 401 or 403 that survived the retry below into the outcome `{ error: "oauth_credential_rejected", status,
+  revision }`, and the chain raises `ProviderHttpError` with `credentialSource: "user"`, `authMethod: "oauth"` and that
+  revision. The `openrouter` sign-in tier uses the plain transport, so its 401 is already a `ProviderHttpError`; the
+  dispatch attaches the revision it fetched.
+- Refresh and retry happen inside the tier, not after the chain. In `callOAuthTier` (user scope), on an upstream 401 or
+  403: if the provider is refreshable, call `forceRefreshOAuthCredential` with the revision that was sent, then retry
+  the same request once with the new credential, all inside the tier's existing deadline. A request that already
+  produced tool calls or side effects is not retried; the existing auth-action safety rules decide that, as they do for
+  the platform tier. If the provider is not refreshable, or the refresh reports re-authorisation, or the retry is
+  rejected again, the tier ends with the outcome above. Under `user_first` the chain then moves on to the Postora
+  tiers as usual.
 
 `_shared/aiOAuth/chainTier.ts`
 
@@ -414,8 +430,23 @@ One Deno test proves a non-Higgsfield state is not consumed.
   `ai_providers.is_active` or the synced `ai_models auth_method = 'oauth'` catalogue: those describe the platform
   connection. It consults `feature_user_ai_oauth` (with the user's override), the `user_ai_oauth_providers` allow-list
   and the connection status instead.
-- The tool gates (`feature_ai_oauth_tools_claude`, `feature_ai_oauth_tools_codex`) and the auth-action safety
-  preconditions apply to both scopes unchanged. They are properties of the transport, not of who owns the credential.
+- The tool gates (`feature_ai_oauth_tools_claude`, `feature_ai_oauth_tools_codex`, `feature_ai_text_auth_lists`) apply
+  to both scopes. They are properties of the transport, not of who owns the credential. The user scope replaces only
+  the `feature_ai_provider_oauth` term of that conjunction with `feature_user_ai_oauth`.
+- Tool-safety state and its keying. `OAuthContinuation` and `AuthActionLedger` are created once per request in memory
+  (`ai-agent-reply/index.ts:1903-1905`), so they cannot cross users. `OAuthContinuation` is keyed by
+  `(provider, model, canonical message)` (`toolTranscript.ts:102-112`), not by credential. Within one request a native
+  turn produced under the user's Claude or Codex credential could therefore be replayed against the platform credential
+  of the same provider and model when a `user_first` chain falls through. The plan adds the credential scope
+  (`"platform"` or `"user"`) to `remember` and `lookup`, so a native turn is only ever replayed against the scope that
+  produced it; the platform call sites pass `"platform"` and behave as today.
+- `authConfigured` (`ai-agent-reply/index.ts:1902`) counts only platform OAuth tiers today and must also count a user
+  OAuth tier, or the auth tools are never activated for it.
+- UNVERIFIED: how `agentRecoveryReady(admin, modelChain, mi, signal)` and `authActionSafety` decide readiness, and
+  whether either assumes that the recovery tier is a platform tier. The implementer reads
+  `ai-agent-reply/agentRecoveryReadiness.ts` and `authToolSafety.ts` before stage 3 and writes the finding into the pull
+  request. Until that is settled, a user OAuth tier with tools is treated as "tool safety unmet" (skipped with a log
+  row), which is the safe default of section 3.2.
 
 `_shared/ai-user-routing.ts`
 
@@ -431,12 +462,12 @@ One Deno test proves a non-Higgsfield state is not consumed.
   `user_key_missing` today. A failed read throws; it is never one of these reasons (Rule 3).
 - The model id is passed through after a shape check (`^[A-Za-z0-9._:/@-]{1,200}$`); a provider rejecting an unknown model
   is an ordinary provider error and never invalidates the credential.
-- `invalidateRejectedUserTier`: for `authMethod === "oauth"` and status 401 or 403:
-  1. if the provider is refreshable, `forceRefreshOAuthCredential` with the revision from the error, then one retry of
-     the same tier with the new credential;
-  2. if the retry is rejected again, or the provider is not refreshable, or the refresh reports re-authorisation,
-     `mark_user_ai_oauth_reauth(p_user_id, p_oauth_provider, p_expected_revision := <revision used>, ...)`.
-  A concurrent call that already refreshed bumped the revision, so the stale revision's rejection marks nothing.
+- `invalidateRejectedUserTier` runs after the chain and cannot re-run a tier, so it only records. For
+  `authMethod === "oauth"` and status 401 or 403 it calls
+  `mark_user_ai_oauth_reauth(p_user_id, p_oauth_provider, p_expected_revision := error.credentialRevision, ...)`.
+  It never refreshes and never retries (that already happened inside the tier). A refresh that reported
+  re-authorisation has already set the status through `fail_user_ai_oauth_refresh`, and the mark is then a no-op.
+  A concurrent call that already refreshed bumped the revision, so a stale revision's rejection marks nothing.
   The API key path keeps `markUserKeyInvalid` with its `updated_at` equality. The two paths never touch each other's row.
 
 Callers: `ai-agent-reply/index.ts` (`dispatchChatCompletion` must route `credentialSource === "user" && authMethod === "oauth"`
@@ -591,8 +622,8 @@ affected population is the handful of pilot users with an override, for the minu
 4. **The user id comes from the verified JWT only.** Body `user_id` is ignored; a service-role bearer is refused.
 5. **Credentials exist only in Vault and in memory for one call.** They are never returned, never logged, never put in a
    tier object, an error message or a `system_logs` row.
-6. **A user credential is only ever sent to the fixed endpoint for its provider** (`USER_PROVIDER_ENDPOINTS` and the
-   built-ins), with `redirect: "error"`. No admin-editable or user-supplied URL is involved.
+6. **A user credential is only ever sent to the fixed endpoint for its provider** (the bearer transport's own map and
+   the `getAiEndpoint` built-ins), with `redirect: "error"`. No admin-editable or user-supplied URL is involved.
 7. **A failed read is an error.** Flag, allow-list, status, credential and preference reads each have a distinct failure
    path; none of them collapses into "off", "not connected" or "no preference".
 8. **Monotonic status.** `reauth_required` leaves only through a fresh login. A late refresh completion, a flag flip or a
@@ -646,9 +677,12 @@ Deno (new or extended, hermetic, loopback only):
   a stale revision.
 - `_shared/aiOAuth/chainTier.test.ts`, `piCall.test.ts`: user-scope gates; text-only refusal of `tools`.
 - `_shared/ai-user-routing.test.ts`: the `oauth` outcomes of section 5.2, each read failure throwing, no cross-kind
-  fallback, exact-revision invalidation, the retry-after-refresh path.
-- `_shared/ai-fallback-chain.test.ts`: the dispatch table of section 5.2; `USER_PROVIDER_ENDPOINTS` wins over
-  `ai_providers.api_endpoint` for a user tier.
+  fallback, exact-revision marking, and `invalidateRejectedUserTier` neither refreshing nor retrying.
+- `_shared/ai-fallback-chain.test.ts`: the dispatch table of section 5.2; a user tier for `moonshot`, `zai` or
+  `minimax` never calls `loadOpenAiCompatibleBase` even when `ai_providers.api_endpoint` is set to a canary host; the
+  in-tier refresh and single retry; a rejection after the retry carries the revision that was sent.
+- `_shared/aiOAuth/toolTranscript` (in `piCall.test.ts` or its own file): a turn remembered under the user scope is not
+  returned for the platform scope, and the reverse.
 - `user-ai-provider-auth/handler.test.ts`, `validation.test.ts`: every action; every refusal writes its log row; the
   canary redaction test; body `user_id` ignored; service-role token refused; an admin's platform connection is neither
   listed nor changed by any action.
@@ -672,11 +706,17 @@ bash scripts/db-harness.sh 'postgres://supabase_admin:postgres@localhost:5432/po
 
 # Deno
 deno check --node-modules-dir=none supabase/functions/user-ai-provider-auth/index.ts supabase/functions/user-ai-providers/index.ts supabase/functions/ai-agent-reply/index.ts
-deno test --no-config --allow-env --allow-sys=osRelease --allow-read --allow-write --allow-net=127.0.0.1 --node-modules-dir=none \
-  supabase/functions/_shared/aiOAuth/loginFlow.test.ts supabase/functions/_shared/aiOAuth/credentials.test.ts \
-  supabase/functions/_shared/aiOAuth/chainTier.test.ts supabase/functions/_shared/aiOAuth/piCall.test.ts \
-  supabase/functions/_shared/ai-user-routing.test.ts supabase/functions/_shared/ai-fallback-chain.test.ts \
-  supabase/functions/user-ai-provider-auth/ supabase/functions/user-ai-providers/ supabase/functions/ai-agent-reply/
+# Enumerate files: `deno test` cannot exclude the *.live.test.ts suites, which call real providers (ci.yml does the same).
+tests=()
+for dir in supabase/functions/user-ai-provider-auth supabase/functions/user-ai-providers supabase/functions/ai-agent-reply; do
+  while IFS= read -r file; do tests+=("$file"); done < <(find "$dir" -type f -name '*.test.ts' ! -name '*.live.test.ts' | sort)
+done
+tests+=(
+  supabase/functions/_shared/aiOAuth/loginFlow.test.ts supabase/functions/_shared/aiOAuth/credentials.test.ts
+  supabase/functions/_shared/aiOAuth/chainTier.test.ts supabase/functions/_shared/aiOAuth/piCall.test.ts
+  supabase/functions/_shared/ai-user-routing.test.ts supabase/functions/_shared/ai-fallback-chain.test.ts
+)
+deno test --no-config --allow-env --allow-sys=osRelease --allow-read --allow-write --allow-net=127.0.0.1 --node-modules-dir=none "${tests[@]}"
 
 # Frontend
 npm run typecheck
@@ -719,7 +759,7 @@ tests; `src/pages/UserAiOpenRouterCallback.tsx`.
 
 Edited: `scripts/db-harness.sh`; `supabase/tests/README.md`; `supabase/tests/byok_provider_keys.sql`;
 `supabase/config.toml`; `.github/workflows/ci.yml`;
-`supabase/functions/_shared/aiOAuth/{clients,loginFlow,credentials,chainTier,piCall,models}.ts` and tests;
+`supabase/functions/_shared/aiOAuth/{clients,loginFlow,credentials,chainTier,piCall,models,toolTranscript}.ts` and tests;
 `supabase/functions/_shared/{ai-fallback,ai-user-routing,ai-routing-errors,higgsfield-oauth}.ts` and tests;
 `supabase/functions/user-ai-providers/{handler,validation}.ts` and tests; `supabase/functions/ai-agent-reply/index.ts`;
 `supabase/functions/generate-caption/handler.ts`; `supabase/functions/generate-hashtags/handler.ts`;
@@ -750,3 +790,10 @@ Not touched: `supabase/functions/ai-provider-auth/**`, `src/pages/admin/AiOpenRo
    user-specific ones.
 7. **No provider-side revocation on disconnect** in v1 (tokens are deleted locally only).
 8. **`preferred_auth_method` default `api_key`** versus a required explicit value.
+9. **Tool-safety readiness for user tiers** is UNVERIFIED (section 5.2). The plan defaults to skipping tools on a user
+   OAuth tier until `agentRecoveryReadiness.ts` and `authToolSafety.ts` are read; the debate should say whether Claude
+   and Codex sign-in with tools must be in the first release.
+10. **Window between A2 and the code deploy.** A hand-written PostgREST write of `preferred_provider_code = 'moonshot'`
+    passes the widened CHECK while the deployed `resolveUserAiRoute` still rejects it with "Invalid AI routing
+    preference", so that user's AI calls fail until they change the row or the code ships. It needs a deliberate
+    request by the user against their own row; the window is the minutes between apply and merge.
