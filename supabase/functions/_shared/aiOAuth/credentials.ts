@@ -320,9 +320,21 @@ async function refreshUnderLease(
       p_expires_at: new Date(rotated.expires).toISOString(),
     });
     if (saved !== true) throw new AiOAuthError("lease_lost", "the connection changed while refreshing");
+    let nextRevision = previousRevision !== null ? previousRevision + 1 : null;
+    if (resolveScope(deps).kind === "user") {
+      try {
+        const postSave = await readCredentials(deps, lease.provider, AbortSignal.timeout(5_000));
+        const storedRevision = postSave ? credentialRevision(deps, postSave) : null;
+        if (storedRevision !== null && storedRevision > (previousRevision ?? -Infinity)) {
+          nextRevision = storedRevision;
+        }
+      } catch {
+        // Non-fatal fallback: keep the conservative local increment if the read fails.
+      }
+    }
     return {
       apiKey: deps.getApiKey(lease.provider, rotated),
-      revision: previousRevision !== null ? previousRevision + 1 : null,
+      revision: nextRevision,
     };
   } catch (cause) {
     // Never clear the lease after an ambiguous save: the rotated token may have

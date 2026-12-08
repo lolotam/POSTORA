@@ -71,9 +71,11 @@ BEGIN
                         'claude-3-5-haiku-20241022',
                         'claude-3-opus-20240229',
                         'claude-sonnet-4-20250514');
+  -- Only remove the baseline-era catalog fixture rows this suite owns;
+  -- 'moonshot' (20261112120000) and 'zai'/'minimax' (20261208121000) come
+  -- from delta migrations and must remain for sibling suites and re-runs.
   DELETE FROM public.ai_providers
-   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter',
-                           'moonshot', 'zai', 'minimax');
+   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter');
   DELETE FROM auth.users
    WHERE id IN ('11111111-1111-4111-8111-111111111111',
                 '22222222-2222-4222-8222-222222222222');
@@ -1343,9 +1345,11 @@ BEGIN
                         'claude-3-5-haiku-20241022',
                         'claude-3-opus-20240229',
                         'claude-sonnet-4-20250514');
+  -- Only remove the baseline-era catalog fixture rows this suite owns;
+  -- 'moonshot' (20261112120000) and 'zai'/'minimax' (20261208121000) come
+  -- from delta migrations and must remain for sibling suites and re-runs.
   DELETE FROM public.ai_providers
-   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter',
-                           'moonshot', 'zai', 'minimax');
+   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter');
   DELETE FROM auth.users
    WHERE id IN ('11111111-1111-4111-8111-111111111111',
                 '22222222-2222-4222-8222-222222222222');

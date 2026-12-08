@@ -243,6 +243,14 @@ export function AnimatedRoutes() {
             </ProtectedRoute>
           }
         />
+        <Route
+          path="/settings/ai/oauth/openrouter/callback"
+          element={
+            <ProtectedRoute>
+              <AnimatedPage><UserAiOpenRouterCallback /></AnimatedPage>
+            </ProtectedRoute>
+          }
+        />
 
         {/* Shared navigation shell mounted once across all spec §6 routes and their aliases */}
         <Route
@@ -257,7 +265,6 @@ export function AnimatedRoutes() {
           <Route path="/post" element={<AnimatedPage><CreatePost /></AnimatedPage>} />
           <Route path="/history" element={<AnimatedPage><History /></AnimatedPage>} />
           <Route path="/settings" element={<AnimatedPage><Settings /></AnimatedPage>} />
-          <Route path="/settings/ai/oauth/openrouter/callback" element={<AnimatedPage><UserAiOpenRouterCallback /></AnimatedPage>} />
           {/* Profile route aliases Settings */}
           <Route path="/profile" element={<AnimatedPage><Settings /></AnimatedPage>} />
           <Route path="/media" element={<AnimatedPage><MediaLibrary /></AnimatedPage>} />

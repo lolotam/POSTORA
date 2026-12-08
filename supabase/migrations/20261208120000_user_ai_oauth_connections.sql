@@ -46,6 +46,17 @@ BEGIN;
 -- statement in any function below touches this table without user_id =
 -- p_user_id in its WHERE (Rule 1).
 
+CREATE SEQUENCE IF NOT EXISTS public.user_ai_oauth_connections_revision_seq
+  AS bigint
+  START WITH 1
+  INCREMENT BY 1
+  NO MINVALUE
+  NO MAXVALUE
+  CACHE 1;
+
+REVOKE ALL ON SEQUENCE public.user_ai_oauth_connections_revision_seq FROM PUBLIC, anon, authenticated;
+GRANT USAGE, SELECT ON SEQUENCE public.user_ai_oauth_connections_revision_seq TO service_role;
+
 CREATE TABLE IF NOT EXISTS public.user_ai_oauth_connections (
   user_id               uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   oauth_provider        text        NOT NULL,
@@ -54,7 +65,7 @@ CREATE TABLE IF NOT EXISTS public.user_ai_oauth_connections (
   status                text        NOT NULL DEFAULT 'connected',
   account_label         text,
   expires_at            timestamptz,
-  revision              bigint      NOT NULL DEFAULT 1,
+  revision              bigint      NOT NULL DEFAULT nextval('public.user_ai_oauth_connections_revision_seq'),
   refresh_lock_until    timestamptz,
   refresh_lease_token   uuid,
   last_refresh_error    text,
@@ -74,6 +85,9 @@ CREATE TABLE IF NOT EXISTS public.user_ai_oauth_connections (
   CONSTRAINT user_ai_oauth_connections_label_len CHECK (account_label IS NULL OR length(account_label) <= 200),
   CONSTRAINT user_ai_oauth_connections_error_len CHECK (last_refresh_error IS NULL OR length(last_refresh_error) <= 500)
 );
+
+ALTER TABLE public.user_ai_oauth_connections
+  ALTER COLUMN revision SET DEFAULT nextval('public.user_ai_oauth_connections_revision_seq');
 
 ALTER TABLE public.user_ai_oauth_connections ENABLE ROW LEVEL SECURITY;
 
@@ -308,6 +322,7 @@ DECLARE
   v_row_expires_at timestamptz;
   v_cutoff timestamptz;
   v_cutoff_ms bigint;
+  v_next_revision bigint;
 BEGIN
   IF p_user_id IS NULL THEN
     RAISE EXCEPTION 'consume_state_and_save_user_ai_oauth_credentials: p_user_id must not be null'
@@ -402,20 +417,22 @@ BEGIN
     PERFORM vault.update_secret(v_secret, p_credentials::text);
   END IF;
 
+  v_next_revision := nextval('public.user_ai_oauth_connections_revision_seq');
+
   INSERT INTO public.user_ai_oauth_connections AS c
     (user_id, oauth_provider, provider_code, credentials_secret_id, status,
      account_label, expires_at, revision, refresh_lock_until,
      refresh_lease_token, last_refresh_error, connected_at, updated_at)
   VALUES
     (p_user_id, p_oauth_provider, p_provider_code, v_secret, 'connected',
-     p_account_label, p_expires_at, 1, NULL, NULL, NULL, now(), now())
+     p_account_label, p_expires_at, v_next_revision, NULL, NULL, NULL, now(), now())
   ON CONFLICT (user_id, oauth_provider) DO UPDATE SET
     provider_code = EXCLUDED.provider_code,
     credentials_secret_id = EXCLUDED.credentials_secret_id,
     status = 'connected',
     account_label = COALESCE(EXCLUDED.account_label, c.account_label),
     expires_at = EXCLUDED.expires_at,
-    revision = c.revision + 1,
+    revision = GREATEST(c.revision + 1, EXCLUDED.revision),
     refresh_lock_until = NULL,
     refresh_lease_token = NULL,
     last_refresh_error = NULL,
@@ -558,7 +575,7 @@ BEGIN
 
   UPDATE public.user_ai_oauth_connections AS c
      SET expires_at = p_expires_at,
-         revision = c.revision + 1,
+         revision = GREATEST(c.revision + 1, nextval('public.user_ai_oauth_connections_revision_seq')),
          refresh_lock_until = NULL,
          refresh_lease_token = NULL,
          last_refresh_error = NULL,

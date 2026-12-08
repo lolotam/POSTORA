@@ -689,6 +689,7 @@ Deno.test("user scope expired credential uses user refresh RPCs and bumps revisi
       "claim_user_ai_oauth_refresh",
       "get_user_ai_oauth_credentials",
       "complete_user_ai_oauth_refresh",
+      "get_user_ai_oauth_credentials",
     ],
   );
   assert(fake.calls.every((c) => c.args.p_user_id === "user-1"));
@@ -782,11 +783,19 @@ Deno.test("forceRefreshOAuthCredential handles stale vs rotated revision, reauth
   assertEquals(refreshCalls, 0);
   assertEquals(rotatedFake.calls.map((c) => c.name), ["get_user_ai_oauth_credentials"]);
 
-  // 3. Matching staleRevision refreshes under lease even when expires is still in the future, bumping revision.
+  // 3. Matching staleRevision refreshes under lease even when expires is still in the future, reading back monotonic revision.
   const staleFake = fakeAdmin({
     credentials: { access: "revoked-access", refresh: "live-refresh", expires: 900_000 },
     revision: 3,
   });
+  const baseStaleRpc = staleFake.admin.rpc.bind(staleFake.admin);
+  staleFake.admin.rpc = async (name, args) => {
+    const res = await baseStaleRpc(name, args);
+    if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+      staleFake.row.revision = 11;
+    }
+    return res;
+  };
   const staleDeps: CredentialDeps = {
     ...testDeps(staleFake),
     scope: { kind: "user", userId: "user-1" },
@@ -794,9 +803,9 @@ Deno.test("forceRefreshOAuthCredential handles stale vs rotated revision, reauth
   assertEquals(await forceRefreshOAuthCredential(staleDeps, "anthropic", 3), {
     refreshed: true,
     apiKey: "api-key-from-fresh-access-for-live-refresh",
-    revision: 4,
+    revision: 11,
   });
-  assertEquals(staleFake.row.revision, 4);
+  assertEquals(staleFake.row.revision, 11);
 
   // 4. Post-claim revision bump releases the lease and returns the newer credential.
   const postClaimFake = fakeAdmin({

@@ -57,8 +57,19 @@ Deno.serve(async (req) => {
   const boundedFetch: typeof fetch = (input, init) =>
     fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal });
 
+  // Refresh settlement and unstarted lease cleanup run on an independent
+  // client so client disconnect or request deadline expiry cannot abort a
+  // Vault save after an upstream token rotation has already succeeded.
+  const settlementFetch: typeof fetch = (input, init) => {
+    const deadline = AbortSignal.timeout(30_000);
+    return fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline });
+  };
+
   const admin = createClient(supabaseUrl, serviceRoleKey, {
     global: { fetch: boundedFetch },
+  });
+  const settlementAdmin = createClient(supabaseUrl, serviceRoleKey, {
+    global: { fetch: settlementFetch },
   });
 
   const deps: HandlerDeps = {
@@ -121,7 +132,7 @@ Deno.serve(async (req) => {
     },
     listModels: async (provider, userId, revision) => {
       const credDeps = {
-        ...defaultCredentialDeps(admin as never, boundedFetch),
+        ...defaultCredentialDeps(settlementAdmin as never, settlementFetch),
         scope: { kind: "user" as const, userId },
       };
       const { apiKey } = await getFreshOAuthCredential(credDeps, provider, signal);
@@ -132,7 +143,7 @@ Deno.serve(async (req) => {
     },
     testConnection: async (provider, userId, requestedModel) => {
       const credDeps = {
-        ...defaultCredentialDeps(admin as never, boundedFetch),
+        ...defaultCredentialDeps(settlementAdmin as never, settlementFetch),
         scope: { kind: "user" as const, userId },
       };
       let currentKey = "";
@@ -201,7 +212,7 @@ Deno.serve(async (req) => {
         }
         if ((probe.status === 401 || probe.status === 403) && sentRevision !== null) {
           await markUserOAuthReauth(
-            admin as unknown as AiRoutingAdmin,
+            settlementAdmin as unknown as AiRoutingAdmin,
             userId,
             OAUTH_PROVIDER_CODE[provider],
             sentRevision,
@@ -223,7 +234,7 @@ Deno.serve(async (req) => {
       }
     },
     logRefusal: async ({ action, reason, userId, oauthProvider, status, detail }) => {
-      const { error } = await admin.from("system_logs").insert({
+      const { error } = await settlementAdmin.from("system_logs").insert({
         level: "warn",
         category: "ai",
         source: "user-ai-provider-auth",

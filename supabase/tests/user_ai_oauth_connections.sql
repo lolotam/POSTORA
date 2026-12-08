@@ -140,6 +140,15 @@ BEGIN
   IF NOT has_table_privilege('service_role', 'public.user_ai_oauth_connections', 'SELECT') THEN
     RAISE EXCEPTION 'FAIL: service_role cannot SELECT user_ai_oauth_connections';
   END IF;
+  IF has_sequence_privilege('anon', 'public.user_ai_oauth_connections_revision_seq', 'USAGE, SELECT') THEN
+    RAISE EXCEPTION 'FAIL: anon holds privilege on user_ai_oauth_connections_revision_seq';
+  END IF;
+  IF has_sequence_privilege('authenticated', 'public.user_ai_oauth_connections_revision_seq', 'USAGE, SELECT') THEN
+    RAISE EXCEPTION 'FAIL: authenticated holds privilege on user_ai_oauth_connections_revision_seq';
+  END IF;
+  IF NOT has_sequence_privilege('service_role', 'public.user_ai_oauth_connections_revision_seq', 'USAGE') THEN
+    RAISE EXCEPTION 'FAIL: service_role lacks USAGE on user_ai_oauth_connections_revision_seq';
+  END IF;
 END $uaoc_privs$;
 
 -- The browser roles are refused by the GRANT surface, proven under SET ROLE
@@ -570,9 +579,9 @@ BEGIN
     FROM public.user_ai_oauth_connections
    WHERE user_id = v_a AND oauth_provider = 'anthropic';
 
-  IF v_revision_after IS DISTINCT FROM v_revision + 1 THEN
-    RAISE EXCEPTION 'FAIL: the revision went from % to %, expected %',
-      v_revision, v_revision_after, v_revision + 1;
+  IF v_revision_after <= v_revision THEN
+    RAISE EXCEPTION 'FAIL: the revision did not advance from % (got %)',
+      v_revision, v_revision_after;
   END IF;
 
   v_creds := public.get_user_ai_oauth_credentials(v_a, 'anthropic');
@@ -710,6 +719,42 @@ BEGIN
   IF (public.get_user_ai_oauth_credentials(v_a, 'anthropic')->>'access')
        IS DISTINCT FROM 'uaoc-repaired' THEN
     RAISE EXCEPTION 'FAIL: repaired Vault secret did not return the new credential';
+  END IF;
+
+  -- Revisions remain strictly monotonic across disconnect + reconnect so a
+  -- stale 401 from an earlier connection can never mark a new connection row.
+  SELECT revision INTO v_revision
+    FROM public.user_ai_oauth_connections
+   WHERE user_id = v_a AND oauth_provider = 'anthropic';
+
+  IF public.delete_user_ai_oauth_connection(v_a, 'anthropic') IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: disconnect did not remove the existing connection';
+  END IF;
+
+  PERFORM public.begin_user_ai_oauth_state(
+    v_a, 'anthropic', 'uaoc-reconnect-monotonic', 'vrm', 'https://example.com/cb',
+    '{"kind":"pkce"}', now() + interval '10 minutes');
+  IF public.consume_state_and_save_user_ai_oauth_credentials(
+       'uaoc-reconnect-monotonic', 'anthropic', 'claude', v_a,
+       '{"kind":"pkce"}', NULL,
+       '{"access":"uaoc-mono","refresh":"uaoc-mono-r"}'::jsonb,
+       'uaoc-acct', now() + interval '1 hour', clock_timestamp()) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: reconnect after disconnect failed';
+  END IF;
+
+  IF (SELECT revision FROM public.user_ai_oauth_connections
+       WHERE user_id = v_a AND oauth_provider = 'anthropic') <= v_revision THEN
+    RAISE EXCEPTION 'FAIL: reconnect reused or lowered pre-disconnect revision %', v_revision;
+  END IF;
+
+  IF public.mark_user_ai_oauth_reauth(
+       v_a, 'anthropic', v_revision, 'uaoc-pre-disconnect-401') IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: pre-disconnect revision marked the newly connected credential';
+  END IF;
+
+  IF (SELECT status FROM public.user_ai_oauth_connections
+       WHERE user_id = v_a AND oauth_provider = 'anthropic') IS DISTINCT FROM 'connected' THEN
+    RAISE EXCEPTION 'FAIL: pre-disconnect mark changed the reconnected row status';
   END IF;
 END $uaoc_reauth$;
 
