@@ -1640,3 +1640,56 @@ Deno.test("runGetQrStatus: a failed read throws instead of answering as an empty
     "a failed read must not be reported as a missing account",
   );
 });
+
+Deno.test("buildQrStatusDeps: reading a method property or symbol on deps.api without invoking it does not build the Evolution client (issue #682)", async () => {
+  await withMissingEvolutionConfig(async () => {
+    const { deps, clientBuilds } = await pollWithCountedClient();
+
+    const connectMethod = deps.api.connect;
+    const tag = Reflect.get(deps.api, Symbol.toStringTag);
+    const jsonProp = Reflect.get(deps.api, "toJSON");
+
+    assertEquals(typeof connectMethod, "function");
+    assertEquals(tag, undefined);
+    assertEquals(jsonProp, undefined);
+    assertEquals(clientBuilds(), 0);
+  });
+});
+
+for (
+  const badEmbed of [
+    { label: "empty instance_name", value: { instance_name: "" }, expected: "Invalid Evolution instance payload" },
+    { label: "empty object", value: {}, expected: "Invalid Evolution instance payload" },
+    {
+      label: "multiple instance rows",
+      value: [embeddedInstanceRow(), embeddedInstanceRow({ instance_name: "postora_acc-2" })],
+      expected: "Multiple Evolution instances returned for social account",
+    },
+  ] as const
+) {
+  Deno.test(`runGetQrStatus: malformed embedded pairing row (${badEmbed.label}) throws instead of answering instance_not_found (issue #682)`, async () => {
+    const { buildQrStatusDeps, runGetQrStatus, QrStatusError } = await import("./qrStatus.ts");
+    const { admin } = createMockAdminForDeps({
+      rpcResults: POLL_RPC_RESULTS,
+      selectResults: {
+        social_accounts: {
+          data: ownedQrAccountRow({ whatsapp_evolution_instances: badEmbed.value }),
+          error: null,
+        },
+      },
+    });
+    const { api } = createQrLookupApi();
+    const deps = { ...buildQrStatusDeps(admin, { userId: "user-123" }, api), autoImport: () => Promise.resolve() };
+
+    const error = await assertRejects(
+      () => runGetQrStatus(admin, deps, { userId: "user-123", socialAccountId: "acc-1", refreshQr: false }),
+      Error,
+      badEmbed.expected,
+    );
+    assertEquals(
+      error instanceof QrStatusError,
+      false,
+      "malformed instance embed must fail loudly rather than return 404 or instance_not_found",
+    );
+  });
+}

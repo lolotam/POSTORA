@@ -112,12 +112,19 @@ const MISSING_INSTANCE_LOG_TIMEOUT_MS = 250;
 function lazyEvolutionApi(resolve: () => EvolutionApi): EvolutionApi {
   return new Proxy({} as EvolutionApi, {
     get(_target, property) {
-      // `then` is read by anything that awaits the value. This proxy is never a
-      // promise, so answering it must not build the client either.
-      if (property === "then") return undefined;
-      const api = resolve();
-      const value = Reflect.get(api, property);
-      return typeof value === "function" ? value.bind(api) : value;
+      // Ignore promise/serialization/symbol inspection so destructuring or
+      // awaiting around deps.api never builds the Evolution client eagerly.
+      if (typeof property === "symbol" || property === "then" || property === "toJSON") {
+        return undefined;
+      }
+      return (...args: unknown[]) => {
+        const api = resolve();
+        const value = Reflect.get(api, property);
+        if (typeof value !== "function") {
+          throw new TypeError(`EvolutionApi.${String(property)} is not a function`);
+        }
+        return Reflect.apply(value, api, args);
+      };
     },
   });
 }
@@ -163,13 +170,27 @@ interface EmbeddedInstanceRow {
 /**
  * The embedded pairing row, whatever shape PostgREST answered with.
  *
- * A one-to-one embed is an object, but the same select can answer with an empty
- * array, and a faked client may answer with either. All three mean the same fact:
- * the account has no pairing row.
+ * `null`, `undefined`, or `[]` means the account currently has no pairing row
+ * (`instance_not_found`). A malformed non-empty embed or >1 row throws so data
+ * corruption never silently looks like an unpaired account (AGENTS.md rule 3).
  */
 function normalizeEmbeddedInstance(raw: unknown): QrStatusInstance | null {
-  const embedded = (Array.isArray(raw) ? raw[0] : raw) as EmbeddedInstanceRow | null | undefined;
-  if (!embedded?.instance_name) return null;
+  if (raw === null || raw === undefined) return null;
+  let candidate: unknown = raw;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    if (raw.length > 1) {
+      throw new Error("Multiple Evolution instances returned for social account");
+    }
+    candidate = raw[0];
+  }
+  if (candidate === null || candidate === undefined || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("Invalid Evolution instance payload");
+  }
+  const embedded = candidate as EmbeddedInstanceRow;
+  if (typeof embedded.instance_name !== "string" || embedded.instance_name.trim().length === 0) {
+    throw new Error("Invalid Evolution instance payload");
+  }
   return {
     instance_name: embedded.instance_name,
     last_qr: embedded.last_qr ?? null,
