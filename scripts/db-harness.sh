@@ -239,6 +239,8 @@ SUITES=(
   stripe_webhook_562.sql
   write_ai_health_catalog_fence.sql
   ai_oauth_atomic_state_consume.sql
+  user_ai_oauth_connections.sql
+  user_ai_oauth_connections_race.sql
 )
 # These fixtures build their own focused schema and apply the migration under
 # test. They must never run against the restored production-shaped database.
@@ -2040,6 +2042,38 @@ for f in "${NEW_MIGRATIONS[@]}"; do
       exit 1
     fi
     migration_options=(-c 'SET postora.ai_catalog_writer_ready = true')
+  fi
+  if [ "$f" = "20261208130000_user_ai_providers_open_to_all.sql" ]; then
+    # The OPEN migration is the activation point of the user AI provider
+    # rollout: it widens preferred_provider_code and flips the two feature
+    # flags. Before the new Edge code is deployed, a routing preference could
+    # name a provider the deployed resolver does not know, so the migration
+    # refuses to run unless the operator attests the deployment.
+    #
+    # Prove the refusal first: an ordinary migration runner must NOT be able
+    # to open the feature.
+    if run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -f "$MIGRATIONS_DIR/$f" >"$OUT" 2>"$ERR"; then
+      echo 'db-harness: OPEN accepted without deployment attestation' >&2
+      exit 1
+    fi
+    if ! grep -q 'OPEN requires postora.user_ai_oauth_code_deployed = true' "$ERR"; then
+      cat "$ERR" >&2
+      exit 1
+    fi
+    # The refusal must have left nothing behind: the guard runs BEFORE the
+    # CHECK widening and the flag flip, so the flags are still off.
+    if run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -Atc \
+      "SELECT value::text FROM public.app_settings WHERE key = 'feature_user_ai_oauth'" \
+      >"$OUT" 2>"$ERR"; then
+      if [ "$(tr -d '[:space:]' <"$OUT")" != "false" ]; then
+        echo 'db-harness: the refused OPEN left feature_user_ai_oauth enabled' >&2
+        exit 1
+      fi
+    else
+      cat "$ERR" >&2
+      exit 1
+    fi
+    migration_options=(-c 'SET postora.user_ai_oauth_code_deployed = true')
   fi
   if ! run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q "${migration_options[@]}" -f "$MIGRATIONS_DIR/$f" 2>"$ERR"; then
     echo "" >&2

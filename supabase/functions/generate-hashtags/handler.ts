@@ -1,13 +1,19 @@
 import type { SupabaseClient as AiConfigurationAdmin } from "https://esm.sh/@supabase/supabase-js@2";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { corsHeaders, handleCorsOptions, jsonResponse, errorResponse, unauthorizedResponse } from "../_shared/cors.ts";
-import { resolveUserAiRoute, composeAiTiers, markUserKeyInvalid, type AiRoutingAdmin } from "../_shared/ai-user-routing.ts";
-import { AI_CONNECTION_REQUIRED, AI_USER_KEY_INVALID } from "../_shared/ai-routing-errors.ts";
+import { resolveUserAiRoute, composeAiTiers, invalidateRejectedUserChainTiers, type AiRoutingAdmin } from "../_shared/ai-user-routing.ts";
+import {
+  AI_CONNECTION_REQUIRED,
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+} from "../_shared/ai-routing-errors.ts";
 import { createLogger } from "../_shared/logging.ts";
 import { callAiChain, logAiCall, resolveTextModelConfig, platformChatTiers } from "../_shared/ai-fallback.ts";
 import { serviceRoleCallerUserId } from "../_shared/auth-helper.ts";
 import { z } from "npm:zod@3.23.8";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
+import { createSettlementFetch } from "../_shared/providerEndpoint.ts";
 
 const GenerateHashtagsSchema = z.object({
   caption: z.string().trim().min(1).max(10000),
@@ -133,8 +139,18 @@ async function respond(req: Request, signal: AbortSignal, deadlineAt: number): P
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
       { global: { fetch: boundedFetch } }
     );
+    const settlementSupabaseAdmin = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
+      {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: createSettlementFetch() },
+      }
+    );
 
     const routingAdmin = supabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementRoutingAdmin = settlementSupabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementAdmin = settlementSupabaseAdmin as unknown as AiConfigurationAdmin;
     const configurationAdmin = supabaseAdmin as unknown as AiConfigurationAdmin;
     let serviceUserId: string | null;
     try {
@@ -176,10 +192,18 @@ async function respond(req: Request, signal: AbortSignal, deadlineAt: number): P
     // Resolve chat-model config: user override → admin /admin/settings Chat → hardcoded last-resort
     const route = await resolveUserAiRoute(routingAdmin, user.id, 'chat');
     if (route.mode === 'user_only' && !route.userTier) {
+      const errorCode = route.reason === 'user_oauth_reauth_required'
+        ? AI_USER_OAUTH_REAUTH_REQUIRED
+        : AI_CONNECTION_REQUIRED;
       await logAiCall(configurationAdmin, 'hashtag_generation', 'generate-hashtags', user.id, false, {
         response: new Response(null, { status: 409 }), tierUsed: 'primary', modelUsed: '', providerUsed: '', tiers: [],
-      }, { error_code: AI_CONNECTION_REQUIRED });
-      return jsonResponse({ error: AI_CONNECTION_REQUIRED, message: 'Connect an AI provider key or change your routing mode.' }, 409);
+      }, { error_code: errorCode });
+      return jsonResponse({
+        error: errorCode,
+        message: errorCode === AI_USER_OAUTH_REAUTH_REQUIRED
+          ? 'Your connected AI subscription requires signing in again. Reconnect it or change your routing mode.'
+          : 'Connect an AI provider key or change your routing mode.',
+      }, 409);
     }
     const chatCfg = await resolveTextModelConfig(configurationAdmin, user.id, 'hashtags', signal);
     if (model) {
@@ -218,13 +242,28 @@ Return only the hashtags, one per line.`;
     };
 
     // 3-tier AI call with fallback chain
-    const aiResult = await callAiChain(routingAdmin, requestBody, composeAiTiers(route, platformChatTiers(chatCfg)), { deadlineAt, enforceOutputCap: chatCfg.categoryEnabled });
-    if (route.reason === 'user_key_missing') aiResult.fallbackReason = route.reason;
-    for (const tier of aiResult.tiers) {
-      if (tier.credentialSource === 'user' && tier.error === AI_USER_KEY_INVALID && route.fetchedAt) {
-        await markUserKeyInvalid(routingAdmin, user.id, tier.provider, route.fetchedAt);
-      }
+    const aiResult = await callAiChain(
+      routingAdmin,
+      requestBody,
+      composeAiTiers(route, platformChatTiers(chatCfg)),
+      {
+        deadlineAt,
+        enforceOutputCap: chatCfg.categoryEnabled,
+        capability: 'chat',
+        logSource: 'generate-hashtags',
+        userId: user.id,
+        settlementAdmin,
+      },
+    );
+    if (
+      route.reason === 'user_key_missing' ||
+      route.reason === 'user_oauth_missing' ||
+      route.reason === 'user_oauth_reauth_required' ||
+      route.reason === 'user_oauth_disabled'
+    ) {
+      aiResult.fallbackReason = route.reason;
     }
+    await invalidateRejectedUserChainTiers(settlementRoutingAdmin, user.id, route, aiResult.tiers);
 
     const aiSuccess = aiResult.response.ok;
 
@@ -234,8 +273,14 @@ Return only the hashtags, one per line.`;
     });
 
     if (aiResult.errorCode === 'ai_output_cap_unsupported') return jsonResponse({ error: 'ai_output_cap_unsupported', message: 'Configure a text tier that supports the required output cap.' }, 409);
-        if (aiResult.errorCode === AI_USER_KEY_INVALID) {
+    if (aiResult.errorCode === AI_USER_KEY_INVALID) {
       return jsonResponse({ error: AI_USER_KEY_INVALID, message: 'Your saved API key was rejected by the provider. Update it or change your routing mode.' }, 409);
+    }
+    if (aiResult.errorCode === AI_USER_OAUTH_REAUTH_REQUIRED) {
+      return jsonResponse({ error: AI_USER_OAUTH_REAUTH_REQUIRED, message: 'Your connected AI subscription requires signing in again. Reconnect it or change your routing mode.' }, 409);
+    }
+    if (aiResult.errorCode === AI_USER_PROVIDER_TOOLS_UNSUPPORTED) {
+      return jsonResponse({ error: AI_USER_PROVIDER_TOOLS_UNSUPPORTED, message: 'Your selected AI provider does not support tool calls. Choose a different provider or change your routing mode.' }, 409);
     }
     if (!aiSuccess) {
       const errorText = await aiResult.response.text();

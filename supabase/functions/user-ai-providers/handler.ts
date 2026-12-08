@@ -1,3 +1,5 @@
+import { oauthProviderForCode } from "../_shared/aiOAuth/clients.ts";
+import { fallbackOAuthModels, listUserProviderModels } from "../_shared/aiOAuth/models.ts";
 import {
   AI_CONNECTION_REQUIRED,
   AI_PROVIDER_UNREACHABLE,
@@ -6,9 +8,9 @@ import {
   STORE_FAILED,
 } from "./errors.ts";
 import {
+  CODING_KEY_PROVIDERS,
   isProvider,
   type Provider,
-  PROVIDERS,
   validateKey,
 } from "./validation.ts";
 
@@ -60,8 +62,15 @@ export interface Result {
   status: number;
   body: { ok: boolean; code?: string; message?: string; data?: unknown };
 }
+
 const SAFE_COLUMNS =
   "id, provider_code, key_hint, status, last_verified_at, updated_at";
+const CATALOG_API_KEY_PROVIDERS = [
+  "openai",
+  "claude",
+  "gemini",
+  "openrouter",
+] as const;
 const ACTIONS = [
   "list",
   "list_models",
@@ -69,8 +78,18 @@ const ACTIONS = [
   "save_key",
   "test_key",
   "delete_key",
-  "join_waitlist",
 ];
+
+export const SUPPORTS_TOOLS_POLICY: Record<Provider, { api_key: boolean; oauth: boolean }> = {
+  openai: { api_key: true, oauth: false },
+  claude: { api_key: true, oauth: false },
+  gemini: { api_key: true, oauth: false },
+  openrouter: { api_key: true, oauth: true },
+  moonshot: { api_key: false, oauth: false },
+  zai: { api_key: false, oauth: false },
+  minimax: { api_key: false, oauth: false },
+};
+
 const success = (data?: unknown): Result => ({
   status: 200,
   body: { ok: true, ...(data === undefined ? {} : { data }) },
@@ -153,18 +172,91 @@ async function saveKey(
   return success(safeKey(saved));
 }
 
-// Model catalog for the routing picker. ai_providers is admin-only under RLS,
-// so a browser join through it returns an empty list for regular users; the
-// service role reads it here and returns only catalog columns. Only models
-// that declare the chat capability are offered: every routed execution posts
-// to a chat-completions endpoint, so an image or TTS row would fail on use.
-async function listModels(deps: Dependencies): Promise<Result> {
+async function readUserOAuthCredential(
+  admin: AdminClient,
+  userId: string,
+  provider: Provider,
+): Promise<{ access: string; revision: number } | null> {
+  const oauthProvider = oauthProviderForCode(provider);
+  if (!oauthProvider) return null;
+  const { data, error } = await admin.rpc("get_user_ai_oauth_credentials", {
+    p_user_id: userId,
+    p_oauth_provider: oauthProvider,
+  });
+  if (error) throw new Error(STORE_FAILED);
+  if (data === null || data === undefined) return null;
+  const row = record(data);
+  if (row.status !== "connected" || typeof row.access !== "string" || !row.access.trim()) {
+    return null;
+  }
+  const revision = typeof row.revision === "number" && Number.isFinite(row.revision)
+    ? row.revision
+    : 0;
+  return { access: row.access, revision };
+}
+
+// Model catalog for the routing picker.
+// - The four existing API-key codes (openai, claude, gemini, openrouter) read
+//   from ai_models (auth_method='api_key', capabilities=['chat']).
+// - Coding-plan codes (moonshot, zai, minimax) and OAuth credentials list from
+//   the coding/OAuth endpoint via listUserProviderModels (with 15-min isolate memo).
+async function listModels(
+  deps: Dependencies,
+  userId: string,
+  body: Row,
+): Promise<Result> {
+  const rawAuthMethod = body.auth_method;
+  if (rawAuthMethod !== undefined && rawAuthMethod !== "api_key" && rawAuthMethod !== "oauth") {
+    return failure(400, "INVALID_REQUEST");
+  }
+  const authMethod = rawAuthMethod ?? "api_key";
+
+  const rawProvider = body.provider_code;
+  if (rawProvider !== undefined && !isProvider(rawProvider)) {
+    return failure(400, "INVALID_REQUEST");
+  }
+
+  if (rawProvider !== undefined && (authMethod === "oauth" || CODING_KEY_PROVIDERS.has(rawProvider))) {
+    const oauthProvider = oauthProviderForCode(rawProvider);
+    if (!oauthProvider) return failure(400, "INVALID_REQUEST");
+    let listed: { models: Array<{ id: string; name: string }>; source: "live" | "fallback" };
+    if (authMethod === "oauth") {
+      const cred = await readUserOAuthCredential(deps.admin, userId, rawProvider);
+      listed = cred
+        ? await listUserProviderModels(oauthProvider, cred.access, deps.fetch, undefined, {
+          userId,
+          revisionOrUpdatedAt: cred.revision,
+        })
+        : { models: fallbackOAuthModels(oauthProvider), source: "fallback" };
+    } else {
+      const snapshot = await readKeySnapshot(deps.admin, userId, rawProvider);
+      listed = snapshot
+        ? await listUserProviderModels(oauthProvider, snapshot.apiKey, deps.fetch, undefined, {
+          userId,
+          revisionOrUpdatedAt: snapshot.updatedAt,
+        })
+        : { models: fallbackOAuthModels(oauthProvider), source: "fallback" };
+    }
+    return success({
+      source: listed.source,
+      models: listed.models.map((m) => ({
+        id: `${rawProvider}:${m.id}`,
+        model_id: m.id,
+        name: m.name,
+        provider_code: rawProvider,
+      })),
+    });
+  }
+
+  const catalogProviders = rawProvider !== undefined
+    ? [rawProvider]
+    : [...CATALOG_API_KEY_PROVIDERS];
   const { data, error } = await deps.admin.from("ai_models")
     .select("id, model_id, name, ai_providers!inner(provider_code)")
     .eq("auth_method", "api_key")
     .eq("is_active", true)
     .contains("capabilities", ["chat"])
-    .in("ai_providers.provider_code", PROVIDERS);
+    .in("ai_providers.provider_code", catalogProviders);
   if (error || !Array.isArray(data)) throw new Error(STORE_FAILED);
   return success({
     models: data.map((value) => {
@@ -189,19 +281,6 @@ async function listKeys(deps: Dependencies, userId: string): Promise<Result> {
       return { id: row.id, ...safeKey(row), updated_at: row.updated_at };
     }),
   });
-}
-
-async function joinWaitlist(
-  deps: Dependencies,
-  userId: string,
-): Promise<Result> {
-  const { error } = await deps.admin.from("ai_provider_waitlist")
-    .upsert({ user_id: userId, provider_code: "codex" }, {
-      onConflict: "user_id,provider_code",
-      ignoreDuplicates: true,
-    });
-  if (error) throw new Error(STORE_FAILED);
-  return success({ joined: true });
 }
 
 // RETURNS TABLE arrives as an array from PostgREST; zero rows means no key
@@ -235,9 +314,6 @@ async function testKey(
   userId: string,
   provider: Provider,
 ): Promise<Result> {
-  // One statement returns the key and the row version it belongs to, so the
-  // conditional write below can never apply an old key's result to a newer
-  // row or a new key's result under an old version.
   const snapshot = await readKeySnapshot(deps.admin, userId, provider);
   if (!snapshot) return failure(404, AI_CONNECTION_REQUIRED);
   const validation = await validateKey(provider, snapshot.apiKey, deps.fetch);
@@ -254,9 +330,6 @@ async function testKey(
     .eq("user_id", userId).eq("provider_code", provider)
     .eq("updated_at", snapshot.updatedAt);
   if (updateError) throw new Error(STORE_FAILED);
-  // Re-read rather than echo `values`: if the key was replaced during the
-  // provider call the conditional update matched nothing, and the caller
-  // must see the row as it is now.
   const current = await readKey(deps.admin, userId, provider);
   if (!current) return failure(404, AI_CONNECTION_REQUIRED);
   return validation === "valid" || current.status === "active"
@@ -269,10 +342,6 @@ async function deleteKey(
   userId: string,
   provider: Provider,
 ): Promise<Result> {
-  // delete_user_ai_provider_key takes the same per-(user, provider) advisory
-  // lock as the save RPC, so a delete cannot interleave with a replacement
-  // save; the AFTER DELETE trigger reclaims the Vault secret in the same
-  // transaction. A false result means there was no row to delete.
   const { data, error } = await deps.admin.rpc("delete_user_ai_provider_key", {
     p_user_id: userId,
     p_provider_code: provider,
@@ -290,16 +359,15 @@ async function dispatch(
   body: Row,
 ): Promise<Result> {
   if (action === "list") return await listKeys(deps, userId);
-  if (action === "list_models") return await listModels(deps);
-  if (action === 'routing_list_policy') {
-    const { data, error } = await deps.admin.from('system_settings').select('value').eq('key', 'feature_ai_text_auth_lists').maybeSingle();
+  if (action === "list_models") return await listModels(deps, userId, body);
+  if (action === "routing_list_policy") {
+    const { data, error } = await deps.admin.from("system_settings").select("value").eq("key", "feature_ai_text_auth_lists").maybeSingle();
     if (error) throw new Error(STORE_FAILED);
     // This public policy contains no platform connection/account information.
-    return success({ enabled: data !== null && record(data).value === true });
-  }
-  if (action === "join_waitlist") {
-    if (body.provider_code !== "codex") return failure(400, "INVALID_REQUEST");
-    return await joinWaitlist(deps, userId);
+    return success({
+      enabled: data !== null && record(data).value === true,
+      supports_tools: SUPPORTS_TOOLS_POLICY,
+    });
   }
   if (!isProvider(body.provider_code)) return failure(400, "INVALID_REQUEST");
   const provider = body.provider_code;
@@ -352,9 +420,7 @@ export async function handleRequest(
       return result = failure(400, "INVALID_REQUEST");
     }
     action = body.action;
-    provider = isProvider(body.provider_code) || body.provider_code === "codex"
-      ? body.provider_code
-      : null;
+    provider = isProvider(body.provider_code) ? body.provider_code : null;
     result = await dispatch(deps, userId, action, body);
     return result;
   } catch {

@@ -70,6 +70,12 @@ verify_jwt = true
 [functions.ai-provider-auth]
 verify_jwt = true
 
+# End-user AI subscription OAuth sign-in. Same gateway JWT posture; handler
+# verifies the user JWT via anonClient.auth.getUser, refuses service-role
+# tokens, and scopes every operation exclusively to the JWT user id.
+[functions.user-ai-provider-auth]
+verify_jwt = true
+
 [functions.generate-video]
 verify_jwt = true
 

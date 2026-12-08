@@ -1,22 +1,32 @@
 export const AI_CONNECTION_REQUIRED = "AI_CONNECTION_REQUIRED";
 export const AI_USER_KEY_INVALID = "AI_USER_KEY_INVALID";
+export const AI_USER_OAUTH_REAUTH_REQUIRED = "AI_USER_OAUTH_REAUTH_REQUIRED";
+export const AI_USER_PROVIDER_TOOLS_UNSUPPORTED = "AI_USER_PROVIDER_TOOLS_UNSUPPORTED";
 export const AI_PROVIDER_UNREACHABLE = "AI_PROVIDER_UNREACHABLE";
+
+export const USER_MODEL_ID_REGEX = /^[A-Za-z0-9._:/@-]{1,200}$/;
 
 export class ProviderHttpError extends Error {
   status: number;
   provider: string;
   credentialSource: "user" | "platform";
+  authMethod?: "api_key" | "oauth";
+  credentialRevision?: number | null;
 
   constructor(message: string, details: {
     status: number;
     provider: string;
     credentialSource: "user" | "platform";
+    authMethod?: "api_key" | "oauth";
+    credentialRevision?: number | null;
   }) {
     super(message);
     this.name = "ProviderHttpError";
     this.status = details.status;
     this.provider = details.provider;
     this.credentialSource = details.credentialSource;
+    this.authMethod = details.authMethod;
+    this.credentialRevision = details.credentialRevision;
   }
 }
 

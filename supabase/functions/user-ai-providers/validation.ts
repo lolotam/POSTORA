@@ -1,17 +1,30 @@
-export const PROVIDERS = ["openai", "claude", "gemini", "openrouter"] as const;
+export const PROVIDERS = [
+  "openai",
+  "claude",
+  "gemini",
+  "openrouter",
+  "moonshot",
+  "zai",
+  "minimax",
+] as const;
 export type Provider = typeof PROVIDERS[number];
 export type ValidationOutcome = "valid" | "invalid" | "transient";
+
+export const CODING_KEY_PROVIDERS = new Set<Provider>(["moonshot", "zai", "minimax"]);
 
 export function isProvider(value: unknown): value is Provider {
   return PROVIDERS.some((provider) => provider === value);
 }
 
 export function validationRequest(provider: Provider, apiKey: string): Request {
-  const urls = {
+  const urls: Record<Provider, string> = {
     openai: "https://api.openai.com/v1/models",
     claude: "https://api.anthropic.com/v1/models",
     gemini: "https://generativelanguage.googleapis.com/v1beta/models",
     openrouter: "https://openrouter.ai/api/v1/key",
+    moonshot: "https://api.kimi.ai/coding/v1/models",
+    zai: "https://api.z.ai/api/coding/paas/v4/models",
+    minimax: "https://api.minimax.io/v1/models",
   };
   const url = new URL(urls[provider]);
   const headers = new Headers();

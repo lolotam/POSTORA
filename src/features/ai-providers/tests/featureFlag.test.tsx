@@ -22,6 +22,7 @@ vi.mock("@/integrations/supabase/client", () => ({ supabase: {
       if (action === "list") return Promise.resolve({ data: { ok: true, data: { keys: [] } }, error: null });
       if (action === "list_models") return Promise.resolve({ data: { ok: true, data: { models: [] } }, error: null });
       if (action === "routing_list_policy") return Promise.resolve({ data: { ok: true, data: { enabled: false } }, error: null });
+      if (action === "capabilities") return Promise.resolve({ data: { enabled: false, providers: [] }, error: null });
       return Promise.resolve({ data: { ok: true, data: {} }, error: null });
     },
   },

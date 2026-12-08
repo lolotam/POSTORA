@@ -1,4 +1,5 @@
 import {
+  assert,
   assertEquals,
   assertRejects,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
@@ -13,10 +14,16 @@ import {
   resolvePlatformApiKey,
   resolveTextModelConfig,
 } from "./ai-fallback.ts";
+import {
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+} from "./ai-routing-errors.ts";
 import type { AiRoutingAdmin } from "./ai-user-routing.ts";
 import { clearProviderEndpointCache } from "./providerEndpoint.ts";
 import { callOAuthTier } from "./aiOAuth/chainTier.ts";
 import type { CredentialDeps } from "./aiOAuth/credentials.ts";
+import { CODING_PLAN_ENDPOINTS } from "./aiOAuth/piCall.ts";
 import type { PiCallDeps } from "./aiOAuth/piCall.ts";
 
 function platformAdmin(
@@ -906,6 +913,210 @@ Deno.test("third-tier OAuth catalog read failure degrades tier 3 to floor and le
     assertEquals(chainResult.response.status, 200);
     assertEquals(chainResult.tierUsed, "primary");
     assertEquals(chainResult.modelUsed, "gpt-4.1");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("P0-1: user tiers (api_key and oauth) never consult ai_providers.api_endpoint canary host and reject unknown user providers", async () => {
+  clearProviderEndpointCache();
+  const original = globalThis.fetch;
+  const canaryAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        throw new Error("user tier must never read ai_providers.api_endpoint");
+      }
+      return {
+        select: () => ({
+          eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
+        }),
+      };
+    },
+  } as unknown as AiRoutingAdmin;
+
+  try {
+    const calledUrls: string[] = [];
+    globalThis.fetch = async (input) => {
+      calledUrls.push(String(input));
+      return Response.json({ choices: [{ message: { content: "ok" } }] });
+    };
+
+    // Unknown user provider throws before any fetch or ai_providers read.
+    await assertRejects(
+      () =>
+        callAiChain(canaryAdmin, { messages: [{ role: "user", content: "hi" }] }, [
+          { provider: "canary-custom", model: "m1", credentialSource: "user", apiKey: "u-key" },
+        ]),
+      Error,
+      "has no fixed endpoint",
+    );
+    assertEquals(calledUrls, []);
+
+    // moonshot / zai / minimax API keys route strictly to fixed coding endpoints.
+    for (
+      const [provider, expectedUrl] of [
+        ["moonshot", CODING_PLAN_ENDPOINTS.moonshot],
+        ["zai", CODING_PLAN_ENDPOINTS.zai],
+        ["minimax", CODING_PLAN_ENDPOINTS.minimax],
+      ] as const
+    ) {
+      const res = await callAiChain(canaryAdmin, { messages: [{ role: "user", content: "hi" }] }, [
+        { provider, model: "model-1", credentialSource: "user", apiKey: "user-secret" },
+      ]);
+      assertEquals(res.response.status, 200);
+      assertEquals(res.tiers[0].authMethod, "api_key");
+      assertEquals(calledUrls.at(-1), expectedUrl);
+    }
+  } finally {
+    globalThis.fetch = original;
+    clearProviderEndpointCache();
+  }
+});
+
+Deno.test("user openrouter OAuth uses fixed endpoint with revision tracking and maps 401 to AI_USER_OAUTH_REAUTH_REQUIRED", async () => {
+  const original = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const seenRedirects: Array<RequestRedirect | undefined> = [];
+  const credDeps: CredentialDeps = {
+    admin: {
+      rpc(name: string) {
+        if (name === "get_user_ai_oauth_credentials") {
+          const res = Promise.resolve({
+            data: { status: "connected", access: "or-user-tok", refresh: "", expires: 8_640_000_000_000_000, revision: 12 },
+            error: null,
+          });
+          return Object.assign(res, { abortSignal: () => res });
+        }
+        return Promise.resolve({ data: null, error: null });
+      },
+    } as never,
+    scope: { kind: "user", userId: "u-or" },
+    refresh: async () => {
+      throw new Error("no refresh");
+    },
+    getApiKey: (_p, c) => String(c.access),
+    now: () => Date.now(),
+    sleep: async () => {},
+  };
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      seenUrls.push(String(input));
+      seenRedirects.push(init?.redirect);
+      return new Response("unauthorized", { status: 401 });
+    };
+    const res = await callAiChain(
+      undefined,
+      { messages: [{ role: "user", content: "hi" }] },
+      [{ provider: "openrouter", model: "anthropic/claude-sonnet-4.5", credentialSource: "user", authMethod: "oauth", oauthProvider: "openrouter", userId: "u-or" }],
+      { credentials: credDeps },
+    );
+    assertEquals(seenUrls, ["https://openrouter.ai/api/v1/chat/completions"]);
+    assertEquals(seenRedirects, ["error"]);
+    assertEquals(res.errorCode, AI_USER_OAUTH_REAUTH_REQUIRED);
+    assertEquals(res.tiers[0].authMethod, "oauth");
+    assertEquals(res.tiers[0].credentialRevision, 12);
+    assertEquals(res.tiers[0].status, 401);
+    assertEquals(res.tiers[0].error, AI_USER_OAUTH_REAUTH_REQUIRED);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("P0-2: tool-bearing requests skip text-only and user-scope native OAuth tiers with system_logs row, while openrouter OAuth supports tools", async () => {
+  const original = globalThis.fetch;
+  const loggedRows: Array<Record<string, unknown>> = [];
+  const logAdmin = {
+    from(table: string) {
+      if (table === "system_logs") {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            loggedRows.push(row);
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      if (table === "provider_api_keys") {
+        return {
+          select: () => ({
+            eq: () => ({ maybeSingle: async () => ({ data: { api_key: "plat-key" }, error: null }) }),
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  } as unknown as AiRoutingAdmin;
+
+  const toolBody = {
+    messages: [{ role: "user", content: "check order" }],
+    tools: [{ type: "function", function: { name: "lookup", description: "d", parameters: { type: "object", properties: {} } } }],
+  };
+
+  try {
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount++;
+      return Response.json({ choices: [{ message: { role: "assistant", content: "done" } }] });
+    };
+
+    // user_only native OAuth (claude) -> skipped before network, returns AI_USER_PROVIDER_TOOLS_UNSUPPORTED.
+    const userOnlyNative = await callAiChain(
+      logAdmin,
+      toolBody,
+      [{ provider: "claude", model: "claude-sonnet-4-5", credentialSource: "user", authMethod: "oauth", oauthProvider: "anthropic", userId: "u-1" }],
+      { capability: "agent", logSource: "test-agent" },
+    );
+    assertEquals(fetchCount, 0);
+    assertEquals(userOnlyNative.errorCode, AI_USER_PROVIDER_TOOLS_UNSUPPORTED);
+    assertEquals(userOnlyNative.tiers[0].reason, "tools_unsupported");
+    assertEquals(userOnlyNative.fallbackReason, "user_tier_skipped:tools_unsupported");
+    assertEquals(loggedRows.length, 1);
+    assertEquals((loggedRows[0].metadata as Record<string, unknown>).event, "user_ai_tier_skipped");
+    assertEquals((loggedRows[0].metadata as Record<string, unknown>).reason, "tools_unsupported");
+
+    // user_first coding-plan API key (moonshot) -> skipped with log row, falls back to platform tier.
+    const userFirstCoding = await callAiChain(
+      logAdmin,
+      toolBody,
+      [
+        { provider: "moonshot", model: "kimi-for-coding", credentialSource: "user", apiKey: "kimi-secret" },
+        { provider: "openai", model: "gpt-4.1-mini", credentialSource: "platform" },
+      ],
+      { capability: "agent", logSource: "test-agent", userId: "u-1" },
+    );
+    assertEquals(userFirstCoding.response.status, 200);
+    assertEquals(userFirstCoding.tierUsed, "fallback");
+    assertEquals(userFirstCoding.tiers[0].reason, "tools_unsupported");
+    assertEquals(userFirstCoding.fallbackReason, "user_tier_skipped:tools_unsupported");
+    assertEquals(fetchCount, 1);
+    assertEquals(loggedRows.length, 2);
+
+    // openrouter user OAuth DOES support tools.
+    const orCredDeps: CredentialDeps = {
+      admin: {
+        rpc: () => {
+          const res = Promise.resolve({
+            data: { status: "connected", access: "or-tok", refresh: "", expires: 8_640_000_000_000_000, revision: 3 },
+            error: null,
+          });
+          return Object.assign(res, { abortSignal: () => res });
+        },
+      } as never,
+      scope: { kind: "user", userId: "u-1" },
+      refresh: async () => { throw new Error("unused"); },
+      getApiKey: (_p, c) => String(c.access),
+      now: () => Date.now(),
+      sleep: async () => {},
+    };
+    const orToolRes = await callAiChain(
+      logAdmin,
+      toolBody,
+      [{ provider: "openrouter", model: "anthropic/claude-sonnet-4.5", credentialSource: "user", authMethod: "oauth", oauthProvider: "openrouter", userId: "u-1" }],
+      { credentials: orCredDeps, capability: "agent" },
+    );
+    assertEquals(orToolRes.response.status, 200);
+    assertEquals(fetchCount, 2);
+    assertEquals(loggedRows.length, 2);
   } finally {
     globalThis.fetch = original;
   }

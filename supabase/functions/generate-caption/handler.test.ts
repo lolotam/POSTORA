@@ -815,3 +815,261 @@ Deno.test("youtube_title_thumbnail_score never leaks title, thumbnail_text, desc
     }
   }
 });
+
+Deno.test("all 4 text call sites branch on OAuth vs API key for invalidation and surface AI_USER_OAUTH_REAUTH_REQUIRED", async () => {
+  for (const branch of ["youtube_title", "brand_intelligence", "caption", "hashtags"] as const) {
+    // Part A: Upfront user_oauth_reauth_required returns 409 AI_USER_OAUTH_REAUTH_REQUIRED.
+    {
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split("/").at(-1);
+        if (table === "user") return Response.json({ id: userId });
+        if (table === "user_roles") return Response.json({ role: "admin" });
+        if (table === "app_settings") {
+          const k = url.searchParams.get("key") ?? "";
+          if (k.includes("user_ai_oauth_providers")) return Response.json({ value: ["openrouter", "anthropic"] });
+          return Response.json({ value: true });
+        }
+        if (table === "user_feature_overrides") return Response.json(null);
+        if (table === "user_ai_routing_preferences") {
+          return Response.json([{
+            capability: "chat",
+            mode: "user_only",
+            preferred_provider_code: "openrouter",
+            preferred_model_id: "anthropic/claude-sonnet-4.5",
+            preferred_auth_method: "oauth",
+            allow_platform_fallback: false,
+          }]);
+        }
+        if (table === "get_user_ai_oauth_statuses") {
+          return Response.json([{ oauth_provider: "openrouter", status: "reauth_required", revision: 3 }]);
+        }
+        return Response.json(null);
+      };
+      try {
+        const handler = branch === "hashtags" ? handleGenerateHashtagsRequest : handleGenerateCaptionRequest;
+        const response = await handler(new Request("https://edge.invalid/generate", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${crypto.randomUUID()}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            context: "Topic",
+            caption: "Topic",
+            requestType: branch === "caption" ? undefined : branch,
+            platform: "instagram",
+          }),
+        }));
+        const body = await response.json();
+        assertEquals(response.status, 409, `${branch} upfront reauth status`);
+        assertEquals(body.error, "AI_USER_OAUTH_REAUTH_REQUIRED", `${branch} upfront reauth code`);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    }
+
+    // Part B: Connected OpenRouter OAuth returning 401 marks exact revision via mark_user_ai_oauth_reauth (never user_ai_provider_keys).
+    {
+      const previousFetch = globalThis.fetch;
+      const reauthRpcPayloads: Array<Record<string, unknown>> = [];
+      let keyTableTouched = false;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split("/").at(-1);
+        if (url.hostname !== "fixture.invalid") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (table === "user") return Response.json({ id: userId });
+        if (table === "user_roles") return Response.json({ role: "admin" });
+        if (table === "app_settings") {
+          const k = url.searchParams.get("key") ?? "";
+          if (k.includes("user_ai_oauth_providers")) return Response.json({ value: ["openrouter", "anthropic"] });
+          return Response.json({ value: true });
+        }
+        if (table === "user_feature_overrides" || table === "user_ai_model_overrides") return Response.json(null);
+        if (table === "user_ai_routing_preferences") {
+          return Response.json([{
+            capability: "chat",
+            mode: "user_only",
+            preferred_provider_code: "openrouter",
+            preferred_model_id: "anthropic/claude-sonnet-4.5",
+            preferred_auth_method: "oauth",
+            allow_platform_fallback: false,
+          }]);
+        }
+        if (table === "get_user_ai_oauth_statuses") {
+          return Response.json([{ oauth_provider: "openrouter", status: "connected", revision: 9 }]);
+        }
+        if (table === "get_user_ai_oauth_credentials") {
+          return Response.json({
+            status: "connected",
+            access: "or-user-token",
+            refresh: "",
+            expires: 8_640_000_000_000_000,
+            revision: 9,
+          });
+        }
+        if (table === "mark_user_ai_oauth_reauth") {
+          reauthRpcPayloads.push(JSON.parse(String(init?.body)));
+          return Response.json(true);
+        }
+        if (table === "user_ai_provider_keys") {
+          keyTableTouched = true;
+          return Response.json(null);
+        }
+        if (table === "system_settings") {
+          if (url.searchParams.get("key")?.startsWith("eq.")) return Response.json({ value: false });
+          return Response.json([{ key: "default_ai_model_chat", value: tier("chat") }]);
+        }
+        return Response.json(null);
+      };
+      try {
+        const handler = branch === "hashtags" ? handleGenerateHashtagsRequest : handleGenerateCaptionRequest;
+        const response = await handler(new Request("https://edge.invalid/generate", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${crypto.randomUUID()}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            context: "Topic",
+            caption: "Topic",
+            requestType: branch === "caption" ? undefined : branch,
+            platform: "instagram",
+          }),
+        }));
+        const body = await response.json();
+        assertEquals(response.status, 409, `${branch} 401 status`);
+        assertEquals(body.error, "AI_USER_OAUTH_REAUTH_REQUIRED", `${branch} 401 code`);
+        assertEquals(keyTableTouched, false, `${branch} must not touch user_ai_provider_keys`);
+        assertEquals(reauthRpcPayloads, [{
+          p_user_id: userId,
+          p_oauth_provider: "openrouter",
+          p_expected_revision: 9,
+          p_error: "AI_USER_OAUTH_REAUTH_REQUIRED",
+        }]);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    }
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c7A_YJ9: generate-caption and generate-hashtags settle rotated user OAuth credentials even when req.signal aborts mid-refresh", async () => {
+  for (const handlerKind of ["caption", "hashtags"] as const) {
+    const previousFetch = globalThis.fetch;
+    const controller = new AbortController();
+    let resolveComplete!: () => void;
+    const completeObserved = new Promise<void>((resolve) => {
+      resolveComplete = resolve;
+    });
+    let resolvePostSaveRead!: () => void;
+    const postSaveReadObserved = new Promise<void>((resolve) => {
+      resolvePostSaveRead = resolve;
+    });
+    let completedSave = false;
+    const observed = {
+      completeSignalAborted: undefined as boolean | undefined,
+      savedCredentials: null as Record<string, unknown> | null,
+      refreshTokenReads: 0,
+    };
+
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const table = url.pathname.split("/").at(-1);
+
+      if (url.hostname === "auth.kimi.ai" && url.pathname === "/api/oauth/token") {
+        // Simulate client disconnect mid-rotation: request signal aborts after refresh started.
+        controller.abort(new DOMException("client disconnected", "AbortError"));
+        await Promise.resolve();
+        return Response.json({
+          access_token: "rotated-kimi-access",
+          refresh_token: "rotated-kimi-refresh",
+          expires_in: 3600,
+        });
+      }
+
+      if (url.hostname !== "fixture.invalid") {
+        return new Response("unexpected outbound host", { status: 500 });
+      }
+
+      if (table === "user") return Response.json({ id: userId });
+      if (table === "user_roles") return Response.json({ role: "admin" });
+      if (table === "app_settings") {
+        const k = url.searchParams.get("key") ?? "";
+        if (k.includes("user_ai_oauth_providers")) return Response.json({ value: ["kimi-coding"] });
+        return Response.json({ value: true });
+      }
+      if (table === "user_feature_overrides" || table === "user_ai_model_overrides") return Response.json(null);
+      if (table === "user_ai_routing_preferences") {
+        return Response.json([{
+          capability: "chat",
+          mode: "user_only",
+          preferred_provider_code: "moonshot",
+          preferred_model_id: "kimi-for-coding",
+          preferred_auth_method: "oauth",
+          allow_platform_fallback: false,
+        }]);
+      }
+      if (table === "get_user_ai_oauth_statuses") {
+        return Response.json([{ oauth_provider: "kimi-coding", status: "connected", revision: 4 }]);
+      }
+      if (table === "get_user_ai_oauth_credentials") {
+        observed.refreshTokenReads++;
+        if (completedSave) {
+          assertEquals(init?.signal?.aborted ?? false, false, `${handlerKind} post-save reread signal must stay un-aborted`);
+          resolvePostSaveRead();
+          return Response.json({
+            status: "connected",
+            access: "rotated-kimi-access",
+            refresh: "rotated-kimi-refresh",
+            expires: Date.now() + 3_600_000,
+            revision: 5,
+          });
+        }
+        return Response.json({
+          status: "connected",
+          access: "expiring-kimi-access",
+          refresh: "expiring-kimi-refresh",
+          expires: Date.now() - 1_000,
+          revision: 4,
+        });
+      }
+      if (table === "claim_user_ai_oauth_refresh") {
+        return Response.json(true);
+      }
+      if (table === "complete_user_ai_oauth_refresh") {
+        observed.completeSignalAborted = init?.signal?.aborted ?? false;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { p_credentials?: Record<string, unknown> };
+        observed.savedCredentials = payload.p_credentials ?? null;
+        completedSave = true;
+        resolveComplete();
+        return Response.json(true);
+      }
+      if (table === "system_settings") {
+        if (url.searchParams.get("key")?.startsWith("eq.")) return Response.json({ value: false });
+        return Response.json([{ key: "default_ai_model_chat", value: tier("chat") }]);
+      }
+      return Response.json(null);
+    };
+
+    try {
+      const handler = handlerKind === "hashtags" ? handleGenerateHashtagsRequest : handleGenerateCaptionRequest;
+      const response = await handler(new Request("https://edge.invalid/generate", {
+        method: "POST",
+        signal: controller.signal,
+        headers: { Authorization: `Bearer ${crypto.randomUUID()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          context: "Topic",
+          caption: "Topic",
+          platform: "instagram",
+        }),
+      }));
+      await response.arrayBuffer().catch(() => {});
+      await completeObserved;
+      await postSaveReadObserved;
+      assert(observed.refreshTokenReads >= 3, `${handlerKind} expected pre-check, pre-rotation, and post-save reads`);
+      assertEquals(observed.completeSignalAborted, false, `${handlerKind} settlement RPC must not inherit aborted req.signal`);
+      assertEquals(observed.savedCredentials?.access, "rotated-kimi-access");
+      assertEquals(observed.savedCredentials?.refresh, "rotated-kimi-refresh");
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+  }
+});

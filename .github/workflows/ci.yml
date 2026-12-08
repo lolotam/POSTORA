@@ -599,6 +599,29 @@ jobs:
           deno check --node-modules-dir=none "${fn}/ai-provider-health/index.ts" "${fn}/ai-config/index.ts" "${fn}/_shared/atlasCloudCatalogue.ts" "${fn}/_shared/atlasCloudCatalogue.test.ts"
           deno test --allow-read --allow-env --node-modules-dir=none "${fn}/_shared/providerUrlPolicy.test.ts" "${fn}/_shared/cron-auth.test.ts" "${fn}/_shared/providerKeys.test.ts" "${fn}/_shared/aiModelsAuthMethod.test.ts" "${fn}/_shared/aiProviderHealth.test.ts" "${fn}/_shared/aiProviderTest.test.ts" "${fn}/_shared/aiProviderAlert.test.ts" "${fn}/_shared/aiModelCatalogue.test.ts" "${fn}/_shared/atlasCloudCatalogue.test.ts" "${fn}/_shared/modelCatalogSync.test.ts" "${fn}/_shared/modelCatalogSyncRun.test.ts" "${fn}/ai-provider-health/" "${fn}/ai-config/" "${fn}/higgsfield-oauth/"
 
+      - name: Typecheck and test user AI provider sign-in
+        run: |
+          set -euo pipefail
+          fn="supabase/functions"
+          deno check --node-modules-dir=none "${fn}/user-ai-provider-auth/index.ts" "${fn}/user-ai-providers/index.ts" "${fn}/generate-hashtags/index.ts" "${fn}/ai-knowledge-excel-worker/index.ts"
+          tests=(
+            "${fn}/_shared/aiOAuth/clients.test.ts"
+            "${fn}/_shared/aiOAuth/deviceClients.test.ts"
+            "${fn}/_shared/aiOAuth/loginFlow.test.ts"
+            "${fn}/_shared/aiOAuth/credentials.test.ts"
+            "${fn}/_shared/aiOAuth/models.test.ts"
+            "${fn}/_shared/ai-user-routing.test.ts"
+            "${fn}/_shared/ai-fallback-chain.test.ts"
+            "${fn}/_shared/higgsfield-oauth.test.ts"
+            "${fn}/ai-knowledge-excel-worker/websiteSetup.test.ts"
+          )
+          for dir in "${fn}/user-ai-provider-auth" "${fn}/user-ai-providers"; do
+            while IFS= read -r file; do
+              tests+=("${file}")
+            done < <(find "${dir}" -type f -name '*.test.ts' ! -name '*.live.test.ts' | sort)
+          done
+          deno test --no-config --allow-env --allow-sys=osRelease --allow-read --allow-net=127.0.0.1 --node-modules-dir=none "${tests[@]}"
+
       - name: Typecheck and test the owner-report contract
         run: |
           set -euo pipefail

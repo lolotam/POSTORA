@@ -157,7 +157,7 @@ for (const stalled of ["endpoint", "key"] as const) Deno.test(`cancelled Agent r
   try {
     const admin = createClient("https://database.example.test", crypto.randomUUID()) as unknown as AiRoutingAdmin;
     const pending = chatCompletion({ provider: stalled === "endpoint" ? "configured" : "openai", model: payload.model,
-      credentialSource: stalled === "endpoint" ? "user" : "platform", apiKey: crypto.randomUUID() }, payload, 1000, admin, undefined, controller.signal);
+      credentialSource: "platform" }, payload, 1000, admin, undefined, controller.signal);
     const rejected = assertRejects(() => pending);
     await started;
     controller.abort();

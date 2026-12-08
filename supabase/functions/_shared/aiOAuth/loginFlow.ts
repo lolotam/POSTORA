@@ -8,6 +8,7 @@ import {
   type OAuthClient,
   type OAuthCredentials,
   type OAuthProviderId,
+  type OAuthScope,
 } from "./clients.ts";
 import {
   pollDeviceAuthorization,
@@ -22,6 +23,85 @@ export interface LoginDeps {
   admin: SupabaseClient;
   fetch: typeof fetch;
   now: () => number;
+  /** Defaults to platform scope so existing admin callers stay unchanged. */
+  scope?: OAuthScope;
+}
+
+function resolveScope(deps: Pick<LoginDeps, "scope">): OAuthScope {
+  return deps.scope ?? { kind: "platform" };
+}
+
+function assertScopeUser(deps: Pick<LoginDeps, "scope">, userId: string): OAuthScope {
+  const scope = resolveScope(deps);
+  if (scope.kind === "user" && userId !== scope.userId) {
+    throw new AiOAuthError("invalid_state", "login state does not belong to this user");
+  }
+  return scope;
+}
+
+interface ScopedStateResult {
+  data: unknown;
+  error: { message: string } | null;
+}
+
+interface ScopedStateQuery extends PromiseLike<ScopedStateResult> {
+  eq(column: string, value: unknown): ScopedStateQuery;
+  is(column: string, value: null): ScopedStateQuery;
+  gt(column: string, value: string): ScopedStateQuery;
+  like(column: string, pattern: string): ScopedStateQuery;
+  select(columns: string): ScopedStateQuery;
+  maybeSingle(): PromiseLike<ScopedStateResult>;
+}
+
+interface ScopedStateTable {
+  select(columns: string): ScopedStateQuery;
+  update(patch: Record<string, unknown>): ScopedStateQuery;
+  delete(): ScopedStateQuery;
+  insert(values: Record<string, unknown>): PromiseLike<{ error: { message: string } | null }>;
+}
+
+/**
+ * Single PostgREST boundary for `oauth_states` in this module. Always applies
+ * `scope_kind` (and `user_id` from `deps.scope.userId` in user scope or from
+ * `options.userId` in platform scope) so no query can cross scopes or users.
+ */
+function scopedStates(
+  deps: Pick<LoginDeps, "admin" | "scope">,
+  options: { userId?: string } = {},
+) {
+  const scope = resolveScope(deps);
+  let effectiveUserId = options.userId;
+  if (scope.kind === "user") {
+    if (options.userId !== undefined && options.userId !== scope.userId) {
+      throw new AiOAuthError("invalid_state", "login state does not belong to this user");
+    }
+    effectiveUserId = scope.userId;
+  }
+  // Supabase's PostgREST query generic blows up (TS2589) when wrapped through a
+  // dynamic `select(columns: string)` helper, so narrow it to a typed query port.
+  const table = deps.admin.from("oauth_states") as unknown as ScopedStateTable;
+  const applyScope = (query: ScopedStateQuery): ScopedStateQuery => {
+    let q = query.eq("scope_kind", scope.kind);
+    if (effectiveUserId !== undefined) {
+      q = q.eq("user_id", effectiveUserId);
+    }
+    return q;
+  };
+  return {
+    select: (columns: string) => applyScope(table.select(columns)),
+    update: (patch: Record<string, unknown>) => applyScope(table.update(patch)),
+    delete: () => applyScope(table.delete()),
+    insertPlatform: async (values: Record<string, unknown>): Promise<{ error: { message: string } | null }> => {
+      if (scope.kind !== "platform") {
+        throw new AiOAuthError("invalid_state", "user-scope login states must be created via begin_user_ai_oauth_state");
+      }
+      return await table.insert({
+        ...values,
+        scope_kind: "platform",
+        ...(effectiveUserId !== undefined ? { user_id: effectiveUserId } : {}),
+      });
+    },
+  };
 }
 
 const LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -166,25 +246,45 @@ export async function startLogin(
   if (!isPkceOAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use browser PKCE login`);
   }
+  const scope = assertScopeUser(deps, userId);
   await deleteExpiredStateRows(deps);
   const client: OAuthClient = OAUTH_CLIENTS[provider];
   const { verifier, challenge } = await generatePkce();
   const state = client.createState(verifier);
+  const redirectUri = client.redirectUri(scope);
+  const expiresAt = new Date(deps.now() + LOGIN_TTL_MS).toISOString();
 
-  const { error } = await deps.admin.from("oauth_states").insert({
-    state,
-    provider_code: provider,
-    code_verifier: verifier,
-    redirect_uri: client.redirectUri(),
-    scope_kind: "platform",
-    user_id: userId,
-    expires_at: new Date(deps.now() + LOGIN_TTL_MS).toISOString(),
-  });
-  if (error) {
-    throw new AiOAuthError("invalid_state", `could not persist the login state: ${error.message}`);
+  if (scope.kind === "user") {
+    const { data, error } = await deps.admin.rpc("begin_user_ai_oauth_state", {
+      p_user_id: scope.userId,
+      p_oauth_provider: provider,
+      p_state: state,
+      p_code_verifier: verifier,
+      p_redirect_uri: redirectUri,
+      p_return_to: null,
+      p_expires_at: expiresAt,
+    });
+    if (error) {
+      throw new AiOAuthError("invalid_state", `could not persist the login state: ${error.message}`);
+    }
+    if (data !== true) {
+      throw new AiOAuthError("too_many_pending", "too many pending sign-in attempts");
+    }
+  } else {
+    const { error } = await scopedStates(deps, { userId }).insertPlatform({
+      state,
+      provider_code: provider,
+      code_verifier: verifier,
+      redirect_uri: redirectUri,
+      user_id: userId,
+      expires_at: expiresAt,
+    });
+    if (error) {
+      throw new AiOAuthError("invalid_state", `could not persist the login state: ${error.message}`);
+    }
   }
 
-  return { authorizeUrl: client.authorizeUrl(challenge, state) };
+  return { authorizeUrl: client.authorizeUrl(challenge, state, scope) };
 }
 
 export async function finishLogin(
@@ -196,6 +296,7 @@ export async function finishLogin(
   if (!isPkceOAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use browser PKCE login`);
   }
+  const scope = assertScopeUser(deps, userId);
   const client: OAuthClient = OAUTH_CLIENTS[provider];
   const parsed = parseAuthorizationInput(pasted);
   if (!parsed.code) {
@@ -208,8 +309,7 @@ export async function finishLogin(
 
   // Claim the unused PKCE row atomically before exchanging the code so replay
   // stays single-use while a concurrent disconnect can still cancel it mid-flight.
-  const claimed = await deps.admin
-    .from("oauth_states")
+  const claimed = await scopedStates(deps, { userId })
     .update({
       return_to: PKCE_EXCHANGING_MARKER,
       // Set in the same statement that claims the row, so no cleanup can run between
@@ -221,8 +321,6 @@ export async function finishLogin(
     })
     .eq("state", parsed.state)
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
     .is("return_to", null)
     .gt("expires_at", new Date(deps.now()).toISOString())
     .select("*")
@@ -246,15 +344,12 @@ export async function finishLogin(
     !Number.isFinite(claimExpiresAtMs) ||
     claimExpiresAtMs - deps.now() < PKCE_EXCHANGE_MARGIN_MS
   ) {
-    const extended = await deps.admin
-      .from("oauth_states")
+    const extended = await scopedStates(deps, { userId })
       .update({
         expires_at: new Date(deps.now() + PKCE_CLAIM_TTL_MS).toISOString(),
       })
       .eq("state", parsed.state)
       .eq("provider_code", provider)
-      .eq("scope_kind", "platform")
-      .eq("user_id", userId)
       // The claim marker AND the nonce: only the worker that owns the claim may
       // extend it, so a cancelled or superseded login is never resurrected.
       .eq("return_to", PKCE_EXCHANGING_MARKER)
@@ -283,18 +378,15 @@ export async function finishLogin(
   try {
     token = await exchangeCode(
       deps,
-      client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
+      client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier, scope),
       [parsed.code, parsed.state, stored.code_verifier],
     );
   } catch (cause) {
     try {
-      await deps.admin
-        .from("oauth_states")
+      await scopedStates(deps, { userId })
         .delete()
         .eq("state", parsed.state)
         .eq("provider_code", provider)
-        .eq("scope_kind", "platform")
-        .eq("user_id", userId)
         .eq("return_to", PKCE_EXCHANGING_MARKER);
     } catch {
       // Best-effort cleanup of the claimed state after an exchange failure.
@@ -305,21 +397,29 @@ export async function finishLogin(
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
 
-  // Atomically consume the claimed oauth_states row and save credentials under
-  // the per-provider advisory lock shared with delete_ai_oauth_connection so a
-  // concurrent disconnect cannot lose the race between consume and Vault write.
-  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+  // Atomically consume the claimed state row and save credentials under the
+  // scope's advisory lock shared with disconnect so a concurrent disconnect
+  // cannot lose the race between consume and Vault write.
+  const commonArgs = {
     p_state: parsed.state,
     p_oauth_provider: provider,
     p_provider_code: OAUTH_PROVIDER_CODE[provider],
-    p_user: userId,
     p_expected_return_to: PKCE_EXCHANGING_MARKER,
     p_expected_code_verifier: null,
     p_credentials: credentials,
     p_account_label: accountLabel,
     p_expires_at: expiresAt,
     p_now: new Date(deps.now()).toISOString(),
-  });
+  };
+  const saved = scope.kind === "user"
+    ? await deps.admin.rpc("consume_state_and_save_user_ai_oauth_credentials", {
+      ...commonArgs,
+      p_user_id: scope.userId,
+    })
+    : await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+      ...commonArgs,
+      p_user: userId,
+    });
   if (saved.error) {
     const credSecrets = [
       credentials.access,
@@ -504,31 +604,24 @@ function isRecoveryWindowOpen(
  */
 async function deleteExpiredStateRows(deps: LoginDeps, excludeState?: string): Promise<void> {
   try {
-    let query = deps.admin
-      .from("oauth_states")
-      .delete()
-      .lte("expires_at", new Date(deps.now()).toISOString());
-    if (excludeState !== undefined) {
-      query = query.neq("state", excludeState);
-    }
-    await query;
+    await deps.admin.rpc("purge_expired_oauth_states", {
+      p_now: new Date(deps.now()).toISOString(),
+      ...(excludeState !== undefined ? { p_exclude_state: excludeState } : {}),
+    });
   } catch {
     // Best-effort opportunistic cleanup; never block an active login.
   }
 }
 
 async function deleteDeviceStateRow(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   attemptId: string,
   userId: string,
   casVersion?: string,
 ): Promise<boolean> {
-  let query = deps.admin
-    .from("oauth_states")
+  let query = scopedStates(deps, { userId })
     .delete()
-    .eq("state", attemptId)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId);
+    .eq("state", attemptId);
   if (casVersion !== undefined) {
     query = query.eq("code_verifier", casVersion);
   }
@@ -542,17 +635,14 @@ async function deleteDeviceStateRow(
  * miss means "somebody else owns it now", an error means "we do not know".
  */
 async function deleteDeviceStateRowStrict(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   attemptId: string,
   userId: string,
   casVersion?: string,
 ): Promise<"deleted" | "missed"> {
-  let query = deps.admin
-    .from("oauth_states")
+  let query = scopedStates(deps, { userId })
     .delete()
-    .eq("state", attemptId)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId);
+    .eq("state", attemptId);
   if (casVersion !== undefined) {
     query = query.eq("code_verifier", casVersion);
   }
@@ -596,18 +686,15 @@ type LiveDeviceStateResult =
   | { kind: "error"; message: string };
 
 async function readLiveDeviceStateResult(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   provider: OAuthProviderId,
   attemptId: string,
   userId: string,
 ): Promise<LiveDeviceStateResult> {
-  const liveCheck = await deps.admin
-    .from("oauth_states")
+  const liveCheck = await scopedStates(deps, { userId })
     .select("code_verifier, expires_at, return_to")
     .eq("state", attemptId)
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
     .maybeSingle();
   if (liveCheck.error) return { kind: "error", message: liveCheck.error.message };
   if (!liveCheck.data) return { kind: "missing" };
@@ -655,7 +742,7 @@ type DeviceCredentialSave =
  * fenced retry cannot drift apart; cleanup stays with the caller.
  */
 async function saveDeviceCredentials(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   args: {
     attemptId: string;
     provider: OAuthProviderId;
@@ -667,18 +754,27 @@ async function saveDeviceCredentials(
     nowIso: string;
   },
 ): Promise<DeviceCredentialSave> {
-  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+  const scope = assertScopeUser(deps, args.userId);
+  const commonArgs = {
     p_state: args.attemptId,
     p_oauth_provider: args.provider,
     p_provider_code: OAUTH_PROVIDER_CODE[args.provider],
-    p_user: args.userId,
     p_expected_return_to: null,
     p_expected_code_verifier: args.expectedCodeVerifier,
     p_credentials: args.credentials,
     p_account_label: args.accountLabel,
     p_expires_at: args.expiresAt,
     p_now: args.nowIso,
-  });
+  };
+  const saved = scope.kind === "user"
+    ? await deps.admin.rpc("consume_state_and_save_user_ai_oauth_credentials", {
+      ...commonArgs,
+      p_user_id: scope.userId,
+    })
+    : await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+      ...commonArgs,
+      p_user: args.userId,
+    });
   if (saved.error) {
     const credSecrets = [
       args.credentials.access,
@@ -731,8 +827,7 @@ async function claimDeviceStateLease(
     // credentials it received for this single-use device code.
     hadExpiredLease: hasPredecessorLease(args.attempt),
   };
-  const { data, error } = await deps.admin
-    .from("oauth_states")
+  const { data, error } = await scopedStates(deps, { userId: args.userId })
     .update({
       return_to: JSON.stringify(leasedState),
       code_verifier: args.newCasVersion,
@@ -742,8 +837,6 @@ async function claimDeviceStateLease(
     })
     .eq("state", args.attemptId)
     .eq("provider_code", args.provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", args.userId)
     .eq("code_verifier", args.expectedCasVersion)
     .gt("expires_at", new Date(args.now).toISOString())
     .select("state")
@@ -852,13 +945,10 @@ async function markDeviceStateTerminal(
       // is expired and the global cleanup removes it.
       patch.expires_at = new Date(recoveryUntilMs).toISOString();
     }
-    const { data, error } = await deps.admin
-      .from("oauth_states")
+    const { data, error } = await scopedStates(deps, { userId: args.userId })
       .update(patch)
       .eq("state", args.attemptId)
       .eq("provider_code", args.provider)
-      .eq("scope_kind", "platform")
-      .eq("user_id", args.userId)
       .eq("code_verifier", expectedCasVersion)
       .select("state")
       .maybeSingle();
@@ -1441,19 +1531,17 @@ async function applyExpiredRecoveryOutcome(
   throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
 }
 
-/** Cancels one (or all) pending platform device-login attempts for a specific admin. */
+/** Cancels one (or all) pending device-login attempts for the caller's scope and user. */
 export async function cancelDeviceLogin(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   provider: OAuthProviderId,
   userId: string,
   attemptId?: string,
 ): Promise<void> {
-  let query = deps.admin
-    .from("oauth_states")
+  assertScopeUser(deps, userId);
+  let query = scopedStates(deps, { userId })
     .delete()
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
     .like("return_to", '%"kind":"device_code"%');
   if (attemptId) {
     query = query.eq("state", attemptId);
@@ -1466,14 +1554,15 @@ export async function cancelDeviceLogin(
 
 /** Invalidates all pending platform OAuth attempts (device and PKCE) for a provider on disconnect. */
 export async function cancelPendingProviderLogins(
-  deps: Pick<LoginDeps, "admin">,
+  deps: Pick<LoginDeps, "admin" | "scope">,
   provider: OAuthProviderId,
 ): Promise<void> {
-  const { error } = await deps.admin
-    .from("oauth_states")
+  if (resolveScope(deps).kind === "user") {
+    throw new AiOAuthError("invalid_state", "cancelPendingProviderLogins is platform-only");
+  }
+  const { error } = await scopedStates(deps)
     .delete()
-    .eq("provider_code", provider)
-    .eq("scope_kind", "platform");
+    .eq("provider_code", provider);
   if (error) {
     throw new Error("Could not cancel pending login sessions");
   }
@@ -1481,7 +1570,7 @@ export async function cancelPendingProviderLogins(
 
 /**
  * Starts a server-held device-code or browser-approval session and stores its
- * private handles inside `oauth_states` so only an opaque attempt id reaches the browser.
+ * private handles inside the state table so only an opaque attempt id reaches the browser.
  */
 export async function startDeviceLogin(
   deps: LoginDeps,
@@ -1498,23 +1587,42 @@ export async function startDeviceLogin(
   if (!isDeviceAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use device-code login`);
   }
+  const scope = assertScopeUser(deps, userId);
   await deleteExpiredStateRows(deps);
   const started = await startDeviceAuthorization(provider, deps.fetch, deps.now());
   const attemptId = crypto.randomUUID();
   const casVersion = crypto.randomUUID();
-  const { error } = await deps.admin.from("oauth_states").insert({
-    state: attemptId,
-    provider_code: provider,
-    // Store an opaque non-secret CAS version here so polling never passes secret JSON in query filters.
-    code_verifier: casVersion,
-    redirect_uri: started.verificationUri,
-    scope_kind: "platform",
-    user_id: userId,
-    return_to: JSON.stringify(started.attempt),
-    expires_at: started.expiresAt,
-  });
-  if (error) {
-    throw new AiOAuthError("device_start_failed", `could not persist device login state: ${error.message}`);
+
+  if (scope.kind === "user") {
+    const { data, error } = await deps.admin.rpc("begin_user_ai_oauth_state", {
+      p_user_id: scope.userId,
+      p_oauth_provider: provider,
+      p_state: attemptId,
+      p_code_verifier: casVersion,
+      p_redirect_uri: started.verificationUri,
+      p_return_to: JSON.stringify(started.attempt),
+      p_expires_at: started.expiresAt,
+    });
+    if (error) {
+      throw new AiOAuthError("device_start_failed", `could not persist device login state: ${error.message}`);
+    }
+    if (data !== true) {
+      throw new AiOAuthError("too_many_pending", "too many pending sign-in attempts");
+    }
+  } else {
+    const { error } = await scopedStates(deps, { userId }).insertPlatform({
+      state: attemptId,
+      provider_code: provider,
+      // Store an opaque non-secret CAS version here so polling never passes secret JSON in query filters.
+      code_verifier: casVersion,
+      redirect_uri: started.verificationUri,
+      user_id: userId,
+      return_to: JSON.stringify(started.attempt),
+      expires_at: started.expiresAt,
+    });
+    if (error) {
+      throw new AiOAuthError("device_start_failed", `could not persist device login state: ${error.message}`);
+    }
   }
   const expiresAtMs = new Date(started.expiresAt).getTime();
   const expiresInSec = Number.isFinite(expiresAtMs)
@@ -1546,8 +1654,7 @@ async function releasePollLease(
     ...nextAttempt,
     hadExpiredLease: hasPredecessorLease(nextAttempt),
   };
-  const { data, error } = await deps.admin
-    .from("oauth_states")
+  const { data, error } = await scopedStates(deps, { userId })
     .update({
       return_to: JSON.stringify(releasedAttempt),
       code_verifier: crypto.randomUUID(),
@@ -1555,8 +1662,6 @@ async function releasePollLease(
     })
     .eq("state", attemptId)
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
     .eq("code_verifier", expectedCasVersion)
     .select("state")
     .maybeSingle();
@@ -1769,13 +1874,11 @@ export async function pollDeviceLogin(
   if (!isDeviceAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use device-code login`);
   }
-  const read = await deps.admin
-    .from("oauth_states")
+  assertScopeUser(deps, userId);
+  const read = await scopedStates(deps, { userId })
     .select("*")
     .eq("state", attemptId)
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
     .maybeSingle();
   if (read.error) {
     throw new AiOAuthError("invalid_state", `could not read device login state: ${read.error.message}`);

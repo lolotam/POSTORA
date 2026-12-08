@@ -18,6 +18,7 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const inserts: Array<Record<string, unknown>> = [];
   const consumed: Array<Record<string, unknown>> = [];
   const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const purgeCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const queryFilters: Array<{ op: string; filters: Array<{ op: string; column: string; value: unknown }> }> = [];
   const rows = stateRows;
 
@@ -149,18 +150,67 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
       };
     },
     rpc(name: string, args: Record<string, unknown>) {
-      if (name === "consume_state_and_save_ai_oauth_credentials") {
+      if (name === "purge_expired_oauth_states") {
+        purgeCalls.push({ name, args });
+        const cutoff = String(args.p_now ?? "");
+        const exclude = typeof args.p_exclude_state === "string" ? args.p_exclude_state : undefined;
+        let removed = 0;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const row = rows[i];
+          if (exclude !== undefined && row.state === exclude) continue;
+          if (String(row.expires_at ?? "") <= cutoff) {
+            consumed.push(rows.splice(i, 1)[0]);
+            removed++;
+          }
+        }
+        return { data: removed, error: null };
+      }
+      if (name === "begin_user_ai_oauth_state") {
+        rpcCalls.push({ name, args });
+        const userId = String(args.p_user_id ?? "");
+        const oauthProvider = String(args.p_oauth_provider ?? "");
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const r = rows[i];
+          if (r.scope_kind === "user" && r.user_id === userId && r.provider_code === oauthProvider) {
+            consumed.push(rows.splice(i, 1)[0]);
+          }
+        }
+        const pending = rows.filter((r) => r.scope_kind === "user" && r.user_id === userId).length;
+        if (pending >= 6) {
+          return { data: false, error: null };
+        }
+        const inserted = {
+          state: args.p_state,
+          provider_code: oauthProvider,
+          code_verifier: args.p_code_verifier,
+          redirect_uri: args.p_redirect_uri,
+          scope_kind: "user",
+          user_id: userId,
+          return_to: args.p_return_to ?? null,
+          expires_at: args.p_expires_at,
+        };
+        inserts.push(inserted);
+        rows.push(inserted);
+        return { data: true, error: null };
+      }
+      if (
+        name === "consume_state_and_save_ai_oauth_credentials" ||
+        name === "consume_state_and_save_user_ai_oauth_credentials"
+      ) {
+        const expectedScope = name === "consume_state_and_save_user_ai_oauth_credentials" ? "user" : "platform";
+        const expectedUser = name === "consume_state_and_save_user_ai_oauth_credentials" ? args.p_user_id : args.p_user;
         // The RPC locks the state row by its IDENTITY first, then decides:
         //   * a session whose own expiry elapsed is PURGED and refused;
         //   * a live session whose marker, CAS nonce or work lease does not
         //     match is refused and the row is KEPT - a work lease that alone
         //     expired must never destroy a still-valid session.
-        // This mirrors supabase/migrations/20261206120000_ai_oauth_atomic_state_consume.sql.
+        // This mirrors supabase/migrations/20261206120000_ai_oauth_atomic_state_consume.sql
+        // and supabase/migrations/20261208120000_user_ai_oauth_connections.sql.
         const identity: Filter[] = [
           { op: "eq", column: "state", value: args.p_state },
           { op: "eq", column: "provider_code", value: args.p_oauth_provider },
-          { op: "eq", column: "scope_kind", value: "platform" },
-          { op: "eq", column: "user_id", value: args.p_user },
+          { op: "eq", column: "scope_kind", value: expectedScope },
+          { op: "eq", column: "user_id", value: expectedUser },
         ];
         const filters: Filter[] = [...identity];
         if (args.p_expected_return_to !== null && args.p_expected_return_to !== undefined) {
@@ -231,7 +281,7 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
       return { data: null, error: null };
     },
   };
-  return { admin, inserts, consumed, rpcCalls, rows, queryFilters };
+  return { admin, inserts, consumed, rpcCalls, purgeCalls, rows, queryFilters };
 }
 
 function neverFetch(): typeof fetch {
@@ -842,17 +892,19 @@ Deno.test("device poll CAS never puts return_to or provider secrets in PostgREST
   assertEquals(JSON.stringify(queryFilters).includes(parsed.codeVerifier), false);
 });
 
-Deno.test("startLogin, startDeviceLogin, and pollDeviceLogin clean up expired oauth_states rows", async () => {
+Deno.test("startLogin, startDeviceLogin, and pollDeviceLogin clean up expired oauth_states rows via purge_expired_oauth_states RPC", async () => {
   const nowMs = 1_700_000_000_000;
   const expiredIso = new Date(nowMs - 1_000).toISOString();
   const activeIso = new Date(nowMs + 60_000).toISOString();
-  const { admin, rows } = fakeAdmin([
+  const { admin, rows, purgeCalls } = fakeAdmin([
     { state: "expired-1", provider_code: "anthropic", scope_kind: "platform", user_id: "u1", code_verifier: "v1", expires_at: expiredIso },
     { state: "active-1", provider_code: "anthropic", scope_kind: "platform", user_id: "u1", code_verifier: "v2", expires_at: activeIso },
   ]);
   const deps: LoginDeps = { admin: admin as never, fetch: neverFetch(), now: () => nowMs };
 
   await startLogin(deps, "anthropic", "user-1");
+  assertEquals(purgeCalls.length, 1);
+  assertEquals(purgeCalls[0].args, { p_now: new Date(nowMs).toISOString() });
   assertEquals(rows.some((r) => r.state === "expired-1"), false);
   assertEquals(rows.some((r) => r.state === "active-1"), true);
 });
@@ -5928,4 +5980,208 @@ Deno.test("Issue #685: a local cooldown exhaustion preserves an already open rec
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-local-cooldown-open", "user-1");
   assertEquals(res, { status: "pending", intervalSec: 5 });
   assertEquals(rows.length, 1, "the open recovery window keeps the row");
+});
+
+Deno.test("user scope PKCE startLogin and finishLogin use user RPCs, user redirect URI, and scope isolation", async () => {
+  const nowMs = 1_700_000_000_000;
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: "platform-state-1",
+      provider_code: "openrouter",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pv",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
+  ]);
+  const deps: LoginDeps = {
+    admin: admin as never,
+    scope: { kind: "user", userId: "user-1" },
+    now: () => nowMs,
+    fetch: async () => Response.json({ key: "sk-or-user-1" }),
+  };
+
+  const started = await startLogin(deps, "openrouter", "user-1");
+  const authUrl = new URL(started.authorizeUrl);
+  assertEquals(
+    new URL(authUrl.searchParams.get("callback_url") ?? "").pathname,
+    "/settings/ai/oauth/openrouter/callback",
+  );
+
+  const beginCall = rpcCalls.find((c) => c.name === "begin_user_ai_oauth_state");
+  assert(beginCall !== undefined);
+  assertEquals(beginCall.args.p_user_id, "user-1");
+  assertEquals(beginCall.args.p_oauth_provider, "openrouter");
+
+  const state = authUrl.searchParams.get("state")!;
+  const finished = await finishLogin(
+    deps,
+    "openrouter",
+    `https://postora.cloud/settings/ai/oauth/openrouter/callback?code=or-code-1&state=${state}`,
+    "user-1",
+  );
+  assertEquals(finished, { accountLabel: null });
+
+  const consumeCall = rpcCalls.find((c) => c.name === "consume_state_and_save_user_ai_oauth_credentials");
+  assert(consumeCall !== undefined);
+  assertEquals(consumeCall.args.p_user_id, "user-1");
+  assertEquals(consumeCall.args.p_provider_code, OAUTH_PROVIDER_CODE.openrouter);
+  assertEquals(rows.some((r) => r.state === "platform-state-1"), true, "platform state must remain untouched");
+});
+
+Deno.test("user scope device start, poll, cancel, and cross-user isolation enforce user_id and scope_kind", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rows, rpcCalls } = fakeAdmin();
+  let pollCount = 0;
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/oauth2/device/code")) {
+      const form = new URLSearchParams(String(init?.body));
+      return Response.json({
+        state: form.get("state"),
+        user_code: "MM-USER",
+        verification_uri: "https://account.minimax.io/login",
+        expired_in: clock + 600_000,
+        interval: 2000,
+      });
+    }
+    pollCount++;
+    if (pollCount === 1) {
+      return Response.json({ status: "pending" });
+    }
+    return Response.json({
+      status: "success",
+      access_token: "mm-user-access",
+      refresh_token: "mm-user-refresh",
+      expired_in: clock + 3_600_000,
+    });
+  };
+
+  const userADeps: LoginDeps = {
+    admin: admin as never,
+    scope: { kind: "user", userId: "user-a" },
+    now: () => clock,
+    fetch: fetchMock,
+  };
+  const userBDeps: LoginDeps = {
+    admin: admin as never,
+    scope: { kind: "user", userId: "user-b" },
+    now: () => clock,
+    fetch: fetchMock,
+  };
+  const platformDeps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: fetchMock,
+  };
+
+  const started = await startDeviceLogin(userADeps, "minimax-code", "user-a");
+  assertEquals(rpcCalls.filter((c) => c.name === "begin_user_ai_oauth_state").length, 1);
+
+  clock += 2_000;
+  // User B and platform scope cannot poll or cancel User A's attempt.
+  const bErr = await assertRejects(
+    () => pollDeviceLogin(userBDeps, "minimax-code", started.attemptId, "user-b"),
+    AiOAuthError,
+  );
+  assertEquals(bErr.code, "invalid_state");
+  const pErr = await assertRejects(
+    () => pollDeviceLogin(platformDeps, "minimax-code", started.attemptId, "user-a"),
+    AiOAuthError,
+  );
+  assertEquals(pErr.code, "invalid_state");
+  await cancelDeviceLogin(userBDeps, "minimax-code", "user-b", started.attemptId);
+  assertEquals(rows.length, 1, "cross-user cancel must leave user-a's attempt intact");
+
+  // User A polls pending, then completes and saves via user RPC.
+  const pendingRes = await pollDeviceLogin(userADeps, "minimax-code", started.attemptId, "user-a");
+  assertEquals(pendingRes.status, "pending");
+  clock += 2_000;
+  const connectedRes = await pollDeviceLogin(userADeps, "minimax-code", started.attemptId, "user-a");
+  assertEquals(connectedRes.status, "connected");
+  const saveCall = rpcCalls.find((c) => c.name === "consume_state_and_save_user_ai_oauth_credentials");
+  assert(saveCall !== undefined);
+  assertEquals(saveCall.args.p_user_id, "user-a");
+  assertEquals(rows.length, 0);
+
+  // Cancel works for User A's own device attempt without touching User B's.
+  const startedA2 = await startDeviceLogin(userADeps, "minimax-code", "user-a");
+  await startDeviceLogin(userBDeps, "minimax-code", "user-b");
+  await cancelDeviceLogin(userADeps, "minimax-code", "user-a", startedA2.attemptId);
+  assertEquals(rows.length, 1);
+  assertEquals(rows[0].user_id, "user-b");
+});
+
+Deno.test("user scope PKCE cross-user finishLogin and too_many_pending cap", async () => {
+  const nowMs = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin([
+    { state: "p1", provider_code: "anthropic", scope_kind: "user", user_id: "user-a", code_verifier: "v1", expires_at: new Date(nowMs + 60_000).toISOString() },
+    { state: "p2", provider_code: "openai-codex", scope_kind: "user", user_id: "user-a", code_verifier: "v2", expires_at: new Date(nowMs + 60_000).toISOString() },
+    { state: "p3", provider_code: "openrouter", scope_kind: "user", user_id: "user-a", code_verifier: "v3", expires_at: new Date(nowMs + 60_000).toISOString() },
+    { state: "p4", provider_code: "kimi-coding", scope_kind: "user", user_id: "user-a", code_verifier: "v4", expires_at: new Date(nowMs + 60_000).toISOString() },
+    { state: "p5", provider_code: "zai-coding", scope_kind: "user", user_id: "user-a", code_verifier: "v5", expires_at: new Date(nowMs + 60_000).toISOString() },
+    { state: "p6", provider_code: "higgsfield", scope_kind: "user", user_id: "user-a", code_verifier: "v6", expires_at: new Date(nowMs + 60_000).toISOString() },
+  ]);
+
+  const userADeps: LoginDeps = {
+    admin: admin as never,
+    scope: { kind: "user", userId: "user-a" },
+    now: () => nowMs,
+    fetch: async (_input, init) => {
+      const form = new URLSearchParams(String(init?.body));
+      return Response.json({
+        state: form.get("state"),
+        user_code: "MM",
+        verification_uri: "https://account.minimax.io/login",
+        expired_in: nowMs + 60_000,
+        interval: 2000,
+      });
+    },
+  };
+  const userBDeps: LoginDeps = {
+    admin: admin as never,
+    scope: { kind: "user", userId: "user-b" },
+    now: () => nowMs,
+    fetch: neverFetch(),
+  };
+
+  // User B cannot finish User A's state.
+  const crossErr = await assertRejects(
+    () => finishLogin(userBDeps, "anthropic", "code-1#p1", "user-b"),
+    AiOAuthError,
+  );
+  assertEquals(crossErr.code, "invalid_state");
+  assertEquals(rows.some((r) => r.state === "p1"), true);
+
+  // Starting a 7th user-scope login (device or PKCE) maps false -> too_many_pending.
+  const capDeviceErr = await assertRejects(
+    () => startDeviceLogin(userADeps, "minimax-code", "user-a"),
+    AiOAuthError,
+  );
+  assertEquals(capDeviceErr.code, "too_many_pending");
+
+  // Even when a provider already has a row, if another 6 remain (removing own leaves 6), wait: here 5 AI + 1 higgsfield = 6, so minimax-code had 0 rows -> 6 remain -> refused.
+  // Also test PKCE too_many_pending when begin_user_ai_oauth_state returns false:
+  const cappedAdmin = {
+    ...admin,
+    rpc: (name: string, args: Record<string, unknown>) =>
+      name === "begin_user_ai_oauth_state" ? { data: false, error: null } : admin.rpc(name, args),
+  };
+  const capPkceErr = await assertRejects(
+    () => startLogin({ ...userADeps, admin: cappedAdmin as never }, "anthropic", "user-a"),
+    AiOAuthError,
+  );
+  assertEquals(capPkceErr.code, "too_many_pending");
+
+  // cancelPendingProviderLogins refuses user scope.
+  await assertRejects(
+    () => cancelPendingProviderLogins(userADeps, "anthropic"),
+    AiOAuthError,
+  );
+});
+
+Deno.test("loginFlow.ts has no direct from('oauth_states') call outside scopedStates", async () => {
+  const source = await Deno.readTextFile(new URL("./loginFlow.ts", import.meta.url));
+  const matches = [...source.matchAll(/from\(["']oauth_states["']\)/g)];
+  assertEquals(matches.length, 1, "every oauth_states query in loginFlow.ts must route through scopedStates");
 });

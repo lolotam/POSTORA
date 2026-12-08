@@ -26,6 +26,55 @@ export interface LiveModelListResult {
 export const CODEX_CLIENT_VERSION = "0.161.0";
 export const OAUTH_MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
 const MODEL_LIST_TIMEOUT_MS = 10_000;
+const MAX_USER_MODEL_CACHE_ENTRIES = 256;
+
+const userProviderModelCache = new Map<string, { models: ListedOAuthModel[]; source: "live" | "fallback"; at: number }>();
+
+/** Clears the per-isolate user provider model list cache (used by tests). */
+export function clearUserProviderModelsCache(): void {
+  userProviderModelCache.clear();
+}
+
+/**
+ * Lists models for a single user credential without reading or writing the
+ * shared `ai_models` (`auth_method='oauth'`) table. Wraps `listLiveOAuthModels`
+ * with fallback to `fallbackOAuthModels` and memoizes per isolate by
+ * `(userId, provider, revisionOrUpdatedAt)` for 15 minutes.
+ */
+export async function listUserProviderModels(
+  provider: OAuthProviderId,
+  credential: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+  signal?: AbortSignal,
+  cacheKey?: { userId: string; revisionOrUpdatedAt: string | number },
+): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback" }> {
+  signal?.throwIfAborted();
+  const memoKey = cacheKey
+    ? `${cacheKey.userId}:${provider}:${String(cacheKey.revisionOrUpdatedAt)}`
+    : null;
+  if (memoKey) {
+    const hit = userProviderModelCache.get(memoKey);
+    if (hit && Date.now() - hit.at < OAUTH_MODEL_CACHE_TTL_MS) {
+      return { models: [...hit.models], source: hit.source };
+    }
+    if (hit) userProviderModelCache.delete(memoKey);
+  }
+
+  const live = await listLiveOAuthModels(provider, credential, fetchImpl, { signal });
+  signal?.throwIfAborted();
+  const result: { models: ListedOAuthModel[]; source: "live" | "fallback" } = live.source === "live" && live.models.length > 0
+    ? { models: live.models, source: "live" }
+    : { models: live.models.length > 0 ? live.models : fallbackOAuthModels(provider), source: "fallback" };
+
+  if (memoKey && !signal?.aborted) {
+    if (!userProviderModelCache.has(memoKey) && userProviderModelCache.size >= MAX_USER_MODEL_CACHE_ENTRIES) {
+      const oldestKey = userProviderModelCache.keys().next().value;
+      if (oldestKey !== undefined) userProviderModelCache.delete(oldestKey);
+    }
+    userProviderModelCache.set(memoKey, { models: [...result.models], source: result.source, at: Date.now() });
+  }
+  return { models: [...result.models], source: result.source };
+}
 
 export const MINIMAX_FALLBACK_MODELS: readonly ListedOAuthModel[] = [
   { id: "MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash", description: null, contextWindow: 204800 },

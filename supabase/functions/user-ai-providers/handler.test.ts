@@ -9,6 +9,7 @@ import {
   type Dependencies,
   handleRequest,
   type Query,
+  SUPPORTS_TOOLS_POLICY,
 } from "./handler.ts";
 import { PROVIDERS } from "./validation.ts";
 
@@ -19,11 +20,20 @@ const key = `${crypto.randomUUID()}1234`;
 // Vault transactions are covered by the separately owned migration harness.
 const timestamp = Date.UTC(2026, 8, 6);
 
-Deno.test('routing list policy returns only the rollout bit, never platform status', async () => {
+Deno.test('routing list policy returns only the rollout bit and supports_tools policy, never platform status', async () => {
   for (const value of [true, false, 'true', undefined]) {
     const f = fixture([ok(value === undefined ? null : { value })]);
     const result = await f.run({ action: 'routing_list_policy' });
-    assertEquals(result, { status: 200, body: { ok: true, data: { enabled: value === true } } });
+    assertEquals(result, {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          enabled: value === true,
+          supports_tools: SUPPORTS_TOOLS_POLICY,
+        },
+      },
+    });
     assertEquals(f.remaining(), 0);
   }
   const f = fixture([failed()]);
@@ -44,13 +54,12 @@ Deno.test("database failures never masquerade as missing keys or successful writ
     { action: "test_key", results: [ok([snapshot()]), ok(), failed()] },
     { action: "delete_key", results: [failed()] },
     { action: "delete_key", results: [ok("yes")] },
-    { action: "join_waitlist", results: [failed()] },
   ];
   for (const scenario of cases) {
     const f = fixture(scenario.results);
     const result = await f.run({
       action: scenario.action,
-      provider_code: scenario.action === "join_waitlist" ? "codex" : "openai",
+      provider_code: "openai",
       api_key: key,
     });
     assertEquals(result, {
@@ -336,24 +345,11 @@ Deno.test("delete runs through the locked RPC under the verified owner and touch
   assertEquals(f.calls[0].args, [{ p_user_id: "verified-user", p_provider_code: "openai" }]);
   assertEquals(f.remaining(), 0);
 });
-Deno.test("waitlist duplicates use ignoreDuplicates and reject non-Codex providers", async () => {
-  const f = fixture([ok(), ok()]);
-  for (let i = 0; i < 2; i++) {
-    assertEquals(
-      (await f.run({ action: "join_waitlist", provider_code: "codex" })).body,
-      { ok: true, data: { joined: true } },
-    );
-  }
-  for (const call of f.calls.filter((c) => c.name === "upsert")) {
-    assertEquals(call.args, [{
-      user_id: "verified-user",
-      provider_code: "codex",
-    }, { onConflict: "user_id,provider_code", ignoreDuplicates: true }]);
-  }
-  assertEquals(
-    (await f.run({ action: "join_waitlist", provider_code: "openai" })).status,
-    400,
-  );
+Deno.test("join_waitlist is removed and refused as INVALID_REQUEST", async () => {
+  const f = fixture();
+  const res = await f.run({ action: "join_waitlist", provider_code: "codex" });
+  assertEquals(res, { status: 400, body: { ok: false, code: "INVALID_REQUEST" } });
+  assertEquals(f.calls, []);
 });
 Deno.test("auth refuses missing, invalid and service-role tokens before parsing", async () => {
   for (
@@ -451,7 +447,7 @@ Deno.test("invalid inputs and unknown actions fail before any provider or databa
   );
 });
 
-Deno.test("list_models returns the active catalog for the four providers through the service role", async () => {
+Deno.test("list_models returns the active catalog for the four catalog providers through the service role", async () => {
   const f = fixture([
     ok([
       { id: "m1", model_id: "gpt-x", name: "GPT X", ai_providers: { provider_code: "openai" } },
@@ -469,7 +465,7 @@ Deno.test("list_models returns the active catalog for the four providers through
   assertEquals(f.calls.find((c) => c.name === "from")?.args, ["ai_models"]);
   assertEquals(
     f.calls.find((c) => c.name === "in")?.args,
-    ["ai_providers.provider_code", PROVIDERS],
+    ["ai_providers.provider_code", ["openai", "claude", "gemini", "openrouter"]],
   );
   assertEquals(f.calls.filter((c) => c.name === 'eq').map(c => c.args), [['auth_method', 'api_key'], ['is_active', true]]);
   // Image, TTS and video rows must never reach the routing picker.
@@ -480,4 +476,29 @@ Deno.test("list_models surfaces a failed catalog read instead of an empty list",
   const f = fixture([failed()]);
   const result = await f.run({ action: "list_models" });
   assertEquals(result, { status: 500, body: { ok: false, code: "STORE_FAILED" } });
+});
+Deno.test("list_models queries coding endpoint for moonshot/zai/minimax api_key and user OAuth credentials", async () => {
+  const f = fixture([ok([snapshot("2026-12-08T00:00:00Z")])]);
+  f.deps.fetch = async (input) => {
+    assertEquals(String(input), "https://api.kimi.ai/coding/v1/models");
+    return Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }] });
+  };
+  const kimiRes = await f.run({ action: "list_models", provider_code: "moonshot", auth_method: "api_key" });
+  assertEquals(kimiRes.status, 200);
+  assertEquals(kimiRes.body.data, {
+    source: "live",
+    models: [{ id: "moonshot:kimi-for-coding", model_id: "kimi-for-coding", name: "kimi-for-coding", provider_code: "moonshot" }],
+  });
+
+  const oauthFixture = fixture([ok({ status: "connected", access: "zai-oauth", revision: 4 })]);
+  oauthFixture.deps.fetch = async (input) => {
+    assertEquals(String(input), "https://api.z.ai/api/coding/paas/v4/models");
+    return Response.json({ data: [{ id: "glm-4.7-coding", type: "chat" }] });
+  };
+  const zaiRes = await oauthFixture.run({ action: "list_models", provider_code: "zai", auth_method: "oauth" });
+  assertEquals(zaiRes.status, 200);
+  assertEquals(zaiRes.body.data, {
+    source: "live",
+    models: [{ id: "zai:glm-4.7-coding", model_id: "glm-4.7-coding", name: "glm-4.7-coding", provider_code: "zai" }],
+  });
 });

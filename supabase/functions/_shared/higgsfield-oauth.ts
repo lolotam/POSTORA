@@ -693,14 +693,19 @@ export interface OAuthState {
 export async function consumeOAuthState(
   supabaseAdmin: { from: (table: string) => any },
   state: string,
-  _expectedScope: "platform" | "user" | undefined,
+  expectedScope: "platform" | "user" | undefined,
   sessionUserId: string | null,
   isAdmin: boolean,
 ): Promise<OAuthState | null> {
-  const { data, error } = await supabaseAdmin
+  let query = supabaseAdmin
     .from("oauth_states")
     .delete()
     .eq("state", state)
+    .eq("provider_code", HIGGSFIELD_PROVIDER_CODE);
+  if (expectedScope) {
+    query = query.eq("scope_kind", expectedScope);
+  }
+  const { data, error } = await query
     .gt("expires_at", new Date().toISOString())
     .select("*")
     .maybeSingle();

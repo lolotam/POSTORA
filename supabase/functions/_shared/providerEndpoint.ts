@@ -49,6 +49,32 @@ export async function serviceClient(): Promise<RowReader> {
   return createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!) as unknown as RowReader;
 }
 
+/**
+ * Request-independent fetch bounded solely by per-call timeoutMs so OAuth
+ * refresh settlement and unstarted lease cleanup survive caller aborts.
+ * Resolves globalThis.fetch at call time when baseFetch is omitted so tests
+ * overriding globalThis.fetch still intercept settlement traffic.
+ */
+export function createSettlementFetch(baseFetch?: typeof fetch, timeoutMs = 30_000): typeof fetch {
+  return (input, init) => {
+    const fn = baseFetch ?? globalThis.fetch;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    return fn(input, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline,
+    });
+  };
+}
+
+/** Service-role client for OAuth refresh settlement decoupled from request aborts. */
+export async function settlementServiceClient(baseFetch?: typeof fetch, timeoutMs = 30_000): Promise<RowReader> {
+  const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2");
+  return createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: createSettlementFetch(baseFetch, timeoutMs) },
+  }) as unknown as RowReader;
+}
+
 export async function loadOpenAiCompatibleBase(admin: RowReader | undefined, providerCode: string, signal?: AbortSignal): Promise<string | null> {
   const hit = cache.get(providerCode);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value;

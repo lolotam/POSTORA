@@ -9,13 +9,17 @@ import {
   validationRequest,
 } from "./validation.ts";
 
-Deno.test("validation uses authenticated fixed provider endpoints, including OpenRouter introspection", async () => {
+Deno.test("validation uses authenticated fixed provider endpoints, including coding plans and OpenRouter introspection", async () => {
   const expected = [
     "https://api.openai.com/v1/models",
     "https://api.anthropic.com/v1/models",
     "https://generativelanguage.googleapis.com/v1beta/models?key=secret%26test",
     "https://openrouter.ai/api/v1/key",
+    "https://api.kimi.ai/coding/v1/models",
+    "https://api.z.ai/api/coding/paas/v4/models",
+    "https://api.minimax.io/v1/models",
   ];
+  assertEquals(PROVIDERS, ["openai", "claude", "gemini", "openrouter", "moonshot", "zai", "minimax"]);
   for (const [index, provider] of PROVIDERS.entries()) {
     const fetcher: typeof fetch = (input, init) => {
       assert(input instanceof Request);

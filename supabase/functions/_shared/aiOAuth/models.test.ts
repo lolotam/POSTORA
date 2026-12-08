@@ -1,12 +1,16 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { FakeTime } from "https://deno.land/std@0.208.0/testing/time.ts";
 import { planCatalogSync } from "../modelCatalogSync.ts";
 import { supportsAgentApiTools } from "../agentRecovery.ts";
 import {
+  clearUserProviderModelsCache,
   CODEX_CLIENT_VERSION,
   fallbackOAuthModels,
   listLiveOAuthModels,
   listOAuthModelsWithStatus,
+  listUserProviderModels,
   MINIMAX_FALLBACK_MODELS,
+  OAUTH_MODEL_CACHE_TTL_MS,
   resolveOAuthModelsForTest,
   resolveOAuthModelTemplate,
   toMappedOAuthCatalog,
@@ -1419,5 +1423,72 @@ Deno.test("PRRT_kwDOTBx00c6_tDMR: a malformed catalogue is refused as a whole, a
     // never a row the admin deactivated.
     assertEquals(testAllowed.map((m) => m.id).includes(c.validId), true, `${c.provider}: Test allows usable partial model`);
     assertEquals(testAllowed.map((m) => m.id).includes(c.deactivatedId), false, `${c.provider}: Test never allows a deactivated model`);
+  }
+});
+
+Deno.test("listUserProviderModels returns live or fallback models and memoizes for 15 minutes per user/provider/revision", async () => {
+  clearUserProviderModelsCache();
+  const time = new FakeTime();
+  let calls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    calls++;
+    return Response.json({
+      data: [{ id: `model-rev-${calls}`, type: "chat" }],
+    });
+  };
+  try {
+    const first = await listUserProviderModels("kimi-coding", "tok-1", fetchImpl, undefined, {
+      userId: "user-1",
+      revisionOrUpdatedAt: 1,
+    });
+    assertEquals(first.source, "live");
+    assertEquals(first.models.map((m) => m.id), ["model-rev-1"]);
+    assertEquals(calls, 1);
+
+    // Within 15 minutes with same cacheKey -> cache hit, no network call.
+    time.tick(OAUTH_MODEL_CACHE_TTL_MS - 1000);
+    const hit = await listUserProviderModels("kimi-coding", "tok-1", fetchImpl, undefined, {
+      userId: "user-1",
+      revisionOrUpdatedAt: 1,
+    });
+    assertEquals(hit.models.map((m) => m.id), ["model-rev-1"]);
+    assertEquals(calls, 1);
+
+    // Different revision invalidates immediately.
+    const revBump = await listUserProviderModels("kimi-coding", "tok-1", fetchImpl, undefined, {
+      userId: "user-1",
+      revisionOrUpdatedAt: 2,
+    });
+    assertEquals(revBump.models.map((m) => m.id), ["model-rev-2"]);
+    assertEquals(calls, 2);
+
+    // Different user does not share cache.
+    const otherUser = await listUserProviderModels("kimi-coding", "tok-2", fetchImpl, undefined, {
+      userId: "user-2",
+      revisionOrUpdatedAt: 2,
+    });
+    assertEquals(otherUser.models.map((m) => m.id), ["model-rev-3"]);
+    assertEquals(calls, 3);
+
+    // After 15 minutes TTL expires -> re-fetches.
+    time.tick(OAUTH_MODEL_CACHE_TTL_MS + 1);
+    const expired = await listUserProviderModels("kimi-coding", "tok-1", fetchImpl, undefined, {
+      userId: "user-1",
+      revisionOrUpdatedAt: 2,
+    });
+    assertEquals(expired.models.map((m) => m.id), ["model-rev-4"]);
+    assertEquals(calls, 4);
+
+    // Fallback when live endpoint fails.
+    const fallback = await listUserProviderModels(
+      "zai-coding",
+      "tok-z",
+      async () => new Response("err", { status: 500 }),
+    );
+    assertEquals(fallback.source, "fallback");
+    assertEquals(fallback.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+  } finally {
+    time.restore();
+    clearUserProviderModelsCache();
   }
 });

@@ -3,6 +3,7 @@ import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208
 import { AiOAuthError, AiOAuthStorageError } from "./errors.ts";
 import {
   defaultCredentialDeps,
+  forceRefreshOAuthCredential,
   getFreshOAuthCredential,
   isReauthRefreshError,
   type CredentialDeps,
@@ -12,6 +13,7 @@ import { isAiProviderOAuthEnabled } from "./flag.ts";
 interface MemRow {
   credentials: Record<string, unknown> | null;
   status: string;
+  revision: number;
   lockUntil: number | null;
   /** The current lease token; cleared by completion, failure and login saves. */
   leaseToken: string | null;
@@ -29,8 +31,19 @@ interface FakeResult {
 }
 
 /** In-memory rpc backing store so a second caller sees what the winner saved. */
-function fakeAdmin(initial: Partial<MemRow> = {}, now: () => number = () => 0): FakeResult {
-  const row: MemRow = { credentials: null, status: "connected", lockUntil: null, leaseToken: null, ...initial };
+function fakeAdmin(
+  initial: Partial<MemRow> = {},
+  now: () => number = () => 0,
+  expectedUserId = "user-1",
+): FakeResult {
+  const row: MemRow = {
+    credentials: null,
+    status: "connected",
+    revision: 1,
+    lockUntil: null,
+    leaseToken: null,
+    ...initial,
+  };
   let leases = 0;
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const admin = {
@@ -45,6 +58,15 @@ function fakeAdmin(initial: Partial<MemRow> = {}, now: () => number = () => 0): 
             error: null,
           });
         }
+        case "get_user_ai_oauth_credentials": {
+          if (args.p_user_id !== expectedUserId || row.credentials === null) {
+            return Promise.resolve({ data: null, error: null });
+          }
+          return Promise.resolve({
+            data: { ...row.credentials, status: row.status, revision: row.revision },
+            error: null,
+          });
+        }
         case "claim_ai_oauth_refresh": {
           if (row.credentials !== null && (row.lockUntil === null || row.lockUntil < nowMs)) {
             row.lockUntil = nowMs + Number(args.p_lease_seconds) * 1000;
@@ -52,6 +74,18 @@ function fakeAdmin(initial: Partial<MemRow> = {}, now: () => number = () => 0): 
             return Promise.resolve({ data: row.leaseToken, error: null });
           }
           return Promise.resolve({ data: null, error: null });
+        }
+        case "claim_user_ai_oauth_refresh": {
+          if (
+            args.p_user_id === expectedUserId &&
+            row.credentials !== null &&
+            (row.leaseToken === args.p_lease_token || row.lockUntil === null || row.lockUntil < nowMs)
+          ) {
+            row.lockUntil = nowMs + Number(args.p_lease_seconds) * 1000;
+            row.leaseToken = String(args.p_lease_token);
+            return Promise.resolve({ data: true, error: null });
+          }
+          return Promise.resolve({ data: false, error: null });
         }
         case "complete_ai_oauth_refresh": {
           if (row.credentials === null || row.leaseToken !== args.p_lease_token) {
@@ -63,9 +97,35 @@ function fakeAdmin(initial: Partial<MemRow> = {}, now: () => number = () => 0): 
           row.leaseToken = null;
           return Promise.resolve({ data: true, error: null });
         }
+        case "complete_user_ai_oauth_refresh": {
+          if (
+            args.p_user_id !== expectedUserId ||
+            row.credentials === null ||
+            row.status !== "connected" ||
+            row.leaseToken !== args.p_lease_token
+          ) {
+            return Promise.resolve({ data: false, error: null });
+          }
+          row.credentials = { ...(args.p_credentials as Record<string, unknown>) };
+          row.status = "connected";
+          row.revision += 1;
+          row.lockUntil = null;
+          row.leaseToken = null;
+          return Promise.resolve({ data: true, error: null });
+        }
         case "release_ai_oauth_refresh":
         case "fail_ai_oauth_refresh": {
           if (row.leaseToken !== args.p_lease_token) return Promise.resolve({ data: false, error: null });
+          row.lockUntil = null;
+          row.leaseToken = null;
+          if (args.p_reauth === true) row.status = "reauth_required";
+          return Promise.resolve({ data: true, error: null });
+        }
+        case "release_user_ai_oauth_refresh":
+        case "fail_user_ai_oauth_refresh": {
+          if (args.p_user_id !== expectedUserId || row.leaseToken !== args.p_lease_token) {
+            return Promise.resolve({ data: false, error: null });
+          }
           row.lockUntil = null;
           row.leaseToken = null;
           if (args.p_reauth === true) row.status = "reauth_required";
@@ -303,7 +363,10 @@ Deno.test("a 503 whose body quotes status=400 stays retryable and the next call 
   assertEquals(first.code, "refresh_failed");
   assertEquals(fake.row.status, "connected");
 
-  assertEquals(await getFreshOAuthCredential(deps, "anthropic"), { apiKey: ["api", "key", "from", "second", "access"].join("-") });
+  assertEquals(await getFreshOAuthCredential(deps, "anthropic"), {
+    apiKey: ["api", "key", "from", "second", "access"].join("-"),
+    revision: null,
+  });
 });
 
 Deno.test("a revoked refresh whose lease was replaced meanwhile is not reported as reauth_required", async () => {
@@ -545,7 +608,10 @@ Deno.test('a committed refresh claim with a lost response is recovered using the
   }) as typeof fetch } });
   const deps = { ...defaultCredentialDeps(admin), refresh: async () => ({ access: ["recovered"].join(""), refresh: crypto.randomUUID(), expires: Date.now() + 3600000 }),
     getApiKey: (_provider: unknown, creds: Record<string, unknown>) => String(creds.access) };
-  assertEquals(await getFreshOAuthCredential(deps, 'anthropic'), { apiKey: ["recovered"].join("") });
+  assertEquals(await getFreshOAuthCredential(deps, 'anthropic'), {
+    apiKey: ["recovered"].join(""),
+    revision: null,
+  });
   assertEquals(claims, 2);
   assertEquals(reads, 2);
   assertEquals(storedToken, null);
@@ -576,4 +642,375 @@ Deno.test("refresh failure redacts short opaque credentials from stored last_ref
   assertEquals(String(fail.args.p_error).includes(shortCred), false);
   assertEquals(String(fail.args.p_error).includes("key999"), false);
   assert(String(fail.args.p_error).includes("[REDACTED]"));
+});
+
+Deno.test("user scope dispatches to user RPCs with p_user_id and returns revision", async () => {
+  const fake = fakeAdmin({
+    credentials: { access: "user-access-1", refresh: "user-refresh-1", expires: 605_000 },
+    revision: 4,
+  });
+  const deps: CredentialDeps = {
+    ...testDeps(fake, {
+      refresh: async () => {
+        throw new Error("must not refresh fresh user credential");
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+
+  const result = await getFreshOAuthCredential(deps, "anthropic");
+  assertEquals(result, { apiKey: "api-key-from-user-access-1", revision: 4 });
+  assertEquals(fake.calls.map((c) => c.name), ["get_user_ai_oauth_credentials"]);
+  assertEquals(fake.calls[0].args.p_user_id, "user-1");
+
+  // Another user's scope sees nothing and never reads user-1's row.
+  const otherDeps: CredentialDeps = { ...deps, scope: { kind: "user", userId: "user-2" } };
+  const err = await assertRejects(() => getFreshOAuthCredential(otherDeps, "anthropic"), AiOAuthError);
+  assertEquals(err.code, "not_connected");
+});
+
+Deno.test("user scope expired credential uses user refresh RPCs and bumps revision", async () => {
+  const fake = fakeAdmin({
+    credentials: { access: "old-u", refresh: "old-u-r", expires: 5_000 },
+    revision: 2,
+  });
+  const deps: CredentialDeps = {
+    ...testDeps(fake),
+    scope: { kind: "user", userId: "user-1" },
+  };
+
+  const result = await getFreshOAuthCredential(deps, "openai-codex");
+  assertEquals(result, { apiKey: "api-key-from-fresh-access-for-old-u-r", revision: 3 });
+  assertEquals(fake.row.revision, 3);
+  assertEquals(
+    fake.calls.map((c) => c.name),
+    [
+      "get_user_ai_oauth_credentials",
+      "claim_user_ai_oauth_refresh",
+      "get_user_ai_oauth_credentials",
+      "complete_user_ai_oauth_refresh",
+      "get_user_ai_oauth_credentials",
+    ],
+  );
+  assert(fake.calls.every((c) => c.args.p_user_id === "user-1"));
+});
+
+Deno.test("user scope refresh failure and pre-rotation cancel use fail/release user RPCs", async () => {
+  const failFake = fakeAdmin({
+    credentials: { access: "old-u", refresh: "old-u-r", expires: 5_000 },
+    revision: 1,
+  });
+  const failDeps: CredentialDeps = {
+    ...testDeps(failFake, {
+      refresh: async () => {
+        throw new Error('HTTP request failed. status=400; url=https://x/token; body={"error":"invalid_grant"}');
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  const failErr = await assertRejects(() => getFreshOAuthCredential(failDeps, "anthropic"), AiOAuthError);
+  assertEquals(failErr.code, "reauth_required");
+  assertEquals(failFake.row.status, "reauth_required");
+  const failCall = failFake.calls.find((c) => c.name === "fail_user_ai_oauth_refresh");
+  assert(failCall !== undefined);
+  assertEquals(failCall.args.p_user_id, "user-1");
+
+  const controller = new AbortController();
+  const cancelFake = fakeAdmin({
+    credentials: { access: "old-u", refresh: "old-u-r", expires: 5_000 },
+    revision: 1,
+  });
+  const baseRpc = cancelFake.admin.rpc.bind(cancelFake.admin);
+  cancelFake.admin.rpc = async (name, args) => {
+    const res = await baseRpc(name, args);
+    if (name === "claim_user_ai_oauth_refresh") controller.abort();
+    return res;
+  };
+  const cancelDeps: CredentialDeps = {
+    ...testDeps(cancelFake, {
+      refresh: async () => {
+        throw new Error("must not rotate after abort");
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  await assertRejects(() => getFreshOAuthCredential(cancelDeps, "anthropic", controller.signal));
+  const releaseCall = cancelFake.calls.find((c) => c.name === "release_user_ai_oauth_refresh");
+  assert(releaseCall !== undefined);
+  assertEquals(releaseCall.args.p_user_id, "user-1");
+});
+
+Deno.test("forceRefreshOAuthCredential handles stale vs rotated revision, reauth_required, and non-refreshable openrouter", async () => {
+  // 1. OpenRouter is non-refreshable and touches no RPCs.
+  const orFake = fakeAdmin({
+    credentials: { access: "sk-or-1", refresh: "", expires: 8_640_000_000_000_000 },
+    revision: 1,
+  });
+  const orDeps: CredentialDeps = {
+    ...testDeps(orFake, {
+      refresh: async () => {
+        throw new Error("must not refresh openrouter");
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(orDeps, "openrouter", 1), {
+    refreshed: false,
+    nonRefreshable: true,
+  });
+  assertEquals(orFake.calls.length, 0);
+
+  // 2. Stored revision already newer than staleRevision returns newer credential without refreshing.
+  const rotatedFake = fakeAdmin({
+    credentials: { access: "newer-access", refresh: "newer-refresh", expires: 900_000 },
+    revision: 5,
+  });
+  let refreshCalls = 0;
+  const rotatedDeps: CredentialDeps = {
+    ...testDeps(rotatedFake, {
+      refresh: async () => {
+        refreshCalls++;
+        throw new Error("must not refresh when revision already rotated");
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(rotatedDeps, "anthropic", 4), {
+    refreshed: true,
+    apiKey: "api-key-from-newer-access",
+    revision: 5,
+  });
+  assertEquals(refreshCalls, 0);
+  assertEquals(rotatedFake.calls.map((c) => c.name), ["get_user_ai_oauth_credentials"]);
+
+  // 3. Matching staleRevision refreshes under lease even when expires is still in the future, reading back monotonic revision.
+  const staleFake = fakeAdmin({
+    credentials: { access: "revoked-access", refresh: "live-refresh", expires: 900_000 },
+    revision: 3,
+  });
+  const baseStaleRpc = staleFake.admin.rpc.bind(staleFake.admin);
+  staleFake.admin.rpc = async (name, args) => {
+    const res = await baseStaleRpc(name, args);
+    if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+      staleFake.row.revision = 11;
+    }
+    return res;
+  };
+  const staleDeps: CredentialDeps = {
+    ...testDeps(staleFake),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(staleDeps, "anthropic", 3), {
+    refreshed: true,
+    apiKey: "api-key-from-fresh-access-for-live-refresh",
+    revision: 11,
+  });
+  assertEquals(staleFake.row.revision, 11);
+
+  // 4. Post-claim revision bump releases the lease and returns the newer credential.
+  const postClaimFake = fakeAdmin({
+    credentials: { access: "old-access", refresh: "old-refresh", expires: 900_000 },
+    revision: 7,
+  });
+  const basePostClaimRpc = postClaimFake.admin.rpc.bind(postClaimFake.admin);
+  postClaimFake.admin.rpc = (name, args) => {
+    if (name === "claim_user_ai_oauth_refresh") {
+      postClaimFake.row.credentials = { access: "winner-access", refresh: "winner-refresh", expires: 900_000 };
+      postClaimFake.row.revision = 8;
+    }
+    return basePostClaimRpc(name, args);
+  };
+  const postClaimDeps: CredentialDeps = {
+    ...testDeps(postClaimFake, {
+      refresh: async () => {
+        throw new Error("must not refresh after post-claim revision bump");
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(postClaimDeps, "anthropic", 7), {
+    refreshed: true,
+    apiKey: "api-key-from-winner-access",
+    revision: 8,
+  });
+  assertEquals(postClaimFake.calls.filter((c) => c.name === "release_user_ai_oauth_refresh").length, 1);
+
+  // 5. Refresh invalid_grant marks reauth_required and returns { refreshed: false, reauthRequired: true }.
+  const revokedFake = fakeAdmin({
+    credentials: { access: "bad-access", refresh: "revoked-refresh", expires: 900_000 },
+    revision: 2,
+  });
+  const revokedDeps: CredentialDeps = {
+    ...testDeps(revokedFake, {
+      refresh: async () => {
+        throw new Error('HTTP request failed. status=400; url=https://x/token; body={"error":"invalid_grant"}');
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(revokedDeps, "anthropic", 2), {
+    refreshed: false,
+    reauthRequired: true,
+  });
+  assertEquals(revokedFake.row.status, "reauth_required");
+
+  // 6. Already reauth_required returns { refreshed: false, reauthRequired: true } without refreshing.
+  assertEquals(await forceRefreshOAuthCredential(revokedDeps, "anthropic", 2), {
+    refreshed: false,
+    reauthRequired: true,
+  });
+
+  // 7. Lost lease waits for winner to bump revision and returns the rotated credential.
+  const loserFake = fakeAdmin({
+    credentials: { access: "old-access", refresh: "old-refresh", expires: 900_000 },
+    revision: 10,
+    lockUntil: 5_400,
+  });
+  let waits = 0;
+  const loserDeps: CredentialDeps = {
+    ...testDeps(loserFake, {
+      refresh: async () => {
+        throw new Error("lease loser must not refresh");
+      },
+      sleep: async () => {
+        waits++;
+        if (waits === 2) {
+          loserFake.row.credentials = { access: "winner-2", refresh: "winner-2-r", expires: 900_000 };
+          loserFake.row.revision = 11;
+          loserFake.row.lockUntil = null;
+        }
+      },
+    }),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await forceRefreshOAuthCredential(loserDeps, "openai-codex", 10), {
+    refreshed: true,
+    apiKey: "api-key-from-winner-2",
+    revision: 11,
+  });
+});
+
+Deno.test("PRRT_kwDOTBx00c7A_YKB: post-save concurrent login returns paired key+revision, and transient post-save read failure drops revision", async () => {
+  // 1. Concurrent login lands between complete_user_ai_oauth_refresh and post-save reread:
+  //    both apiKey and revision must come from the replacement login snapshot.
+  for (const mode of ["proactive", "forced"] as const) {
+    const fake = fakeAdmin({
+      credentials: { access: "expired-access", refresh: "old-refresh", expires: mode === "proactive" ? 5_000 : 900_000 },
+      revision: 3,
+    });
+    const baseRpc = fake.admin.rpc.bind(fake.admin);
+    let saveDone = false;
+    fake.admin.rpc = async (name, args) => {
+      if (name === "get_user_ai_oauth_credentials" && saveDone) {
+        fake.row.credentials = { access: "new-login-access", refresh: "new-login-refresh", expires: 900_000 };
+        fake.row.revision = 42;
+      }
+      const res = await baseRpc(name, args);
+      if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+        saveDone = true;
+      }
+      return res;
+    };
+    const deps: CredentialDeps = {
+      ...testDeps(fake),
+      scope: { kind: "user", userId: "user-1" },
+    };
+
+    const result = mode === "proactive"
+      ? await getFreshOAuthCredential(deps, "anthropic")
+      : await forceRefreshOAuthCredential(deps, "anthropic", 3);
+    assertEquals(result, {
+      ...(mode === "forced" ? { refreshed: true } : {}),
+      apiKey: "api-key-from-new-login-access",
+      revision: 42,
+    });
+  }
+
+  // 2. Post-save get_user_ai_oauth_credentials error never pairs rotated key with an
+  //    unverified revision and never calls fail_user_ai_oauth_refresh on the settled lease.
+  const transientFake = fakeAdmin({
+    credentials: { access: "expired-access", refresh: "old-refresh", expires: 5_000 },
+    revision: 3,
+  });
+  const baseTransientRpc = transientFake.admin.rpc.bind(transientFake.admin);
+  let transientSaved = false;
+  let transientReadFailed = false;
+  transientFake.admin.rpc = async (name, args) => {
+    if (name === "get_user_ai_oauth_credentials" && transientSaved && !transientReadFailed) {
+      transientReadFailed = true;
+      return { data: null, error: { message: "transient post-save error" } } as unknown as { data: unknown; error: null };
+    }
+    const res = await baseTransientRpc(name, args);
+    if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+      transientSaved = true;
+    }
+    return res;
+  };
+  const transientDeps: CredentialDeps = {
+    ...testDeps(transientFake),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await getFreshOAuthCredential(transientDeps, "anthropic"), {
+    apiKey: "api-key-from-fresh-access-for-old-refresh",
+    revision: null,
+  });
+  assertEquals(transientFake.calls.filter((c) => c.name === "fail_user_ai_oauth_refresh").length, 0);
+  assertEquals(transientFake.row.status, "connected");
+});
+
+Deno.test("PRRT_kwDOTBx00c7A_YJ9: complete, fail, release, and post-save reread settle through settlementAdmin when request admin aborts", async () => {
+  const fake = fakeAdmin({
+    credentials: { access: "expired-access", refresh: "old-refresh", expires: 5_000 },
+    revision: 7,
+  });
+  const primaryCalls: string[] = [];
+  const settlementCalls: string[] = [];
+  let rotationStarted = false;
+
+  const requestAdmin = {
+    rpc(name: string, args: Record<string, unknown>) {
+      primaryCalls.push(name);
+      if (rotationStarted) {
+        const aborted = Promise.reject(new DOMException("request aborted", "AbortError"));
+        return Object.assign(aborted, { abortSignal: () => aborted });
+      }
+      const p = fake.admin.rpc(name, args);
+      return Object.assign(p, { abortSignal: () => p });
+    },
+    from: fake.admin.from.bind(fake.admin),
+  };
+
+  const settlementAdmin = {
+    rpc(name: string, args: Record<string, unknown>) {
+      settlementCalls.push(name);
+      const p = fake.admin.rpc(name, args);
+      return Object.assign(p, { abortSignal: () => p });
+    },
+    from: fake.admin.from.bind(fake.admin),
+  };
+
+  const deps: CredentialDeps = {
+    admin: requestAdmin as never,
+    settlementAdmin: settlementAdmin as never,
+    scope: { kind: "user", userId: "user-1" },
+    refresh: async (_provider, refreshToken) => {
+      rotationStarted = true;
+      return {
+        access: `rotated-access-from-${refreshToken}`,
+        refresh: "rotated-refresh-2",
+        expires: 900_000,
+      };
+    },
+    getApiKey: (_provider, creds) => `api-key-from-${creds.access}`,
+    now: () => 5_000,
+    sleep: async () => {},
+  };
+
+  const result = await getFreshOAuthCredential(deps, "anthropic");
+  assertEquals(result, {
+    apiKey: "api-key-from-rotated-access-from-old-refresh",
+    revision: 8,
+  });
+  assertEquals(primaryCalls, ["get_user_ai_oauth_credentials", "claim_user_ai_oauth_refresh", "get_user_ai_oauth_credentials"]);
+  assertEquals(settlementCalls, ["complete_user_ai_oauth_refresh", "get_user_ai_oauth_credentials"]);
 });

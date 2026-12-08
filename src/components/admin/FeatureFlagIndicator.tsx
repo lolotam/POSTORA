@@ -63,6 +63,7 @@ const FLAG_LABELS: Record<keyof FeatureFlags, string> = {
   commentManager: "Comment Manager",
   commentWorkflow: "Comment Workflow",
   byokProviders: "Your AI providers",
+  userAiOAuth: "User AI Sign-In",
   youtubeComments: "YouTube Comments",
   leadsCrm: "Leads CRM",
   audienceHub: "Audience & Contacts",

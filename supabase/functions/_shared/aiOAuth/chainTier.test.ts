@@ -12,6 +12,7 @@ import {
   OAUTH_CATALOG_CACHE_TTL_MS,
   OAUTH_CATALOG_READ_TIMEOUT_MS,
 } from "./chainTier.ts";
+import { clearProviderEndpointCache } from "../providerEndpoint.ts";
 import { defaultCredentialDeps, type CredentialDeps } from "./credentials.ts";
 import { defaultPiCallDeps, type PiCallDeps } from "./piCall.ts";
 
@@ -1363,4 +1364,248 @@ Deno.test("PRRT_kwDOTBx00c6_vvDT: null-provider misses keep request-start sequen
     assertEquals(await isActiveOAuthTierModel(missingProviderAdmin as never, "claude", "not-a-bundled-model"), false);
     assertEquals(modelReads, 0, "null provider must short-circuit before reading ai_models");
   }
+});
+
+Deno.test("user-scope callOAuthTier reads user flags, drops Codex output caps, skips tools before I/O, and never touches platform tables", async () => {
+  const userId = "user-oauth-1";
+  const makeUserAdmin = (opts: {
+    flagValue?: unknown;
+    override?: Record<string, unknown> | null;
+    allowList?: unknown;
+    failTable?: string;
+    credData?: Record<string, unknown>;
+    refreshData?: { access: string; refresh: string; expires: number };
+  }) => {
+    const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const tablesRead: string[] = [];
+    return {
+      rpcCalls,
+      tablesRead,
+      admin: {
+        from(table: string) {
+          tablesRead.push(table);
+          if (table === "ai_providers" || table === "ai_models" || table === "system_settings") {
+            throw new Error(`user scope must not read platform table ${table}`);
+          }
+          let eqKey: unknown;
+          const q = {
+            select: () => q,
+            eq: (col: string, val: unknown) => {
+              if (col === "key") eqKey = val;
+              return q;
+            },
+            abortSignal: () => q,
+            maybeSingle: async () => {
+              if (opts.failTable === table) return { data: null, error: { message: "db error" } };
+              if (table === "app_settings") {
+                if (eqKey === "feature_user_ai_oauth") return { data: { value: opts.flagValue ?? true }, error: null };
+                if (eqKey === "user_ai_oauth_providers") {
+                  return {
+                    data: {
+                      value: opts.allowList ?? ["anthropic", "openai-codex", "openrouter", "kimi-coding", "minimax-code", "zai-coding"],
+                    },
+                    error: null,
+                  };
+                }
+              }
+              if (table === "user_feature_overrides") {
+                return { data: opts.override ?? null, error: null };
+              }
+              return { data: null, error: null };
+            },
+          };
+          return q;
+        },
+        rpc(name: string, args: Record<string, unknown>) {
+          rpcCalls.push({ name, args });
+          if (name === "get_user_ai_oauth_credentials") {
+            const res = Promise.resolve({
+              data: opts.credData ?? {
+                status: "connected",
+                access: "user-tok-1",
+                refresh: "user-ref-1",
+                expires: Date.now() + 600_000,
+                revision: 4,
+              },
+              error: null,
+            });
+            return Object.assign(res, { abortSignal: () => res });
+          }
+          if (name === "claim_user_ai_oauth_refresh") {
+            const res = Promise.resolve({ data: true, error: null });
+            return Object.assign(res, { abortSignal: () => res });
+          }
+          if (name === "complete_user_ai_oauth_refresh") {
+            const res = Promise.resolve({ data: true, error: null });
+            return Object.assign(res, { abortSignal: () => res });
+          }
+          const res = Promise.resolve({ data: null, error: null });
+          return Object.assign(res, { abortSignal: () => res });
+        },
+      },
+    };
+  };
+
+  // 1. Tool-bearing request refuses before any DB read or credential fetch.
+  const toolFake = makeUserAdmin({});
+  const toolOutcome = await callOAuthTier(
+    toolFake.admin as never,
+    { provider: "claude", model: "claude-sonnet-4-5" },
+    {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "ping", description: "p", parameters: { type: "object", properties: {} } } }],
+    },
+    5_000,
+    { scope: { kind: "user", userId } },
+  );
+  assertEquals(toolOutcome, { error: "oauth_tools_unsupported" });
+  assertEquals(toolFake.tablesRead, []);
+  assertEquals(toolFake.rpcCalls, []);
+
+  // 2. DB read failure on app_settings or user_feature_overrides throws (Rule 3).
+  for (const failTable of ["app_settings", "user_feature_overrides"]) {
+    const failing = makeUserAdmin({ failTable });
+    await assertRejects(
+      () =>
+        callOAuthTier(
+          failing.admin as never,
+          { provider: "claude", model: "claude-sonnet-4-5" },
+          { messages: [{ role: "user", content: "hi" }] },
+          5_000,
+          { scope: { kind: "user", userId } },
+        ),
+      Error,
+    );
+  }
+
+  // 3. Invalid model id rejected; provider removed from allow-list returns oauth_provider_disabled.
+  const invalidModel = await callOAuthTier(
+    makeUserAdmin({}).admin as never,
+    { provider: "claude", model: "bad model with spaces" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    { scope: { kind: "user", userId } },
+  );
+  assertEquals(invalidModel, { error: "oauth_model_unsupported" });
+
+  const disallowed = await callOAuthTier(
+    makeUserAdmin({ allowList: ["openrouter"] }).admin as never,
+    { provider: "claude", model: "claude-sonnet-4-5" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    { scope: { kind: "user", userId } },
+  );
+  assertEquals(disallowed, { error: "oauth_provider_disabled" });
+
+  // 4. User openai-codex drops max_tokens & max_completion_tokens and succeeds with live model ID.
+  let seenCodexMaxTokens: number | undefined;
+  let seenCodexModel = "";
+  const codexOutcome = await callOAuthTier(
+    makeUserAdmin({ flagValue: "true" }).admin as never,
+    { provider: "openai", model: "gpt-5.4-codex-live" },
+    { messages: [{ role: "user", content: "hi" }], max_tokens: 500, max_completion_tokens: 400 },
+    5_000,
+    {
+      scope: { kind: "user", userId },
+      pi: {
+        getModel: (p, m) => ({ provider: p, id: m }),
+        complete: async (model, _ctx, opts) => {
+          seenCodexModel = (model as { id: string }).id;
+          seenCodexMaxTokens = opts.maxTokens;
+          return { content: [{ type: "text", text: "ok" }], stopReason: "stop", usage: { input: 1, output: 1, totalTokens: 2 } };
+        },
+      },
+    },
+  );
+  assert("response" in codexOutcome);
+  assertEquals(seenCodexModel, "gpt-5.4-codex-live");
+  assertEquals(seenCodexMaxTokens, undefined);
+});
+
+Deno.test("user-scope callOAuthTier refreshes once on 401/403 and returns oauth_credential_rejected with revision if still rejected", async () => {
+  const userId = "user-oauth-retry";
+  let storedRev = 7;
+  let storedAccess = "stale-tok";
+  let refreshCount = 0;
+  const credDeps: CredentialDeps = {
+    admin: {
+      rpc(name: string) {
+        if (name === "get_user_ai_oauth_credentials") {
+          const res = Promise.resolve({
+            data: { status: "connected", access: storedAccess, refresh: "ref-tok", expires: Date.now() + 600_000, revision: storedRev },
+            error: null,
+          });
+          return Object.assign(res, { abortSignal: () => res });
+        }
+        if (name === "claim_user_ai_oauth_refresh" || name === "complete_user_ai_oauth_refresh") {
+          if (name === "complete_user_ai_oauth_refresh") storedRev += 1;
+          const res = Promise.resolve({ data: true, error: null });
+          return Object.assign(res, { abortSignal: () => res });
+        }
+        const res = Promise.resolve({ data: null, error: null });
+        return Object.assign(res, { abortSignal: () => res });
+      },
+    } as never,
+    scope: { kind: "user", userId },
+    refresh: async () => {
+      refreshCount++;
+      storedAccess = "fresh-tok";
+      return { access: "fresh-tok", refresh: "ref-tok-2", expires: Date.now() + 600_000 };
+    },
+    getApiKey: (_p, creds) => String(creds.access),
+    now: () => Date.now(),
+    sleep: async () => {},
+  };
+
+  // Case A: 401 -> forceRefresh succeeds -> retry returns 200.
+  const keysSeen: string[] = [];
+  const recovered = await callOAuthTier(
+    undefined,
+    { provider: "claude", model: "claude-sonnet-4-5" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    {
+      scope: { kind: "user", userId },
+      enabled: async () => true,
+      providerActive: async () => true,
+      credentials: credDeps,
+      pi: {
+        getModel: (p, m) => ({ provider: p, id: m }),
+        complete: async (_m, _c, opts) => {
+          keysSeen.push(opts.apiKey);
+          if (opts.apiKey === "stale-tok") {
+            return { content: [], stopReason: "error", errorMessage: "HTTP status=401 unauthorized" };
+          }
+          return { content: [{ type: "text", text: "recovered" }], stopReason: "stop", usage: { input: 1, output: 1, totalTokens: 2 } };
+        },
+      },
+    },
+  );
+  assert("response" in recovered);
+  assertEquals(keysSeen, ["stale-tok", "fresh-tok"]);
+  assertEquals(refreshCount, 1);
+
+  // Case B: retry still returns 403 -> oauth_credential_rejected with bumped revision 8.
+  const stillRejected = await callOAuthTier(
+    undefined,
+    { provider: "claude", model: "claude-sonnet-4-5" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    {
+      scope: { kind: "user", userId },
+      enabled: async () => true,
+      providerActive: async () => true,
+      credentials: credDeps,
+      pi: {
+        getModel: (p, m) => ({ provider: p, id: m }),
+        complete: async () => ({ content: [], stopReason: "error", errorMessage: "HTTP status=403 forbidden" }),
+      },
+    },
+  );
+  assertEquals(stillRejected, {
+    error: "oauth_credential_rejected",
+    upstreamStatus: 403,
+    credentialRevision: 9,
+  });
+  clearProviderEndpointCache();
 });

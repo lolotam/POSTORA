@@ -2,7 +2,7 @@ import { complete, stream, getModel } from "npm:@mariozechner/pi-ai@0.73.1";
 import { redactProviderError, redactSensitiveTokens, sanitizeErrorCode, sanitizeHeaderValue } from "../ai-routing-errors.ts";
 import { OAUTH_PROVIDER_CODE, supportsOAuthToolTransport, type OAuthProviderId } from "./clients.ts";
 import { CODEX_CLIENT_VERSION, resolveOAuthModelTemplate } from "./models.ts";
-import { needsToolTransport, OAuthContinuation, parseArguments, ToolContractError, toolDefinitions, toToolContext, validatedTranscript, type TranscriptMessage } from "./toolTranscript.ts";
+import { needsToolTransport, OAuthContinuation, type OAuthCredentialScope, parseArguments, ToolContractError, toolDefinitions, toToolContext, validatedTranscript, type TranscriptMessage } from "./toolTranscript.ts";
 import { raceSignal } from "../deadline.ts";
 export { raceSignal } from "../deadline.ts";
 
@@ -18,11 +18,51 @@ export class UpstreamHttpError extends Error {
   }
 }
 
-const OPENAI_COMPAT_ENDPOINTS: Partial<Record<OAuthProviderId, string>> = {
+export const CODING_PLAN_ENDPOINTS = {
+  moonshot: "https://api.kimi.ai/coding/v1/chat/completions",
   "kimi-coding": "https://api.kimi.ai/coding/v1/chat/completions",
+  minimax: "https://api.minimax.io/v1/chat/completions",
   "minimax-code": "https://api.minimax.io/v1/chat/completions",
+  zai: "https://api.z.ai/api/coding/paas/v4/chat/completions",
   "zai-coding": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+} as const;
+
+const OPENAI_COMPAT_ENDPOINTS: Partial<Record<OAuthProviderId, string>> = {
+  "kimi-coding": CODING_PLAN_ENDPOINTS["kimi-coding"],
+  "minimax-code": CODING_PLAN_ENDPOINTS["minimax-code"],
+  "zai-coding": CODING_PLAN_ENDPOINTS["zai-coding"],
 };
+
+export function codingPlanOAuthProvider(provider: string): "kimi-coding" | "zai-coding" | "minimax-code" | null {
+  if (provider === "moonshot" || provider === "kimi-coding") return "kimi-coding";
+  if (provider === "zai" || provider === "zai-coding") return "zai-coding";
+  if (provider === "minimax" || provider === "minimax-code") return "minimax-code";
+  return null;
+}
+
+/**
+ * Shared text-only bearer transport for Kimi Code, GLM Coding Plan, and MiniMax
+ * Coding Plan so both user API keys and user OAuth credentials share identical
+ * fixed endpoints, redirect refusal, MiniMax reasoning_split, and <think> stripping.
+ */
+export async function callCodingPlanBearer(
+  provider: string,
+  modelId: string,
+  openAiBody: Record<string, unknown>,
+  apiKey: string,
+  timeoutMs: number,
+  outerSignal?: AbortSignal,
+): Promise<Response> {
+  const oauthProvider = codingPlanOAuthProvider(provider);
+  if (!oauthProvider) {
+    throw new Error(`Unsupported coding-plan provider: ${provider}`);
+  }
+  const deps = defaultPiCallDeps({ allowedModels: { [oauthProvider]: [modelId] } });
+  return await callPiOAuth(deps, oauthProvider, modelId, openAiBody, apiKey, timeoutMs, outerSignal, {
+    toolsEnabled: false,
+    scope: "user",
+  });
+}
 
 function isOAuthProviderId(value: string): value is OAuthProviderId {
   return Object.hasOwn(OAUTH_PROVIDER_CODE, value);
@@ -521,8 +561,9 @@ export async function callPiOAuth(
   apiKey: string,
   timeoutMs: number,
   outerSignal?: AbortSignal,
-  options: { toolsEnabled?: boolean; continuation?: OAuthContinuation } = {},
+  options: { toolsEnabled?: boolean; continuation?: OAuthContinuation; scope?: OAuthCredentialScope } = {},
 ): Promise<Response> {
+  const scope: OAuthCredentialScope = options.scope ?? "platform";
   // Only a server-authorized subscription transport may carry tool work. Preflight
   // runs before model/provider I/O; callers cannot enable it through the body.
   const toolMode = needsToolTransport(openAiBody) || options.toolsEnabled === true;
@@ -536,7 +577,7 @@ export async function callPiOAuth(
   try {
     const signal = outerSignal ? AbortSignal.any([outerSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
     signal.throwIfAborted();
-    const work = deps.complete(model, toolMode ? toToolContext(openAiBody, provider, modelId, options.continuation) : toPiContext(openAiBody), {
+    const work = deps.complete(model, toolMode ? toToolContext(openAiBody, provider, modelId, options.continuation, scope) : toPiContext(openAiBody), {
       apiKey,
       // The caller's budget and the request's own timeout: the tighter one wins.
       signal,
@@ -548,8 +589,8 @@ export async function callPiOAuth(
     signal.throwIfAborted();
 
     if (toolMode) {
-      const message = validatedAssistant(assistant, openAiBody, { provider, modelId, continuation: options.continuation }, apiKey);
-      options.continuation?.remember(provider, modelId, message, assistant as unknown as Record<string, unknown>);
+      const message = validatedAssistant(assistant, openAiBody, { provider, modelId, continuation: options.continuation, scope }, apiKey);
+      options.continuation?.remember(provider, modelId, message, assistant as unknown as Record<string, unknown>, scope);
       const shaped = JSON.parse(openAiShape("", assistant.usage));
       shaped.choices = [{ message, finish_reason: assistant.stopReason === "toolUse" ? "tool_calls" : "stop" }];
       return Response.json(shaped);
@@ -620,10 +661,11 @@ export function preflightPiRequest(provider: OAuthProviderId, body: Record<strin
 function validatedAssistant(
   assistant: PiAssistant,
   body: Record<string, unknown>,
-  options: { provider: OAuthProviderId; modelId: string; continuation?: OAuthContinuation },
+  options: { provider: OAuthProviderId; modelId: string; continuation?: OAuthContinuation; scope?: OAuthCredentialScope },
   apiKey: string,
 ): TranscriptMessage {
   const { provider, modelId, continuation } = options;
+  const scope: OAuthCredentialScope = options.scope ?? "platform";
   if (assistant.errorMessage) {
     const fullRedacted = redactSensitiveTokens(assistant.errorMessage, apiKey);
     throw new ToolContractError(
@@ -653,7 +695,7 @@ function validatedAssistant(
     else if (part.type === "toolCall" && typeof part.id === "string" && (provider === "openai-codex" ? /^[a-zA-Z0-9_-]{1,200}\|[a-zA-Z0-9_-]{1,200}$/ : /^[a-zA-Z0-9_-]{1,200}$/).test(part.id) && typeof part.name === "string" && allowed.has(part.name) && !oldIds.has(part.id)) {
       try {
         const identity = provider === "openai-codex" ? part.id.split("|")[0] : part.id;
-        if (ids.has(identity) || (provider === "openai-codex" && continuation?.hasCodexCall(modelId, identity))) {
+        if (ids.has(identity) || (provider === "openai-codex" && continuation?.hasCodexCall(modelId, identity, scope))) {
           throw new ToolContractError("response_invalid", "duplicate tool call id");
         }
         const args = JSON.stringify(part.arguments);
