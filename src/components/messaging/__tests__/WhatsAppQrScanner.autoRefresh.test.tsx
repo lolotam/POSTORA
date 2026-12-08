@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
@@ -1264,5 +1265,363 @@ describe("WhatsAppQrScanner expiry", () => {
         options?.body?.social_account_id === "acc-2" && options?.body?.refresh_qr === true,
     );
     expect(renewalsForSecondAccount).toHaveLength(0);
+  });
+
+  // ---- Issue #689: the scanner's own lifecycle around a missing session ----
+
+  const MISSING_ACCOUNT_TEXT = "WhatsApp Direct QR account not found";
+  const TERMINAL_CARD_TEXT =
+    "This WhatsApp setup session is no longer available. Close this dialog and restart setup.";
+
+  /** The refusal the bridge answers a poll for a deleted account with. */
+  function missingAccountRefusal() {
+    return Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+      context: new Response(JSON.stringify({ error: MISSING_ACCOUNT_TEXT }), { status: 404 }),
+    });
+  }
+
+  /** A refusal that is not the missing account: the status alone must not decide. */
+  function otherRefusal(body: string, status: number) {
+    return Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+      context: new Response(body, { status }),
+    });
+  }
+
+  it("cancels the pending completion and shows the terminal card when the bridge answers 404 for the deleted account (issue #689)", async () => {
+    // The account row was deleted while the scanner was polling. The bridge
+    // refuses the poll with 404 and its own text, and the completion that an
+    // earlier "open" armed must be dropped with it.
+    let resolveFirstPoll!: (value: unknown) => void;
+    const firstPoll = new Promise((resolve) => {
+      resolveFirstPoll = resolve;
+    });
+    let pollCount = 0;
+
+    invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "get_qr_status") {
+        pollCount += 1;
+        if (pollCount === 1) return firstPoll;
+        return { data: null, error: missingAccountRefusal() };
+      }
+      return { data: {}, error: null };
+    });
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    // The first answer lands late, so the completion is armed just before the
+    // next poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1900);
+    });
+    await act(async () => {
+      resolveFirstPoll({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // The next poll finds the account gone, inside the completion window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(pollCount).toBe(2);
+    expect(screen.getByText(TERMINAL_CARD_TEXT)).toBeInTheDocument();
+
+    // Well past the 1.5s the completion would have fired in.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "an unrelated 404 body",
+      refusal: () => otherRefusal(JSON.stringify({ error: "Not Found" }), 404),
+    },
+    {
+      label: "a gateway HTML 404",
+      refusal: () => otherRefusal("<html>Not Found</html>", 404),
+    },
+    {
+      label: "a 500 carrying the missing-account text",
+      refusal: () => otherRefusal(JSON.stringify({ error: MISSING_ACCOUNT_TEXT }), 500),
+    },
+  ])("does not treat $label as a missing account (issue #689)", async ({ refusal }) => {
+    // The status alone must never decide: only the bridge's own text does.
+    let pollCount = 0;
+    invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "get_qr_status") {
+        pollCount += 1;
+        return { data: null, error: refusal() };
+      }
+      return { data: {}, error: null };
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The refusal stays a transient failure: the scanner keeps waiting.
+    expect(screen.queryByText(TERMINAL_CARD_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByText("Edge Function returned a non-2xx status code")).toBeInTheDocument();
+
+    // And the polling carries on.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(2);
+    expect(screen.queryByText(TERMINAL_CARD_TEXT)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      label: "the terminal answer",
+      settleFirst: (resolve: (value: unknown) => void) =>
+        resolve({ data: { qr: null, state: "instance_not_found" }, error: null }),
+    },
+    {
+      label: "the missing-account refusal",
+      settleFirst: (resolve: (value: unknown) => void) =>
+        resolve({ data: null, error: missingAccountRefusal() }),
+    },
+  ])(
+    "applies the missing-session answer that lands after a newer open answer ($label, issue #689)",
+    async ({ settleFirst }) => {
+      // The older poll was issued first but reaches the bridge last. Its terminal
+      // answer must not be dropped by the sequence watermark that the newer
+      // answer moved forward.
+      let resolveFirstPoll!: (value: unknown) => void;
+      const firstPoll = new Promise((resolve) => {
+        resolveFirstPoll = resolve;
+      });
+      let resolveSecondPoll!: (value: unknown) => void;
+      const secondPoll = new Promise((resolve) => {
+        resolveSecondPoll = resolve;
+      });
+      let pollCount = 0;
+
+      invoke.mockImplementation((_name: string, options: { body: { action?: string } }) => {
+        if (options.body.action === "get_qr_status") {
+          pollCount += 1;
+          if (pollCount === 1) return firstPoll;
+          if (pollCount === 2) return secondPoll;
+        }
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      const onComplete = vi.fn();
+      render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+      // The second poll is issued while the first one is still in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(pollCount).toBe(2);
+
+      // The newer poll reports the session is open: it arms the completion.
+      await act(async () => {
+        resolveSecondPoll({ data: { qr: null, state: "open" }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // The older poll reports the session is gone, inside the completion window.
+      await act(async () => {
+        settleFirst(resolveFirstPoll);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByText(TERMINAL_CARD_TEXT)).toBeInTheDocument();
+
+      // Well past the 1.5s the completion would have fired in.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(onComplete).not.toHaveBeenCalled();
+    },
+  );
+
+  /** Suspends forever, so the boundary above it hides whatever it already mounted. */
+  function NeverResolves(): null {
+    throw new Promise(() => {});
+  }
+
+  /** The scanner inside a <Suspense> boundary, with a sibling that can suspend it. */
+  function SuspenseHarness({ suspend, onComplete }: { suspend: boolean; onComplete: () => void }) {
+    return (
+      <Suspense fallback={<div data-testid="suspense-fallback" />}>
+        <WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />
+        {suspend ? <NeverResolves /> : null}
+      </Suspense>
+    );
+  }
+
+  it("keeps polling across a <Suspense> hide and reveal (issue #689)", async () => {
+    // React 18 hides a mounted subtree when a <Suspense> boundary above it
+    // suspends: the layout cleanups run without an unmount, and the reveal runs
+    // the layout setups again. The intervals must come back with it.
+    let pollCount = 0;
+    invoke.mockImplementation(async () => {
+      pollCount += 1;
+      return { data: { qr: "stored-qr", state: "connecting" }, error: null };
+    });
+
+    const onComplete = vi.fn();
+    const { rerender } = render(<SuspenseHarness suspend={false} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // The boundary suspends: the scanner is hidden and its intervals are dropped.
+    rerender(<SuspenseHarness suspend={true} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("suspense-fallback")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    // Nothing polls while the scanner is hidden.
+    expect(pollCount).toBe(1);
+
+    // The boundary resolves: the scanner is revealed and its intervals are back.
+    rerender(<SuspenseHarness suspend={false} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByTestId("suspense-fallback")).not.toBeInTheDocument();
+    expect(pollCount).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    // The polling and the countdown both run again.
+    expect(pollCount).toBe(3);
+    expect(screen.queryByText("45s remaining")).not.toBeInTheDocument();
+  });
+
+  it("re-arms the completion that a <Suspense> hide interrupted (issue #689)", async () => {
+    // The "open" answer armed the completion 1.5s later. The boundary suspends
+    // before it fires, and the reveal must arm it again instead of leaving the
+    // owner waiting on a session that is already connected.
+    invoke.mockImplementation(async () => ({ data: { qr: null, state: "open" }, error: null }));
+
+    const onComplete = vi.fn();
+    const { rerender } = render(<SuspenseHarness suspend={false} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The boundary suspends before the completion fires.
+    rerender(<SuspenseHarness suspend={true} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+
+    // The reveal polls again, and the completion is armed again.
+    rerender(<SuspenseHarness suspend={false} onComplete={onComplete} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases an in-flight QR refresh that settles while hidden under <Suspense> so polling resumes on reveal (issue #689)", async () => {
+    let pollCount = 0;
+    let resolveRefresh!: (value: unknown) => void;
+    const refreshDeferred = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => {
+      pollCount += 1;
+      if (options.body.refresh_qr) return refreshDeferred;
+      return { data: { qr: "stored-qr", state: "connecting" }, error: null };
+    });
+
+    const { rerender } = render(<SuspenseHarness suspend={false} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // Start a manual QR refresh that stays in flight when <Suspense> hides the subtree.
+    fireEvent.click(screen.getByRole("button", { name: /refresh qr code/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(2);
+    expect(screen.getByRole("button", { name: /refresh qr code/i })).toBeDisabled();
+
+    rerender(<SuspenseHarness suspend={true} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("suspense-fallback")).toBeInTheDocument();
+
+    // The refresh settles while hidden: its lock and disabled state must not stay wedged.
+    await act(async () => {
+      resolveRefresh({ data: { qr: "fresh-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    rerender(<SuspenseHarness suspend={false} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(3);
+    expect(screen.getByRole("button", { name: /refresh qr code/i })).not.toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(4);
+  });
+
+  it("drops an unrelated 404 failure whose response stream finishes after switching accounts (issue #689)", async () => {
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const delayedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    const delayed404 = Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+      context: new Response(delayedStream, { status: 404 }),
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { social_account_id?: string } }) => {
+      if (options.body.social_account_id === "acc-1") {
+        return { data: null, error: delayed404 };
+      }
+      return { data: { qr: "acc2-qr", state: "connecting" }, error: null };
+    });
+
+    const { rerender } = render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    rerender(<WhatsAppQrScanner socialAccountId="acc-2" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Finish streaming the stale account's unrelated 404 after switching to acc-2.
+    await act(async () => {
+      streamController.enqueue(encoder.encode(JSON.stringify({ error: "Not Found" })));
+      streamController.close();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.queryByText("Edge Function returned a non-2xx status code")).not.toBeInTheDocument();
+    expect(screen.queryByText(TERMINAL_CARD_TEXT)).not.toBeInTheDocument();
   });
 });

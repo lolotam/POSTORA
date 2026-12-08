@@ -21,6 +21,15 @@ export const WHATSAPP_DIRECT_QR_CONNECTION_CONFLICT = "direct_qr_connection_conf
 export const WHATSAPP_WORKSPACE_MISSING = "workspace_missing";
 
 /**
+ * The Direct QR account row is gone.
+ *
+ * The bridge answers a poll for a deleted Direct QR account with HTTP 404 and
+ * this text, so the text is the only thing that tells that refusal apart from
+ * another 404 (a gateway's HTML page, a route that does not exist).
+ */
+export const WHATSAPP_DIRECT_QR_ACCOUNT_NOT_FOUND = "WhatsApp Direct QR account not found";
+
+/**
  * Postgres' SQLSTATE for a row it could not lock: another transaction holds it. The
  * browser sees it as a 500, so only the code in the body says the row was locked.
  *
@@ -208,4 +217,23 @@ export async function readBridgeRefusalCode(
   if (typeof message === "string" && message) return message;
   const bodyError = (outcome.data as { error?: unknown } | null | undefined)?.error;
   return typeof bodyError === "string" && bodyError ? bodyError : null;
+}
+
+/**
+ * Whether a refused bridge call says the Direct QR account is gone.
+ *
+ * The status alone is never enough: a gateway and a proxy answer 404 as well,
+ * and their bodies say nothing about the account. Only a 404 whose body carries
+ * the bridge's own text is the missing account.
+ */
+export async function isDirectQrAccountNotFoundError(
+  outcome: {
+    data?: unknown;
+    error?: unknown;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<boolean> {
+  const status = (outcome.error as { context?: { status?: unknown } } | null)?.context?.status;
+  if (status !== 404) return false;
+  return (await readBridgeRefusalCode(outcome, options)) === WHATSAPP_DIRECT_QR_ACCOUNT_NOT_FOUND;
 }
