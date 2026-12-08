@@ -7,6 +7,7 @@ import {
   accountTiming,
   applyDeferredRowCasFilters,
   checkpointDeferredContainer,
+  claimDeferredExecution,
   claimFollowUps,
   FOLLOW_UP_REQUEST_MS,
   followUpTimeoutMs,
@@ -259,6 +260,9 @@ Deno.test("a resumed run before the deadline moves the next check out and keeps 
     ["response_data->deferred->>followups_started_at", null],
     ["response_data->deferred->>terminal_error_message", null],
     ["response_data->deferred->>publish_outcome", null],
+    ["response_data->deferred->>execution_id", null],
+    ["response_data->deferred->>execution_claimed_until", null],
+    ["response_data->deferred->>publish_attempt_id", null],
     ["response_data->unrecorded_story->>id", null],
     ["response_data->unrecorded_story->>url", null],
   ]);
@@ -688,6 +692,7 @@ function casRowDb(
   onBeforeUpdate?: (attempt: number, row: { id: string; status: string; response_data: Record<string, unknown> }) => void,
   opts: {
     updateError?: string;
+    commitBeforeErrorOnAttempt?: number;
     onAfterUpdateSuccess?: (row: { id: string; status: string; response_data: Record<string, unknown> }) => void;
   } = {},
 ) {
@@ -719,7 +724,16 @@ function casRowDb(
           select: () => {
             updateAttempt += 1;
             onBeforeUpdate?.(updateAttempt, row);
-            if (opts.updateError) {
+            if (opts.commitBeforeErrorOnAttempt === updateAttempt) {
+              const matches = filters.every(({ column, op, expected }) =>
+                matchesPgCasFilter(row, column, op, expected)
+              );
+              if (matches && values.response_data) {
+                row = { ...row, response_data: structuredClone(values.response_data) };
+              }
+              return Promise.resolve({ data: null, error: { message: opts.updateError ?? "commit error" } });
+            }
+            if (opts.updateError && opts.commitBeforeErrorOnAttempt === undefined) {
               return Promise.resolve({ data: null, error: { message: opts.updateError } });
             }
             const matches = filters.every(({ column, op, expected }) =>
@@ -1730,19 +1744,36 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     }
   });
 
-  await test.step("no-op fast path uses 1 read and 0 writes when remaining lease >= MIN_CAROUSEL_PUBLISH_LEASE_MS", async () => {
-    const { db, getCounts } = casRowDb({
+  await test.step("claims the one send with an exclusive publish_attempt_id under CAS", async () => {
+    const { db, getCounts, getRow } = casRowDb({
       id: "pp-1",
       status: "pending",
       response_data: { deferred: execution, account_username: "th_user" },
     });
     const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
     assertEquals(res.ok, true);
-    assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 1 });
+    const expectedRenewed = new Date(NOW.getTime() + GIVE_UP_LEASE_MS).toISOString();
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    assertEquals(stored.claimed_until, expectedRenewed);
+    assertEquals(typeof stored.publish_attempt_id, "string");
     if (res.ok) {
       assertEquals(res.deferral.container_id, "parent-1");
-      assertEquals(res.deferral.claimed_until, longLeaseIso);
+      assertEquals(res.deferral.claimed_until, expectedRenewed);
+      assertEquals(res.deferral.publish_attempt_id, stored.publish_attempt_id);
     }
+  });
+
+  await test.step("refuses a second send once the row carries a publish_attempt_id", async () => {
+    const { db, getCounts } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: { ...execution, publish_attempt_id: "attempt-1" } },
+    });
+    const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+    assertEquals(res.ok, false);
+    if (!res.ok) assertEquals(res.reason, "ownership_lost");
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
   });
 
   await test.step("renews short lease (< MIN_CAROUSEL_PUBLISH_LEASE_MS) under CAS", async () => {
@@ -1755,9 +1786,10 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     });
     const res = await ensureCarouselPublishLease(db, "pp-1", shortExec, "parent-1", NOW);
     assertEquals(res.ok, true);
-    assertEquals(getCounts(), { reads: 2, updateAttempt: 1 });
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 1 });
     const expectedRenewed = new Date(NOW.getTime() + GIVE_UP_LEASE_MS).toISOString();
     assertEquals((getRow().response_data.deferred as Record<string, unknown>).claimed_until, expectedRenewed);
+    assertEquals((getRow().response_data as Record<string, unknown>).custom_keep, "yes");
     if (res.ok) assertEquals(res.deferral.claimed_until, expectedRenewed);
   });
 
@@ -1784,7 +1816,7 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     const shortLeaseIso = new Date(NOW.getTime() + 10_000).toISOString();
     const shortExec: Deferral = { ...execution, claimed_until: shortLeaseIso };
     let postCasClockMs = NOW.getTime();
-    const { db: thinHeadroomDb } = casRowDb(
+    const { db: thinHeadroomDb, getRow: getThinRow } = casRowDb(
       {
         id: "pp-1",
         status: "pending",
@@ -1806,11 +1838,159 @@ Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_P
     );
     assertEquals(thinHeadroomRes.ok, false);
     if (!thinHeadroomRes.ok) assertEquals(thinHeadroomRes.reason, "ownership_lost");
+    assertEquals((getThinRow().response_data.deferred as Record<string, unknown>).publish_attempt_id, undefined);
+  });
+
+  await test.step("releases matching publish_attempt_id if CAS commits before returning an error", async () => {
+    const { db, getCounts, getRow } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: execution, account_username: "th_user" },
+      },
+      undefined,
+      {
+        commitBeforeErrorOnAttempt: 1,
+        updateError: "connection reset after commit",
+      },
+    );
+    const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+    assertEquals(res, { ok: false, reason: "error", error: "connection reset after commit" });
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    assertEquals((getRow().response_data.deferred as Record<string, unknown>).publish_attempt_id, undefined);
   });
 
   await test.step("returns error when live row read fails", async () => {
     const { db } = fakeDb(null, undefined, true, [{ id: "pp-1" }], null, "read timeout");
     const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
     assertEquals(res, { ok: false, reason: "error", error: "read timeout" });
+  });
+});
+
+Deno.test("claimDeferredExecution takes the one execution owner of a pending row", async (test) => {
+  const leaseIso = new Date(NOW.getTime() + 120_000).toISOString();
+  const execution: Deferral = { ...newDeferral("threads_carousel", "parent-1", NOW), claimed_until: leaseIso };
+
+  await test.step("writes an exclusive execution owner under CAS", async () => {
+    const { db, getCounts, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const res = await claimDeferredExecution(db, "pp-1", execution, NOW);
+    assertEquals(res.ok, true);
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 1 });
+    if (res.ok) {
+      assertEquals(typeof res.deferral.execution_id, "string");
+      assertEquals(res.deferral.execution_claimed_until, leaseIso);
+    }
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    assertEquals(typeof stored.execution_id, "string");
+    assertEquals(stored.execution_claimed_until, leaseIso);
+    assertEquals((getRow().response_data as Record<string, unknown>).account_username, "th_user");
+  });
+
+  await test.step("refuses a row another execution already owns on the current live lease", async () => {
+    const { db, getCounts } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: {
+        deferred: {
+          ...execution,
+          execution_id: "other-run",
+          execution_claimed_until: leaseIso,
+        },
+      },
+    });
+    const res = await claimDeferredExecution(db, "pp-1", execution, NOW);
+    assertEquals(res.ok, false);
+    if (!res.ok) assertEquals(res.reason, "already_owned");
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+  });
+
+  await test.step("reclaims a stale execution_id when execution_claimed_until is missing, expired, or from an older lease (PRRT_kwDOTBx00c7A6ftQ)", async () => {
+    const staleVariants = [
+      undefined,
+      new Date(NOW.getTime() - 1_000).toISOString(),
+      new Date(NOW.getTime() + 60_000).toISOString(),
+    ];
+    for (const staleExecLease of staleVariants) {
+      const { db, getCounts, getRow } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: {
+            ...execution,
+            execution_id: "crashed-run",
+            ...(staleExecLease !== undefined ? { execution_claimed_until: staleExecLease } : {}),
+          },
+        },
+      });
+      const res = await claimDeferredExecution(db, "pp-1", execution, NOW);
+      assertEquals(res.ok, true);
+      assertEquals(getCounts(), { reads: 1, updateAttempt: 1 });
+      const stored = getRow().response_data.deferred as Record<string, unknown>;
+      assertEquals(stored.execution_claimed_until, leaseIso);
+      if (res.ok) {
+        assert(res.deferral.execution_id && res.deferral.execution_id !== "crashed-run");
+        assertEquals(stored.execution_id, res.deferral.execution_id);
+      }
+    }
+  });
+
+  await test.step("refuses a missing or expired lease without DB I/O", async () => {
+    for (const badLease of [undefined, new Date(NOW.getTime() - 1).toISOString()]) {
+      const { db, getCounts } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: { ...execution, claimed_until: badLease } },
+      });
+      const res = await claimDeferredExecution(db, "pp-1", { ...execution, claimed_until: badLease }, NOW);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 0, updateAttempt: 0 });
+    }
+  });
+
+  await test.step("concurrent claimDeferredExecution calls on one lease admit at most one execution owner", async () => {
+    const { db, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const [a, b] = await Promise.all([
+      claimDeferredExecution(db, "pp-1", execution, NOW),
+      claimDeferredExecution(db, "pp-1", execution, NOW),
+    ]);
+    const winners = [a, b].filter((r) => r.ok);
+    const losers = [a, b].filter((r) => !r.ok);
+    assertEquals(winners.length, 1);
+    assertEquals(losers.length, 1);
+    if (!losers[0].ok) assertEquals(losers[0].reason, "already_owned");
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    if (winners[0].ok) {
+      assertEquals(stored.execution_id, winners[0].deferral.execution_id);
+    }
+  });
+
+  await test.step("concurrent ensureCarouselPublishLease calls on one lease admit at most one publish_attempt_id", async () => {
+    const { db, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const [a, b] = await Promise.all([
+      ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW),
+      ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW),
+    ]);
+    const winners = [a, b].filter((r) => r.ok);
+    const losers = [a, b].filter((r) => !r.ok);
+    assertEquals(winners.length, 1);
+    assertEquals(losers.length, 1);
+    if (!losers[0].ok) assertEquals(losers[0].reason, "ownership_lost");
+    const stored = getRow().response_data.deferred as Record<string, unknown>;
+    if (winners[0].ok) {
+      assertEquals(stored.publish_attempt_id, winners[0].deferral.publish_attempt_id);
+    }
   });
 });

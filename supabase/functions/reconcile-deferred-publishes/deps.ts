@@ -1,41 +1,509 @@
 /** The real ports: the claim and sweep RPCs, and process-post in resume mode. */
 
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import {
+  CANDIDATE_LESS_RETRY_KEY,
+  isCandidateLessNotificationPostEligible,
+  isCandidateLessNotificationRetryDue,
+  readCandidateLessNotificationRetry,
+} from "../_shared/candidateLessNotification.ts";
 import { logToDatabase } from "../_shared/logging.ts";
 import { isWellFormedClaimRow, resumePayload, type ClaimedRow, type ReconcilePorts } from "./run.ts";
 
 /** Under this function's own 60 s, so a slow resume cannot take the whole run down with it. */
 const RESUME_TIMEOUT_MS = 50_000;
+/** How long a discovered notification retry is leased to one reconciler pass. */
+export const NOTIFICATION_RETRY_LEASE_MS = 3 * 60 * 1000;
+/**
+ * How many candidate rows one read may bring back per slot the pass needs.
+ *
+ * The due rows are picked out of the window in memory, because a row is only
+ * due when its parent post has no recovery path of its own.
+ */
+const CANDIDATE_SCAN_FACTOR = 4;
 
-export function createReconcilePorts(): ReconcilePorts {
-  const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+/** The rows a query answers with, and the error that stopped it. */
+interface QueryResult {
+  data: unknown;
+  error: { message: string } | null;
+}
+
+/** The minimum surface this module needs from the service-role client. */
+interface QueryBuilderLike {
+  eq(column: string, value: string): QueryBuilderLike;
+  gt(column: string, value: string): QueryBuilderLike;
+  is(column: string, value: null): QueryBuilderLike;
+  in(column: string, values: string[]): QueryBuilderLike;
+  not(column: string, operator: string, value: unknown): QueryBuilderLike;
+  order(column: string, options: { ascending: boolean }): QueryBuilderLike;
+  limit(count: number): PromiseLike<QueryResult>;
+  select(columns: string): PromiseLike<QueryResult>;
+}
+
+interface ReconcileAdmin {
+  from(table: string): {
+    select(columns: string, options?: unknown): QueryBuilderLike;
+    update(values: Record<string, unknown>): QueryBuilderLike;
+  };
+}
+
+/** The platform post id a deferred row resumes, or null for a row that resumes no container. */
+function deferredPlatformPostId(row: ClaimedRow): string | null {
+  if (row.kind === "notification_only" || row.kind === "youtube_upload_continuation") return null;
+  return typeof row.platform_post_id === "string" ? row.platform_post_id : null;
+}
+
+/**
+ * The lease a pending deferred row carries, read straight off its stored JSONB.
+ *
+ * It is the exact stored string, not a reformatted timestamp: the resume
+ * compares it against the live row and the worker's own CAS filter has to
+ * match the bytes PostgreSQL holds.
+ */
+function deferredLeaseClaimedUntil(responseData: unknown): string | null {
+  const deferred = (responseData as { deferred?: unknown } | null | undefined)?.deferred;
+  const claimedUntil = (deferred as { claimed_until?: unknown } | null | undefined)?.claimed_until;
+  return typeof claimedUntil === "string" && claimedUntil.length > 0 ? claimedUntil : null;
+}
+
+/**
+ * Reads the lease of every claimed deferred row.
+ *
+ * The claim RPC returns which rows are due, not the lease it took on them, so
+ * the lease is read back here. A failed read throws: a resume without its
+ * lease would run unguarded, and a second dispatch on the same lease would
+ * publish twice.
+ */
+export async function hydrateDeferredClaimLeases(
+  admin: unknown,
+  rows: ClaimedRow[],
+  options?: {
+    onMissingLease?: (dropped: { post_id: string; platform_post_id: string }) => Promise<void> | void;
+  },
+): Promise<ClaimedRow[]> {
+  const deferredIds = Array.from(
+    new Set(
+      rows
+        .map((row) => deferredPlatformPostId(row))
+        .filter((id): id is string => typeof id === "string"),
+    ),
+  );
+  if (deferredIds.length === 0) return rows;
+  const db = admin as ReconcileAdmin;
+  const { data, error } = await db.from("platform_posts").select("id, response_data").in("id", deferredIds).limit(deferredIds.length);
+  if (error) throw new Error(`platform_posts lease read failed: ${error.message}`);
+  const leases = new Map<string, string | null>();
+  for (const entry of (Array.isArray(data) ? data : []) as Array<{ id?: unknown; response_data?: unknown }>) {
+    if (!entry || typeof entry.id !== "string") continue;
+    leases.set(entry.id, deferredLeaseClaimedUntil(entry.response_data));
+  }
+  for (const id of deferredIds) {
+    if (!leases.has(id)) {
+      throw new Error(`platform_posts lease read incomplete: missing row ${id}`);
+    }
+  }
+  const hydrated: ClaimedRow[] = [];
+  for (const row of rows) {
+    if (row.kind === "notification_only" || row.kind === "youtube_upload_continuation" || typeof row.platform_post_id !== "string") {
+      hydrated.push(row);
+      continue;
+    }
+    const claimedUntil = leases.get(row.platform_post_id) ?? null;
+    if (!claimedUntil) {
+      await options?.onMissingLease?.({
+        post_id: row.post_id,
+        platform_post_id: row.platform_post_id,
+      });
+      continue;
+    }
+    hydrated.push({ ...row, claimed_until: claimedUntil });
+  }
+  return hydrated;
+}
+
+/** A terminal platform_posts row that carries a candidate-less notification retry. */
+interface RetryCandidate {
+  id: string;
+  post_id: string;
+  status: string;
+  response_data: unknown;
+}
+
+/**
+ * Leases one due retry row under its own stored state.
+ *
+ * The lease is conditional on the state the row still holds, so two passes
+ * cannot both take it: the second one's update matches no row.
+ */
+async function leaseCandidateLessRetry(
+  db: ReconcileAdmin,
+  row: RetryCandidate,
+  leaseUntil: string,
+): Promise<boolean> {
+  const retry = readCandidateLessNotificationRetry(row.response_data);
+  if (!retry) return false;
+  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  let lease = db
+    .from("platform_posts")
+    .update({
+      response_data: {
+        ...responseData,
+        [CANDIDATE_LESS_RETRY_KEY]: { ...retry, claimed_until: leaseUntil },
+      },
+    })
+    .eq("id", row.id)
+    .in("status", ["success", "failed"])
+    .eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(retry.attempts));
+  lease = retry.claimed_until
+    ? lease.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, retry.claimed_until)
+    : lease.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+  const { data: leased, error } = await lease.select("id");
+  if (error) throw new Error(`candidate-less notification retry lease failed: ${error.message}`);
+  return Array.isArray(leased) && leased.length === 1;
+}
+
+const MAX_SCAN_PAGES = 50;
+
+function hasActiveRetryLease(
+  retry: ReturnType<typeof readCandidateLessNotificationRetry>,
+  nowMs: number,
+): boolean {
+  if (!retry?.claimed_until) return false;
+  const claimedUntil = Date.parse(retry.claimed_until);
+  return Number.isFinite(claimedUntil) && claimedUntil > nowMs;
+}
+
+function isCandidateLessRetryExpiredOrMalformed(
+  retry: ReturnType<typeof readCandidateLessNotificationRetry>,
+  nowMs: number,
+): boolean {
+  if (!retry) return true;
+  const giveUpAt = Date.parse(retry.give_up_at);
+  const nextCheckAt = Date.parse(retry.next_check_at);
+  return !Number.isFinite(giveUpAt) || !Number.isFinite(nextCheckAt) || giveUpAt <= nowMs;
+}
+
+async function retireCandidateLessRetry(
+  db: ReconcileAdmin,
+  row: RetryCandidate,
+): Promise<boolean> {
+  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  const nextResponseData = { ...responseData };
+  delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
+
+  let retire = db
+    .from("platform_posts")
+    .update({ response_data: nextResponseData })
+    .eq("id", row.id)
+    .in("status", ["success", "failed"])
+    .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
+
+  const rawRetry = (row.response_data as Record<string, unknown> | null | undefined)?.[CANDIDATE_LESS_RETRY_KEY];
+  if (rawRetry && typeof rawRetry === "object" && !Array.isArray(rawRetry)) {
+    const rawAcc = rawRetry as Record<string, unknown>;
+    retire = typeof rawAcc.attempts === "number" && Number.isFinite(rawAcc.attempts)
+      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(rawAcc.attempts))
+      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, null);
+    retire = typeof rawAcc.claimed_until === "string" && rawAcc.claimed_until.length > 0
+      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, rawAcc.claimed_until)
+      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+  }
+
+  const { data: retired, error } = await retire.select("id");
+  if (error) throw new Error(`candidate-less notification retry retire failed: ${error.message}`);
+  return Array.isArray(retired) && retired.length === 1;
+}
+
+/**
+ * Finds the terminal rows whose withheld notification nobody else will retry.
+ *
+ * These are the rows the claim RPC skips: they are terminal, so no deferred
+ * container is pending, and they carry no managed recovery path. Scans in
+ * deterministic id order across pages, retires expired/malformed or
+ * permanently obsolete markers under CAS, and leases due rows under their
+ * stored retry state so two passes cannot claim one twice.
+ */
+export async function discoverCandidateLessNotificationRetries(
+  admin: unknown,
+  options: {
+    limit: number;
+    excludedPostIds?: string[];
+    nowMs: number;
+    onGiveUp?: (entry: { post_id: string; platform_post_id: string; attempts: number }) => Promise<void> | void;
+  },
+): Promise<ClaimedRow[]> {
+  const limit = options.limit;
+  if (limit <= 0) return [];
+  const db = admin as ReconcileAdmin;
+  const pageSize = Math.max(1, limit * CANDIDATE_SCAN_FACTOR);
+  const excluded = new Set(options.excludedPostIds ?? []);
+  const seenIds = new Set<string>();
+  const claimed: ClaimedRow[] = [];
+  const leaseUntil = new Date(options.nowMs + NOTIFICATION_RETRY_LEASE_MS).toISOString();
+  let cursorId: string | null = null;
+
+  for (let page = 0; page < MAX_SCAN_PAGES && claimed.length < limit; page++) {
+    let query = db
+      .from("platform_posts")
+      .select("id, post_id, status, response_data")
+      .in("status", ["success", "failed"])
+      .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
+    if (cursorId !== null) query = query.gt("id", cursorId);
+    const { data, error } = await query.order("id", { ascending: true }).limit(pageSize);
+    if (error) throw new Error(`candidate-less notification retry discovery failed: ${error.message}`);
+
+    const rows = (Array.isArray(data) ? data : []) as RetryCandidate[];
+    if (rows.length === 0) break;
+
+    const unseenRows: RetryCandidate[] = [];
+    for (const row of rows) {
+      if (typeof row.id !== "string" || !row.id || seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      unseenRows.push(row);
+    }
+    if (unseenRows.length === 0) break;
+
+    const pageDue: RetryCandidate[] = [];
+    for (const row of unseenRows) {
+      const retry = readCandidateLessNotificationRetry(row.response_data);
+      if (!hasActiveRetryLease(retry, options.nowMs) && isCandidateLessRetryExpiredOrMalformed(retry, options.nowMs)) {
+        if (await retireCandidateLessRetry(db, row)) {
+          await options.onGiveUp?.({
+            post_id: row.post_id,
+            platform_post_id: row.id,
+            attempts: retry?.attempts ?? 0,
+          });
+        }
+        continue;
+      }
+      if (excluded.has(row.post_id) || !retry || !isCandidateLessNotificationRetryDue(retry, options.nowMs)) {
+        continue;
+      }
+      pageDue.push(row);
+    }
+
+    if (pageDue.length > 0) {
+      const postIds = Array.from(new Set(pageDue.map((row) => row.post_id)));
+      const { data: postRows, error: postError } = await db
+        .from("posts")
+        .select("id, status, processing_started_at, metadata")
+        .in("id", postIds)
+        .limit(postIds.length);
+      if (postError) throw new Error(`candidate-less notification retry post read failed: ${postError.message}`);
+      const postsById = new Map<string, {
+        id: string;
+        status?: string | null;
+        processing_started_at?: string | null;
+        metadata?: Record<string, unknown> | null;
+      }>();
+      for (const rawPost of Array.isArray(postRows) ? postRows : []) {
+        const post = rawPost as {
+          id?: unknown;
+          status?: string | null;
+          processing_started_at?: string | null;
+          metadata?: Record<string, unknown> | null;
+        };
+        if (typeof post?.id === "string") {
+          postsById.set(post.id, {
+            id: post.id,
+            status: post.status,
+            processing_started_at: post.processing_started_at,
+            metadata: post.metadata,
+          });
+        }
+      }
+
+      for (const row of pageDue) {
+        if (claimed.length >= limit) break;
+        if (excluded.has(row.post_id)) continue;
+        const post = postsById.get(row.post_id);
+        if (!post) continue;
+        if (!isCandidateLessNotificationPostEligible(post)) {
+          const retry = readCandidateLessNotificationRetry(row.response_data);
+          if ((post.status === "completed" || post.status === "failed") && !hasActiveRetryLease(retry, options.nowMs)) {
+            await retireCandidateLessRetry(db, row);
+          }
+          continue;
+        }
+        if (await leaseCandidateLessRetry(db, row, leaseUntil)) {
+          claimed.push({ kind: "deferred_publish", platform_post_id: row.id, post_id: row.post_id });
+          excluded.add(row.post_id);
+        }
+      }
+    }
+
+    const lastId = rows[rows.length - 1]?.id;
+    if (rows.length < pageSize || typeof lastId !== "string" || !lastId || (cursorId !== null && lastId <= cursorId)) {
+      break;
+    }
+    cursorId = lastId;
+  }
+
+  return claimed;
+}
+
+export function createReconcilePorts(
+  config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null; retryBackoffMs?: number[] },
+): ReconcilePorts {
+  const supabaseUrl = config?.supabaseUrl ?? Deno.env.get("SUPABASE_URL");
+  const serviceRoleKey = config?.serviceRoleKey ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!supabaseUrl || !serviceRoleKey) throw new Error("reconcile backend unavailable");
   const admin: SupabaseClient = createClient(supabaseUrl, serviceRoleKey);
 
+  const discoverRetriesSafely = async (
+    slotLimit: number,
+    excludedPostIds: string[],
+  ): Promise<ClaimedRow[]> => {
+    if (slotLimit <= 0) return [];
+    try {
+      return await discoverCandidateLessNotificationRetries(admin, {
+        limit: slotLimit,
+        excludedPostIds,
+        nowMs: Date.now(),
+        onGiveUp: ({ post_id, platform_post_id, attempts }) =>
+          logToDatabase(admin, {
+            level: "error",
+            category: "post",
+            source: "reconcile-deferred-publishes",
+            message: "Terminal notification was withheld for too long and is given up on",
+            metadata: {
+              event: "candidate_less_notification_given_up",
+              post_id,
+              platform_post_id,
+              attempts,
+            },
+          }),
+      });
+    } catch (error) {
+      await logToDatabase(admin, {
+        level: "error",
+        category: "post",
+        source: "reconcile-deferred-publishes",
+        message: "Candidate-less notification retry discovery failed",
+        metadata: {
+          event: "candidate_less_notification_discovery_failed",
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+      return [];
+    }
+  };
+
+  const claimRowKey = (row: ClaimedRow): string =>
+    typeof row.platform_post_id === "string"
+      ? `dp:${row.platform_post_id}`
+      : `${row.kind}:${row.post_id}:${row.candidate_id}`;
+
+  const claimRpcBatch = async (
+    batchLimit: number,
+  ): Promise<{ rows: ClaimedRow[]; rawCount: number }> => {
+    const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: batchLimit });
+    if (error) {
+      throw new Error(`claim_post_completion_work failed: ${error.message}`);
+    }
+    if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
+      throw new Error("claim_post_completion_work returned malformed work");
+    }
+    const rows = await hydrateDeferredClaimLeases(admin, data as ClaimedRow[], {
+      onMissingLease: ({ post_id, platform_post_id }) =>
+        logToDatabase(admin, {
+          level: "warn",
+          category: "post",
+          source: "reconcile-deferred-publishes",
+          message: "Claimed deferred row had no stored lease and was skipped",
+          metadata: {
+            event: "deferred_claim_lease_missing",
+            post_id,
+            platform_post_id,
+          },
+        }),
+    });
+    return { rows, rawCount: data.length };
+  };
+
   return {
     async claim(limit) {
-      const { data, error } = await admin.rpc("claim_post_completion_work", { p_limit: limit });
-      if (error) {
-        throw new Error(`claim_post_completion_work failed: ${error.message}`);
+      if (limit <= 0) return [];
+      // Claim and hydrate primary RPC work first while holding back 1 slot when
+      // limit > 1, so candidate-less retries are never leased before a failing
+      // RPC or hydration pass and sustained deferred backlogs cannot starve them.
+      const primaryRpcLimit = limit > 1 ? limit - 1 : limit;
+      const primary = await claimRpcBatch(primaryRpcLimit);
+      const combined: ClaimedRow[] = [];
+      const seenPostIds = new Set<string>();
+      const seenRowKeys = new Set<string>();
+      const appendRows = (rows: ClaimedRow[], deduplicateByPostId = false) => {
+        for (const row of rows) {
+          if (combined.length >= limit) break;
+          if (deduplicateByPostId && seenPostIds.has(row.post_id)) continue;
+          const key = claimRowKey(row);
+          if (seenRowKeys.has(key)) continue;
+          combined.push(row);
+          seenPostIds.add(row.post_id);
+          seenRowKeys.add(key);
+        }
+      };
+      appendRows(primary.rows);
+      if (combined.length < limit) {
+        const retries = await discoverRetriesSafely(
+          limit - combined.length,
+          Array.from(seenPostIds),
+        );
+        appendRows(retries, true);
       }
-      if (!Array.isArray(data) || !data.every(isWellFormedClaimRow)) {
-        throw new Error("claim_post_completion_work returned malformed work");
+      if (limit > 1 && combined.length < limit && primary.rawCount >= primaryRpcLimit) {
+        try {
+          const topUp = await claimRpcBatch(limit - combined.length);
+          appendRows(topUp.rows);
+        } catch (error) {
+          await logToDatabase(admin, {
+            level: "warn",
+            category: "post",
+            source: "reconcile-deferred-publishes",
+            message: "Secondary RPC top-up failed after primary claim succeeded",
+            metadata: {
+              event: "deferred_claim_top_up_failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
       }
-      return data as ClaimedRow[];
+      return combined;
     },
     async resume(row) {
       const payload = resumePayload(row);
-      const response = await fetch(`${supabaseUrl}/functions/v1/process-post`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceRoleKey}` },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(RESUME_TIMEOUT_MS),
-      });
-      const body = await response.json().catch(() => null) as { status?: string; error?: string } | null;
-      return response.ok
-        ? { ok: true, status: body?.status }
-        : { ok: false, error: `process-post HTTP ${response.status}: ${body?.error ?? "no body"}` };
+      const backoffs = config?.retryBackoffMs ?? [250, 750];
+      const startedAt = Date.now();
+      for (let attempt = 0;; attempt++) {
+        const elapsed = Date.now() - startedAt;
+        const remainingMs = RESUME_TIMEOUT_MS - elapsed;
+        if (remainingMs <= 1_000) {
+          return { ok: false, error: "process-post retry budget exhausted before notification persistence" };
+        }
+        const response = await fetch(`${supabaseUrl}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceRoleKey}` },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(remainingMs),
+        });
+        const body = await response.json().catch(() => null) as {
+          status?: string;
+          error?: string;
+          retryable_notification_unpersisted?: boolean;
+        } | null;
+        if (response.ok) {
+          return { ok: true, status: body?.status };
+        }
+        const shouldRetryUnpersisted =
+          response.status === 503 &&
+          body?.retryable_notification_unpersisted === true &&
+          attempt < backoffs.length &&
+          RESUME_TIMEOUT_MS - (Date.now() - startedAt) > backoffs[attempt] + 1_000;
+        if (!shouldRetryUnpersisted) {
+          return { ok: false, error: `process-post HTTP ${response.status}: ${body?.error ?? "no body"}` };
+        }
+        await new Promise((resolve) => setTimeout(resolve, backoffs[attempt]));
+      }
     },
     async sweep() {
       const { data, error } = await admin.rpc("sweep_stale_processing_posts");

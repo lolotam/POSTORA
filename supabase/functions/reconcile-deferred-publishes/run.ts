@@ -9,7 +9,14 @@
  */
 
 export type ClaimedRow =
-  | { kind?: "deferred_publish"; platform_post_id: string; post_id: string; candidate_id?: never }
+  /**
+   * A deferred Meta container this reconciler has to resume.
+   *
+   * `claimed_until` is the lease the claim holds on the pending row. It is
+   * carried so the resume can refuse a lease that changed before it started:
+   * two dispatches that share one lease would both publish.
+   */
+  | { kind?: "deferred_publish"; platform_post_id: string; post_id: string; claimed_until?: string | null; candidate_id?: never }
   | { kind: "notification_only"; platform_post_id?: null; post_id: string; attempt_started_at: string; candidate_id: string; claim_id: string }
   /**
    * A YouTube upload that a worker left half written.
@@ -43,7 +50,11 @@ export function isWellFormedClaimRow(row: unknown): row is ClaimedRow {
       nonEmptyString(candidate.attempt_started_at) &&
       candidate.platform_post_id == null;
   }
-  return candidate.kind === "deferred_publish" && nonEmptyString(candidate.platform_post_id);
+  if (candidate.kind !== "deferred_publish") return false;
+  if (!nonEmptyString(candidate.platform_post_id)) return false;
+  // The lease is optional: a row claimed before it was carried still resumes.
+  const claimedUntil = candidate.claimed_until;
+  return claimedUntil === undefined || claimedUntil === null || nonEmptyString(claimedUntil);
 }
 
 /**
@@ -75,6 +86,8 @@ export function resumePayload(row: ClaimedRow): Record<string, unknown> {
   return {
     post_id: row.post_id,
     resume_platform_post_id: row.platform_post_id,
+    // The lease the claim holds: the worker refuses a resume whose lease changed.
+    ...(row.claimed_until ? { expected_claimed_until: row.claimed_until } : {}),
   };
 }
 
