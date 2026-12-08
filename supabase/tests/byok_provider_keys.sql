@@ -11,6 +11,8 @@
 --   public.ai_provider_waitlist
 --   catalog renames / Anthropic model seeds / retirements
 --   app_settings feature_byok_providers
+--   the seven provider codes and preferred_auth_method
+--     (20261208121000_user_ai_provider_codes_widen.sql)
 --
 -- Run with psql AS A SUPERUSER against a THROWAWAY database with every
 -- migration applied. NEVER against production: it writes rows.
@@ -70,7 +72,8 @@ BEGIN
                         'claude-3-opus-20240229',
                         'claude-sonnet-4-20250514');
   DELETE FROM public.ai_providers
-   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter');
+   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter',
+                           'moonshot', 'zai', 'minimax');
   DELETE FROM auth.users
    WHERE id IN ('11111111-1111-4111-8111-111111111111',
                 '22222222-2222-4222-8222-222222222222');
@@ -110,7 +113,13 @@ BEGIN
     ('gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta',
      'GOOGLE_AI_STUDIO_KEY', 'google', true, true),
     ('openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1',
-     'OPENROUTER_API_KEY', 'openai', true, true)
+     'OPENROUTER_API_KEY', 'openai', true, true),
+    ('moonshot', 'Kimi (Moonshot)', 'https://api.moonshot.ai/v1', 'MOONSHOT_API_KEY',
+     'openai', true, false),
+    ('zai', 'Z AI', 'https://api.z.ai/api/paas/v4', 'ZAI_API_KEY',
+     'openai', true, false),
+    ('minimax', 'Minimax', 'https://api.minimax.io/v1', 'MINIMAX_API_KEY',
+     'openai', true, false)
   ON CONFLICT (provider_code) DO NOTHING;
 
   -- Retired Claude ids, ACTIVE, so the migration's retirement UPDATE has
@@ -502,6 +511,148 @@ RESET ROLE;
 SELECT set_config('request.jwt.claim.sub', '', false);
 
 -- ===========================================================================
+-- The seven provider codes and the credential kind (plan v2, section 4.2).
+--
+-- 20261208121000_user_ai_provider_codes_widen.sql widens
+-- user_ai_provider_keys.provider_code from four codes to seven and adds
+-- user_ai_routing_preferences.preferred_auth_method, which says WHICH kind
+-- of credential a preference names.
+--
+-- The three new codes (moonshot, zai, minimax) are the coding-plan tiers
+-- the owner's decision added; gemini stays in the list because it has an API
+-- key even though it has no OAuth sign-in.
+-- ===========================================================================
+\echo '--- seven provider codes and the credential kind ---'
+DO $byok_seven_codes$
+DECLARE
+  v_a uuid := '11111111-1111-4111-8111-111111111111';
+  v_code text;
+  v_count integer;
+BEGIN
+  -- Every one of the seven codes is accepted by the save function's guard.
+  -- The guard fires before any vault.* reference, so this block is
+  -- baseline-safe (no Vault needed).
+  FOREACH v_code IN ARRAY ARRAY['openai','claude','gemini','openrouter',
+                                'moonshot','zai','minimax'] LOOP
+    BEGIN
+      PERFORM 1 FROM public.save_user_ai_provider_key(
+        v_a, v_code, '', 'hint-x', now()) AS s;
+      RAISE EXCEPTION 'FAIL: provider % with an empty key was not refused by the empty-key guard', v_code;
+    EXCEPTION WHEN raise_exception THEN
+      IF SQLERRM LIKE 'FAIL:%' THEN
+        RAISE;
+      ELSIF SQLERRM NOT LIKE '%api key must not be empty%' THEN
+        RAISE;
+      END IF;
+      -- else the expected empty-key refusal: swallow. The point is that the
+      -- EMPTY-KEY guard fired, not the unknown-provider guard, so the code
+      -- itself was accepted.
+    END;
+  END LOOP;
+
+  -- The widened CHECK admits all seven on the table itself. A key row can
+  -- only exist for a provider the catalog knows, so this proves the FK and
+  -- the widened CHECK agree: a row for each of the three new codes is
+  -- storable, and the codes outside the seven are not.
+  FOREACH v_code IN ARRAY ARRAY['moonshot','zai','minimax'] LOOP
+    INSERT INTO public.user_ai_provider_keys
+      (user_id, provider_code, credentials_secret_id, key_hint, status,
+       last_verified_at, last_error_code)
+    VALUES (v_a, v_code, gen_random_uuid(), 'hint-seven', 'active', now(), NULL)
+    ON CONFLICT (user_id, provider_code) DO NOTHING;
+  END LOOP;
+
+  SELECT count(*) INTO v_count
+    FROM public.user_ai_provider_keys k
+   WHERE k.user_id = v_a
+     AND k.provider_code IN ('moonshot','zai','minimax');
+  IF v_count <> 3 THEN
+    RAISE EXCEPTION 'FAIL: % key rows for the three new codes, expected 3', v_count;
+  END IF;
+
+  -- A code outside the seven is still refused by the CHECK.
+  BEGIN
+    INSERT INTO public.user_ai_provider_keys
+      (user_id, provider_code, credentials_secret_id, key_hint, status,
+       last_verified_at, last_error_code)
+    VALUES (v_a, 'xai', gen_random_uuid(), 'hint-x', 'active', now(), NULL);
+    RAISE EXCEPTION 'FAIL: a provider outside the seven was ACCEPTED';
+  EXCEPTION WHEN check_violation THEN
+    NULL; -- expected: user_ai_provider_keys_provider_code_check
+  END;
+END $byok_seven_codes$;
+
+\echo '--- preferred_auth_method ---'
+SET ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', false);
+DO $byok_auth_method$
+BEGIN
+  -- The earlier routing block already filed rows for this user under 'chat'
+  -- and 'agent'; the primary key is (user_id, capability) and the capability
+  -- CHECK admits only '*', 'chat' and 'agent'. This block re-files them so
+  -- every assertion below owns its row.
+  DELETE FROM public.user_ai_routing_preferences
+   WHERE user_id = '11111111-1111-4111-8111-111111111111';
+
+  -- The default is 'api_key': a preference that names no kind means the API
+  -- key the user pasted.
+  INSERT INTO public.user_ai_routing_preferences
+    (user_id, capability, mode, preferred_provider_code, preferred_model_id,
+     allow_platform_fallback)
+  VALUES ('11111111-1111-4111-8111-111111111111', 'chat', 'user_first',
+          'moonshot', 'kimi-k2-thinking', true);
+
+  IF (SELECT preferred_auth_method FROM public.user_ai_routing_preferences
+       WHERE user_id = '11111111-1111-4111-8111-111111111111' AND capability = 'chat')
+       IS DISTINCT FROM 'api_key' THEN
+    RAISE EXCEPTION 'FAIL: the default preferred_auth_method is not api_key';
+  END IF;
+
+  -- A new code is accepted as a preference, and an OAuth credential kind is
+  -- accepted for a code that HAS a sign-in.
+  INSERT INTO public.user_ai_routing_preferences
+    (user_id, capability, mode, preferred_provider_code, preferred_model_id,
+     preferred_auth_method, allow_platform_fallback)
+  VALUES ('11111111-1111-4111-8111-111111111111', 'agent', 'user_first',
+          'zai', 'glm-4.6', 'oauth', true);
+
+  -- An unknown credential kind is refused.
+  BEGIN
+    INSERT INTO public.user_ai_routing_preferences
+      (user_id, capability, mode, preferred_provider_code, preferred_model_id,
+       preferred_auth_method, allow_platform_fallback)
+    VALUES ('11111111-1111-4111-8111-111111111111', '*', 'user_first',
+            'openai', 'gpt-image-1', 'api_token', true);
+    RAISE EXCEPTION 'FAIL: an unknown preferred_auth_method was ACCEPTED';
+  EXCEPTION WHEN check_violation THEN
+    NULL; -- expected: user_ai_routing_preferences_auth_method_check
+  END;
+
+  -- gemini has NO OAuth sign-in, so that pair is refused: it could never
+  -- resolve to a credential.
+  BEGIN
+    INSERT INTO public.user_ai_routing_preferences
+      (user_id, capability, mode, preferred_provider_code, preferred_model_id,
+       preferred_auth_method, allow_platform_fallback)
+    VALUES ('11111111-1111-4111-8111-111111111111', '*', 'user_first',
+            'gemini', 'gemini-2.5-flash', 'oauth', true);
+    RAISE EXCEPTION 'FAIL: gemini with oauth was ACCEPTED';
+  EXCEPTION WHEN check_violation THEN
+    NULL; -- expected: user_ai_routing_preferences_oauth_provider_check
+  END;
+
+  -- The refusal is about the PAIR, not the kind: gemini with an API key is
+  -- still fine.
+  INSERT INTO public.user_ai_routing_preferences
+    (user_id, capability, mode, preferred_provider_code, preferred_model_id,
+     preferred_auth_method, allow_platform_fallback)
+  VALUES ('11111111-1111-4111-8111-111111111111', '*', 'user_first',
+          'gemini', 'text-embedding-004', 'api_key', true);
+END $byok_auth_method$;
+RESET ROLE;
+SELECT set_config('request.jwt.claim.sub', '', false);
+
+-- ===========================================================================
 -- Waitlist: one row per user per provider; unknown providers refused.
 -- ===========================================================================
 \echo '--- waitlist as authenticated owner A ---'
@@ -639,16 +790,21 @@ BEGIN
 END $byok_catalog$;
 
 -- ===========================================================================
--- Flag row: present, false, and readable as an ordinary authenticated user
+-- Flag row: present, true, and readable as an ordinary authenticated user
 -- (the feature\_% arm of the app_settings SELECT policy).
+--
+-- The value is TRUE because 20261208130000_user_ai_providers_open_to_all.sql
+-- (the GUC-guarded activation point) has run: the harness applies it with the
+-- deployment attestation set, and that migration sets both feature flags to
+-- true. Before that migration the flag was false and the panel was hidden.
 -- ===========================================================================
 DO $byok_flag_row$
 DECLARE
   v_value jsonb;
 BEGIN
   SELECT value INTO v_value FROM public.app_settings WHERE key = 'feature_byok_providers';
-  IF v_value IS DISTINCT FROM 'false'::jsonb THEN
-    RAISE EXCEPTION 'FAIL: feature_byok_providers value is %, expected false', v_value;
+  IF v_value IS DISTINCT FROM 'true'::jsonb THEN
+    RAISE EXCEPTION 'FAIL: feature_byok_providers value is %, expected true', v_value;
   END IF;
 END $byok_flag_row$;
 
@@ -1188,7 +1344,8 @@ BEGIN
                         'claude-3-opus-20240229',
                         'claude-sonnet-4-20250514');
   DELETE FROM public.ai_providers
-   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter');
+   WHERE provider_code IN ('openai', 'claude', 'gemini', 'openrouter',
+                           'moonshot', 'zai', 'minimax');
   DELETE FROM auth.users
    WHERE id IN ('11111111-1111-4111-8111-111111111111',
                 '22222222-2222-4222-8222-222222222222');

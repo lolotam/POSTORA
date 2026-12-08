@@ -1,5 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { callPiOAuth, defaultPiCallDeps, extractStreamErrorInfo, sanitizeHttpStatus, type PiCallDeps } from "./piCall.ts";
+import { OAuthContinuation, type TranscriptMessage } from "./toolTranscript.ts";
 
 interface Captured {
   model: unknown;
@@ -523,4 +524,40 @@ Deno.test("Issue #567 round 2: extracts HTTP status from untruncated redacted te
   assertEquals(matchingCredRes.status, 502);
   const matchingCredText = await matchingCredRes.text();
   assertEquals(matchingCredText.includes("503"), false);
+});
+
+Deno.test("OAuthContinuation isolates lookup and hasCodexCall between platform and user credential scopes", () => {
+  const continuation = new OAuthContinuation();
+  const canonical: TranscriptMessage = {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "oauth_1", type: "function", function: { name: "ping", arguments: "{}" } }],
+  };
+  const userNative = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "call_user_1|item_u", name: "ping", arguments: {} }],
+  };
+  const platformNative = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "call_plat_1|item_p", name: "ping", arguments: {} }],
+  };
+
+  continuation.remember("openai-codex", "gpt-5.2-codex", canonical, userNative, "user");
+
+  // User turn never leaks to default ("platform") or explicit "platform" lookups.
+  assertEquals(continuation.lookup("openai-codex", "gpt-5.2-codex", canonical), undefined);
+  assertEquals(continuation.lookup("openai-codex", "gpt-5.2-codex", canonical, "platform"), undefined);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1"), false);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "platform"), false);
+  assertEquals(continuation.lookup("openai-codex", "gpt-5.2-codex", canonical, "user"), userNative);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "user"), true);
+
+  // Storing a platform turn for the same canonical message keeps both scopes isolated.
+  continuation.remember("openai-codex", "gpt-5.2-codex", canonical, platformNative, "platform");
+  assertEquals(continuation.lookup("openai-codex", "gpt-5.2-codex", canonical, "platform"), platformNative);
+  assertEquals(continuation.lookup("openai-codex", "gpt-5.2-codex", canonical, "user"), userNative);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_plat_1", "platform"), true);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_plat_1", "user"), false);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "user"), true);
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "platform"), false);
 });

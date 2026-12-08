@@ -10,6 +10,19 @@ import {
   type DeviceAuthProviderId,
 } from "./deviceClients.ts";
 
+export type OAuthScope = { kind: "platform" } | { kind: "user"; userId: string };
+
+export const USER_OAUTH_PROVIDERS = [
+  'anthropic',
+  'openai-codex',
+  'openrouter',
+  'kimi-coding',
+  'minimax-code',
+  'zai-coding',
+] as const;
+
+export type UserOAuthProviderId = (typeof USER_OAUTH_PROVIDERS)[number];
+
 export type OAuthProviderId =
   | 'anthropic'
   | 'openai-codex'
@@ -120,11 +133,11 @@ export interface OAuthCredentials {
 export interface OAuthClient {
   id: PkceOAuthProviderId;
   flow: OAuthFlow;
-  authorizeUrl(challenge: string, state: string): string;
+  authorizeUrl(challenge: string, state: string, scope?: OAuthScope): string;
   /** The address the provider redirects to. Resolved per call, not at import. */
-  redirectUri(): string;
+  redirectUri(scope?: OAuthScope): string;
   createState(verifier: string): string;
-  exchangeRequest(code: string, state: string, verifier: string): { url: string; init: RequestInit };
+  exchangeRequest(code: string, state: string, verifier: string, scope?: OAuthScope): { url: string; init: RequestInit };
   /**
    * Reads the provider's token response into the credential we store. Every
    * provider answers with its own shape, so the parsing lives with the client
@@ -291,8 +304,10 @@ export function appOrigin(): string {
   }
 }
 
-/** The route the OpenRouter redirect lands on. */
+/** The route the admin OpenRouter redirect lands on. */
 export const OPENROUTER_CALLBACK_PATH = '/admin/settings/ai/oauth/openrouter/callback';
+/** The route the user OpenRouter redirect lands on. */
+export const USER_OPENROUTER_CALLBACK_PATH = '/settings/ai/oauth/openrouter/callback';
 
 // OpenRouter's key is permanent: there is no refresh token and no expiry.
 // The largest timestamp keeps it fresh forever, so it is never refreshed.
@@ -302,14 +317,15 @@ const OPENROUTER_KEY_EXPIRES_AT = '9999-12-31T00:00:00Z';
 const openrouterClient: OAuthClient = {
   id: 'openrouter',
   flow: 'pkce_callback',
-  redirectUri: () => `${appOrigin()}${OPENROUTER_CALLBACK_PATH}`,
+  redirectUri: (scope?: OAuthScope) =>
+    `${appOrigin()}${scope?.kind === 'user' ? USER_OPENROUTER_CALLBACK_PATH : OPENROUTER_CALLBACK_PATH}`,
   createState: () => hexRandom(),
-  authorizeUrl(challenge, state) {
+  authorizeUrl(challenge, state, scope?: OAuthScope) {
     const params = new URLSearchParams({
       // OpenRouter documents that it returns `state` unchanged on the callback.
       // The callback itself carries no query string: a provider that appends
       // `?code=` to it would otherwise produce an address with two `?`.
-      callback_url: this.redirectUri(),
+      callback_url: this.redirectUri(scope),
       code_challenge: challenge,
       code_challenge_method: 'S256',
       state,

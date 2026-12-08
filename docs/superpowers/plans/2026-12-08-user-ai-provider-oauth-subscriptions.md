@@ -1,8 +1,8 @@
-# User-level AI subscriptions and OAuth sign-in for every user, waitlist removed — spec and implementation plan (v1)
+# User-level AI subscriptions and OAuth sign-in for every user, waitlist removed — spec and implementation plan (v2)
 
 Date: 2026-12-08. Tier: HEAVY (migrations, auth, token custody). Exception: none.
-Branch `feat/user-ai-oauth-subscriptions`, based on `main` at `98ccad363`.
-Stage 1a output. This is v1, before the Stage 1b debate round. Section 15 lists the points the debate should attack first.
+Branch `feat/user-ai-oauth-subscriptions`, rebased on `origin/main` at `6a117084a`.
+Stage 1b debate resolutions folded in (`v2`).
 
 Required reading for the implementer: `ARCHITECTURE.md` (all of it, in particular §1 Zero Dead Modules, §13 and §17),
 `AGENTS.md` Reviewer Rules 1 to 5, and `docs/runbooks/deploy-edge-function.md`.
@@ -93,17 +93,18 @@ UNVERIFIED items, each settled by a live probe before the cell is enabled, owner
 |---|---|---|---|
 | any API key for `openai`, `claude`, `gemini`, `openrouter` | supported (today) | supported (today) | supported (today) |
 | `openrouter` sign-in | supported | supported | supported: the credential is an OpenRouter key and rides the same OpenAI-compatible transport as an API key |
-| `anthropic` sign-in | supported | supported | supported when `feature_ai_oauth_tools_claude` is on and the existing auth-action safety preconditions hold; otherwise skipped with a log row |
-| `openai-codex` sign-in | supported (`max_tokens` is dropped as today) | supported | supported when `feature_ai_oauth_tools_codex` is on and the same preconditions hold; otherwise skipped with a log row |
+| `anthropic` sign-in | supported | supported | **off / skipped in v1** with a log row (`agentRecoveryReadiness.ts:9` & `agentRecovery.ts:4` exclude non-platform/OAuth tiers from tool recovery) |
+| `openai-codex` sign-in | supported (`max_tokens` is dropped as today) | supported | **off / skipped in v1** with a log row (`agentRecoveryReadiness.ts:9` & `agentRecovery.ts:4` exclude non-platform/OAuth tiers from tool recovery) |
 | `moonshot`, `zai`, `minimax`, sign-in or API key | supported, text only | supported, text only | **not supported in v1**: skipped with a log row |
 
 "Skipped with a log row" means: the user tier is not attempted, `system_logs` receives a structured row
 (`event: "user_ai_tier_skipped"`, `reason: "tools_unsupported" | "tools_flag_off" | "tool_safety_unmet"`, user id, provider
-code, capability; no prompt, no credential), and then
+code, capability; no prompt, no credential), and then:
 
 - mode `user_first`: the chain continues with the Postora tiers, exactly as it does today when a user key fails;
 - mode `user_only`: the call fails with the new error code `AI_USER_PROVIDER_TOOLS_UNSUPPORTED`, which the callers surface
-  the same way they surface `AI_USER_KEY_INVALID`. Postora tiers are never used, because the user did not consent to them.
+  the same way they surface `AI_USER_KEY_INVALID` / `AI_USER_OAUTH_REAUTH_REQUIRED`. Postora tiers are never used,
+  because the user did not consent to them.
 
 The browser writes `user_ai_routing_preferences` directly under owner RLS, so the server cannot rely on the UI having
 prevented the combination. The runtime rule above is the authority. The UI additionally disables the three text-only
@@ -148,11 +149,12 @@ Disconnect is allowed regardless of every flag.
 
 ## 4. Database
 
-Two migrations land before any code that uses them, and one lands after the code is verified. All are applied as
-`supabase_admin`. Every function is `plpgsql` (a `sql` body that names `vault.*` cannot be created where the extension is
-absent), `SECURITY DEFINER`, `SET search_path = public, pg_temp` (the setting `20261206120000` uses), with
-`REVOKE ALL ... FROM PUBLIC, anon, authenticated` and `GRANT EXECUTE ... TO service_role`. Each migration ends with
-`NOTIFY pgrst, 'reload schema';`.
+Migrations A1 and A2 land before any code that uses them; Migration B lands in the same PR as the activation point,
+guarded by a deployment attestation GUC (`SET postora.user_ai_oauth_code_deployed = true`) so it cannot run before the
+new Edge code is deployed. All are applied as `supabase_admin`. Every function is `plpgsql` (a `sql` body that names
+`vault.*` cannot be created where the extension is absent), `SECURITY DEFINER`, `SET search_path = public, pg_temp`
+(the setting `20261206120000` uses), with `REVOKE ALL ... FROM PUBLIC, anon, authenticated` and
+`GRANT EXECUTE ... TO service_role`. Each migration ends with `NOTIFY pgrst, 'reload schema';`.
 
 ### 4.1 Migration A1 — `supabase/migrations/20261208120000_user_ai_oauth_connections.sql`
 
@@ -195,7 +197,10 @@ Notes on the table:
 - `xai` is deliberately not admitted: it is not one of the six requested providers.
 - The browser has no grant at all. Status reaches the browser only through the Edge Function, so the secret id never
   leaves the server. This is stricter than `user_ai_provider_keys`, which exposes a column-limited view.
-- One Vault secret per row, named `'user_ai_oauth:' || user_id || ':' || oauth_provider`. The `UNIQUE` on
+- One Vault secret per row, named `'user_ai_oauth:' || user_id || ':' || oauth_provider || ':' || gen_random_uuid()::text`.
+  `consume_state_and_save_user_ai_oauth_credentials` repairs dangling Vault secret IDs after a public-only restore by
+  checking `IF v_secret IS NULL OR NOT EXISTS (SELECT 1 FROM vault.secrets WHERE vault.secrets.id = v_secret)` before
+  creating a fresh secret, so re-creating a secret never collides on `vault.secrets`'s unique name index. The `UNIQUE` on
   `credentials_secret_id` makes sharing a secret between two rows impossible. The platform secrets are named
   `ai_oauth_<provider>`, so the names cannot collide.
 - Advisory lock for every write to one pair:
@@ -257,7 +262,14 @@ delete_user_ai_oauth_connection(p_user_id uuid, p_oauth_provider text) RETURNS b
 get_user_ai_oauth_statuses(p_user_id uuid)
   RETURNS TABLE(oauth_provider text, provider_code text, status text, account_label text,
                 expires_at timestamptz, revision bigint, connected_at timestamptz, updated_at timestamptz)
+
+-- Global expired-state sweep, replacing direct PostgREST `from("oauth_states").delete()`.
+-- Cutoff is greatest(coalesce(p_now, clock_timestamp()), clock_timestamp()) so a past p_now cannot purge live states.
+purge_expired_oauth_states(p_now timestamptz DEFAULT clock_timestamp()) RETURNS integer
 ```
+
+`consume_state_and_save_user_ai_oauth_credentials` enforces `SELECT ... FOR UPDATE` on the matching `oauth_states` row
+first and checks `leaseUntilMs > v_cutoff_ms` on JSON `return_to` payloads, mirroring the platform atomic consume RPC.
 
 Rules every body obeys:
 
@@ -278,39 +290,49 @@ admits every row today's code writes.
 
 ### 4.2 Migration A2 — `supabase/migrations/20261208121000_user_ai_provider_codes_widen.sql`
 
-1. `user_ai_provider_keys.provider_code`: the inline CHECK in `20260906120000` is unnamed. The migration finds it in
-   `pg_constraint` by table and definition (it must find exactly one, else it raises), drops it, and adds
+1. Insert the three missing catalog FK rows (`moonshot`, `zai`, `minimax`, `is_active = false`) into `public.ai_providers`
+   with `ON CONFLICT (provider_code) DO NOTHING` so `user_ai_provider_keys.provider_code` FK is satisfied.
+2. `user_ai_provider_keys.provider_code`: drops `user_ai_provider_keys_provider_code_check` if exists and re-adds
    `user_ai_provider_keys_provider_code_check CHECK (provider_code IN ('openai','claude','gemini','openrouter','moonshot','zai','minimax'))`.
-2. `user_ai_routing_preferences.preferred_provider_code`: same procedure, new name
-   `user_ai_routing_preferences_preferred_provider_code_check`, same seven codes.
-3. `ALTER TABLE public.user_ai_routing_preferences ADD COLUMN preferred_auth_method text NOT NULL DEFAULT 'api_key'
-   CONSTRAINT user_ai_routing_preferences_auth_method_check CHECK (preferred_auth_method IN ('api_key','oauth'));`
-   plus `user_ai_routing_preferences_oauth_provider_check CHECK (preferred_auth_method <> 'oauth' OR
+3. `user_ai_routing_preferences.preferred_provider_code` is **NOT** widened in A2 — that widening lives in Migration B
+   alongside the flag flip so a half-applied rollout cannot let a routing row name a provider the deployed resolver rejects.
+4. `ALTER TABLE public.user_ai_routing_preferences ADD COLUMN IF NOT EXISTS preferred_auth_method text NOT NULL DEFAULT 'api_key'`
+   plus `user_ai_routing_preferences_auth_method_check CHECK (preferred_auth_method IN ('api_key','oauth'))`
+   and `user_ai_routing_preferences_oauth_provider_check CHECK (preferred_auth_method <> 'oauth' OR
    preferred_provider_code IN ('openai','claude','openrouter','moonshot','zai','minimax'))` (Gemini has no sign-in).
-   The column needs no new grant if the table-level grants to `authenticated` already cover new columns; the implementer
-   checks whether the table uses column-level grants and adds the column to them if so.
-4. `CREATE OR REPLACE FUNCTION public.save_user_ai_provider_key(...)` with the hard-coded list widened to the seven
-   codes. The signature, the grants and the lock expression
-   `pg_advisory_xact_lock(hashtext(p_user_id::text || ':' || p_provider_code))` stay byte-identical, because
+5. `CREATE OR REPLACE FUNCTION public.save_user_ai_provider_key(...)` with the hard-coded list widened to the seven
+   codes, keeping the signature, grants, dangling Vault secret repair, and lock expression
+   `pg_advisory_xact_lock(hashtext(p_user_id::text || ':' || p_provider_code))` byte-identical, because
    `supabase/tests/byok_provider_keys.sql` asserts that the save and delete functions use the same expression.
 
-Rule 2 check: widening a CHECK and adding a defaulted column cannot break a deployed reader or writer. The deployed
-`save_key` validator still refuses the three new codes until the new Edge code ships.
+Rule 2 check: widening `user_ai_provider_keys` and adding a defaulted column cannot break a deployed reader or writer.
+The deployed `save_key` validator still refuses the three new codes until the new Edge code ships.
 
 `ai_provider_waitlist` is not touched.
 
-### 4.3 Migration B — `supabase/migrations/20261208130000_user_ai_providers_open_to_all.sql` (separate, later PR)
+### 4.3 Migration B — `supabase/migrations/20261208130000_user_ai_providers_open_to_all.sql` (single PR, GUC-guarded)
 
 ```sql
-UPDATE public.app_settings SET value = 'true'::jsonb, updated_at = now()
- WHERE key IN ('feature_byok_providers', 'feature_user_ai_oauth');
+-- Guarded by:
+--   SET postora.user_ai_oauth_code_deployed = true;
+-- plus precondition checks:
+--   to_regclass('public.user_ai_routing_preferences') IS NOT NULL
+--   conname = 'user_ai_routing_preferences_auth_method_check' (proving A2 ran first)
+ALTER TABLE public.user_ai_routing_preferences
+  DROP CONSTRAINT IF EXISTS user_ai_routing_preferences_preferred_provider_code_check;
+ALTER TABLE public.user_ai_routing_preferences
+  ADD CONSTRAINT user_ai_routing_preferences_preferred_provider_code_check
+  CHECK (preferred_provider_code IN ('openai','claude','gemini','openrouter','moonshot','zai','minimax'));
+
+INSERT INTO public.app_settings (key, value, description) ... -- feature_byok_providers = 'true'::jsonb
+INSERT INTO public.app_settings (key, value, description) ... -- feature_user_ai_oauth = 'true'::jsonb
 ```
 
-B is not part of the HEAVY pull request. It ships in its own one-migration pull request after the code is live and
-verified with pilot users (section 11). Putting it in the same pull request would put a flag flip in the harness run of
-the code it opens, and anyone applying "all pending migrations" before the merge would expose today's waitlist UI to
-every user. B's pull request also changes the `false` assertion in `supabase/tests/byok_provider_keys.sql` (around line
-649) to `true`.
+Migration B ships in the same HEAVY PR as the activation point, guarded by the `postora.user_ai_oauth_code_deployed` GUC
+so no ordinary migration runner can open the feature before the new Edge code is deployed. `scripts/db-harness.sh` proves
+both the refusal without the GUC (and that `feature_user_ai_oauth` remains `'false'`) and the success with the GUC.
+`supabase/tests/byok_provider_keys.sql` verifies the `ai_providers` FK rows, the widened codes, `preferred_auth_method`,
+and `feature_byok_providers = true` after B runs.
 
 ### 4.4 Regenerated types
 
@@ -345,15 +367,14 @@ every user. B's pull request also changes the `false` assertion in `supabase/tes
 disconnect versus consume in both commit orders ends with zero rows and zero secrets for the pair, and a real `Lock` wait
 is observed.
 
-`supabase/tests/byok_provider_keys.sql` (edited): the three new codes are accepted by the table, the routing table and
-`save_user_ai_provider_key`; an unknown code is still refused; `preferred_auth_method` defaults to `api_key`; `oauth`
-with `gemini` is refused; the lock-expression assertion still passes.
+`supabase/tests/byok_provider_keys.sql` (edited): the three `ai_providers` FK rows (`moonshot`, `zai`, `minimax`), the three new codes accepted by `user_ai_provider_keys` and `save_user_ai_provider_key` (and `user_ai_routing_preferences` once B runs), an unknown code still refused, `preferred_auth_method` defaults to `api_key`, `oauth` with `gemini` refused, the lock-expression assertion still passes, and `feature_byok_providers` is `true` after Migration B.
 
 ### 4.6 Higgsfield state hardening
 
-`_shared/higgsfield-oauth.ts` `consumeOAuthState` adds `.eq("provider_code", HIGGSFIELD_PROVIDER_CODE)` to its delete.
-The Higgsfield start path already inserts that code (`higgsfield-oauth/index.ts:100`), so no Higgsfield flow changes.
-One Deno test proves a non-Higgsfield state is not consumed.
+`_shared/higgsfield-oauth.ts` `consumeOAuthState` adds `.eq("provider_code", HIGGSFIELD_PROVIDER_CODE)` to its `.delete()`
+chain and `.eq("scope_kind", expectedScope)` whenever `expectedScope` is provided (so `higgsfield-oauth/index.ts`'s
+single callback route can continue passing `undefined` when handling either scope, while scoped callers isolate scopes
+at delete time). One Deno test proves non-Higgsfield and wrong-scope state rows are untouched.
 
 ## 5. Edge: shared modules
 
@@ -363,28 +384,34 @@ One Deno test proves a non-Higgsfield state is not consumed.
 
 - `export type OAuthScope = { kind: "platform" } | { kind: "user"; userId: string };`
 - `USER_OPENROUTER_CALLBACK_PATH = "/settings/ai/oauth/openrouter/callback"`. `OAUTH_CLIENTS.openrouter.redirectUri` takes
-  the scope and returns the admin path for `platform` and the user path for `user`. Both are built from `appOrigin()`.
-- `USER_OAUTH_PROVIDERS`: the six ids, without `xai`.
+  optional `scope` (defaulting to `{ kind: "platform" }`) and returns the admin path for `platform` and the user path for
+  `user`. Both are built from `appOrigin()`.
+- `USER_OAUTH_PROVIDERS`: `["anthropic", "openai-codex", "openrouter", "kimi-coding", "minimax-code", "zai-coding"] as const`, without `xai`.
 
 `_shared/aiOAuth/loginFlow.ts`
 
-- `LoginDeps` gains `scope: OAuthScope`. Every existing caller passes `{ kind: "platform" }`, so admin behaviour is
-  unchanged and the existing admin tests stay green without edits to their assertions.
-- All `oauth_states` access goes through one helper, `scopedStates(deps)`, which applies `scope_kind` and `user_id`
-  together. The roughly forty literal `.eq("scope_kind", "platform")` filters are replaced by it. A source test fails if
-  `from("oauth_states")` appears in `loginFlow.ts` outside the helper.
-- Inserts: platform keeps the direct insert; user scope calls `begin_user_ai_oauth_state`.
-- The two consume calls select the RPC by scope: platform keeps `consume_state_and_save_ai_oauth_credentials`, user calls
-  `consume_state_and_save_user_ai_oauth_credentials` with `p_user_id`.
+- `LoginDeps` gains `scope?: OAuthScope` (default `{ kind: "platform" }`, so all existing platform callers and tests keep
+  working without edits to their assertions).
+- All `oauth_states` PostgREST table operations go through `scopedStates(deps, { userId?: string })`, which always filters
+  `scope_kind` and filters `user_id` from `deps.scope.userId` (user scope) or explicit `userId` (platform scope). A source
+  test asserts `from("oauth_states")` appears nowhere in `loginFlow.ts` outside `scopedStates`.
+- `deleteExpiredStateRows` replaces direct PostgREST `from("oauth_states").delete()` with
+  `admin.rpc("purge_expired_oauth_states", { p_now: new Date(now).toISOString() })`.
+- Starts: platform keeps direct insert; user-scope `startLogin` and `startDeviceLogin` call
+  `admin.rpc("begin_user_ai_oauth_state", ...)` (mapping `false` return to `AiOAuthError("too_many_pending", ...)`).
+- Consume calls select the RPC by scope: platform keeps `consume_state_and_save_ai_oauth_credentials`, user-scope
+  `finishLogin` and `pollDeviceLogin` call `consume_state_and_save_user_ai_oauth_credentials` with `p_user_id: scope.userId`.
+- `cancelPendingProviderLogins` is NOT reused for user scope.
 
 `_shared/aiOAuth/credentials.ts`
 
-- `CredentialDeps` gains the scope. An internal table maps each of the five operations (read, claim, complete, fail,
-  release) to its platform or user RPC name and adds `p_user_id` for the user scope.
-- `getFreshOAuthCredential` returns `{ apiKey, revision }` (`revision` is `null` for the platform scope).
+- `CredentialDeps` gains `scope?: OAuthScope` (default `{ kind: "platform" }`). An internal table maps each of the five
+  operations (`get_*_credentials`, `claim_*_refresh`, `complete_*_refresh`, `fail_*_refresh`, `release_*_refresh`) to its
+  platform or user RPC name and adds `p_user_id` for the user scope.
+- `getFreshOAuthCredential` returns `{ apiKey, revision }` (`revision: number | null`; `null` for the platform scope).
 - New `forceRefreshOAuthCredential(deps, provider, staleRevision, signal)`: under the lease, refreshes only if the stored
   revision still equals `staleRevision`; otherwise returns the newer credential. Providers without a refresh grant
-  (OpenRouter) return "not refreshable".
+  (`openrouter`) return `{ reauthRequired: true }` / non-refreshable.
 
 ### 5.2 User tiers in the fallback chain
 
@@ -393,12 +420,14 @@ One Deno test proves a non-Higgsfield state is not consumed.
 - `AiTier` gains a third member:
   `{ provider; model; credentialSource: "user"; authMethod: "oauth"; oauthProvider: OAuthProviderId; userId: string }`.
   It carries no credential. `callAiChain` keeps requiring `apiKey` for a user tier whose `authMethod` is not `oauth`.
-- One endpoint source for `moonshot`, `zai` and `minimax`: the map the bearer transport already owns
-  (`piCall.ts:22-24`, keyed by OAuth provider id; an API key tier reaches it through `oauthProviderForCode`). Both
-  credential kinds of these three providers go to that transport, so `getAiEndpoint` is never asked about them.
-  Invariant: a user tier whose provider is not a built-in of `getAiEndpoint` never reaches `loadOpenAiCompatibleBase`
-  (the admin-editable `ai_providers.api_endpoint`); `getAiEndpoint` throws for that combination instead. An admin edit
-  therefore cannot redirect a user credential.
+- One endpoint source for user credentials (both `api_key` and `oauth`): for `credentialSource === "user"`, **NEVER**
+  call `loadOpenAiCompatibleBase` (`ai_providers.api_endpoint`) in either `ai-fallback.ts` (guard BEFORE line 534) or
+  `ai-agent-reply/index.ts` (`dispatchChatCompletion`). Resolve user endpoints strictly from a code-level fixed map
+  extended with `https://api.kimi.ai/coding/v1/chat/completions`, `https://api.z.ai/api/coding/paas/v4/chat/completions`,
+  and `https://api.minimax.io/v1/chat/completions`, throwing if absent. Canary-host tests are required for both sites
+  (`ai-fallback-chain.test.ts` and `ai-agent-reply`) proving an admin edit to `ai_providers.api_endpoint` cannot
+  redirect a user credential.
+- In `ai-fallback.ts:499`, set `attempt.authMethod = tier.authMethod` for user OAuth tiers as well as platform tiers.
 - Dispatch of a user tier:
 
   | tier | transport |
@@ -435,18 +464,17 @@ One Deno test proves a non-Higgsfield state is not consumed.
   the `feature_ai_provider_oauth` term of that conjunction with `feature_user_ai_oauth`.
 - Tool-safety state and its keying. `OAuthContinuation` and `AuthActionLedger` are created once per request in memory
   (`ai-agent-reply/index.ts:1903-1905`), so they cannot cross users. `OAuthContinuation` is keyed by
-  `(provider, model, canonical message)` (`toolTranscript.ts:102-112`), not by credential. Within one request a native
-  turn produced under the user's Claude or Codex credential could therefore be replayed against the platform credential
-  of the same provider and model when a `user_first` chain falls through. The plan adds the credential scope
-  (`"platform"` or `"user"`) to `remember` and `lookup`, so a native turn is only ever replayed against the scope that
-  produced it; the platform call sites pass `"platform"` and behave as today.
-- `authConfigured` (`ai-agent-reply/index.ts:1902`) counts only platform OAuth tiers today and must also count a user
-  OAuth tier, or the auth tools are never activated for it.
-- UNVERIFIED: how `agentRecoveryReady(admin, modelChain, mi, signal)` and `authActionSafety` decide readiness, and
-  whether either assumes that the recovery tier is a platform tier. The implementer reads
-  `ai-agent-reply/agentRecoveryReadiness.ts` and `authToolSafety.ts` before stage 3 and writes the finding into the pull
-  request. Until that is settled, a user OAuth tier with tools is treated as "tool safety unmet" (skipped with a log
-  row), which is the safe default of section 3.2.
+  `(provider, model, canonical message)` (`toolTranscript.ts:102-115`), not by credential. Within one request a native
+  turn produced under one credential could otherwise collide with the other scope's credential of the same provider and
+  model when a `user_first` chain falls through. The plan adds credential scope (`"platform" | "user"`, defaulting to
+  `"platform"`) to `remember`, `lookup`, **and** `hasCodexCall` in `toolTranscript.ts`, so a native turn or Codex tool
+  call ID is only ever matched against the scope that produced it.
+- Tool recovery & user OAuth tiers in v1 (P0-2 / §15.9): `agentRecoveryReadiness.ts:9` and `agentRecovery.ts:4` exclude
+  non-platform/OAuth tiers from tool recovery. Therefore v1 ships with native OAuth function-tools **off/skipped** for
+  user-scope `anthropic` and `openai-codex` OAuth tiers (`user_ai_tier_skipped` log row; `user_first` falls back to
+  Postora tiers; `user_only` fails with `AI_USER_PROVIDER_TOOLS_UNSUPPORTED`; `openrouter` PKCE sign-in yields an
+  OpenRouter API key and supports full tools). `authConfigured` (`ai-agent-reply/index.ts:1902`) stays gated to tiers
+  permitted to run tools; text-only user OAuth turns do not activate tool recovery.
 
 `_shared/ai-user-routing.ts`
 
@@ -462,20 +490,24 @@ One Deno test proves a non-Higgsfield state is not consumed.
   `user_key_missing` today. A failed read throws; it is never one of these reasons (Rule 3).
 - The model id is passed through after a shape check (`^[A-Za-z0-9._:/@-]{1,200}$`); a provider rejecting an unknown model
   is an ordinary provider error and never invalidates the credential.
-- `invalidateRejectedUserTier` runs after the chain and cannot re-run a tier, so it only records. For
-  `authMethod === "oauth"` and status 401 or 403 it calls
-  `mark_user_ai_oauth_reauth(p_user_id, p_oauth_provider, p_expected_revision := error.credentialRevision, ...)`.
-  It never refreshes and never retries (that already happened inside the tier). A refresh that reported
-  re-authorisation has already set the status through `fail_user_ai_oauth_refresh`, and the mark is then a no-op.
-  A concurrent call that already refreshed bumped the revision, so a stale revision's rejection marks nothing.
-  The API key path keeps `markUserKeyInvalid` with its `updated_at` equality. The two paths never touch each other's row.
+- `invalidateRejectedUserTier` and the 4 inline invalidation sites (`generate-caption/handler.ts` :234/:898/:1284,
+  `generate-hashtags/handler.ts` :224): branch on `tier.authMethod === "oauth"`. For `oauth` on status 401 or 403, map
+  provider code -> `oauthProviderForCode(provider)` and call `mark_user_ai_oauth_reauth(p_user_id, p_oauth_provider,
+  p_expected_revision := error.credentialRevision, ...)`, throwing if `oauthRevision` is missing. It never refreshes and
+  never retries (that already happened inside the tier). A refresh that reported re-authorisation has already set the
+  status through `fail_user_ai_oauth_refresh`, and the mark is then a no-op. A concurrent call that already refreshed
+  bumped the revision, so a stale revision's rejection marks nothing. The API key path keeps `markUserKeyInvalid` with
+  its `updated_at` equality. The two paths never touch each other's row.
+- Add `AI_USER_OAUTH_REAUTH_REQUIRED` in `_shared/ai-routing-errors.ts` and extend `ai-agent-reply/index.ts` (:1999-2008
+  for failure logging / `auth_method` classification and :2028-2032 for `user_only` 401/403 refusal mapping to
+  `AI_USER_KEY_INVALID` / `AI_USER_OAUTH_REAUTH_REQUIRED` / `AI_USER_PROVIDER_TOOLS_UNSUPPORTED`).
 
 Callers: `ai-agent-reply/index.ts` (`dispatchChatCompletion` must route `credentialSource === "user" && authMethod === "oauth"`
-in addition to today's platform OAuth branch, with the same `AuthActionLedger` and `OAuthContinuation` handling),
+with the fixed user endpoint map and without ever calling `loadOpenAiCompatibleBase`),
 `generate-caption/handler.ts` (three call sites), `generate-hashtags/handler.ts`,
 `ai-knowledge-excel-worker/websiteSetup.ts`, `ai-config/userOverrideActions.ts`. Each already goes through
 `resolveUserAiRoute` and `composeAiTiers`; the change per caller is to pass the user id into the chain and to map
-`AI_USER_PROVIDER_TOOLS_UNSUPPORTED` and the three new reasons to a user-facing message.
+`AI_USER_PROVIDER_TOOLS_UNSUPPORTED`, `AI_USER_OAUTH_REAUTH_REQUIRED`, and the three new reasons to a user-facing message.
 
 ### 5.3 Model lists for user credentials
 
@@ -592,9 +624,9 @@ OpenRouter return route:
   untouched, and the two paths differ, so neither flow can land on the other's page.
 
 Feature flags: `src/hooks/useFeatureFlags.tsx` gains `feature_user_ai_oauth` → `userAiOAuth` (in `FLAG_KEYS`,
-`FLAG_KEY_MAP`, labels, `DEFAULT_FLAGS` as `false`, and `VISIBILITY_FLAG_KEYS`, for the same reason `byokProviders` is
-there). `src/pages/admin/AdminFeatureFlags.tsx` lists it. The panel itself takes sign-in availability from the
-`capabilities` action, which is the server's answer, not from the browser's flag read.
+`FLAG_KEY_MAP`, labels, `DEFAULT_FLAGS` as `false`, `baseFromDb`, and `VISIBILITY_FLAG_KEYS`, for the same reason
+`byokProviders` is there). `src/pages/admin/AdminFeatureFlags.tsx` lists it. The panel itself takes sign-in
+availability from the `capabilities` action, which is the server's answer, not from the browser's flag read.
 
 i18n: every new string is `t("aiProviders.signIn.<key>", "English default")` with an Arabic entry under `aiProviders` in
 `src/i18n/locales/ar/accounts.json`. Removed keys (`aiProviders.waitlist.*`, `comingSoon`, `signInButton`) are deleted
@@ -653,16 +685,19 @@ affected population is the handful of pilot users with an override, for the minu
 2. Follow the four-step protocol documented in `20261206120000_ai_oauth_atomic_state_consume.sql`: pause the edge
    deploy, snapshot the database and keep the receipt, apply A1 then A2 as `supabase_admin`, run the post-apply checks
    below, unpause.
-3. Post-apply checks (read only): the table exists with RLS on; the ten functions exist with `service_role`-only execute;
-   both widened CHECKs list seven codes; `preferred_auth_method` exists with default `api_key`; `feature_user_ai_oauth` is
-   `false`; today's "Your AI providers" flow still saves and tests a key (the deployed code against the new schema).
-4. Merge the HEAVY pull request after all gates and Waleed's merge card. The merge deploys the frontend and syncs the edge
-   functions; confirm the new function directory is on the functions volume with matching SHA256 per
+3. Post-apply checks (read only): `user_ai_oauth_connections` exists with RLS on; the eleven functions exist with
+   `service_role`-only execute; `user_ai_provider_keys` CHECK lists seven codes; `preferred_auth_method` exists with
+   default `api_key`; `feature_user_ai_oauth` is `false`; today's "Your AI providers" flow still saves and tests a key
+   (the deployed code against the new schema).
+4. Merge the single HEAVY pull request after all gates and Waleed's merge card. The merge deploys the frontend and syncs
+   the edge functions; confirm the new function directory is on the functions volume with matching SHA256 per
    `docs/runbooks/deploy-edge-function.md`.
 5. Pilot: set `user_feature_overrides` for `feature_byok_providers` and `feature_user_ai_oauth` on the pilot account, and
    walk each of the six sign-ins, a caption, a hashtag run and an agent reply, a forced `reauth_required`, and a
    disconnect. Drive it in the logged-in browser (the MCP key is not the pilot user).
-6. Separate pull request with migration B; Waleed's card; snapshot; apply; merge.
+6. Apply Migration B (`20261208130000_user_ai_providers_open_to_all.sql`) with
+   `SET postora.user_ai_oauth_code_deployed = true` after Waleed's card and snapshot (the GUC + A2 precondition check
+   prevent B from running before the new Edge code is deployed).
 7. Rollback at any point after step 4: set `feature_user_ai_oauth` to `false` (sign-in stops being admitted and used;
    API keys keep working), or `feature_byok_providers` to `false` (everything returns to Postora routing). Neither needs
    a deploy. A1 and A2 are additive and are not rolled back.
@@ -671,24 +706,31 @@ affected population is the handful of pilot users with an override, for the minu
 
 Deno (new or extended, hermetic, loopback only):
 
-- `_shared/aiOAuth/loginFlow.test.ts`: every existing platform test unchanged; user-scope variants of start, finish,
-  device start, poll, cancel; the scope helper; user A cannot finish user B's state; OpenRouter user redirect URI.
-- `_shared/aiOAuth/credentials.test.ts`: user-scope RPC names and `p_user_id`; `revision` returned; forced refresh with
-  a stale revision.
+- `_shared/aiOAuth/loginFlow.test.ts`: every existing platform test unchanged (with `purge_expired_oauth_states` RPC
+  mocked for the sweep); user-scope variants of PKCE start/finish, device start/poll/cancel, cross-user state isolation,
+  OpenRouter user redirect URI, `too_many_pending`, and a source test asserting `from("oauth_states")` appears nowhere
+  outside `scopedStates`.
+- `_shared/aiOAuth/credentials.test.ts`: user-scope RPC names (`*_user_ai_oauth_*`) and `p_user_id`; `revision` returned;
+  `forceRefreshOAuthCredential` with stale vs already-rotated revision and non-refreshable `openrouter`.
 - `_shared/aiOAuth/chainTier.test.ts`, `piCall.test.ts`: user-scope gates; text-only refusal of `tools`.
 - `_shared/ai-user-routing.test.ts`: the `oauth` outcomes of section 5.2, each read failure throwing, no cross-kind
-  fallback, exact-revision marking, and `invalidateRejectedUserTier` neither refreshing nor retrying.
-- `_shared/ai-fallback-chain.test.ts`: the dispatch table of section 5.2; a user tier for `moonshot`, `zai` or
-  `minimax` never calls `loadOpenAiCompatibleBase` even when `ai_providers.api_endpoint` is set to a canary host; the
-  in-tier refresh and single retry; a rejection after the retry carries the revision that was sent.
-- `_shared/aiOAuth/toolTranscript` (in `piCall.test.ts` or its own file): a turn remembered under the user scope is not
-  returned for the platform scope, and the reverse.
+  fallback, exact-revision marking, missing-`oauthRevision` throw, `oauthProviderForCode` mapping, and
+  `invalidateRejectedUserTier` neither refreshing nor retrying.
+- `_shared/ai-fallback-chain.test.ts`: the dispatch table of section 5.2; canary-host test proving user tiers
+  (`api_key` and `oauth`) never call `loadOpenAiCompatibleBase` even when `ai_providers.api_endpoint` is set to a
+  canary host; `attempt.authMethod = tier.authMethod` for user OAuth tiers; the in-tier refresh and single retry; a
+  rejection after the retry carries the revision that was sent.
+- `_shared/aiOAuth/toolTranscript` (in `piCall.test.ts` or `toolTranscript.test.ts`): a turn remembered under the user
+  scope is not returned by `lookup` or matched by `hasCodexCall` for the platform scope, and the reverse.
 - `user-ai-provider-auth/handler.test.ts`, `validation.test.ts`: every action; every refusal writes its log row; the
   canary redaction test; body `user_id` ignored; service-role token refused; an admin's platform connection is neither
   listed nor changed by any action.
 - `user-ai-providers/handler.test.ts`, `validation.test.ts`: seven codes; `join_waitlist` gone.
-- `ai-agent-reply` suites: a user OAuth tier with and without tools, for a tool-capable and a text-only provider.
-- Higgsfield: a non-Higgsfield state is not consumed.
+- `generate-caption` / `generate-hashtags` tests: all 4 inline invalidation sites branch on `tier.authMethod === "oauth"`.
+- `ai-agent-reply` suites: canary-host test in `dispatchChatCompletion`; user OAuth tier with and without tools (native
+  OAuth tools skipped with `user_ai_tier_skipped` / `AI_USER_PROVIDER_TOOLS_UNSUPPORTED` in v1); `:1999-2008` and
+  `:2028-2032` handling for user OAuth tiers and `AI_USER_OAUTH_REAUTH_REQUIRED`.
+- Higgsfield (`higgsfield-oauth.test.ts`): non-Higgsfield and wrong-scope state rows are untouched by `consumeOAuthState`.
 
 `.github/workflows/ci.yml`: add a named step "Typecheck and test user AI provider sign-in" that runs `deno check` on
 `supabase/functions/user-ai-provider-auth/index.ts` and `supabase/functions/user-ai-providers/index.ts` and `deno test`
@@ -733,27 +775,27 @@ graphify update .
 Guard skills for the implementer (HEAVY): `clean-code-guard`, `test-guard`, `waleed-security-reviewer`. The manager runs
 the single final review on the whole pull request.
 
-## 13. Implementation stages
+## 13. Implementation slices (Stage 2)
 
-Each stage is a commit set that leaves the tree green.
+Each slice is a commit set that leaves the tree green.
 
-1. **SQL.** A1, A2, the three SQL suites, `SUITES` registration, `supabase/tests/README.md`. Gate: db-harness green.
-2. **Shared scope plumbing.** `clients.ts`, `loginFlow.ts`, `credentials.ts`, Higgsfield filter, their tests. Gate: all
-   existing platform tests green without assertion edits.
-3. **Routing and transports.** `ai-fallback.ts`, `chainTier.ts`, `piCall.ts`, `ai-user-routing.ts`, `models.ts`, the five
-   callers, their tests.
-4. **Edge functions.** `user-ai-provider-auth` (new), `user-ai-providers` (seven codes, live lists, waitlist action
-   removed), `config.toml`, CI step.
-5. **Frontend.** Ports, gateways, hooks, dialogs, cards, callback route, flags, i18n, waitlist deletion, regenerated types.
-6. **Live probes** for the UNVERIFIED cells of section 3.1, with results recorded in the pull request; trim the Kimi API
-   key cell if its probe fails.
-7. **Later pull request.** Migration B and the SQL assertion change.
+1. **Slice 1 — SQL, Plan v2, and shared scope plumbing.** A1, A2, GUC-guarded B, the three SQL suites, `SUITES`
+   registration, `supabase/tests/README.md`, `clients.ts`, `loginFlow.ts`, `credentials.ts`, `toolTranscript.ts`,
+   Higgsfield filter, and their Deno tests. Gate: `deno check` + all existing & new shared Deno tests green.
+2. **Slice 2 — Routing, transports, and Edge functions.** `ai-fallback.ts`, `chainTier.ts`, `piCall.ts`,
+   `ai-user-routing.ts`, `ai-routing-errors.ts`, `models.ts`, `user-ai-provider-auth` (new), `user-ai-providers` (seven
+   codes, live lists, waitlist action removed), the five callers (`ai-agent-reply`, `generate-caption`,
+   `generate-hashtags`, `ai-knowledge-excel-worker`, `ai-config`), `config.toml`, CI step, and all Edge tests.
+3. **Slice 3 — Frontend, types, probes, and full gates.** Ports, gateways, hooks, dialogs, cards, callback route,
+   flags (including `baseFromDb`), i18n, waitlist deletion, regenerated types, live probes for the UNVERIFIED cells of
+   section 3.1 (trimming Kimi API key if its probe fails), and full verification gates.
 
 ## 14. Files touched (complete list)
 
 New: the three migrations; `supabase/tests/user_ai_oauth_connections.sql`;
 `supabase/tests/user_ai_oauth_connections_race.sql`; `supabase/functions/user-ai-provider-auth/{index,handler,validation}.ts`
-and tests; `src/features/ai-providers/infrastructure/userAiOAuthGateway.ts` and test;
+and tests; `supabase/functions/_shared/higgsfield-oauth.test.ts`;
+`src/features/ai-providers/infrastructure/userAiOAuthGateway.ts` and test;
 `src/features/ai-providers/ui/{useUserAiOAuth.ts,AiProviderSignInList.tsx,DeviceCodeDialog.tsx,PkcePasteDialog.tsx}` and
 tests; `src/pages/UserAiOpenRouterCallback.tsx`.
 
@@ -774,26 +816,26 @@ Not touched: `supabase/functions/ai-provider-auth/**`, `src/pages/admin/AiOpenRo
 `src/hooks/ai-config/useAiProviderAuth.ts`, `public.ai_provider_oauth_connections` and its functions,
 `public.ai_provider_waitlist`.
 
-## 15. Open points for the Stage 1b debate
+## 15. Stage 1b debate resolutions (folded into v2)
 
-1. **Text-only v1 for Kimi, GLM and MiniMax.** Is refusing tool-bearing agent requests acceptable for launch, or must tool
-   support be proven and shipped now? The owner's sentence does not say.
-2. **State mutations between start and consume** (device poll bookkeeping) remain service-role table writes filtered by
-   one helper, not RPCs. The credential-writing step is fully in SQL. Is the helper plus the source test enough for
-   Rule 1, or should each mutation become an RPC?
-3. **Two pull requests.** The flag flip is separated from the code. The alternative is one pull request with B applied by
-   hand after the merge, which depends on nobody applying it early.
-4. **Per-isolate model cache and rate limits** are best effort. The structural cap is in SQL; is a database-backed
-   limiter needed for `start` and `test`?
-5. **Removing `join_waitlist` at once** rather than keeping it for one release.
-6. **Reusing the admin tool flags** (`feature_ai_oauth_tools_claude`, `_codex`) for user tiers instead of adding
-   user-specific ones.
-7. **No provider-side revocation on disconnect** in v1 (tokens are deleted locally only).
-8. **`preferred_auth_method` default `api_key`** versus a required explicit value.
-9. **Tool-safety readiness for user tiers** is UNVERIFIED (section 5.2). The plan defaults to skipping tools on a user
-   OAuth tier until `agentRecoveryReadiness.ts` and `authToolSafety.ts` are read; the debate should say whether Claude
-   and Codex sign-in with tools must be in the first release.
-10. **Window between A2 and the code deploy.** A hand-written PostgREST write of `preferred_provider_code = 'moonshot'`
-    passes the widened CHECK while the deployed `resolveUserAiRoute` still rejects it with "Invalid AI routing
-    preference", so that user's AI calls fail until they change the row or the code ships. It needs a deliberate
-    request by the user against their own row; the window is the minutes between apply and merge.
+- **P0-1 (User endpoint isolation):** `loadOpenAiCompatibleBase` (`ai_providers.api_endpoint`) is never called for
+  `credentialSource === "user"` (both `api_key` and `oauth`) in `ai-fallback.ts` (guard before line 534) or
+  `ai-agent-reply/index.ts` (`dispatchChatCompletion`). Endpoints resolve strictly from the code-level fixed map
+  extended with Kimi Code, GLM Coding Plan, and MiniMax Coding Plan, throwing if absent; canary-host tests cover both.
+- **P0-2 (Native OAuth tools in v1):** `agentRecoveryReadiness.ts:9` and `agentRecovery.ts:4` exclude non-platform /
+  OAuth tiers from tool recovery, so v1 ships with native OAuth function-tools off/skipped for user-scope `anthropic`
+  and `openai-codex` (`user_ai_tier_skipped` log row; `user_first` falls back; `user_only` returns
+  `AI_USER_PROVIDER_TOOLS_UNSUPPORTED`). `openrouter` PKCE sign-in yields an API key and supports full tools.
+- **P1-1 (`oauth_states` scope & purge):** `scopedStates(deps, { userId })` filters `scope_kind` and `user_id` on every
+  PostgREST query; `purge_expired_oauth_states` RPC replaces direct PostgREST delete; `consume_state_and_save_user_ai_oauth_credentials`
+  enforces `FOR UPDATE`, `leaseUntilMs > v_cutoff_ms`, dangling secret repair, and unique secret names.
+- **P1-2 / P1-3 / P1-4 (Invalidation, `authMethod`, error codes):** All 4 inline invalidation sites + `invalidateRejectedUserTier`
+  branch on `tier.authMethod === "oauth"`, map `oauthProviderForCode(provider)`, and throw if `oauthRevision` is missing;
+  `attempt.authMethod = tier.authMethod` is set for user OAuth tiers (`ai-fallback.ts:499`); `AI_USER_OAUTH_REAUTH_REQUIRED`
+  and `ai-agent-reply/index.ts` (`:1999-2008`, `:2028-2032`) are extended.
+- **P1-5 (`OAuthContinuation` scope):** Credential scope (`"platform" | "user"`) added to `hasCodexCall` as well as
+  `remember` and `lookup` in `toolTranscript.ts`.
+- **P1-6 / P1-7 / P1-8 / P1-9 / P1-10 / P1-14 / #22:** Single-PR GUC-guarded Migration B (`postora.user_ai_oauth_code_deployed`),
+  `preferred_provider_code` widening moved from A2 to B, `ai_providers` FK rows added in A2 and `byok_provider_keys.sql`,
+  `userAiOAuth` added to `baseFromDb` in `useFeatureFlags.tsx`, and Higgsfield `consumeOAuthState` filters
+  `.eq("provider_code", HIGGSFIELD_PROVIDER_CODE)` plus `.eq("scope_kind", expectedScope)` when supplied.

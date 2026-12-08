@@ -5,6 +5,8 @@ import {
   OAUTH_CLIENTS,
   OAUTH_PROVIDER_CODE,
   OAUTH_PROVIDER_FLOW,
+  USER_OAUTH_PROVIDERS,
+  USER_OPENROUTER_CALLBACK_PATH,
   appOrigin,
   oauthProviderForCode,
 } from "./clients.ts";
@@ -199,4 +201,37 @@ Deno.test("a codex token without a ChatGPT account id is refused", () => {
     AiOAuthError,
     "no ChatGPT account id",
   );
+});
+
+Deno.test("user scope OpenRouter callback uses USER_OPENROUTER_CALLBACK_PATH and USER_OAUTH_PROVIDERS lists the 6 providers", () => {
+  assertEquals(USER_OPENROUTER_CALLBACK_PATH, "/settings/ai/oauth/openrouter/callback");
+  assertEquals([...USER_OAUTH_PROVIDERS], [
+    "anthropic",
+    "openai-codex",
+    "openrouter",
+    "kimi-coding",
+    "minimax-code",
+    "zai-coding",
+  ]);
+  withAppOrigin("https://app.example.test", () => {
+    assertEquals(
+      OAUTH_CLIENTS.openrouter.redirectUri(),
+      "https://app.example.test/admin/settings/ai/oauth/openrouter/callback",
+    );
+    assertEquals(
+      OAUTH_CLIENTS.openrouter.redirectUri({ kind: "platform" }),
+      "https://app.example.test/admin/settings/ai/oauth/openrouter/callback",
+    );
+    assertEquals(
+      OAUTH_CLIENTS.openrouter.redirectUri({ kind: "user", userId: "user-1" }),
+      "https://app.example.test/settings/ai/oauth/openrouter/callback",
+    );
+    const userAuthUrl = new URL(
+      OAUTH_CLIENTS.openrouter.authorizeUrl("chal-u", "state-u", { kind: "user", userId: "user-1" }),
+    );
+    assertEquals(
+      userAuthUrl.searchParams.get("callback_url"),
+      "https://app.example.test/settings/ai/oauth/openrouter/callback",
+    );
+  });
 });

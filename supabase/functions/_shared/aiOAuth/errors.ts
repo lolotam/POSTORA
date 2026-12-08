@@ -13,6 +13,7 @@ export type AiOAuthErrorCode =
   | 'poll_too_fast'
   | 'device_denied'
   | 'device_expired'
+  | 'too_many_pending'
   | 'oauth_unsupported_provider';
 
 /**

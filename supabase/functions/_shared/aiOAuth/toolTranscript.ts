@@ -98,26 +98,59 @@ export function containsInferenceSecret(value: unknown): boolean {
   return false;
 }
 
+export type OAuthCredentialScope = "platform" | "user";
+
 /** A server-only invocation object. Native provider blocks never enter the neutral transcript. */
 export class OAuthContinuation {
-  #turns = new Map<string, { provider: string; model: string; native: Record<string, unknown> }>();
-  remember(provider: string, model: string, canonical: TranscriptMessage, native: Record<string, unknown>): void {
-    this.#turns.set(JSON.stringify(canonical), { provider, model, native: structuredClone(native) });
+  #turns = new Map<string, { scope: OAuthCredentialScope; provider: string; model: string; native: Record<string, unknown> }>();
+  remember(
+    provider: string,
+    model: string,
+    canonical: TranscriptMessage,
+    native: Record<string, unknown>,
+    scope: OAuthCredentialScope = "platform",
+  ): void {
+    this.#turns.set(`${scope}:${JSON.stringify(canonical)}`, {
+      scope,
+      provider,
+      model,
+      native: structuredClone(native),
+    });
   }
-  lookup(provider: string, model: string, canonical: TranscriptMessage): Record<string, unknown> | undefined {
-    const turn = this.#turns.get(JSON.stringify(canonical));
-    return turn?.provider === provider && turn.model === model ? structuredClone(turn.native) : undefined;
+  lookup(
+    provider: string,
+    model: string,
+    canonical: TranscriptMessage,
+    scope: OAuthCredentialScope = "platform",
+  ): Record<string, unknown> | undefined {
+    const turn = this.#turns.get(`${scope}:${JSON.stringify(canonical)}`);
+    return turn?.scope === scope && turn.provider === provider && turn.model === model
+      ? structuredClone(turn.native)
+      : undefined;
   }
-  hasCodexCall(model: string, callId: string): boolean {
-    return [...this.#turns.values()].some(turn => turn.provider === "openai-codex" && turn.model === model &&
-      (turn.native.content as Array<{ type: string; id?: string }>).some(part => part.type === "toolCall" && part.id?.split("|")[0] === callId));
+  hasCodexCall(model: string, callId: string, scope: OAuthCredentialScope = "platform"): boolean {
+    return [...this.#turns.values()].some(
+      (turn) =>
+        turn.scope === scope &&
+        turn.provider === "openai-codex" &&
+        turn.model === model &&
+        (turn.native.content as Array<{ type: string; id?: string }>).some(
+          (part) => part.type === "toolCall" && part.id?.split("|")[0] === callId,
+        ),
+    );
   }
 }
 const text = (content: TranscriptMessage["content"]) => typeof content === "string" ? content : (content ?? []).map(p => p.text).join("");
 const zeroUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
-export function toToolContext(body: Record<string, unknown>, provider: string, model: string, continuation?: OAuthContinuation) {
+export function toToolContext(
+  body: Record<string, unknown>,
+  provider: string,
+  model: string,
+  continuation?: OAuthContinuation,
+  scope: OAuthCredentialScope = "platform",
+) {
   const transcript = validatedTranscript(body);
   const names = new Map<string, string>();
   const nativeIds = new Map<string, string>();
@@ -128,7 +161,7 @@ export function toToolContext(body: Record<string, unknown>, provider: string, m
       messages.push({ role: "toolResult", toolCallId: nativeIds.get(message.tool_call_id!) ?? message.tool_call_id, toolName: names.get(message.tool_call_id!),
         content: [{ type: "text", text: text(message.content) }], isError: message.is_error ?? false, timestamp: Date.now() });
     } else if (message.role === "assistant") {
-      const native = continuation?.lookup(provider, model, message);
+      const native = continuation?.lookup(provider, model, message, scope);
       const nativeCalls = native?.content as Array<{ type: string; id?: string; name?: string }> | undefined;
       for (const [index, call] of (message.tool_calls ?? []).entries()) {
         names.set(call.id, call.function.name);
