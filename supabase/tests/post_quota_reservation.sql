@@ -20,6 +20,14 @@
 --   K the repair path and the admission (Appendix A r4805463538, r4805463435)
 --   L the browser writes and the refusals (tests 18, 38, 39; Appendix A
 --     r4805463405, r4805463416, r4805463447)
+--   M the finite limits (Plan section 5)
+--   N the TikTok daily cap and the retry admission
+--   O the claim, the review consent and the allowlist
+--   P the legacy classification and the repair path
+--   Q the publish request and the partner outbox
+--
+-- The sections A to K are the server-side cases of one block; M to Q are
+-- blocks of their own, and L is the browser block at the end of the file.
 BEGIN;
 
 -- ---------------------------------------------------------------------------
@@ -65,7 +73,15 @@ INSERT INTO auth.users (id, email) VALUES
   ('d1000000-0000-4000-8000-000000000007', 'post-quota-g@example.invalid'),
   ('d1000000-0000-4000-8000-000000000008', 'post-quota-h@example.invalid'),
   ('d1000000-0000-4000-8000-000000000009', 'post-quota-i@example.invalid'),
-  ('d1000000-0000-4000-8000-00000000000a', 'post-quota-j@example.invalid');
+  ('d1000000-0000-4000-8000-00000000000a', 'post-quota-j@example.invalid'),
+  -- k: the user of the one-free-slot case (test 10). Two posts a day and no
+  -- monthly limit, so the daily scope is the only one that can refuse.
+  ('d1000000-0000-4000-8000-00000000000b', 'post-quota-k@example.invalid'),
+  -- l: the user of the serialization cases. Its quota row is written again
+  -- with a sentinel date, so an assertion can tell a write from a no-write.
+  ('d1000000-0000-4000-8000-00000000000c', 'post-quota-l@example.invalid'),
+  -- m: the user of the inert case.
+  ('d1000000-0000-4000-8000-00000000000d', 'post-quota-m@example.invalid');
 
 INSERT INTO public.user_quotas (user_id, max_posts_per_day, max_posts_per_month, max_media_uploads_per_day)
 VALUES
@@ -73,7 +89,10 @@ VALUES
   ('d1000000-0000-4000-8000-000000000006', 30, -1, -1),
   ('d1000000-0000-4000-8000-000000000007', -1, 3, -1),
   ('d1000000-0000-4000-8000-000000000008', 2, 4, -1),
-  ('d1000000-0000-4000-8000-00000000000a', 30, -1, -1)
+  ('d1000000-0000-4000-8000-00000000000a', 30, -1, -1),
+  ('d1000000-0000-4000-8000-00000000000b', 2, -1, -1),
+  ('d1000000-0000-4000-8000-00000000000c', -1, -1, -1),
+  ('d1000000-0000-4000-8000-00000000000d', -1, -1, -1)
 ON CONFLICT (user_id) DO UPDATE SET
   max_posts_per_day = EXCLUDED.max_posts_per_day,
   max_posts_per_month = EXCLUDED.max_posts_per_month,
@@ -92,13 +111,28 @@ ON CONFLICT DO NOTHING;
 UPDATE public.profiles SET preferred_timezone = 'Asia/Kuwait'
  WHERE id = 'd1000000-0000-4000-8000-000000000005';
 
+-- The user of the one-free-slot case shares the zone of the other finite
+-- cases, so the day of a statement and the day of the profile are one.
+UPDATE public.profiles SET preferred_timezone = 'Asia/Kuwait'
+ WHERE id = 'd1000000-0000-4000-8000-00000000000b';
+
 INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
 VALUES
   ('d2000000-0000-4000-8000-000000000004', 'd1000000-0000-4000-8000-000000000005', 'tiktok', 'tt-4', 'kuwait_one', 'fixture-token', true),
   ('d2000000-0000-4000-8000-000000000005', 'd1000000-0000-4000-8000-000000000005', 'tiktok', 'tt-5', 'kuwait_two', 'fixture-token', true),
   ('d2000000-0000-4000-8000-000000000006', 'd1000000-0000-4000-8000-000000000008', 'tiktok', 'tt-6', 'admin_one', 'fixture-token', true),
   ('d2000000-0000-4000-8000-000000000008', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-8', 'cap_one', 'fixture-token', true),
-  ('d2000000-0000-4000-8000-000000000009', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-9', 'cap_two', 'fixture-token', true);
+  ('d2000000-0000-4000-8000-000000000009', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-9', 'cap_two', 'fixture-token', true),
+  -- The third account of the cap user: a full account that is NOT an original
+  -- destination of a retry, so the cap refuses it.
+  ('d2000000-0000-4000-8000-00000000000a', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-10', 'cap_three', 'fixture-token', true),
+  -- The account of the edit case: its day is full, and the edit of a post of
+  -- that day must not touch the quota row.
+  ('d2000000-0000-4000-8000-00000000000b', 'd1000000-0000-4000-8000-00000000000c', 'tiktok', 'tt-11', 'edit_one', 'fixture-token', true),
+  -- The two accounts of the inert case: the retry adds the second one, so the
+  -- reservation mode WOULD lock and write the quota row.
+  ('d2000000-0000-4000-8000-00000000000c', 'd1000000-0000-4000-8000-00000000000d', 'tiktok', 'tt-12', 'inert_one', 'fixture-token', true),
+  ('d2000000-0000-4000-8000-00000000000d', 'd1000000-0000-4000-8000-00000000000d', 'tiktok', 'tt-13', 'inert_two', 'fixture-token', true);
 
 -- ===========================================================================
 -- The server-side cases
@@ -225,6 +259,9 @@ BEGIN
             FROM public.posts WHERE id = p_client),
     'B4b the attempt identity is written by the trusted retry path only';
 
+  -- =========================================================================
+  -- C. The status rules of section 4.3 (tests 6, 7)
+  -- =========================================================================
   -- A failed row keeps its reservation, and stops counting. The row is
   -- created as scheduled and then fails: rule 1 leaves the reservation where
   -- it was, so a later retry re-occupies it.
@@ -232,21 +269,21 @@ BEGIN
   VALUES (p_failed, u_a, ARRAY['facebook'], 'scheduled', now() + interval '3 days');
   UPDATE public.posts SET status = 'failed' WHERE id = p_failed;
   ASSERT (SELECT reservation_at = scheduled_at FROM public.posts WHERE id = p_failed),
-    'B5 a failed row keeps its reservation';
+    'C1 a failed row keeps its reservation';
 
   -- A processing row with no result stays counted.
   INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
   VALUES (p_processing, u_a, ARRAY['facebook'], 'scheduled', now() + interval '3 days');
   UPDATE public.posts SET status = 'processing' WHERE id = p_processing;
   ASSERT (SELECT reservation_at = scheduled_at FROM public.posts WHERE id = p_processing),
-    'B6 a processing row keeps its reservation';
+    'C2 a processing row keeps its reservation';
 
   -- A delete frees the slot.
   INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
   VALUES (p_delete, u_a, ARRAY['facebook'], 'scheduled', now() + interval '3 days');
   DELETE FROM public.posts WHERE id = p_delete;
   ASSERT NOT EXISTS (SELECT 1 FROM public.posts WHERE id = p_delete),
-    'B7 a delete frees the slot';
+    'C3 a delete frees the slot';
 
   -- =========================================================================
   -- D. The contract and the grants (tests 29, 30, 52)
@@ -430,6 +467,15 @@ BEGIN
             FROM public.posts WHERE id = p_settled),
     'G3 a server write may set the targets of a settled row';
 
+  -- The negative of the settlement: once the targets of a settled row are
+  -- proven, they are frozen. A server write that names another account does
+  -- not change them: the settlement exception is a NULL to value transition,
+  -- and a value to value transition is not one.
+  UPDATE public.posts SET tiktok_reserved_account_ids = ARRAY[acct_tt1]::uuid[] WHERE id = p_settled;
+  ASSERT (SELECT tiktok_reserved_account_ids = ARRAY[acct_tt2]::uuid[]
+            FROM public.posts WHERE id = p_settled),
+    'G4 a settled row keeps its proven targets against a server write';
+
   -- A queued retry keeps its marker: removing or editing it is restored,
   -- and a document that is not an object restores the whole old document
   -- (Appendix A r4805463416: the payload the publisher needs). The marker
@@ -555,12 +601,15 @@ DECLARE
   u_x3    uuid := 'd1000000-0000-4000-8000-000000000007';
   u_admin uuid := 'd1000000-0000-4000-8000-000000000008';
   u_free  uuid := 'd1000000-0000-4000-8000-000000000009';
+  u_slot  uuid := 'd1000000-0000-4000-8000-00000000000b';
 
   v_detail jsonb;
   v_message text;
   v_today date;
   v_utc_today date;
   v_tomorrow date;
+  v_slot_day date;
+  v_monthly_before integer;
   v_i integer;
 BEGIN
   UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
@@ -569,6 +618,7 @@ BEGIN
   v_today := (now() AT TIME ZONE 'Asia/Kuwait')::date;
   v_utc_today := (now() AT TIME ZONE 'UTC')::date;
   v_tomorrow := v_today + 1;
+  v_slot_day := v_today + 2;
 
   -- -----------------------------------------------------------------------
   -- The daily limit: two posts a day, the third is refused
@@ -731,22 +781,47 @@ BEGIN
   -- -----------------------------------------------------------------------
   -- A bulk reschedule is refused as a whole
   -- -----------------------------------------------------------------------
-  -- Two posts of today are moved onto tomorrow, which has one free slot: the
-  -- whole statement is refused and neither post moves.
+  -- The user of this case allows two posts a day and has no monthly limit, so
+  -- the daily scope is the only one that can refuse. The day it moves onto
+  -- holds ONE of the two posts it allows, so it has exactly one free slot,
+  -- and the statement asks for two: the whole statement is refused and
+  -- neither post moves.
+  INSERT INTO public.posts (user_id, platforms, status, scheduled_at)
+  VALUES (u_slot, ARRAY['facebook'], 'scheduled',
+          (v_slot_day::text || ' 12:00:00+03')::timestamptz);
+  INSERT INTO public.posts (user_id, platforms, status)
+  VALUES (u_slot, ARRAY['facebook'], 'pending');
+  INSERT INTO public.posts (user_id, platforms, status)
+  VALUES (u_slot, ARRAY['facebook'], 'pending');
+
+  -- The monthly usage BEFORE the statement. The sibling scope of a refusal
+  -- reports the count that was reserved before the statement, so the refusal
+  -- can be compared with the count of that moment and not with the count that
+  -- includes the rows the statement tried to add.
+  SELECT public.post_quota_usage(u_slot, v_slot_day, 'monthly') INTO v_monthly_before;
+
   BEGIN
     UPDATE public.posts
-       SET scheduled_at = (v_tomorrow::text || ' 16:00:00+03')::timestamptz
-     WHERE user_id = u_lim
+       SET scheduled_at = (v_slot_day::text || ' 16:00:00+03')::timestamptz
+     WHERE user_id = u_slot
        AND status = 'pending'
        AND scheduled_at IS NULL;
-    RAISE EXCEPTION 'M36 a bulk reschedule onto a full day was accepted';
+    RAISE EXCEPTION 'M36 a bulk reschedule onto a day with one free slot was accepted';
   EXCEPTION WHEN check_violation THEN
-    ASSERT SQLERRM LIKE 'POST_QUOTA_DAILY_EXCEEDED%', 'M36 a bulk reschedule onto a full day is refused';
+    GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
+    ASSERT SQLERRM LIKE 'POST_QUOTA_DAILY_EXCEEDED%',
+      'M36 a bulk reschedule onto a day with one free slot is refused';
+    ASSERT v_detail ->> 'requested' = '2',
+      'M36a the refusal names the number of posts the statement asked for';
+    ASSERT v_detail -> 'daily' ->> 'used' = '1',
+      'M36b the refusal counts the posts the day held before the statement';
+    ASSERT v_detail -> 'monthly' ->> 'used' = v_monthly_before::text,
+      'M36c the sibling scope counts the month before the statement';
   END;
 
-  ASSERT (SELECT public.post_quota_usage(u_lim, v_today, 'daily')) = 2,
+  ASSERT (SELECT public.post_quota_usage(u_slot, v_today, 'daily')) = 2,
     'M37 a refused bulk reschedule leaves every post where it was';
-  ASSERT (SELECT public.post_quota_usage(u_lim, v_tomorrow, 'daily')) = 2,
+  ASSERT (SELECT public.post_quota_usage(u_slot, v_slot_day, 'daily')) = 1,
     'M38 a refused bulk reschedule leaves the target day as it was';
 
   -- -----------------------------------------------------------------------
@@ -797,6 +872,43 @@ BEGIN
          = '2026-11-02 05:00:00+00'::timestamptz,
     'M47 the reset after the end of a daylight-saving change is the local midnight';
 
+  -- -----------------------------------------------------------------------
+  -- The reset of a day, on the two zones whose midnight is not always the
+  -- midnight of the calendar.
+  --
+  -- Havana repeats its midnight: the clock goes back to 00:00 on the first
+  -- Sunday of November, so the day of the change begins at 00:00 of the
+  -- summer offset and the same wall clock reads 00:00 again an hour later.
+  -- Havana skips its midnight too: the clock goes forward to 01:00 on the
+  -- second Sunday of March, so that day has no 00:00 at all.
+  --
+  -- Cairo skips its midnight in April, on the same rule, and repeats the
+  -- hour before its midnight in October.
+  --
+  -- The answer is always the FIRST instant whose local date is after the day
+  -- of the bucket, so a repeated midnight resolves to the first of the two, a
+  -- skipped midnight resolves to the instant the day really begins, and an
+  -- ordinary midnight resolves to itself.
+  -- -----------------------------------------------------------------------
+  ASSERT public.post_quota_next_local_midnight('America/Havana', '2026-10-31')
+         = '2026-11-01 04:00:00+00'::timestamptz,
+    'M48 the reset before a repeated midnight is the first midnight of the next day';
+  ASSERT public.post_quota_next_local_midnight('America/Havana', '2026-11-01')
+         = '2026-11-02 05:00:00+00'::timestamptz,
+    'M49 the reset after a repeated midnight is the local midnight';
+  ASSERT public.post_quota_next_local_midnight('America/Havana', '2026-03-07')
+         = '2026-03-08 05:00:00+00'::timestamptz,
+    'M50 the reset before a skipped midnight is the instant the day begins';
+  ASSERT public.post_quota_next_local_midnight('America/Havana', '2026-03-08')
+         = '2026-03-09 04:00:00+00'::timestamptz,
+    'M51 the reset after a skipped midnight is the local midnight';
+  ASSERT public.post_quota_next_local_midnight('Africa/Cairo', '2026-04-24')
+         = '2026-04-24 21:00:00+00'::timestamptz,
+    'M52 the reset before a skipped midnight is the instant the day begins';
+  ASSERT public.post_quota_next_local_midnight('Africa/Cairo', '2026-04-25')
+         = '2026-04-25 21:00:00+00'::timestamptz,
+    'M53 the reset after a skipped midnight is the local midnight';
+
   UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
    WHERE key = 'post_quota_rollout';
 END
@@ -809,14 +921,35 @@ DO $cap$
 DECLARE
   u_tt     uuid := 'd1000000-0000-4000-8000-00000000000a';
   u_admin  uuid := 'd1000000-0000-4000-8000-000000000008';
+  u_a      uuid := 'd1000000-0000-4000-8000-000000000002';
+  u_edit   uuid := 'd1000000-0000-4000-8000-00000000000c';
+  u_inert  uuid := 'd1000000-0000-4000-8000-00000000000d';
   acct_one uuid := 'd2000000-0000-4000-8000-000000000008';
   acct_two uuid := 'd2000000-0000-4000-8000-000000000009';
+  acct_three uuid := 'd2000000-0000-4000-8000-00000000000a';
+  acct_edit uuid := 'd2000000-0000-4000-8000-00000000000b';
+  acct_inert_one uuid := 'd2000000-0000-4000-8000-00000000000c';
+  acct_inert_two uuid := 'd2000000-0000-4000-8000-00000000000d';
   acct_admin uuid := 'd2000000-0000-4000-8000-000000000006';
+
+  p_edit_one uuid := 'd3000000-0000-4000-8000-0000000000a1';
+  p_edit_two uuid := 'd3000000-0000-4000-8000-0000000000a2';
+  p_retry_ok uuid := 'd3000000-0000-4000-8000-0000000000a3';
+  p_retry_new uuid := 'd3000000-0000-4000-8000-0000000000a4';
+  p_claim_ok uuid := 'd3000000-0000-4000-8000-0000000000a5';
+  p_claim_new uuid := 'd3000000-0000-4000-8000-0000000000a6';
+  p_inert uuid := 'd3000000-0000-4000-8000-0000000000a7';
+  p_settled_failed uuid := 'd3000000-0000-4000-8000-0000000000a8';
+  p_settled_done uuid := 'd3000000-0000-4000-8000-0000000000a9';
+  p_queued_marker uuid := 'd3000000-0000-4000-8000-0000000000aa';
+  claim_one uuid := 'da000000-0000-4000-8000-0000000000a1';
+  claim_two uuid := 'da000000-0000-4000-8000-0000000000a2';
 
   v_detail jsonb;
   v_message text;
   v_result jsonb;
   v_today date;
+  v_is_retry boolean;
 BEGIN
   UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
    WHERE key = 'post_quota_rollout';
@@ -911,6 +1044,207 @@ BEGIN
   ASSERT NOT EXISTS (SELECT 1 FROM public.post_tiktok_retry_additions
                       WHERE post_id = 'd3000000-0000-4000-8000-000000000040'),
     'N24 a refused retry charges no account';
+
+  -- -----------------------------------------------------------------------
+  -- An edit of a post of a full TikTok day
+  -- -----------------------------------------------------------------------
+  -- The day of the account of the edit is full. The edit of the caption of
+  -- one of its posts changes no bucket, so the admission has nothing to
+  -- check and nothing to lock: the quota row of the user is not written.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_edit_one, u_edit, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_edit)));
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_edit_two, u_edit, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_edit)));
+
+  -- The quota row is written again with a sentinel date, so the assertion
+  -- below is about the value itself: the trigger of the column overwrites
+  -- any sentinel a plain UPDATE tried to write, and now() is the same
+  -- instant in every statement of one transaction.
+  DELETE FROM public.user_quotas WHERE user_id = u_edit;
+  INSERT INTO public.user_quotas (user_id, updated_at, max_posts_per_day, max_posts_per_month)
+  VALUES (u_edit, '2000-01-01 00:00:00+00', -1, -1);
+
+  UPDATE public.posts SET caption = 'an edited caption' WHERE id = p_edit_one;
+
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_edit),
+    'N25 an edit of a full TikTok day does not bump the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_edit),
+    'N25b an edit of a full TikTok day does not lock the quota row';
+
+  -- The control: an edit that DOES move a post to another day changes a
+  -- bucket, so the admission writes the quota row. The two assertions above
+  -- are about the edit and not about a row that is never written.
+  UPDATE public.posts
+     SET scheduled_at = now() + interval '2 days'
+   WHERE id = p_edit_two;
+  ASSERT (SELECT updated_at <> '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_edit),
+    'N25c an edit that moves a post to another day writes the quota row';
+
+  -- -----------------------------------------------------------------------
+  -- The retry admission on a full TikTok day
+  -- -----------------------------------------------------------------------
+  -- The third account of the cap user is full as well. A retry that keeps an
+  -- original destination is allowed: the original destination is exempt. A
+  -- retry that adds a full account is refused, and the refusal names the cap
+  -- and the number of destinations it asked for.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000b1', u_tt, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_three)));
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000b2', u_tt, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_three)));
+
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_retry_ok, u_tt, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_retry_new, u_tt, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+
+  v_result := public.request_post_retry(p_retry_ok, u_tt, ARRAY[acct_one]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N26 a retry onto an original destination of a full day is allowed';
+  ASSERT v_result -> 'account_ids' = to_jsonb(ARRAY[acct_one]),
+    'N26b the retry keeps its original destination';
+
+  v_result := public.request_post_retry(p_retry_new, u_tt, ARRAY[acct_three]);
+  ASSERT v_result ->> 'status' = 'refused',
+    'N26c a retry onto a new full destination is refused';
+  ASSERT v_result ->> 'reason' = 'tiktok_daily_cap',
+    'N26d the refusal of the retry names the cap';
+  ASSERT v_result -> 'quota' ->> 'requested' = '1',
+    'N26e the refusal of the retry names the number of destinations asked for';
+
+  -- The same two answers from the claim of an action lease.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_claim_ok, u_tt, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_claim_new, u_tt, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+  UPDATE public.posts
+     SET action_claim_id = claim_one, action_claimed_at = now()
+   WHERE id = p_claim_ok;
+  UPDATE public.posts
+     SET action_claim_id = claim_two, action_claimed_at = now()
+   WHERE id = p_claim_new;
+
+  v_result := public.claim_post_action_processing(
+                p_claim_ok, u_tt, claim_one, ARRAY[acct_one]);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'N26f the claim of an action lease onto an original destination is allowed';
+
+  v_result := public.claim_post_action_processing(
+                p_claim_new, u_tt, claim_two, ARRAY[acct_three]);
+  ASSERT v_result ->> 'status' = 'refused',
+    'N26g the claim of an action lease onto a new full destination is refused';
+  ASSERT v_result ->> 'reason' = 'tiktok_daily_cap',
+    'N26h the refusal of the claim names the cap';
+  ASSERT v_result -> 'quota' ->> 'requested' = '1',
+    'N26i the refusal of the claim names the number of destinations asked for';
+
+  -- -----------------------------------------------------------------------
+  -- The inert mode
+  -- -----------------------------------------------------------------------
+  -- The retry adds a destination that is NOT an original one, so the
+  -- reservation mode would lock the quota row and write it. The inert mode
+  -- does neither: the cap is not enforced there.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_inert, u_inert, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_inert_one)));
+  DELETE FROM public.user_quotas WHERE user_id = u_inert;
+  INSERT INTO public.user_quotas (user_id, updated_at, max_posts_per_day, max_posts_per_month)
+  VALUES (u_inert, '2000-01-01 00:00:00+00', -1, -1);
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  v_result := public.post_admit_retry_targets(p_inert, u_inert, ARRAY[acct_inert_two]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N27 an inert retry onto a new destination is accepted';
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_inert),
+    'N27b an inert retry does not bump the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_inert),
+    'N27c an inert retry does not lock the quota row';
+
+  -- The control: the SAME retry in the reservation mode locks the quota row
+  -- and writes it, so the two assertions above are about the mode and not
+  -- about a retry that never had anything to do.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000c2', u_inert, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_inert_one)));
+
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  v_result := public.post_admit_retry_targets('d3000000-0000-4000-8000-0000000000c2',
+                                             u_inert, ARRAY[acct_inert_two]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N27d a retry in the reservation mode is accepted';
+  ASSERT (SELECT updated_at <> '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_inert),
+    'N27e a retry in the reservation mode writes the quota row';
+  ASSERT (SELECT xmax::text <> '0' FROM public.user_quotas WHERE user_id = u_inert),
+    'N27f a retry in the reservation mode locks the quota row';
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  -- -----------------------------------------------------------------------
+  -- The shape of the cap setting
+  -- -----------------------------------------------------------------------
+  -- A bad edit of the setting must never take the admission down: a float
+  -- and a number in scientific notation are not plain integers, so the limit
+  -- falls back to the default of 10.
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":10.5}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+  ASSERT (public.post_tiktok_daily_cap_setting() ->> 'limit') = '10',
+    'N28 a fractional cap falls back to the default';
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":1e50}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+  ASSERT (public.post_tiktok_daily_cap_setting() ->> 'limit') = '10',
+    'N29 a cap in scientific notation falls back to the default';
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":2}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  -- -----------------------------------------------------------------------
+  -- The queued-retry predicate
+  -- -----------------------------------------------------------------------
+  -- A settled row is not a queued retry, whatever its attempt identity says.
+  -- The compute trigger clears the identity of a settled row, so the two rows
+  -- are written with the triggers off, exactly as the migration left them.
+  PERFORM set_config('session_replication_role', 'replica', true);
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, retry_request_at)
+  VALUES (p_settled_failed, u_a, ARRAY['facebook'], 'failed',
+          now() - interval '1 hour', now() - interval '1 hour');
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, retry_request_at)
+  VALUES (p_settled_done, u_a, ARRAY['facebook'], 'completed',
+          now() - interval '1 hour', now() - interval '1 hour');
+  -- The positive: a pending row whose attempt identity equals its request IS
+  -- a queued retry. The request of a row is stamped by the server, so the two
+  -- columns are written here as well.
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, retry_request_at)
+  VALUES (p_queued_marker, u_a, ARRAY['facebook'], 'pending',
+          now() - interval '1 hour', now() - interval '1 hour');
+  PERFORM set_config('session_replication_role', 'origin', true);
+
+  SELECT public.publish_request_is_retry(p) INTO v_is_retry
+    FROM public.posts p WHERE id = p_settled_failed;
+  ASSERT v_is_retry = false,
+    'N30 a failed row is not a queued retry';
+  SELECT public.publish_request_is_retry(p) INTO v_is_retry
+    FROM public.posts p WHERE id = p_settled_done;
+  ASSERT v_is_retry = false,
+    'N31 a completed row is not a queued retry';
+  SELECT public.publish_request_is_retry(p) INTO v_is_retry
+    FROM public.posts p WHERE id = p_queued_marker;
+  ASSERT v_is_retry = true,
+    'N32 a pending row with the attempt identity is a queued retry';
 
   UPDATE public.app_settings SET value = '{"enabled":false,"limit":10}'::jsonb
    WHERE key = 'tiktok_daily_post_cap';
@@ -1091,6 +1425,98 @@ BEGIN
     ASSERT SQLERRM LIKE 'TIKTOK_REVIEW_SCHEDULE_INVALID%',
       'O11 the baseline rule stands in creation_date mode';
   END;
+
+  -- -----------------------------------------------------------------------
+  -- The immediate review: the dispatch state of the submission decides
+  -- -----------------------------------------------------------------------
+  -- An immediate review is dispatchable while its dispatch runs: the dispatch
+  -- sets the state to 'dispatching' before it calls the publisher, so the
+  -- claim of a row whose dispatch is under way must not be refused.
+  INSERT INTO public.media_files (id, user_id, file_path, file_type)
+  VALUES ('d5000000-0000-4000-8000-000000000003', u_tt, 'post-quota/review-now.mp4', 'video');
+
+  INSERT INTO public.tiktok_review_drafts
+    (id, user_id, social_account_id, revision, state, caption, media_file_id)
+  VALUES
+    ('d6000000-0000-4000-8000-000000000006', u_tt, acct_one, 1, 'pending_review',
+     'an immediate review', 'd5000000-0000-4000-8000-000000000003');
+
+  INSERT INTO public.posts
+    (id, user_id, caption, platforms, media_file_ids, status, source, metadata)
+  VALUES
+    ('d3000000-0000-4000-8000-0000000000b4', u_tt, 'an immediate review', ARRAY['tiktok'],
+     ARRAY['d5000000-0000-4000-8000-000000000003']::uuid[], 'pending', 'tiktok_review',
+     jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+
+  INSERT INTO public.tiktok_review_submissions
+    (id, draft_id, user_id, social_account_id, revision, request_id, post_id, mode,
+     scheduled_at, time_zone, snapshot, consented_at, dispatch_state)
+  VALUES
+    ('d7000000-0000-4000-8000-000000000004', 'd6000000-0000-4000-8000-000000000006', u_tt,
+     acct_one, 1, 'd8000000-0000-4000-8000-000000000006',
+     'd3000000-0000-4000-8000-0000000000b4', 'now', NULL, 'UTC', '{}'::jsonb, now(), 'dispatching');
+
+  v_result := public.claim_post_processing(
+                'd3000000-0000-4000-8000-0000000000b4', NULL, true, NULL);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'O12 an immediate review whose dispatch is running is claimed: ' || v_result::text;
+
+  -- A review that was already published is not dispatchable again: the
+  -- provider id is the record of the publication.
+  INSERT INTO public.tiktok_review_drafts
+    (id, user_id, social_account_id, revision, state, caption, media_file_id)
+  VALUES
+    ('d6000000-0000-4000-8000-000000000007', u_tt, acct_one, 1, 'pending_review',
+     'a published review', 'd5000000-0000-4000-8000-000000000003');
+
+  INSERT INTO public.posts
+    (id, user_id, caption, platforms, media_file_ids, status, source, metadata)
+  VALUES
+    ('d3000000-0000-4000-8000-0000000000b5', u_tt, 'a published review', ARRAY['tiktok'],
+     ARRAY['d5000000-0000-4000-8000-000000000003']::uuid[], 'pending', 'tiktok_review',
+     jsonb_build_object('selected_account_ids', jsonb_build_array(acct_one)));
+
+  INSERT INTO public.tiktok_review_submissions
+    (id, draft_id, user_id, social_account_id, revision, request_id, post_id, mode,
+     scheduled_at, time_zone, snapshot, consented_at, dispatch_state, provider_publish_id)
+  VALUES
+    ('d7000000-0000-4000-8000-000000000005', 'd6000000-0000-4000-8000-000000000007', u_tt,
+     acct_one, 1, 'd8000000-0000-4000-8000-000000000007',
+     'd3000000-0000-4000-8000-0000000000b5', 'now', NULL, 'UTC', '{}'::jsonb, now(),
+     'dispatching', 'post-quota-published-fixture');
+
+  v_result := public.claim_post_processing(
+                'd3000000-0000-4000-8000-0000000000b5', NULL, true, NULL);
+  ASSERT v_result ->> 'status' = 'refused',
+    'O13 a review that was already published is refused';
+  ASSERT v_result ->> 'reason' = 'review_not_dispatchable',
+    'O13b the refusal of a published review names the dispatch';
+
+  -- -----------------------------------------------------------------------
+  -- A row that is being published is gone from the claimable rows
+  -- -----------------------------------------------------------------------
+  -- The strict claim is the one here: the row carries a request, and the
+  -- caller expects it. The answer is still 'not_claimable' and not
+  -- 'request_mismatch': the row is not claimable at all.
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+  VALUES ('d3000000-0000-4000-8000-0000000000b3', u_tt, ARRAY['tiktok'], 'processing',
+          now() - interval '1 hour');
+
+  SELECT publish_requested_at INTO v_expected
+    FROM public.posts WHERE id = 'd3000000-0000-4000-8000-0000000000b3';
+
+  v_result := public.claim_post_processing(
+                'd3000000-0000-4000-8000-0000000000b3', NULL, false, v_expected);
+  ASSERT v_result ->> 'status' = 'refused',
+    'O14 a row that is being published is refused';
+  ASSERT v_result ->> 'reason' = 'not_claimable',
+    'O14b the refusal of a row that is being published is not a mismatch';
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
 END
 $claim$;
 
@@ -1227,6 +1653,9 @@ DO $request$
 DECLARE
   u_lim uuid := 'd1000000-0000-4000-8000-000000000005';
   v_result jsonb;
+  v_before_posts integer;
+  v_before_bindings integer;
+  v_before_deliveries integer;
 BEGIN
   UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
    WHERE key = 'post_quota_rollout';
@@ -1281,6 +1710,57 @@ BEGIN
               AND payload ->> 'post_id' = 'post_' || (v_result ->> 'id')::text) = 1,
     'Q4 a scheduled partner post writes the outbox row of the schedule';
 
+  -- The create restores the mode of the binding key: the key is deferrable
+  -- only for the length of the call, so an orphan binding is refused right
+  -- after the call and not at the end of the transaction.
+  BEGIN
+    INSERT INTO public.partner_api_posts (post_id, workspace_id)
+    VALUES ('d3000000-0000-4000-8000-0000000000c1',
+            'd4000000-0000-4000-8000-000000000001');
+    RAISE EXCEPTION 'Q4b an orphan partner binding was accepted';
+  EXCEPTION WHEN foreign_key_violation THEN
+    NULL;
+  END;
+
+  -- -----------------------------------------------------------------------
+  -- The partner create on a full day
+  -- -----------------------------------------------------------------------
+  -- The day of the user is full, so the partner create is refused, and the
+  -- refusal writes nothing: no post, no binding and no outbox row. The
+  -- binding is written before the post, so it is the row that proves the
+  -- whole call was rolled back.
+  INSERT INTO public.workspaces (id, name, owner_id)
+  VALUES ('d4000000-0000-4000-8000-000000000003', 'post-quota-full-workspace', u_lim);
+  INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active, workspace_id)
+  VALUES ('d4000000-0000-4000-8000-000000000004', u_lim, 'instagram', 'partner-ig-full',
+          'partner_full', 'fixture-token', true, 'd4000000-0000-4000-8000-000000000003');
+
+  SELECT count(*) INTO v_before_posts FROM public.posts WHERE caption = 'a partner post of a full day';
+  SELECT count(*) INTO v_before_bindings FROM public.partner_api_posts
+   WHERE workspace_id = 'd4000000-0000-4000-8000-000000000003';
+  SELECT count(*) INTO v_before_deliveries FROM public.partner_webhook_deliveries;
+
+  BEGIN
+    PERFORM public.partner_create_post(
+                  'd4000000-0000-4000-8000-000000000003', NULL,
+                  u_lim,
+                  'a partner post of a full day', ARRAY['instagram'], ARRAY[]::uuid[],
+                  ARRAY['d4000000-0000-4000-8000-000000000004']::uuid[],
+                  (((now() AT TIME ZONE 'Asia/Kuwait')::date + 1)::text || ' 12:00:00+03')::timestamptz);
+    RAISE EXCEPTION 'Q7 a partner create onto a full day was accepted';
+  EXCEPTION WHEN check_violation THEN
+    ASSERT SQLERRM LIKE 'POST_QUOTA_DAILY_EXCEEDED%',
+      'Q7 a partner create onto a full day is refused';
+  END;
+
+  ASSERT (SELECT count(*) FROM public.posts WHERE caption = 'a partner post of a full day') = v_before_posts,
+    'Q8 a refused partner create writes no post';
+  ASSERT (SELECT count(*) FROM public.partner_api_posts
+            WHERE workspace_id = 'd4000000-0000-4000-8000-000000000003') = v_before_bindings,
+    'Q9 a refused partner create writes no binding';
+  ASSERT (SELECT count(*) FROM public.partner_webhook_deliveries) = v_before_deliveries,
+    'Q10 a refused partner create writes no outbox row';
+
   -- A cross-tenant pairing is refused, and it writes no post.
   BEGIN
     PERFORM public.partner_create_post(
@@ -1313,8 +1793,42 @@ $service$;
 RESET ROLE;
 
 -- ===========================================================================
--- The browser cases: the role is the real one, and the guard is on
+-- L. The browser writes and the refusals (tests 18, 38, 39; Appendix A
+--   r4805463405, r4805463416, r4805463447)
+--
+-- The role is the real one, and the guard is on.
 -- ===========================================================================
+-- The rows of the reservation pins are written with the guard OFF: a row
+-- that is overdue cannot be written with the guard on, because the guard
+-- refuses a move into the past.
+UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+ WHERE key = 'post_quota_rollout';
+
+-- A completed row: rule 1 keeps its reservation where it is.
+INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+VALUES ('d3000000-0000-4000-8000-000000000026', 'd1000000-0000-4000-8000-000000000002',
+        ARRAY['facebook'], 'scheduled', now() + interval '3 days');
+UPDATE public.posts SET status = 'completed'
+ WHERE id = 'd3000000-0000-4000-8000-000000000026';
+
+-- An overdue scheduled row: rule 5 keeps its reservation where it is.
+INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+VALUES ('d3000000-0000-4000-8000-000000000027', 'd1000000-0000-4000-8000-000000000002',
+        ARRAY['facebook'], 'scheduled', now() + interval '3 days');
+UPDATE public.posts SET scheduled_at = now() - interval '3 days'
+ WHERE id = 'd3000000-0000-4000-8000-000000000027';
+
+-- An unscheduled pending row: rule 8 keeps its reservation where it is.
+INSERT INTO public.posts (id, user_id, platforms, status)
+VALUES ('d3000000-0000-4000-8000-000000000028', 'd1000000-0000-4000-8000-000000000002',
+        ARRAY['facebook'], 'pending');
+
+-- A scheduled review row: the instant of its request belongs to the review
+-- flow, so the browser may not name it.
+INSERT INTO public.posts (id, user_id, platforms, status, source, scheduled_at)
+VALUES ('d3000000-0000-4000-8000-000000000029', 'd1000000-0000-4000-8000-000000000002',
+        ARRAY['facebook'], 'scheduled', 'tiktok_review', now() + interval '2 days');
+
 UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
  WHERE key = 'post_quota_rollout';
 
@@ -1371,6 +1885,8 @@ DECLARE
   p_queued  uuid := 'd3000000-0000-4000-8000-000000000018';
   acct_ig   uuid := 'd2000000-0000-4000-8000-000000000003';
   v_marker jsonb;
+  v_reservation timestamptz;
+  v_rule_version smallint;
 BEGIN
   -- A forged marker is dropped: the attempt identity is the column, and the
   -- browser may not write it (test 39, Appendix A r4805463447).
@@ -1534,6 +2050,55 @@ BEGIN
    WHERE post_id = p_browser AND social_account_id = acct_ig;
   ASSERT NOT EXISTS (SELECT 1 FROM public.platform_posts WHERE post_id = p_browser),
     'L22 a browser may still delete its own result rows';
+
+  -- The reservation of a row is the server's own: a browser may not name a
+  -- day and may not name a rule version, so both keep the values of the row.
+  -- The three rows are the three rules that would otherwise fill the day
+  -- from the value the browser wrote: rule 1 of a settled row, rule 5 of an
+  -- overdue row and rule 8 of an unscheduled row.
+  SELECT reservation_at INTO v_reservation
+    FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000026';
+  UPDATE public.posts SET reservation_at = NULL
+   WHERE id = 'd3000000-0000-4000-8000-000000000026';
+  ASSERT (SELECT reservation_at = v_reservation
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000026'),
+    'L23 a browser cannot clear the reservation of a settled row';
+
+  SELECT reservation_at INTO v_reservation
+    FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000027';
+  UPDATE public.posts SET reservation_at = NULL
+   WHERE id = 'd3000000-0000-4000-8000-000000000027';
+  ASSERT (SELECT reservation_at = v_reservation
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000027'),
+    'L24 a browser cannot clear the reservation of an overdue row';
+
+  SELECT reservation_rule_version INTO v_rule_version
+    FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000028';
+  UPDATE public.posts SET reservation_rule_version = NULL
+   WHERE id = 'd3000000-0000-4000-8000-000000000028';
+  ASSERT (SELECT reservation_rule_version = v_rule_version
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000028'),
+    'L25 a browser cannot clear the rule version of an unscheduled row';
+
+  -- The request of a review row belongs to the review flow: the browser may
+  -- neither move it nor name it on a row it creates.
+  BEGIN
+    UPDATE public.posts SET publish_requested_at = now()
+     WHERE id = 'd3000000-0000-4000-8000-000000000029';
+    RAISE EXCEPTION 'L26 a browser wrote the request of a review row';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLERRM LIKE 'POST_TRANSITION_NOT_ALLOWED%',
+      'L26 the refusal of a browser request carries its prefix';
+  END;
+
+  BEGIN
+    INSERT INTO public.posts (user_id, platforms, status, source, publish_requested_at)
+    VALUES (u_a, ARRAY['tiktok'], 'pending', 'tiktok_review', now());
+    RAISE EXCEPTION 'L27 a browser created a review row with a request';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLERRM LIKE 'POST_TRANSITION_NOT_ALLOWED%',
+      'L27 the refusal of a forged review request carries its prefix';
+  END;
 END
 $browser$;
 

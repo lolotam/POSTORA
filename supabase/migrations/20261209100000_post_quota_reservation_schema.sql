@@ -284,7 +284,13 @@ BEGIN
   IF v_value IS NOT NULL AND jsonb_typeof(v_value) = 'object' THEN
     v_enabled := COALESCE(v_value -> 'enabled' = 'true'::jsonb, false);
     v_raw := v_value -> 'limit';
-    IF jsonb_typeof(v_raw) = 'number' THEN
+    -- WHY the shape is checked before the cast: a float (10.5), a number in
+    -- scientific notation (1e50) and a number too large for an integer all
+    -- raise on the cast, and a bad edit of the setting must never take the
+    -- admission down. Only a plain integer of at most nine digits is read; any
+    -- other shape falls back to the default of 10.
+    IF jsonb_typeof(v_raw) = 'number'
+       AND (v_raw #>> '{}') ~ '^-?[0-9]{1,9}$' THEN
       v_limit := GREATEST(1, LEAST(100, (v_raw #>> '{}')::integer));
     END IF;
   END IF;
@@ -1248,9 +1254,19 @@ GRANT EXECUTE ON FUNCTION public.admin_post_quota_usage(uuid[]) TO authenticated
 --     is satisfied by the trigger and not only by the column default. An
 --     update keeps the old creation date once the public guard is on, which is
 --     a refusal of the guard-on state, not a pin of the always-on state.
+--   * reservation_at and reservation_rule_version -- NULL on insert, the old
+--     value on update. The day of a row and the version of the rule that gave
+--     it are the server's own, so a browser can neither move a row to another
+--     day nor mark a row as a row the backfill never reached.
+--
+-- What it refuses (public guard on):
+--   * publish_requested_at on a review row -- on insert and on update. The
+--     instant of a review request belongs to the review flow, and a forged
+--     request is a request the publisher never consented to.
 --
 -- The compute trigger overwrites reservation_at, tiktok_reserved_account_ids
--- and reservation_rule_version for every role, so those need no pinning here.
+-- and reservation_rule_version for every role; the pins above keep the value
+-- the browser sent from ever reaching it.
 CREATE OR REPLACE FUNCTION public.posts_guard_public_write()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1280,6 +1296,15 @@ BEGIN
         RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: A new post may only be created as pending or scheduled.'
           USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
       END IF;
+
+      -- A review row is created by the review flow, and the instant of its
+      -- request is the flow's own. A browser may not name it: a forged request
+      -- is a request that the publisher never consented to.
+      IF NEW.source IS NOT DISTINCT FROM 'tiktok_review'
+         AND NEW.publish_requested_at IS NOT NULL THEN
+        RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: A review post cannot carry a publish request.'
+          USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
+      END IF;
     ELSE
       NEW.created_at := COALESCE(NEW.created_at, now());
     END IF;
@@ -1290,6 +1315,12 @@ BEGIN
         NEW.metadata := NEW.metadata - 'retry_request';
       END IF;
       NEW.tiktok_reserved_account_ids := NULL;
+
+      -- The reservation of a row the browser creates is the server's own: the
+      -- browser never names a day, a rule version or a target account. The
+      -- compute trigger fills all three.
+      NEW.reservation_at := NULL;
+      NEW.reservation_rule_version := NULL;
     END IF;
 
     RETURN NEW;
@@ -1371,6 +1402,21 @@ BEGIN
     NEW.retry_request_at := OLD.retry_request_at;
     NEW.tiktok_reserved_account_ids := OLD.tiktok_reserved_account_ids;
 
+    -- The reservation of a row is the server's own: the browser never names a
+    -- day and never names a rule version, so both stay as the server left
+    -- them. The compute trigger keeps them in step with the rule of §4.2.
+    NEW.reservation_at := OLD.reservation_at;
+    NEW.reservation_rule_version := OLD.reservation_rule_version;
+
+    -- The request of a review row belongs to the review flow: the browser may
+    -- neither name it nor move it. A forged request is a request that the
+    -- publisher never consented to.
+    IF OLD.source IS NOT DISTINCT FROM 'tiktok_review'
+       AND NEW.publish_requested_at IS DISTINCT FROM OLD.publish_requested_at THEN
+      RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: The publish request of a review post cannot be changed.'
+        USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
+    END IF;
+
     v_old_marker := CASE WHEN jsonb_typeof(OLD.metadata) = 'object'
                          THEN OLD.metadata -> 'retry_request'
                          ELSE NULL END;
@@ -1411,8 +1457,8 @@ REVOKE ALL ON FUNCTION public.posts_guard_public_write() FROM PUBLIC, anon, auth
 -- The rule, first match wins. It is the same for INSERT and UPDATE, for every
 -- role, and in both rollout modes: only the refusals are switched (§4.10).
 --
--- A row whose reservation_rule_version is NULL AND that is being UPDATED has
--- never been computed: it is classified with the backfill classification of
+-- A row whose OLD reservation_rule_version is NULL AND that is being UPDATED
+-- has never been computed: it is classified with the backfill classification of
 -- §4.7, so the trigger and the backfill give the same answer. A brand new
 -- INSERT uses the table of §4.2, because a new row is not a legacy row.
 CREATE OR REPLACE FUNCTION public.posts_compute_reservation()
@@ -1432,6 +1478,7 @@ DECLARE
   v_legacy_row     boolean;
   v_recompute_targets boolean;
   v_written_settlement boolean;
+  v_old_targets uuid[];
 BEGIN
   -- -----------------------------------------------------------------------
   -- The queued-retry test. A queued retry is an active request whose
@@ -1439,13 +1486,16 @@ BEGIN
   -- (Appendix A r4805463447): nothing reads metadata.retry_request to decide
   -- trust any more.
   --
-  -- The one exception is a LEGACY row: a row the backfill has not reached
-  -- yet still carries its marker in metadata, and the marker is the only
-  -- record the row has. The backfill replaces it with the column and the
-  -- branch disappears. A browser cannot reach it: the guard removes the key
-  -- on insert and restores the old value on update.
+  -- The OLD row decides whether the row has ever been computed: the rule
+  -- version of the row BEFORE this statement is the record of it. The NEW
+  -- value is not, because a server write may name anything and the browser
+  -- may not name it at all (the guard pins it).
   -- -----------------------------------------------------------------------
-  v_legacy_row := (TG_OP = 'UPDATE' AND NEW.reservation_rule_version IS NULL);
+  IF TG_OP = 'UPDATE' THEN
+    v_legacy_row := (OLD.reservation_rule_version IS NULL);
+  ELSE
+    v_legacy_row := false;
+  END IF;
 
   v_active_request := NEW.status IN ('pending', 'scheduled')
                       AND NEW.publish_requested_at IS NOT NULL;
@@ -1453,18 +1503,6 @@ BEGIN
   v_queued_retry := v_active_request
                     AND NEW.retry_request_at IS NOT NULL
                     AND NEW.retry_request_at = NEW.publish_requested_at;
-
-  IF v_legacy_row AND NOT v_queued_retry AND NEW.publish_requested_at IS NOT NULL THEN
-    BEGIN
-      IF (NEW.metadata -> 'retry_request' ->> 'requested_at')::timestamptz
-           = NEW.publish_requested_at THEN
-        v_queued_retry := true;
-      END IF;
-    EXCEPTION WHEN invalid_text_representation OR datetime_field_overflow OR invalid_datetime_format THEN
-      -- A malformed marker reads as "not a queued retry".
-      v_queued_retry := false;
-    END;
-  END IF;
 
   v_old_terminal := (TG_OP = 'UPDATE' AND OLD.status IN ('failed', 'completed'));
 
@@ -1483,6 +1521,18 @@ BEGIN
      AND NEW.status IN ('pending', 'scheduled') THEN
     RAISE EXCEPTION 'POST_SCHEDULE_IN_PAST: A post cannot be moved to a time in the past.'
       USING ERRCODE = '23514', DETAIL = 'POST_SCHEDULE_IN_PAST';
+  END IF;
+
+  -- -----------------------------------------------------------------------
+  -- The targets the row carried BEFORE this statement. They are the floor of
+  -- every rule below: a row that already names its TikTok destinations keeps
+  -- them, whatever the statement wrote. Only the canonical recomputation of
+  -- §4.8 and the settlement exception of §4.4 a may change them.
+  -- -----------------------------------------------------------------------
+  IF TG_OP = 'UPDATE' THEN
+    v_old_targets := OLD.tiktok_reserved_account_ids;
+  ELSE
+    v_old_targets := ARRAY[]::uuid[];
   END IF;
 
   -- -----------------------------------------------------------------------
@@ -1505,24 +1555,34 @@ BEGIN
         OR v_old_terminal THEN
     -- Rule 1: unchanged. A retry goes back to the day the post was reserved
     -- for, and a row being published never moves.
-    v_res := NEW.reservation_at;
+    --
+    -- The day of the row BEFORE this statement is the day it keeps. A settled
+    -- row, a row being published and a queued retry are all frozen, and the
+    -- repair path of §4.7 never writes a settled row, so the day of a settled
+    -- row can only be moved by a write that names it -- which no role has a
+    -- reason to do.
+    IF TG_OP = 'UPDATE' THEN
+      v_res := OLD.reservation_at;
+    ELSE
+      v_res := NEW.reservation_at;
+    END IF;
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   ELSIF v_active_request THEN
     -- Rule 2: the request wins over a future schedule, on INSERT as well.
     v_res := NEW.publish_requested_at;
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   ELSIF NEW.scheduled_at IS NOT NULL AND NEW.scheduled_at > now() THEN
     -- Rule 3: the scheduled day.
     v_res := NEW.scheduled_at;
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   ELSIF TG_OP = 'INSERT' THEN
     -- Rule 4 (an insert) and rule 6 (no schedule): due now.
     v_res := now();
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   ELSIF NEW.scheduled_at IS NOT NULL THEN
     IF NEW.scheduled_at IS DISTINCT FROM OLD.scheduled_at
        OR NEW.publish_requested_at IS DISTINCT FROM OLD.publish_requested_at THEN
@@ -1533,7 +1593,7 @@ BEGIN
       v_res := NEW.reservation_at;
     END IF;
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   ELSE
     IF OLD.scheduled_at IS NOT NULL
        OR NEW.publish_requested_at IS DISTINCT FROM OLD.publish_requested_at THEN
@@ -1545,7 +1605,7 @@ BEGIN
       v_res := NEW.reservation_at;
     END IF;
     v_retry := NEW.retry_request_at;
-    v_targets := NEW.tiktok_reserved_account_ids;
+    v_targets := v_old_targets;
   END IF;
 
   -- The compute trigger clears the retry marker when the row settles again.
@@ -1556,10 +1616,11 @@ BEGIN
   -- -----------------------------------------------------------------------
   -- The TikTok targets (§4.8). They are recomputed on insert, and on an
   -- update only when the old and the new status are pending or scheduled, the
-  -- row is not a queued retry, and the platforms or the selection really
-  -- changed -- or a parked row gains a reservation. In every other case they
-  -- keep their value, so they are frozen while the row is processing,
-  -- completed or failed, and for the whole life of a queued retry.
+  -- row is not a queued retry, and the platforms, the selection or the targets
+  -- really changed -- or a parked row gains a reservation. In every other case
+  -- they keep the value they had BEFORE this statement, so they are frozen
+  -- while the row is processing, completed or failed, and for the whole life
+  -- of a queued retry, and no role can overwrite a proven set of targets.
   --
   -- A legacy row keeps the targets the backfill classification recovered.
   -- -----------------------------------------------------------------------
@@ -1573,7 +1634,9 @@ BEGIN
           AND NOT v_queued_retry
           AND (NEW.platforms IS DISTINCT FROM OLD.platforms
                OR NEW.metadata -> 'selected_account_ids'
-                  IS DISTINCT FROM OLD.metadata -> 'selected_account_ids') THEN
+                  IS DISTINCT FROM OLD.metadata -> 'selected_account_ids'
+               OR NEW.tiktok_reserved_account_ids
+                  IS DISTINCT FROM OLD.tiktok_reserved_account_ids) THEN
       v_recompute_targets := true;
     ELSIF OLD.status IN ('pending', 'scheduled')
           AND NEW.status IN ('pending', 'scheduled')
@@ -1685,6 +1748,13 @@ DECLARE
   v_account_days date[];
   v_account_deltas integer[];
   v_i integer;
+  -- The index of the sibling lookup, and the net of the day and of the month
+  -- a scope reads for its sibling count.
+  v_j integer;
+  v_day_delta integer;
+  v_month_delta integer;
+  -- Whether a bucket of this statement holds more than it held before it.
+  v_touch boolean;
 BEGIN
   v_mode := public.post_quota_mode();
 
@@ -1728,10 +1798,17 @@ BEGIN
         UNION
         SELECT o.user_id FROM jsonb_to_recordset(v_old) AS o(user_id uuid)
       ) u
+     WHERE u.user_id IS NOT NULL
+     ORDER BY u.user_id
   LOOP
     v_tz := public.post_quota_timezone(v_user.user_id);
 
     -- The daily buckets: every distinct local day this statement touched.
+    --
+    -- Every delta is kept, a net of zero and a net below zero included: the
+    -- sibling scopes of §4.9 read the net of a day and of a month to report
+    -- the count that was reserved BEFORE this statement. The buckets whose net
+    -- is not an increase are skipped by the checks below.
     SELECT array_agg(d.day ORDER BY d.day),
            array_agg(d.delta ORDER BY d.day)
       INTO v_days, v_day_deltas
@@ -1756,7 +1833,7 @@ BEGIN
               FROM jsonb_to_recordset(v_old)
                 AS o(id uuid, user_id uuid, reservation_at timestamptz,
                      status text, reservation_rule_version smallint,
-                     tiktok_ids jsonb)
+                     tiktok_reserved_account_ids uuid[])
              WHERE o.user_id = v_user.user_id
                AND o.reservation_at IS NOT NULL
                AND o.status IS DISTINCT FROM 'failed'
@@ -1779,12 +1856,12 @@ BEGIN
                          OR o2.reservation_rule_version IS NULL))
           ) b
          GROUP BY b.day
-      ) d
-     WHERE d.delta > 0;
+      ) d;
 
     -- The monthly buckets: every distinct local month this statement
     -- touched. The month is the naive local calendar month, the same value
-    -- the counting function of §4.6 compares.
+    -- the counting function of §4.6 compares. Every delta is kept, for the
+    -- same reason as the daily buckets above.
     SELECT array_agg(d.mon ORDER BY d.mon),
            array_agg(d.delta ORDER BY d.mon)
       INTO v_months, v_month_deltas
@@ -1801,7 +1878,7 @@ BEGIN
               FROM jsonb_to_recordset(v_old)
                 AS o(id uuid, user_id uuid, reservation_at timestamptz,
                      status text, reservation_rule_version smallint,
-                     tiktok_ids jsonb)
+                     tiktok_reserved_account_ids uuid[])
              WHERE o.user_id = v_user.user_id
                AND o.reservation_at IS NOT NULL
                AND o.status IS DISTINCT FROM 'failed'
@@ -1820,8 +1897,7 @@ BEGIN
                          OR o2.reservation_rule_version IS NULL))
           ) b
          GROUP BY b.mon
-      ) d
-     WHERE d.delta > 0;
+      ) d;
 
     -- The TikTok buckets: every distinct (account, local day) this statement
     -- touched. A row counts for every account it reserves, so a row with two
@@ -1844,10 +1920,8 @@ BEGIN
               FROM jsonb_to_recordset(v_old)
                 AS o(id uuid, user_id uuid, reservation_at timestamptz,
                      status text, reservation_rule_version smallint,
-                     tiktok_ids jsonb)
-              CROSS JOIN LATERAL unnest(COALESCE(
-                     ARRAY(SELECT x::uuid FROM jsonb_array_elements_text(o.tiktok_ids) AS x),
-                     ARRAY[]::uuid[])) AS a(acct)
+                     tiktok_reserved_account_ids uuid[])
+              CROSS JOIN LATERAL unnest(COALESCE(o.tiktok_reserved_account_ids, ARRAY[]::uuid[])) AS a(acct)
              WHERE o.user_id = v_user.user_id
                AND o.reservation_at IS NOT NULL
                AND o.status IS DISTINCT FROM 'failed'
@@ -1870,24 +1944,26 @@ BEGIN
                AND EXISTS (
                  SELECT 1 FROM jsonb_to_recordset(v_old)
                    AS o2(id uuid, status text, reservation_rule_version smallint,
-                         tiktok_ids jsonb)
+                         tiktok_reserved_account_ids uuid[])
                   WHERE o2.id = n.id
                     AND (
                       -- A retry that leaves a terminal status: only the
                       -- accounts it reserved before are exempted.
                       (o2.status = 'failed'
-                       AND a.acct = ANY (COALESCE(
-                             ARRAY(SELECT x::uuid
-                                     FROM jsonb_array_elements_text(o2.tiktok_ids) AS x),
-                             ARRAY[]::uuid[])))
+                       AND a.acct = ANY (COALESCE(o2.tiktok_reserved_account_ids, ARRAY[]::uuid[])))
                       -- An unproven settlement: the targets are written by the
                       -- server on a row that is not pending or scheduled, or
                       -- on a queued retry.
-                      OR (o2.tiktok_ids IS NULL
+                      OR (o2.tiktok_reserved_account_ids IS NULL
                           AND n.tiktok_reserved_account_ids IS NOT NULL
                           AND (n.status IS NULL
                                OR n.status NOT IN ('pending', 'scheduled')
                                OR public.publish_request_is_retry(n)))
+                      -- A row the backfill has not reached yet never counted
+                      -- for any account, so it is put back on the BEFORE side
+                      -- of every account it names, exactly as the daily and
+                      -- the monthly scopes do.
+                      OR o2.reservation_rule_version IS NULL
                     ))
           ) b
          GROUP BY b.acct, b.day
@@ -1913,9 +1989,35 @@ BEGIN
     -- while this one waited for the lock. The count includes this statement's
     -- own rows, so the rule is: refuse when a bucket with a net increase now
     -- holds more than its limit.
+    --
+    -- Only a bucket with a net INCREASE is checked, locked and written. The
+    -- buckets keep every delta the statement produced, so a release, a
+    -- same-bucket edit and an exempt retry -- which change no bucket -- never
+    -- take the lock and never touch user_quotas.
     -- -----------------------------------------------------------------------
-    IF v_days IS NOT NULL OR v_months IS NOT NULL
-       OR (v_cap_enabled AND v_accounts IS NOT NULL) THEN
+    v_touch := false;
+
+    FOR v_i IN 1..coalesce(array_length(v_day_deltas, 1), 0) LOOP
+      IF v_day_deltas[v_i] > 0 THEN
+        v_touch := true;
+        EXIT;
+      END IF;
+    END LOOP;
+
+    IF NOT v_touch THEN
+      FOR v_i IN 1..coalesce(array_length(v_month_deltas, 1), 0) LOOP
+        IF v_month_deltas[v_i] > 0 THEN
+          v_touch := true;
+          EXIT;
+        END IF;
+      END LOOP;
+    END IF;
+
+    IF NOT v_touch AND v_cap_enabled AND v_accounts IS NOT NULL THEN
+      v_touch := true;
+    END IF;
+
+    IF v_touch THEN
       INSERT INTO public.user_quotas (user_id) VALUES (v_user.user_id)
       ON CONFLICT (user_id) DO NOTHING;
       PERFORM 1 FROM public.user_quotas WHERE user_id = v_user.user_id FOR UPDATE;
@@ -1970,6 +2072,20 @@ BEGIN
           v_day := v_days[v_i];
           v_net := v_day_deltas[v_i];
 
+          -- A bucket that did not grow is not checked.
+          IF v_net <= 0 THEN
+            CONTINUE;
+          END IF;
+
+          -- The net of the month of this day, for the monthly sibling count
+          -- of §4.9: the count of the month before this statement.
+          v_month_delta := 0;
+          FOR v_j IN 1..coalesce(array_length(v_months, 1), 0) LOOP
+            IF v_months[v_j] = date_trunc('month', v_day)::date THEN
+              v_month_delta := v_month_deltas[v_j];
+            END IF;
+          END LOOP;
+
           v_used := public.post_quota_usage(v_user.user_id, v_day, 'daily');
           v_used_before := v_used - v_net;
 
@@ -1992,7 +2108,7 @@ BEGIN
                         'resets_at', public.post_quota_next_local_midnight(v_tz, v_day)),
                       'monthly', jsonb_build_object(
                         'limit', v_month_limit,
-                        'used', public.post_quota_usage(v_user.user_id, v_day, 'monthly'),
+                        'used', GREATEST(0, public.post_quota_usage(v_user.user_id, v_day, 'monthly') - v_month_delta),
                         'month', to_char(v_day, 'YYYY-MM'),
                         'resets_at', public.post_quota_next_local_midnight(
                           v_tz, (date_trunc('month', v_day)::date + interval '1 month' - interval '1 day')::date)),
@@ -2007,6 +2123,20 @@ BEGIN
         FOR v_i IN 1..coalesce(array_length(v_months, 1), 0) LOOP
           v_month := v_months[v_i];
           v_net := v_month_deltas[v_i];
+
+          -- A bucket that did not grow is not checked.
+          IF v_net <= 0 THEN
+            CONTINUE;
+          END IF;
+
+          -- The net of today, for the daily sibling count of §4.9: the count
+          -- of today before this statement.
+          v_day_delta := 0;
+          FOR v_j IN 1..coalesce(array_length(v_days, 1), 0) LOOP
+            IF v_days[v_j] = v_today THEN
+              v_day_delta := v_day_deltas[v_j];
+            END IF;
+          END LOOP;
 
           v_used := public.post_quota_usage(v_user.user_id, v_month, 'monthly');
           v_used_before := v_used - v_net;
@@ -2026,7 +2156,7 @@ BEGIN
                       'requested', v_net,
                       'daily', jsonb_build_object(
                         'limit', v_daily_limit,
-                        'used', public.post_quota_usage(v_user.user_id, v_today, 'daily'),
+                        'used', GREATEST(0, public.post_quota_usage(v_user.user_id, v_today, 'daily') - v_day_delta),
                         'day', v_today,
                         'resets_at', public.post_quota_next_local_midnight(v_tz, v_today)),
                       'monthly', jsonb_build_object(
@@ -2046,6 +2176,27 @@ BEGIN
           v_account := v_accounts[v_i];
           v_day := v_account_days[v_i];
           v_net := v_account_deltas[v_i];
+
+          -- A bucket that did not grow is not checked.
+          IF v_net <= 0 THEN
+            CONTINUE;
+          END IF;
+
+          -- The net of this day and of its month, for the daily and the
+          -- monthly sibling counts of §4.9: the counts before this statement.
+          v_day_delta := 0;
+          FOR v_j IN 1..coalesce(array_length(v_days, 1), 0) LOOP
+            IF v_days[v_j] = v_day THEN
+              v_day_delta := v_day_deltas[v_j];
+            END IF;
+          END LOOP;
+
+          v_month_delta := 0;
+          FOR v_j IN 1..coalesce(array_length(v_months, 1), 0) LOOP
+            IF v_months[v_j] = date_trunc('month', v_day)::date THEN
+              v_month_delta := v_month_deltas[v_j];
+            END IF;
+          END LOOP;
 
           v_used := public.post_tiktok_daily_usage(v_user.user_id, v_account, v_day);
           v_used_before := v_used - v_net;
@@ -2071,12 +2222,12 @@ BEGIN
                       'resets_at', public.post_quota_next_local_midnight(v_tz, v_day),
                       'daily', jsonb_build_object(
                         'limit', v_daily_limit,
-                        'used', public.post_quota_usage(v_user.user_id, v_day, 'daily'),
+                        'used', GREATEST(0, public.post_quota_usage(v_user.user_id, v_day, 'daily') - v_day_delta),
                         'day', v_day,
                         'resets_at', public.post_quota_next_local_midnight(v_tz, v_day)),
                       'monthly', jsonb_build_object(
                         'limit', v_month_limit,
-                        'used', public.post_quota_usage(v_user.user_id, v_day, 'monthly'),
+                        'used', GREATEST(0, public.post_quota_usage(v_user.user_id, v_day, 'monthly') - v_month_delta),
                         'month', to_char(v_day, 'YYYY-MM'),
                         'resets_at', public.post_quota_next_local_midnight(
                           v_tz, (date_trunc('month', v_day)::date + interval '1 month' - interval '1 day')::date)),
@@ -2264,7 +2415,7 @@ BEGIN
             'unlimited', false, 'limit_source', v_limit_source,
             'plan_slug', v_plan_slug, 'plan_name', v_plan_name,
             'timezone', v_tz, 'timezone_source', v_tz_source,
-            'requested', cardinality(v_new),
+            'requested', 1,
             'account_id', v_acct,
             'account_handle', v_handle,
             'limit', v_limit, 'used', v_used,
@@ -2276,6 +2427,13 @@ BEGIN
               'limit', v_limit, 'used', v_used, 'day', v_day))));
       END IF;
     END LOOP;
+
+    -- The serialization bump of §4.5: the quota row was read under its lock.
+    -- The bump belongs to the lock, so it happens only where the quota row was
+    -- really locked: a retry in the inert mode, a retry without a new TikTok
+    -- destination and a retry whose destinations are all original ones never
+    -- lock the quota row and never write it.
+    UPDATE public.user_quotas SET updated_at = now() WHERE user_id = p_user_id;
   END IF;
 
   IF cardinality(v_new) > 0 THEN
@@ -2284,9 +2442,6 @@ BEGIN
       FROM unnest(v_new) AS acct
     ON CONFLICT (post_id, account_id) DO UPDATE SET reserved_at = EXCLUDED.reserved_at;
   END IF;
-
-  -- The serialization bump of §4.5: the quota row was read under its lock.
-  UPDATE public.user_quotas SET updated_at = now() WHERE user_id = p_user_id;
 
   RETURN jsonb_build_object('status', 'accepted');
 END;
@@ -2801,9 +2956,20 @@ AS $$
 DECLARE
   v_marker timestamptz;
 BEGIN
+  -- A settled row is not a queued retry. A queued retry is a row whose request
+  -- is still live: it is pending or scheduled and it carries a request. A row
+  -- that has been published, that failed or that is being published keeps the
+  -- attempt identity it had, but the attempt is over, so the row is not frozen
+  -- and a retry of it may be queued.
+  IF p_post.status IS NULL
+     OR p_post.status NOT IN ('pending', 'scheduled')
+     OR p_post.publish_requested_at IS NULL THEN
+    RETURN false;
+  END IF;
+
   -- The column is the authority.
   IF p_post.retry_request_at IS NOT NULL THEN
-    RETURN p_post.retry_request_at = p_post.publish_requested_at;
+    RETURN COALESCE(p_post.retry_request_at = p_post.publish_requested_at, false);
   END IF;
 
   -- A legacy row the backfill has not reached yet still carries its marker in
@@ -2825,7 +2991,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.publish_request_is_retry(posts) IS
-  'True when the post''s current request is a queued retry. The retry_request_at column is the authority; the metadata marker is read only for a row the backfill has not reached yet.';
+  'True when the post''s current request is a queued retry: the row is pending or scheduled, it carries a request, and the retry_request_at column is the authority. The metadata marker is read only for a row the backfill has not reached yet.';
 
 ALTER FUNCTION public.publish_request_is_retry(public.posts) OWNER TO supabase_admin;
 REVOKE ALL ON FUNCTION public.publish_request_is_retry(posts) FROM PUBLIC, anon, authenticated;
@@ -3366,6 +3532,10 @@ GRANT EXECUTE ON FUNCTION public.partner_create_post(UUID, UUID, UUID, TEXT, TEX
 -- A TikTok review post is accepted only when its submission allows a dispatch
 -- AND the row still matches the consented submission -- on the unscheduled
 -- branch and on the due branch alike (Appendix A r4805463424).
+--
+-- A row that has already settled, or that is being published, is refused with
+-- 'not_claimable': it is gone from the set of claimable rows, whatever request
+-- the caller expected.
 CREATE OR REPLACE FUNCTION public.claim_post_processing(
   p_post_id                      uuid,
   p_expected_scheduled_at         timestamptz,
@@ -3419,16 +3589,28 @@ BEGIN
     -- The dispatch state: a scheduled review waits for its time and an
     -- immediate one waits for its dispatch. Any other state is not
     -- dispatchable.
+    --
+    -- An immediate review is dispatchable in two states: 'pending_dispatch',
+    -- before the dispatch started, and 'dispatching', while it runs. The
+    -- dispatch sets the second state before it calls the publisher, so the
+    -- claim of a row whose dispatch is under way must not be refused.
     IF v_sub.mode = 'scheduled' THEN
       v_review_scheduled := true;
       IF v_sub.dispatch_state <> 'scheduled' THEN
         RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
       END IF;
     ELSIF v_sub.mode = 'now' THEN
-      IF v_sub.dispatch_state <> 'pending_dispatch' THEN
+      IF v_sub.dispatch_state NOT IN ('dispatching', 'pending_dispatch') THEN
         RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
       END IF;
     ELSE
+      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+    END IF;
+
+    -- A review that was already published is not dispatchable again: the
+    -- provider id is the record of the publication, and a second dispatch of
+    -- the same review would publish it twice.
+    IF v_sub.provider_publish_id IS NOT NULL THEN
       RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
     END IF;
 
@@ -3455,14 +3637,20 @@ BEGIN
     END IF;
   END IF;
 
+  -- A row that has already settled, or that is being published, cannot be
+  -- claimed again. The answer is 'not_claimable', whatever the request the
+  -- caller expected: the row is gone from the set of claimable rows.
+  IF v_post.status IS NULL OR v_post.status NOT IN ('pending', 'scheduled') THEN
+    RETURN jsonb_build_object('status', 'refused', 'reason', 'not_claimable');
+  END IF;
+
   -- WHY a strict claim of a due schedule may not carry a request: the request
   -- path and the due path disagree about the time, and a sweep that selected
   -- the row before the request was accepted would claim a row the request
   -- owns (Appendix A r4805463550).
   IF v_strict
      AND v_post.publish_requested_at IS NOT NULL
-     AND NOT (v_post.status IN ('pending', 'scheduled')
-              AND p_expected_publish_requested_at IS NOT NULL
+     AND NOT (p_expected_publish_requested_at IS NOT NULL
               AND v_post.publish_requested_at = p_expected_publish_requested_at) THEN
     RETURN jsonb_build_object('status', 'refused', 'reason', 'request_mismatch');
   END IF;

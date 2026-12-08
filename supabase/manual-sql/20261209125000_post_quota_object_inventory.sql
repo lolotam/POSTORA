@@ -201,7 +201,7 @@ SELECT p.oid::regprocedure::text AS function,
                      'request_immediate_publish', 'posts_drop_request_on_reschedule',
                      'publish_request_is_retry', 'claim_post_action_processing',
                      'tiktok_review_submit')
- ORDER BY p.proname, a.roleid::regrole::text, a.privilege_type;
+ ORDER BY p.proname, a.grantee::regrole::text, a.privilege_type;
 
 \echo '--- the table, the index, the columns and the constraints of PR 1'
 SELECT 'column' AS kind, a.attname AS name, format_type(a.atttypid, a.atttypmod) AS detail

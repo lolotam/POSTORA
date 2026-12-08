@@ -57,7 +57,6 @@ LANGUAGE plpgsql
 AS $proc$
 DECLARE
   v_batch uuid[];
-  v_clean uuid[];
   v_rows  integer := 0;
   v_total integer := 0;
   v_batches integer := 0;
@@ -65,6 +64,7 @@ DECLARE
   v_last_id uuid := NULL;
   v_left integer := 0;
   v_locked boolean := false;
+  v_clean_rows integer := 0;
 BEGIN
   IF p_batch_size IS NULL OR p_batch_size < 1 OR p_batch_size > 5000 THEN
     RAISE EXCEPTION 'post_quota_backfill_batch: the batch size must be between 1 and 5000';
@@ -132,21 +132,29 @@ BEGIN
 
   WHILE v_left > 0 AND v_passes < 1000 LOOP
     v_passes := v_passes + 1;
-    v_clean := NULL;
+    v_clean_rows := 0;
     v_locked := false;
 
-    -- The lock is taken inside a block with its own handler: a transaction
-    -- cannot be ended inside such a block, so the commit is outside it.
+    -- The lock and the touch are ONE statement, inside a block with its own
+    -- handler: a transaction cannot be ended inside such a block, so the
+    -- commit is outside it. The rows are locked by the CTE and the same
+    -- statement touches them, so a row another transaction holds is never
+    -- touched half-way and never left behind.
     BEGIN
-      SELECT array_agg(q.id) INTO v_clean
-        FROM (
-          SELECT q.id
-            FROM public.posts q
-           WHERE q.reservation_rule_version IS NULL
-           ORDER BY q.id
-           LIMIT p_batch_size
-             FOR UPDATE
-        ) q;
+      WITH locked AS (
+        SELECT p.id
+          FROM public.posts p
+         WHERE p.reservation_rule_version IS NULL
+         ORDER BY p.id
+         LIMIT p_batch_size
+           FOR UPDATE
+      )
+      UPDATE public.posts p
+         SET reservation_rule_version = NULL
+        FROM locked
+       WHERE p.id = locked.id
+         AND p.reservation_rule_version IS NULL;
+      GET DIAGNOSTICS v_clean_rows = ROW_COUNT;
     EXCEPTION WHEN lock_not_available THEN
       v_locked := true;
       RAISE NOTICE 'post-quota backfill: a row is locked; the cleanup pass stops here';
@@ -154,18 +162,13 @@ BEGIN
 
     COMMIT;
 
+    -- The pass is over when a row is locked, or when the pass cleaned
+    -- nothing: both leave the loop after the commit above.
     EXIT WHEN v_locked;
 
-    IF v_clean IS NULL THEN
+    IF v_clean_rows = 0 THEN
       EXIT;
     END IF;
-
-    UPDATE public.posts p
-       SET reservation_rule_version = NULL
-     WHERE p.id = ANY (v_clean)
-       AND p.reservation_rule_version IS NULL;
-
-    COMMIT;
 
     SELECT count(*) INTO v_left
       FROM public.posts
@@ -177,6 +180,12 @@ BEGIN
   END IF;
 END
 $proc$;
+
+-- WHY the revoke is here and not at the end: the procedure is created with the
+-- privileges of the owner, so every role may run it until the revoke lands.
+-- The window between the creation and the revoke is the window in which a
+-- caller could run a backfill of its own.
+REVOKE ALL ON PROCEDURE public.post_quota_backfill_batch(integer) FROM PUBLIC, anon, authenticated;
 
 CALL public.post_quota_backfill_batch(1000);
 
