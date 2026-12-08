@@ -1198,11 +1198,24 @@ function stampRaceDb(options: { onStampIssued: () => void; stamp: "committed" | 
       then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) => {
         options.onStampIssued();
         return new Promise<Result>((res, rej) => {
+          const boundSignal = drainSignal;
+          if (!boundSignal) {
+            rej(new Error("stamp upsert must bind a bounded drainSignal"));
+            return;
+          }
+          if (boundSignal.aborted) {
+            rej(boundSignal.reason);
+            return;
+          }
           if (options.stamp === "hung") {
-            drainSignal?.addEventListener("abort", () => rej(drainSignal?.reason), { once: true });
+            boundSignal.addEventListener("abort", () => rej(boundSignal.reason), { once: true });
             return;
           }
           setTimeout(() => {
+            if (boundSignal.aborted) {
+              rej(boundSignal.reason);
+              return;
+            }
             state.stampSettled = true;
             res(options.stamp === "committed"
               ? { data: null, error: null }
@@ -1240,10 +1253,23 @@ Deno.test("Issue #666: a stamp that commits while the caller deadline fires repo
     stamp: "committed",
     onStampIssued: () => controller.abort(new DOMException("Write deadline exceeded", "TimeoutError")),
   });
-  const report = await runCatalogSync(db, "vercel", oneRenamedModel(), { signal: controller.signal, writeDrainTimeoutMs: 200 });
-  assertEquals(controller.signal.aborted, true);
-  assertEquals(state.stampSettled, true);
-  assertEquals([report.updated, report.skipped, report.dry_run], [1, 0, false]);
+  const warnings: string[] = [];
+  const previousWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const report = await runCatalogSync(db, "vercel", oneRenamedModel(), { signal: controller.signal, writeDrainTimeoutMs: 200 });
+    assertEquals(controller.signal.aborted, true);
+    assertEquals(state.stampSettled, true);
+    assertEquals([report.updated, report.skipped, report.dry_run], [1, 0, false]);
+    assertEquals(
+      warnings.some((entry) => entry.includes("the freshness stamp was acknowledged after the write deadline; reporting the committed sync")),
+      true,
+    );
+  } finally {
+    console.warn = previousWarn;
+  }
 });
 
 Deno.test("Issue #666: a stamp the database refuses after the deadline still fails the sync", async () => {

@@ -695,7 +695,7 @@ export async function runCatalogSync(
           // contradict what the next freshness read sees.
           if (writeSignal.aborted) {
             console.warn(
-              `[model-sync] ${providerCode} ${authMethod}: the freshness stamp committed after the write deadline; reporting the committed sync`,
+              `[model-sync] ${providerCode} ${authMethod}: the freshness stamp was acknowledged after the write deadline; reporting the committed sync`,
             );
           }
         }
