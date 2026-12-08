@@ -1481,7 +1481,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
   it("releases the reconnect lock, aborts the signal, and shows the generic error when functions.invoke never settles (Issue #644)", async () => {
     mockMetaAccounts.current = [];
-    let capturedSignal: AbortSignal | undefined;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const captured: { signal: AbortSignal | null } = { signal: null };
 
     invoke.mockImplementation(
       (_fn: string, options?: { signal?: AbortSignal; body?: { action?: string } }) => {
@@ -1490,8 +1492,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         if (options?.body?.action === "get_qr_status") {
           return Promise.resolve({ data: { qr: null, state: null }, error: null });
         }
-        if (!capturedSignal) {
-          capturedSignal = options?.signal;
+        if (!captured.signal) {
+          captured.signal = options?.signal ?? null;
           return new Promise<never>(() => {});
         }
         return Promise.resolve({
@@ -1513,8 +1515,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(capturedSignal).toBeInstanceOf(AbortSignal);
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal).toBeInstanceOf(AbortSignal);
+      expect(captured.signal?.aborted).toBe(false);
       expect(reconnectBtn).toBeDisabled();
       expect(deleteBtn).toBeDisabled();
       expect(toastSpy).not.toHaveBeenCalled();
@@ -1522,7 +1524,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS - 1);
       });
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal?.aborted).toBe(false);
       expect(reconnectBtn).toBeDisabled();
       expect(toastSpy).not.toHaveBeenCalled();
 
@@ -1531,7 +1533,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(capturedSignal?.aborted).toBe(true);
+      expect(captured.signal?.aborted).toBe(true);
       // The reconciliation that follows the timeout proved nothing, so the owner is
       // told the reconnect did not start and the row is left ready for another try.
       expect(toastSpy).toHaveBeenCalledWith(
@@ -1643,13 +1645,15 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(QR_RECONNECT_TIMEOUT_MS).toBeLessThan(180_000);
 
     mockMetaAccounts.current = [];
-    let capturedSignal: AbortSignal | undefined;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const captured: { signal: AbortSignal | null } = { signal: null };
     let resolveSlowReconnect!: (value: {
       data: { success: boolean; social_account_id: string; qr: string; state: string };
       error: null;
     }) => void;
     invoke.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
-      capturedSignal = options?.signal;
+      captured.signal = options?.signal ?? null;
       return new Promise((resolve) => {
         resolveSlowReconnect = resolve;
       });
@@ -1664,7 +1668,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         await vi.advanceTimersByTimeAsync(75_000);
       });
 
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal?.aborted).toBe(false);
       expect(toastSpy).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -2312,10 +2316,12 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   it("aborts a hanging get_qr_status at QR_RECONNECT_RECONCILE_TIMEOUT_MS and falls back to the generic error toast (PRRT_kwDOTBx00c7ACRVL)", async () => {
     mockMetaAccounts.current = [];
     accountRead.data = { id: "qr-acc-1", is_active: false };
-    let capturedStatusSignal: AbortSignal | undefined;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const capturedStatus: { signal: AbortSignal | null } = { signal: null };
     invoke.mockImplementation((_fn: string, options?: { body?: { action?: string }; signal?: AbortSignal }) => {
       if (options?.body?.action === "get_qr_status") {
-        capturedStatusSignal = options.signal;
+        capturedStatus.signal = options.signal ?? null;
       }
       return new Promise<never>(() => {});
     });
@@ -2343,8 +2349,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(capturedStatusSignal).toBeInstanceOf(AbortSignal);
-      expect(capturedStatusSignal?.aborted).toBe(false);
+      expect(capturedStatus.signal).toBeInstanceOf(AbortSignal);
+      expect(capturedStatus.signal?.aborted).toBe(false);
       expect(toastSpy).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -2352,7 +2358,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(capturedStatusSignal?.aborted).toBe(true);
+      expect(capturedStatus.signal?.aborted).toBe(true);
       expect(onReconnected).not.toHaveBeenCalled();
       expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
       expect(toastSpy).toHaveBeenCalledWith(
@@ -2604,9 +2610,11 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it("aborts the onboarding request when its deadline fires, so the request stops running", async () => {
-    let capturedSignal: AbortSignal | null = null;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const captured: { signal: AbortSignal | null } = { signal: null };
     invoke.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
-      capturedSignal = options?.signal ?? null;
+      captured.signal = options?.signal ?? null;
       // The request never answers, so only the deadline can end it.
       return new Promise(() => {});
     });
@@ -2629,9 +2637,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       fireEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
 
       await act(async () => {});
-      expect(capturedSignal).not.toBeNull();
+      expect(captured.signal).not.toBeNull();
       // The request is still running, so it is not aborted yet.
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal?.aborted).toBe(false);
 
       await act(async () => {
         vi.advanceTimersByTime(QR_ONBOARDING_TIMEOUT_MS);
@@ -2641,7 +2649,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     }
 
     // The deadline aborted the request instead of leaving it running.
-    expect(capturedSignal?.aborted).toBe(true);
+    expect(captured.signal?.aborted).toBe(true);
   });
 
   it("keeps the provisioned account for a later resume when the session cannot be confirmed after the request", async () => {
@@ -2653,7 +2661,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       captureLiveSessionGuard: () => ({
         verify: async () => {
           verification += 1;
-          // The first read confirms the session, the second one cannot read it any more.
+          // The first read confirms the session, every later one cannot read it.
           return verification === 1
             ? { status: "active" as const, active: true, accessToken: null }
             : { status: "unavailable" as const, active: false, accessToken: null };
@@ -2671,9 +2679,58 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     await startQrOnboarding();
 
-    // The account is not dropped, but it is not opened either.
+    // The account is kept for a later resume, but nothing is said about it while the
+    // session is unconfirmed: it may not be the owner's account at all.
     await waitFor(() => expect(reportProvisionedAccount).toHaveBeenCalledWith("wa-new-1"));
+    await waitFor(() => expect(verification).toBeGreaterThanOrEqual(3));
     expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(invalidateQueriesSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["social_accounts"] }),
+    );
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("confirms a quarantined account and tells the owner once that the QR code still has to be scanned (PRRT_kwDOTBx00c7ANMH-)", async () => {
+    const reportProvisionedAccount = vi.fn();
+    let verification = 0;
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => {
+          verification += 1;
+          // The first read confirms the session, the second one cannot read it, and the
+          // third one confirms it again.
+          if (verification === 2) {
+            return { status: "unavailable" as const, active: false, accessToken: null };
+          }
+          return { status: "active" as const, active: true, accessToken: null };
+        },
+        reportProvisionedAccount,
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+    };
+
+    invoke.mockResolvedValue({ data: { social_account_id: "wa-new-1" }, error: null });
+
+    renderSetup(lock);
+    const invalidateQueriesSpy = vi.spyOn(currentQueryClient, "invalidateQueries");
+
+    await startQrOnboarding();
+
+    // The session is confirmed, so the lists are refreshed and the owner is told that
+    // the QR code still has to be scanned: this card keeps nothing for a resume, so
+    // there is no scanner to open for the account.
+    await waitFor(() =>
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "QR connection failed",
+          description:
+            "QR setup was started, not yet connected — scanning the QR code is still required. Automatic resume applies only in memory once this same session is verified.",
+        }),
+      ),
+    );
     expect(invalidateQueriesSpy).toHaveBeenCalledWith(
       expect.objectContaining({ queryKey: ["social_accounts"] }),
     );
@@ -2683,8 +2740,143 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(invalidateQueriesSpy).toHaveBeenCalledWith(
       expect.objectContaining({ queryKey: ["whatsapp-reconnectable-qr"] }),
     );
-    expect(toastSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "QR connection failed", variant: "destructive" }),
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+  });
+
+  it("shows nothing when the session of a quarantined account ended (PRRT_kwDOTBx00c7ANMH-)", async () => {
+    const reportProvisionedAccount = vi.fn();
+    let verification = 0;
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => {
+          verification += 1;
+          // The first read confirms the session, the second one cannot read it, and the
+          // third one finds that the session is over.
+          if (verification === 1) {
+            return { status: "active" as const, active: true, accessToken: null };
+          }
+          if (verification === 2) {
+            return { status: "unavailable" as const, active: false, accessToken: null };
+          }
+          return { status: "ended" as const, active: false, accessToken: null };
+        },
+        reportProvisionedAccount,
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+    };
+
+    invoke.mockResolvedValue({ data: { social_account_id: "wa-new-1" }, error: null });
+
+    renderSetup(lock);
+    const invalidateQueriesSpy = vi.spyOn(currentQueryClient, "invalidateQueries");
+
+    await startQrOnboarding();
+
+    // The session is over, so the quarantine is dropped without a word: whoever is
+    // looking at the page may not be the one the account was provisioned for.
+    await waitFor(() => expect(reportProvisionedAccount).toHaveBeenCalledWith("wa-new-1"));
+    await waitFor(() => expect(verification).toBeGreaterThanOrEqual(3));
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(invalidateQueriesSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["social_accounts"] }),
+    );
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+  });
+
+  it("waits for the name dialog to close before it resumes a provisioned account (PRRT_kwDOTBx00c7ANMIA)", async () => {
+    let verifications = 0;
+    const makeLock = (pendingProvisionedAccountId: string | null): WhatsAppQrReconnectLock => ({
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => {
+          verifications += 1;
+          return { status: "active" as const, active: true, accessToken: null };
+        },
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+      pendingProvisionedAccountId,
+    });
+
+    const view = renderSetup(makeLock(null));
+
+    // The name dialog owns the screen.
+    fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
+
+    // A provisioned account is waiting to be scanned while the dialog is open.
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup connectedAccounts={[]} qrReconnectLock={makeLock("wa-new-1")} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await act(async () => {});
+
+    // The resume waits for the dialog, so the session is not even read yet.
+    expect(verifications).toBe(0);
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+
+    // The dialog closes, so the resume goes ahead right away.
+    fireEvent.click(within(nameDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
+    );
+  });
+
+  it("waits for the risk disclaimer to close before it resumes a provisioned account (PRRT_kwDOTBx00c7ANMIA)", async () => {
+    let verifications = 0;
+    const makeLock = (pendingProvisionedAccountId: string | null): WhatsAppQrReconnectLock => ({
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => {
+          verifications += 1;
+          return { status: "active" as const, active: true, accessToken: null };
+        },
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+      pendingProvisionedAccountId,
+    });
+
+    const view = renderSetup(makeLock(null));
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
+    fireEvent.change(within(nameDialog).getByLabelText("Connection name"), {
+      target: { value: "Direct line" },
+    });
+    fireEvent.click(within(nameDialog).getByRole("button", { name: "Continue" }));
+    const disclaimer = await screen.findByRole("dialog", {
+      name: "Before you connect with Direct QR",
+    });
+
+    // A provisioned account is waiting to be scanned while the disclaimer is open.
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup connectedAccounts={[]} qrReconnectLock={makeLock("wa-new-1")} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await act(async () => {});
+
+    // The resume waits for the disclaimer, so the session is not even read yet.
+    expect(verifications).toBe(0);
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+
+    // The disclaimer closes, so the resume goes ahead right away.
+    fireEvent.click(within(disclaimer).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
     );
   });
 

@@ -77,6 +77,7 @@ import {
 import type {
   QrLiveSessionCheck,
   QrLiveSessionStatus,
+  QrLiveSessionVerificationMode,
 } from "@/lib/whatsappAuthSession";
 import { WhatsAppAccountName, WhatsAppIsolatedLabel } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
@@ -100,7 +101,7 @@ import { supabase } from "@/integrations/supabase/client";
 // timeout constant is not re-exported: a component module that exports a value
 // breaks the fast refresh of the page, so its readers import it from the module
 // that owns it.
-export type { QrLiveSessionCheck, QrLiveSessionStatus };
+export type { QrLiveSessionCheck, QrLiveSessionStatus, QrLiveSessionVerificationMode };
 
 // Server worst case for `reconnect_qr`: 5 sequential Evolution API calls
 // (fetchInstance, connectionState, logout, setWebhook, connect), each bounded
@@ -226,6 +227,43 @@ function readLiveSessionStatus(check: {
 }
 
 /**
+ * The live state a pending resume has to yield to.
+ *
+ * It is kept in a ref and synced on every render, so the checks that run after an
+ * await read the state of the moment they run and not the state the effect was closed
+ * over.
+ */
+type LiveResumeContext = {
+  qrAccountId: string | null;
+  focusedAccountId: string | null;
+  qrConnecting: boolean;
+  qrNameOpen: boolean;
+  qrDisclaimerOpen: boolean;
+  qrReconnectLock: WhatsAppQrReconnectLock | undefined;
+  isQrOperationLocked: () => boolean;
+};
+
+/**
+ * Whether the scanner can be opened for a quarantined account right now.
+ *
+ * The scanner can only be opened for an account the parent keeps for a resume: a card
+ * that runs on its own has nowhere to keep it. It also cannot open over a dialog, over
+ * another QR operation, or over a page that is scoped to another account, because that
+ * hides what the owner is looking at.
+ */
+function canOpenQuarantinedScanner(live: LiveResumeContext, accountId: string): boolean {
+  return (
+    live.qrReconnectLock?.pendingProvisionedAccountId === accountId &&
+    live.qrAccountId === null &&
+    !live.qrConnecting &&
+    !live.isQrOperationLocked() &&
+    !(live.focusedAccountId && live.focusedAccountId !== accountId) &&
+    !live.qrNameOpen &&
+    !live.qrDisclaimerOpen
+  );
+}
+
+/**
  * The session binding of a request whose result must not outlive the session that
  * started it.
  *
@@ -233,8 +271,15 @@ function readLiveSessionStatus(check: {
  * ever be applied to the session that produced it.
  */
 export interface QrOnboardingSession {
-  /** Verifies the live authenticated session on top of the captured scope and epoch. */
-  verify: () => Promise<QrLiveSessionCheck>;
+  /**
+   * Verifies the live authenticated session on top of the captured scope and epoch.
+   *
+   * The mode says what the answer is going to be used for: an onboarding starts a
+   * fresh request, while a resume hands a provisioned account to the owner. A resume
+   * therefore drops an account of a replaced session, while an onboarding only gets it
+   * out of the way.
+   */
+  verify: (options?: { mode?: QrLiveSessionVerificationMode }) => Promise<QrLiveSessionCheck>;
   /** Records a provisioned account id against the session that started the request. */
   reportProvisionedAccount: (accountId: string) => void;
 }
@@ -748,6 +793,21 @@ export function WhatsAppSetup({
   // The provisioned account whose scanner was opened from a pending resume. It is
   // cleared when that scanner is closed, so a later visit does not reopen it.
   const resumedProvisionedAccountRef = useRef<string | null>(null);
+  /**
+   * The provisioned account whose session could not be confirmed, together with the
+   * session it was provisioned under.
+   *
+   * The account is quarantined until a later check confirms that session. An account
+   * of a session that was never confirmed may not belong to the owner who is looking
+   * at the page, and a notice about it would tell whoever is looking that something
+   * was provisioned for them.
+   */
+  const [quarantinedProvisioning, setQuarantinedProvisioning] = useState<{
+    accountId: string;
+    session: QrOnboardingSession;
+  } | null>(null);
+  /** The account that is quarantined right now, or null when there is none. */
+  const quarantinedAccountId = quarantinedProvisioning?.accountId ?? null;
 
   /**
    * Opens the scanner for an account and remembers the session epoch it was opened
@@ -1045,28 +1105,55 @@ export function WhatsAppSetup({
   };
 
   /**
-   * Keeps a provisioned account whose session could not be confirmed.
+   * The actions a deferred QR confirmation has to run.
    *
-   * The account is not dropped, because the server already created it, but no scanner is
-   * opened for it either: an unverified scanner would expose an account the owner may
-   * not own. The owner is told about it instead.
+   * They are kept in a ref so the confirmation is not restarted whenever the language
+   * or the query client changes: it belongs to the account it was started for, not to
+   * the render it happens to run in.
    */
-  const keepUnconfirmedProvisionedAccount = (
+  const qrConfirmationActionsRef = useRef<{
+    refreshAccountLists: () => void;
+    showUnconfirmedNotice: () => void;
+  }>({
+    refreshAccountLists: () => {},
+    showUnconfirmedNotice: () => {},
+  });
+  qrConfirmationActionsRef.current = {
+    refreshAccountLists,
+    showUnconfirmedNotice: () => {
+      toast({
+        platform: "whatsapp",
+        title: t("setup.qrFailed", "QR connection failed"),
+        description: t(
+          "setup.qrSessionUnconfirmed",
+          "QR setup was started, not yet connected — scanning the QR code is still required. Automatic resume applies only in memory once this same session is verified.",
+        ),
+        variant: "destructive",
+      });
+    },
+  };
+
+  /**
+   * Quarantines a provisioned account whose session could not be confirmed.
+   *
+   * The account is not dropped, because the server already created it, but nothing is
+   * shown about it either: the session it was provisioned under could not be read, so
+   * it is not confirmed that the account belongs to the owner who is looking at the
+   * page. A notice about it would tell whoever is looking that something was
+   * provisioned, and a refreshed account list would show the row of an account that may
+   * not be theirs.
+   *
+   * The account is kept for a later resume, and the confirmation that tells the owner
+   * about it is deferred until a later check confirms the session it was provisioned
+   * under.
+   */
+  const quarantineUnconfirmedProvisionedAccount = (
     accountId: string,
     session: QrOnboardingSession,
   ) => {
     session.reportProvisionedAccount(accountId);
-    refreshAccountLists();
     if (!isMountedRef.current) return;
-    toast({
-      platform: "whatsapp",
-      title: t("setup.qrFailed", "QR connection failed"),
-      description: t(
-        "setup.qrSessionUnconfirmed",
-        "The connection was created, but your session could not be confirmed. It is kept, so you can pick it up again.",
-      ),
-      variant: "destructive",
-    });
+    setQuarantinedProvisioning({ accountId, session });
   };
 
   const handleQrOnboardingProceed = async () => {
@@ -1088,7 +1175,7 @@ export function WhatsAppSetup({
       const postStatus = readLiveSessionStatus(await session.verify());
       if (postStatus === "ended") return;
       if (postStatus === "unavailable") {
-        keepUnconfirmedProvisionedAccount(provisionedAccountId, session);
+        quarantineUnconfirmedProvisionedAccount(provisionedAccountId, session);
         return;
       }
       if (isMountedRef.current) {
@@ -1125,16 +1212,12 @@ export function WhatsAppSetup({
   // The live state the pending resume has to yield to. It is kept in a ref and synced
   // on every render, so the checks that run after an await read the state of the moment
   // they run and not the state the effect was closed over.
-  const latestResumeContextRef = useRef<{
-    qrAccountId: string | null;
-    focusedAccountId: string | null;
-    qrConnecting: boolean;
-    qrReconnectLock: WhatsAppQrReconnectLock | undefined;
-    isQrOperationLocked: () => boolean;
-  }>({
+  const latestResumeContextRef = useRef<LiveResumeContext>({
     qrAccountId: null,
     focusedAccountId: null,
     qrConnecting: false,
+    qrNameOpen: false,
+    qrDisclaimerOpen: false,
     qrReconnectLock: undefined,
     isQrOperationLocked: () => false,
   });
@@ -1142,6 +1225,8 @@ export function WhatsAppSetup({
     qrAccountId,
     focusedAccountId,
     qrConnecting,
+    qrNameOpen,
+    qrDisclaimerOpen,
     qrReconnectLock,
     isQrOperationLocked,
   };
@@ -1206,6 +1291,9 @@ export function WhatsAppSetup({
   useEffect(() => {
     const provisionedAccountId = qrReconnectLock?.pendingProvisionedAccountId;
     if (!provisionedAccountId) return;
+    // A quarantined account waits for the confirmation that decides whether it can be
+    // opened at all, so the resume does not open it on its own.
+    if (quarantinedAccountId === provisionedAccountId) return;
     // The scanner is only opened for the account this page is scoped to. A provisioned
     // account is a new one, so a `?account=` filter for another account must not open
     // it: the pending entry stays untouched and resumes on the unfiltered page.
@@ -1217,6 +1305,10 @@ export function WhatsAppSetup({
     if (latestResumeContextRef.current.isQrOperationLocked()) return;
     // The scanner for this account is already open, so it must not be opened twice.
     if (resumedProvisionedAccountRef.current === provisionedAccountId) return;
+    // A dialog that is open owns the screen: a scanner that opens over it hides the
+    // answer the owner is reading. The resume waits for the dialog to close, and the
+    // effect runs again when it does.
+    if (qrNameOpen || qrDisclaimerOpen) return;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let verificationRetries = 0;
@@ -1224,7 +1316,7 @@ export function WhatsAppSetup({
       // The rendered owner is not enough to trust the resume: the live session can
       // belong to somebody else by now, and the scanner would then expose another
       // owner's account.
-      const liveSession = await captureQrLiveSessionGuard().verify();
+      const liveSession = await captureQrLiveSessionGuard().verify({ mode: "resume" });
       if (cancelled || !isMountedRef.current) return;
       const status = readLiveSessionStatus(liveSession);
       if (status === "ended") return;
@@ -1245,6 +1337,9 @@ export function WhatsAppSetup({
       if (live.qrAccountId !== null) return;
       if (live.qrConnecting) return;
       if (live.isQrOperationLocked()) return;
+      // A dialog that opened while the verification awaited owns the screen, so the
+      // scanner waits for it to close.
+      if (live.qrNameOpen || live.qrDisclaimerOpen) return;
       if ((live.qrReconnectLock?.reconnectingId ?? null) !== null) return;
       if ((live.qrReconnectLock?.onboardingBusy ?? false)) return;
       if (live.focusedAccountId && live.focusedAccountId !== provisionedAccountId) return;
@@ -1268,7 +1363,76 @@ export function WhatsAppSetup({
     qrReconnectLock,
     qrAccountId,
     qrOperationBusy,
+    qrNameOpen,
+    qrDisclaimerOpen,
+    quarantinedAccountId,
   ]);
+
+  /**
+   * Confirms the session a quarantined account was provisioned under.
+   *
+   * The owner is told about the account only once the session can be confirmed: an
+   * account of a session that was never confirmed may not be the owner's, and a notice
+   * about it would tell whoever is looking that something was provisioned for them.
+   *
+   * A session that cannot be read is not a proof that it ended, so the confirmation is
+   * retried a bounded number of times before it is given up. A session that did end
+   * drops the quarantine without a word, so a signed-out owner never learns that an
+   * account was provisioned.
+   */
+  useEffect(() => {
+    if (!quarantinedProvisioning) return;
+    const { accountId, session } = quarantinedProvisioning;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let verificationRetries = 0;
+    const confirmQuarantinedAccount = async () => {
+      const check = await session.verify();
+      if (cancelled || !isMountedRef.current) return;
+      const status = readLiveSessionStatus(check);
+      if (status === "ended") {
+        // The session is over. The quarantine is dropped without a word: the owner who
+        // is looking at the page may not be the one the account was provisioned for.
+        setQuarantinedProvisioning(null);
+        return;
+      }
+      if (status === "unavailable") {
+        // The session still cannot be read. That is not a proof that it ended, so the
+        // confirmation is retried a bounded number of times before it is given up.
+        if (verificationRetries >= PENDING_RESUME_MAX_RETRIES) {
+          setQuarantinedProvisioning(null);
+          return;
+        }
+        verificationRetries += 1;
+        retryTimer = setTimeout(() => {
+          void confirmQuarantinedAccount();
+        }, PENDING_RESUME_RETRY_DELAY_MS);
+        return;
+      }
+      // The session is confirmed, so the account belongs to the owner and the lists are
+      // refreshed to show it.
+      setQuarantinedProvisioning(null);
+      qrConfirmationActionsRef.current.refreshAccountLists();
+      const live = latestResumeContextRef.current;
+      if (!canOpenQuarantinedScanner(live, accountId)) {
+        // The scanner cannot be opened right now, so the owner is told once that the
+        // QR code still has to be scanned.
+        qrConfirmationActionsRef.current.showUnconfirmedNotice();
+        return;
+      }
+      // Opening the scanner is an attempt of its own: it supersedes a reconnect whose
+      // reconciliation has not settled yet.
+      live.qrReconnectLock?.bumpAttempt?.();
+      internalQrAttemptSeqRef.current += 1;
+      resumedProvisionedAccountRef.current = accountId;
+      openQrScanner(accountId);
+    };
+    void confirmQuarantinedAccount();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  }, [quarantinedProvisioning]);
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
     if (tpStatus === "pending") {
