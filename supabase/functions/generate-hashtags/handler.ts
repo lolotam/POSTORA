@@ -13,6 +13,7 @@ import { callAiChain, logAiCall, resolveTextModelConfig, platformChatTiers } fro
 import { serviceRoleCallerUserId } from "../_shared/auth-helper.ts";
 import { z } from "npm:zod@3.23.8";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
+import { createSettlementFetch } from "../_shared/providerEndpoint.ts";
 
 const GenerateHashtagsSchema = z.object({
   caption: z.string().trim().min(1).max(10000),
@@ -138,8 +139,18 @@ async function respond(req: Request, signal: AbortSignal, deadlineAt: number): P
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
       { global: { fetch: boundedFetch } }
     );
+    const settlementSupabaseAdmin = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
+      {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: createSettlementFetch() },
+      }
+    );
 
     const routingAdmin = supabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementRoutingAdmin = settlementSupabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementAdmin = settlementSupabaseAdmin as unknown as AiConfigurationAdmin;
     const configurationAdmin = supabaseAdmin as unknown as AiConfigurationAdmin;
     let serviceUserId: string | null;
     try {
@@ -235,7 +246,14 @@ Return only the hashtags, one per line.`;
       routingAdmin,
       requestBody,
       composeAiTiers(route, platformChatTiers(chatCfg)),
-      { deadlineAt, enforceOutputCap: chatCfg.categoryEnabled, capability: 'chat', logSource: 'generate-hashtags', userId: user.id },
+      {
+        deadlineAt,
+        enforceOutputCap: chatCfg.categoryEnabled,
+        capability: 'chat',
+        logSource: 'generate-hashtags',
+        userId: user.id,
+        settlementAdmin,
+      },
     );
     if (
       route.reason === 'user_key_missing' ||
@@ -245,7 +263,7 @@ Return only the hashtags, one per line.`;
     ) {
       aiResult.fallbackReason = route.reason;
     }
-    await invalidateRejectedUserChainTiers(routingAdmin, user.id, route, aiResult.tiers);
+    await invalidateRejectedUserChainTiers(settlementRoutingAdmin, user.id, route, aiResult.tiers);
 
     const aiSuccess = aiResult.response.ok;
 

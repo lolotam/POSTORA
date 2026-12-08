@@ -2,6 +2,7 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getOAuthProvider, refreshAnthropicToken, refreshOpenAICodexToken } from "npm:@mariozechner/pi-ai@0.73.1/oauth";
 import { AiOAuthError, AiOAuthStorageError, type AiOAuthErrorCode } from "./errors.ts";
 import { redactProviderError } from "../ai-routing-errors.ts";
+import { createSettlementFetch } from "../providerEndpoint.ts";
 import type { OAuthProviderId, OAuthScope, ZaiProjectLocation } from "./clients.ts";
 import {
   mintZaiProjectToken,
@@ -11,6 +12,8 @@ import {
 
 export interface CredentialDeps {
   admin: SupabaseClient;
+  /** Request-independent client for post-rotation settlement and unstarted lease cleanup. */
+  settlementAdmin?: SupabaseClient;
   /** Which credential store (admin platform vs per-user) to read and refresh. Defaults to platform. */
   scope?: OAuthScope;
   /** Provider refresh; returns the ROTATED credentials. */
@@ -39,10 +42,12 @@ const BEARER_OAUTH_PROVIDERS = new Set<OAuthProviderId>([
 
 export function defaultCredentialDeps(
   admin: SupabaseClient,
-  fetchImpl: typeof fetch = globalThis.fetch,
+  fetchImpl: typeof fetch = createSettlementFetch(),
+  settlementAdmin?: SupabaseClient,
 ): CredentialDeps {
   return {
     admin,
+    ...(settlementAdmin ? { settlementAdmin } : {}),
     async refresh(provider, refreshToken, current) {
       // OpenRouter's credential is a permanent API key: there is nothing to
       // rotate, and the key's expiry keeps it out of this path entirely.
@@ -198,6 +203,12 @@ function resolveScope(deps: CredentialDeps): OAuthScope {
   return deps.scope ?? { kind: "platform" };
 }
 
+function settlementDeps(deps: CredentialDeps): CredentialDeps {
+  return deps.settlementAdmin && deps.settlementAdmin !== deps.admin
+    ? { ...deps, admin: deps.settlementAdmin }
+    : deps;
+}
+
 function credentialRevision(deps: CredentialDeps, credentials: StoredCredentials): number | null {
   if (resolveScope(deps).kind !== "user") return null;
   return typeof credentials.revision === "number" && Number.isFinite(credentials.revision)
@@ -281,12 +292,17 @@ async function throwAfterFail(
   knownSecrets: string | readonly string[] = "",
 ): Promise<never> {
   const safeMessage = redactProviderError(message, knownSecrets, 500);
-  const { data: recorded } = await scopedCredentialRpc(deps, "fail", {
-    p_oauth_provider: lease.provider,
-    p_lease_token: lease.token,
-    p_error: safeMessage,
-    p_reauth: reauth,
-  });
+  const { data: recorded } = await scopedCredentialRpc(
+    settlementDeps(deps),
+    "fail",
+    {
+      p_oauth_provider: lease.provider,
+      p_lease_token: lease.token,
+      p_error: safeMessage,
+      p_reauth: reauth,
+    },
+    AbortSignal.timeout(10_000),
+  );
   // The row still says connected and holds the lease, so the requested
   // status transition did not happen: report that instead of claiming it.
   // false: a disconnect or reconnect replaced this lease, so the row never
@@ -307,41 +323,30 @@ async function refreshUnderLease(
 ): Promise<{ apiKey: string; revision: number | null }> {
   if (!current.refresh) {
     // Nothing to rotate: only a fresh browser login can fix this row.
-    await throwAfterFail(deps, lease, "reauth_required", "stored credential carries no refresh token", true);
+    return await throwAfterFail(deps, lease, "reauth_required", "stored credential carries no refresh token", true);
   }
   const previousRevision = credentialRevision(deps, current);
   let rotated: { access: string; refresh: string; expires: number; [k: string]: unknown } | undefined;
   try {
     rotated = await deps.refresh(lease.provider, current.refresh, current);
-    const { data: saved } = await scopedCredentialRpc(deps, "complete", {
-      p_oauth_provider: lease.provider,
-      p_lease_token: lease.token,
-      p_credentials: rotated,
-      p_expires_at: new Date(rotated.expires).toISOString(),
-    });
+    const { data: saved } = await scopedCredentialRpc(
+      settlementDeps(deps),
+      "complete",
+      {
+        p_oauth_provider: lease.provider,
+        p_lease_token: lease.token,
+        p_credentials: rotated,
+        p_expires_at: new Date(rotated.expires).toISOString(),
+      },
+      AbortSignal.timeout(15_000),
+    );
     if (saved !== true) throw new AiOAuthError("lease_lost", "the connection changed while refreshing");
-    let nextRevision = previousRevision !== null ? previousRevision + 1 : null;
-    if (resolveScope(deps).kind === "user") {
-      try {
-        const postSave = await readCredentials(deps, lease.provider, AbortSignal.timeout(5_000));
-        const storedRevision = postSave ? credentialRevision(deps, postSave) : null;
-        if (storedRevision !== null && storedRevision > (previousRevision ?? -Infinity)) {
-          nextRevision = storedRevision;
-        }
-      } catch {
-        // Non-fatal fallback: keep the conservative local increment if the read fails.
-      }
-    }
-    return {
-      apiKey: deps.getApiKey(lease.provider, rotated),
-      revision: nextRevision,
-    };
   } catch (cause) {
     // Never clear the lease after an ambiguous save: the rotated token may have
     // committed. Keep the fence until expiry instead of rotating again.
-    if (cause instanceof AiOAuthStorageError || cause instanceof AiOAuthError && cause.code === "lease_lost") throw cause;
+    if (cause instanceof AiOAuthStorageError || (cause instanceof AiOAuthError && cause.code === "lease_lost")) throw cause;
     if (cause instanceof AiOAuthError) {
-      await throwAfterFail(
+      return await throwAfterFail(
         deps,
         lease,
         cause.code,
@@ -354,15 +359,48 @@ async function refreshUnderLease(
     // a fixed sentence is stored and returned.
     const message = cause instanceof Error ? cause.message : "";
     if (isReauthRefreshError(message)) {
-      await throwAfterFail(deps, lease, "reauth_required", "refresh token was rejected by the provider", true);
+      return await throwAfterFail(deps, lease, "reauth_required", "refresh token was rejected by the provider", true);
     }
     return await throwAfterFail(deps, lease, "refresh_failed", "the provider token endpoint refused the refresh", false);
   }
+
+  if (resolveScope(deps).kind !== "user") {
+    return {
+      apiKey: deps.getApiKey(lease.provider, rotated),
+      revision: null,
+    };
+  }
+
+  let postSave: StoredCredentials | null;
+  try {
+    postSave = await readCredentials(settlementDeps(deps), lease.provider, AbortSignal.timeout(5_000));
+  } catch {
+    // Non-fatal fallback: never pair the just-rotated key with an unverified revision.
+    return {
+      apiKey: deps.getApiKey(lease.provider, rotated),
+      revision: null,
+    };
+  }
+  if (!postSave) {
+    throw new AiOAuthError("lease_lost", "the connection changed while refreshing");
+  }
+  if (postSave.status === "reauth_required") {
+    throw new AiOAuthError("reauth_required", "stored credential requires re-authentication");
+  }
+  const storedRevision = credentialRevision(deps, postSave);
+  return {
+    // Derive both key and revision from the same snapshot so a concurrent
+    // login between save and read never pairs the old key with the new revision.
+    apiKey: deps.getApiKey(lease.provider, postSave),
+    revision: storedRevision !== null && storedRevision > (previousRevision ?? -Infinity)
+      ? storedRevision
+      : null,
+  };
 }
 
 /** Before rotation no provider token has been spent, so cancellation can free the fence. */
 async function releaseUnstartedRefresh(deps: CredentialDeps, provider: OAuthProviderId, token: string): Promise<void> {
-  await scopedCredentialRpc(deps, "release", {
+  await scopedCredentialRpc(settlementDeps(deps), "release", {
     p_oauth_provider: provider, p_lease_token: token,
   }, AbortSignal.timeout(5_000));
 }

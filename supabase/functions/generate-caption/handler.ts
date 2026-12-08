@@ -11,6 +11,7 @@ import {
 import { createLogger } from "../_shared/logging.ts";
 import { callAiChain, logAiCall, resolveTextModelConfig, platformChatTiers, type AiCallResult } from "../_shared/ai-fallback.ts";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
+import { createSettlementFetch } from "../_shared/providerEndpoint.ts";
 import { formatSearchResult, resolveSearchTiers, searchWeb } from "../_shared/webSearch.ts";
 import { extractInputTimestamps, formatChapters, parseChapterLines, validateChapters } from "../_shared/youtubeChapters.ts";
 import { validatePackagingModelOutput, type PackagingScore } from "../_shared/youtubePackagingScore.ts";
@@ -67,6 +68,8 @@ type YouTubeAiErrorClass = "auth" | "rate_limit" | "timeout" | "provider_error" 
 
 interface YouTubeAiDependencies {
   routingAdmin: AiRoutingAdmin;
+  settlementRoutingAdmin: AiRoutingAdmin;
+  settlementAdmin: AiConfigurationAdmin;
   configurationAdmin: AiConfigurationAdmin;
   supabaseAdmin: SupabaseClient;
   userId: string;
@@ -273,10 +276,17 @@ async function invokeYouTubeAi(
       dependencies.routingAdmin,
       { messages: options.messages, max_tokens: maxTokens, temperature },
       composeAiTiers(route, platformChatTiers(config)),
-      { deadlineAt: dependencies.deadlineAt, enforceOutputCap: config.categoryEnabled, capability: "chat", logSource: "generate-caption", userId: dependencies.userId },
+      {
+        deadlineAt: dependencies.deadlineAt,
+        enforceOutputCap: config.categoryEnabled,
+        capability: "chat",
+        logSource: "generate-caption",
+        userId: dependencies.userId,
+        settlementAdmin: dependencies.settlementAdmin,
+      },
     );
     applyRouteFallbackReason(route, aiResult);
-    await invalidateRejectedUserChainTiers(dependencies.routingAdmin, dependencies.userId, route, aiResult.tiers);
+    await invalidateRejectedUserChainTiers(dependencies.settlementRoutingAdmin, dependencies.userId, route, aiResult.tiers);
 
     const userErrorResponse = userAiErrorResponse(aiResult.errorCode);
     if (userErrorResponse) {
@@ -813,9 +823,19 @@ async function respond(req: Request, signal: AbortSignal, deadlineAt: number): P
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
       { global: { fetch: boundedFetch } }
     );
+    const settlementSupabaseAdmin = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
+      {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: createSettlementFetch() },
+      }
+    );
     // The routing helpers take a narrow structural client; passing the full
     // generated client makes tsc recurse past its depth limit (TS2589).
     const routingAdmin = supabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementRoutingAdmin = settlementSupabaseAdmin as unknown as AiRoutingAdmin;
+    const settlementAdmin = settlementSupabaseAdmin as unknown as AiConfigurationAdmin;
     const configurationAdmin = supabaseAdmin as unknown as AiConfigurationAdmin;
 
     let serviceUserId: string | null;
@@ -937,10 +957,17 @@ Generate exactly this JSON structure:
           routingAdmin,
           biRequestBody,
           composeAiTiers(route, platformChatTiers(biCfg)),
-          { deadlineAt, enforceOutputCap: biCfg.categoryEnabled, capability: 'chat', logSource: 'generate-caption', userId: user.id },
+          {
+            deadlineAt,
+            enforceOutputCap: biCfg.categoryEnabled,
+            capability: 'chat',
+            logSource: 'generate-caption',
+            userId: user.id,
+            settlementAdmin,
+          },
         );
         applyRouteFallbackReason(route, biAiResult);
-        await invalidateRejectedUserChainTiers(routingAdmin, user.id, route, biAiResult.tiers);
+        await invalidateRejectedUserChainTiers(settlementRoutingAdmin, user.id, route, biAiResult.tiers);
         const biAiSuccess = biAiResult.response.ok;
 
         await logAiCall(configurationAdmin, 'brand_intelligence', 'generate-caption', user.id, biAiSuccess, biAiResult, {
@@ -1015,6 +1042,8 @@ Generate exactly this JSON structure:
     ) {
       const dependencies: YouTubeAiDependencies = {
         routingAdmin,
+        settlementRoutingAdmin,
+        settlementAdmin,
         configurationAdmin,
         supabaseAdmin,
         userId: user.id,
@@ -1323,10 +1352,17 @@ Return exactly 5 captions separated by --- on its own line. No numbering, no lab
       routingAdmin,
       requestBody,
       composeAiTiers(route, platformChatTiers(chatCfg)),
-      { deadlineAt, enforceOutputCap: chatCfg.categoryEnabled, capability: 'chat', logSource: 'generate-caption', userId: user.id },
+      {
+        deadlineAt,
+        enforceOutputCap: chatCfg.categoryEnabled,
+        capability: 'chat',
+        logSource: 'generate-caption',
+        userId: user.id,
+        settlementAdmin,
+      },
     );
     applyRouteFallbackReason(route, aiResult);
-    await invalidateRejectedUserChainTiers(routingAdmin, user.id, route, aiResult.tiers);
+    await invalidateRejectedUserChainTiers(settlementRoutingAdmin, user.id, route, aiResult.tiers);
 
     const aiSuccess = aiResult.response.ok;
 

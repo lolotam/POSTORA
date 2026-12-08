@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { redactProviderError, sanitizeErrorCode, USER_MODEL_ID_REGEX } from "../ai-routing-errors.ts";
-import { serviceClient } from "../providerEndpoint.ts";
+import { createSettlementFetch, serviceClient, settlementServiceClient } from "../providerEndpoint.ts";
 import {
   oauthProviderForCode,
   USER_OAUTH_PROVIDERS,
@@ -27,6 +27,7 @@ import { readAiTextFlags } from "./textFlags.ts";
 export interface OAuthChainDeps {
   scope?: OAuthScope;
   userId?: string;
+  settlementAdmin?: SupabaseClient;
   credentials?: CredentialDeps;
   pi?: PiCallDeps;
   enabled?: () => Promise<boolean>;
@@ -207,23 +208,41 @@ function withinDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
-function buildCredentialDeps(
+async function resolveSettlementAdmin(
+  admin: SupabaseClient | undefined,
+  injected: OAuthChainDeps | undefined,
+): Promise<SupabaseClient | undefined> {
+  if (injected?.settlementAdmin) return injected.settlementAdmin;
+  const envUrl = Deno.env.get("SUPABASE_URL")?.replace(/\/+$/, "");
+  const envKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!envUrl || !envKey) return undefined;
+  const adminUrl = (admin as { supabaseUrl?: unknown } | undefined)?.supabaseUrl;
+  if (admin && (typeof adminUrl !== "string" || adminUrl.replace(/\/+$/, "") !== envUrl)) {
+    return undefined;
+  }
+  return (await settlementServiceClient()) as unknown as SupabaseClient;
+}
+
+async function buildCredentialDeps(
   admin: SupabaseClient | undefined,
   injected: OAuthChainDeps | undefined,
   scope: OAuthScope,
-): Promise<CredentialDeps> | CredentialDeps {
+): Promise<CredentialDeps> {
   if (injected?.credentials) {
-    return scope.kind === "user" && !injected.credentials.scope
-      ? { ...injected.credentials, scope }
-      : injected.credentials;
+    return {
+      ...injected.credentials,
+      ...(scope.kind === "user" && !injected.credentials.scope ? { scope } : {}),
+      ...(!injected.credentials.settlementAdmin && injected.settlementAdmin
+        ? { settlementAdmin: injected.settlementAdmin }
+        : {}),
+    };
   }
-  if (admin) {
-    return { ...defaultCredentialDeps(admin), scope };
-  }
-  return serviceClient().then((db) => ({
-    ...defaultCredentialDeps(db as unknown as SupabaseClient),
+  const settlementAdmin = await resolveSettlementAdmin(admin, injected);
+  const primaryAdmin = admin ?? settlementAdmin ?? ((await serviceClient()) as unknown as SupabaseClient);
+  return {
+    ...defaultCredentialDeps(primaryAdmin, createSettlementFetch(), settlementAdmin),
     scope,
-  }));
+  };
 }
 
 async function resolveTierCredential(
@@ -265,7 +284,7 @@ async function resolveTierCredential(
   const providerActive = injected?.providerActive ?? ((code: string) => isProviderActive(admin, code, signal));
   if (!(await providerActive(providerCode))) return { error: "oauth_provider_disabled" };
   signal?.throwIfAborted();
-  const credentials = injected?.credentials ?? defaultCredentialDeps(admin as unknown as SupabaseClient);
+  const credentials = await buildCredentialDeps(admin, injected, scope);
   try {
     return await getFreshOAuthCredential(credentials, oauthProvider, signal);
   } catch (cause) {

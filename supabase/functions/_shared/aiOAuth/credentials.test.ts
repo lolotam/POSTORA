@@ -889,3 +889,128 @@ Deno.test("forceRefreshOAuthCredential handles stale vs rotated revision, reauth
     revision: 11,
   });
 });
+
+Deno.test("PRRT_kwDOTBx00c7A_YKB: post-save concurrent login returns paired key+revision, and transient post-save read failure drops revision", async () => {
+  // 1. Concurrent login lands between complete_user_ai_oauth_refresh and post-save reread:
+  //    both apiKey and revision must come from the replacement login snapshot.
+  for (const mode of ["proactive", "forced"] as const) {
+    const fake = fakeAdmin({
+      credentials: { access: "expired-access", refresh: "old-refresh", expires: mode === "proactive" ? 5_000 : 900_000 },
+      revision: 3,
+    });
+    const baseRpc = fake.admin.rpc.bind(fake.admin);
+    let saveDone = false;
+    fake.admin.rpc = async (name, args) => {
+      if (name === "get_user_ai_oauth_credentials" && saveDone) {
+        fake.row.credentials = { access: "new-login-access", refresh: "new-login-refresh", expires: 900_000 };
+        fake.row.revision = 42;
+      }
+      const res = await baseRpc(name, args);
+      if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+        saveDone = true;
+      }
+      return res;
+    };
+    const deps: CredentialDeps = {
+      ...testDeps(fake),
+      scope: { kind: "user", userId: "user-1" },
+    };
+
+    const result = mode === "proactive"
+      ? await getFreshOAuthCredential(deps, "anthropic")
+      : await forceRefreshOAuthCredential(deps, "anthropic", 3);
+    assertEquals(result, {
+      ...(mode === "forced" ? { refreshed: true } : {}),
+      apiKey: "api-key-from-new-login-access",
+      revision: 42,
+    });
+  }
+
+  // 2. Post-save get_user_ai_oauth_credentials error never pairs rotated key with an
+  //    unverified revision and never calls fail_user_ai_oauth_refresh on the settled lease.
+  const transientFake = fakeAdmin({
+    credentials: { access: "expired-access", refresh: "old-refresh", expires: 5_000 },
+    revision: 3,
+  });
+  const baseTransientRpc = transientFake.admin.rpc.bind(transientFake.admin);
+  let transientSaved = false;
+  let transientReadFailed = false;
+  transientFake.admin.rpc = async (name, args) => {
+    if (name === "get_user_ai_oauth_credentials" && transientSaved && !transientReadFailed) {
+      transientReadFailed = true;
+      return { data: null, error: { message: "transient post-save error" } } as unknown as { data: unknown; error: null };
+    }
+    const res = await baseTransientRpc(name, args);
+    if (name === "complete_user_ai_oauth_refresh" && res.data === true) {
+      transientSaved = true;
+    }
+    return res;
+  };
+  const transientDeps: CredentialDeps = {
+    ...testDeps(transientFake),
+    scope: { kind: "user", userId: "user-1" },
+  };
+  assertEquals(await getFreshOAuthCredential(transientDeps, "anthropic"), {
+    apiKey: "api-key-from-fresh-access-for-old-refresh",
+    revision: null,
+  });
+  assertEquals(transientFake.calls.filter((c) => c.name === "fail_user_ai_oauth_refresh").length, 0);
+  assertEquals(transientFake.row.status, "connected");
+});
+
+Deno.test("PRRT_kwDOTBx00c7A_YJ9: complete, fail, release, and post-save reread settle through settlementAdmin when request admin aborts", async () => {
+  const fake = fakeAdmin({
+    credentials: { access: "expired-access", refresh: "old-refresh", expires: 5_000 },
+    revision: 7,
+  });
+  const primaryCalls: string[] = [];
+  const settlementCalls: string[] = [];
+  let rotationStarted = false;
+
+  const requestAdmin = {
+    rpc(name: string, args: Record<string, unknown>) {
+      primaryCalls.push(name);
+      if (rotationStarted) {
+        const aborted = Promise.reject(new DOMException("request aborted", "AbortError"));
+        return Object.assign(aborted, { abortSignal: () => aborted });
+      }
+      const p = fake.admin.rpc(name, args);
+      return Object.assign(p, { abortSignal: () => p });
+    },
+    from: fake.admin.from.bind(fake.admin),
+  };
+
+  const settlementAdmin = {
+    rpc(name: string, args: Record<string, unknown>) {
+      settlementCalls.push(name);
+      const p = fake.admin.rpc(name, args);
+      return Object.assign(p, { abortSignal: () => p });
+    },
+    from: fake.admin.from.bind(fake.admin),
+  };
+
+  const deps: CredentialDeps = {
+    admin: requestAdmin as never,
+    settlementAdmin: settlementAdmin as never,
+    scope: { kind: "user", userId: "user-1" },
+    refresh: async (_provider, refreshToken) => {
+      rotationStarted = true;
+      return {
+        access: `rotated-access-from-${refreshToken}`,
+        refresh: "rotated-refresh-2",
+        expires: 900_000,
+      };
+    },
+    getApiKey: (_provider, creds) => `api-key-from-${creds.access}`,
+    now: () => 5_000,
+    sleep: async () => {},
+  };
+
+  const result = await getFreshOAuthCredential(deps, "anthropic");
+  assertEquals(result, {
+    apiKey: "api-key-from-rotated-access-from-old-refresh",
+    revision: 8,
+  });
+  assertEquals(primaryCalls, ["get_user_ai_oauth_credentials", "claim_user_ai_oauth_refresh", "get_user_ai_oauth_credentials"]);
+  assertEquals(settlementCalls, ["complete_user_ai_oauth_refresh", "get_user_ai_oauth_credentials"]);
+});
