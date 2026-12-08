@@ -1532,4 +1532,96 @@ describe("WhatsAppQrScanner expiry", () => {
     });
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
+
+  it("releases an in-flight QR refresh that settles while hidden under <Suspense> so polling resumes on reveal (issue #689)", async () => {
+    let pollCount = 0;
+    let resolveRefresh!: (value: unknown) => void;
+    const refreshDeferred = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => {
+      pollCount += 1;
+      if (options.body.refresh_qr) return refreshDeferred;
+      return { data: { qr: "stored-qr", state: "connecting" }, error: null };
+    });
+
+    const { rerender } = render(<SuspenseHarness suspend={false} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // Start a manual QR refresh that stays in flight when <Suspense> hides the subtree.
+    fireEvent.click(screen.getByRole("button", { name: /refresh qr code/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(2);
+    expect(screen.getByRole("button", { name: /refresh qr code/i })).toBeDisabled();
+
+    rerender(<SuspenseHarness suspend={true} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("suspense-fallback")).toBeInTheDocument();
+
+    // The refresh settles while hidden: its lock and disabled state must not stay wedged.
+    await act(async () => {
+      resolveRefresh({ data: { qr: "fresh-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    rerender(<SuspenseHarness suspend={false} onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(3);
+    expect(screen.getByRole("button", { name: /refresh qr code/i })).not.toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(4);
+  });
+
+  it("drops an unrelated 404 failure whose response stream finishes after switching accounts (issue #689)", async () => {
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const delayedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    const delayed404 = Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+      context: new Response(delayedStream, { status: 404 }),
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { social_account_id?: string } }) => {
+      if (options.body.social_account_id === "acc-1") {
+        return { data: null, error: delayed404 };
+      }
+      return { data: { qr: "acc2-qr", state: "connecting" }, error: null };
+    });
+
+    const { rerender } = render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    rerender(<WhatsAppQrScanner socialAccountId="acc-2" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Finish streaming the stale account's unrelated 404 after switching to acc-2.
+    await act(async () => {
+      streamController.enqueue(encoder.encode(JSON.stringify({ error: "Not Found" })));
+      streamController.close();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.queryByText("Edge Function returned a non-2xx status code")).not.toBeInTheDocument();
+    expect(screen.queryByText(TERMINAL_CARD_TEXT)).not.toBeInTheDocument();
+  });
 });

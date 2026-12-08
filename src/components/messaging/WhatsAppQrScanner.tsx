@@ -386,11 +386,14 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // The account id is checked as well as the generation, so an answer is dropped
   // whichever of the two moved on. A closed popup is stale too: it has no account
   // left to answer for.
-  const isStaleAccount = useCallback((startedGeneration: number, targetAccountId: string) => (
-    !isMounted.current
-    || startedGeneration !== accountGeneration.current
-    || targetAccountId !== currentAccountIdRef.current
+  const isSameAccountAttempt = useCallback((startedGeneration: number, targetAccountId: string) => (
+    startedGeneration === accountGeneration.current
+    && targetAccountId === currentAccountIdRef.current
   ), []);
+
+  const isStaleAccount = useCallback((startedGeneration: number, targetAccountId: string) => (
+    !isMounted.current || !isSameAccountAttempt(startedGeneration, targetAccountId)
+  ), [isSameAccountAttempt]);
 
   // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
   // rescanned, or the number was claimed by something else.
@@ -611,6 +614,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     } catch (err) {
       if (isFencedOut(fence)) return null;
       if (await applyMissingSessionIfRefused({ data: null, error: err })) return { skipped: false };
+      if (isFencedOut(fence)) return null;
       if (sequence <= lastAppliedPollSequence.current) return null;
       // A failure is not an answer: it does not move the applied watermark, so a
       // terminal answer that is still in flight can still land and cancel the
@@ -628,6 +632,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     const { data, error: invokeError } = invokeResult ?? { data: null, error: null };
     if (invokeError || !data || data.error) {
       if (await applyMissingSessionIfRefused({ data, error: invokeError })) return { skipped: false };
+      if (isFencedOut(fence)) return null;
       if (sequence <= lastAppliedPollSequence.current) return null;
       if (sequence <= lastFailedPollSequence.current) return null;
       lastFailedPollSequence.current = sequence;
@@ -657,12 +662,14 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     });
     storedQrRef.current = meaning.storedQr;
     pinnedQrRef.current = meaning.pinned;
-    setStatus((prev) => ({
+    const nextStatus: QrStatus = {
       qr: meaning.shownQr,
       state: data.state || null,
       // A mismatch's last4 survives later polls so the card keeps saying which phone is the right one.
-      expectedLast4: data.expected_last4 || prev.expectedLast4,
-    }));
+      expectedLast4: data.expected_last4 || statusRef.current.expectedLast4,
+    };
+    statusRef.current = nextStatus;
+    setStatus(nextStatus);
     // A successful read clears a transient failure. The busy notice is not transient:
     // it says why the code is not renewing, and only a renewal that works clears it.
     setError(null);
@@ -763,6 +770,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // otherwise still see a mounted scanner and act on it.
   useLayoutEffect(() => {
     isMounted.current = true;
+    // A renewal or rescan that settled while <Suspense> hid this instance kept its
+    // ref released in `finally` without touching React state; align UI state on reveal.
+    if (!renewalInFlight.current) setIsRefreshing(false);
+    if (!reconnectInFlight.current) setIsReconnecting(false);
     const effectRunId = ++pollingEffectRun.current;
     // A session that was already reported gone is not polled again: the owner has
     // to restart the setup.
@@ -820,11 +831,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
     } finally {
-      // The lock belongs to the account that took it: a renewal that landed after the
-      // owner moved on must not release the new account's lock.
-      if (!isStaleAccount(startedGeneration, targetAccountId)) {
+      // The lock belongs to the account that took it: release it for this account
+      // even while hidden under <Suspense>, so reveal does not stay wedged.
+      if (isSameAccountAttempt(startedGeneration, targetAccountId)) {
         renewalInFlight.current = false;
-        setIsRefreshing(false);
+        if (isMounted.current) setIsRefreshing(false);
       }
     }
   };
@@ -928,7 +939,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       if (isStaleAttempt()) return;
       mismatchSeen.current = false;
-      setStatus({ qr: data.qr || null, state: data.state || null, expectedLast4: null });
+      const nextStatus: QrStatus = { qr: data.qr || null, state: data.state || null, expectedLast4: null };
+      statusRef.current = nextStatus;
+      setStatus(nextStatus);
       setError(null);
       setBusyNotice(null);
       restartQrClock();
@@ -948,11 +961,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
     } finally {
-      // The lock belongs to the account that took it: a rescan that landed after the
-      // owner moved on must not release the new account's lock.
-      if (!isStaleAccount(startedGeneration, targetAccountId)) {
+      // The lock belongs to the account that took it: release it for this account
+      // even while hidden under <Suspense>, so reveal does not stay wedged.
+      if (isSameAccountAttempt(startedGeneration, targetAccountId)) {
         reconnectInFlight.current = false;
-        setIsReconnecting(false);
+        if (isMounted.current) setIsReconnecting(false);
       }
     }
   };

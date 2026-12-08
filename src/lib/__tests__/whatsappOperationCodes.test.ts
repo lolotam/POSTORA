@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   REFUSAL_BODY_TIMEOUT_MS,
+  WHATSAPP_DIRECT_QR_ACCOUNT_NOT_FOUND,
+  isDirectQrAccountNotFoundError,
   readBridgeRefusalCode,
   readEdgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
@@ -155,4 +157,37 @@ describe("whatsappOperationCodes", () => {
     );
     expect(cloneSpy).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [
+      "matches 404 with missing Direct QR account text",
+      404,
+      { error: WHATSAPP_DIRECT_QR_ACCOUNT_NOT_FOUND },
+      true,
+      true,
+    ],
+    [
+      "ignores unrelated 404 body text",
+      404,
+      { error: "Not Found" },
+      false,
+      true,
+    ],
+    [
+      "ignores non-404 status carrying the same text without reading body",
+      500,
+      { error: WHATSAPP_DIRECT_QR_ACCOUNT_NOT_FOUND },
+      false,
+      false,
+    ],
+  ])(
+    "isDirectQrAccountNotFoundError %s",
+    async (_label, status, payload, expected, expectsBodyRead) => {
+      const response = new Response(JSON.stringify(payload), { status });
+      await expect(
+        isDirectQrAccountNotFoundError({ data: null, error: makeRefusalError(response) }),
+      ).resolves.toBe(expected);
+      expect(response.bodyUsed).toBe(expectsBodyRead);
+    },
+  );
 });
