@@ -242,6 +242,43 @@ rehearsed as lock *skips* and races 2 and 3 as lock *waits*. A rehearsal
 that expected a wait where the design produces a skip would be asserting the
 wrong thing.
 
+## The post-quota suites of PR 1
+
+Two suites belong to PR 1 of the post-quota plan
+(`docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md`):
+
+- `post_quota_reservation.sql` proves the preparatory SQL: the inert
+  deployment, the table of the reservation rules, the browser writes and the
+  refusals, the contract and the grants, the two modes, the backfill
+  classification, the TikTok target recovery, the index, the firing order, the
+  partner create and the repair path.
+- `post_quota_down.sql` rehearses the down script (test 57): it runs
+  **the down script file itself** with `\ir` inside one transaction, asserts
+  that every object of PR 1 is gone and that the functions PR 1 changed are
+  back to their previous bodies and ACLs, and then rolls back. The harness
+  database therefore keeps PR 1 for the suites that follow.
+
+PR 1 has three production steps that are operator scripts rather than
+migrations: the backfill, the concurrent index build and the constraint
+validation. A migration is applied in the same batch as the schema step, so
+it cannot observe them, and the verification of the index would otherwise
+depend on a concurrent build that never ran inside the harness. The harness
+therefore runs them, in the production order, after the migrations and before
+the suites:
+
+```
+20261209120000_post_quota_backfill.sql
+20261209121000_post_quota_index.sql
+20261209122000_post_quota_validate_constraint.sql
+20261209124000_post_quota_verify.sql
+```
+
+The list is the `DEPLOYMENT_STEPS` array of `scripts/db-harness.sh`. A step
+that is missing from `supabase/manual-sql/` fails the run before anything is
+executed, and a step that fails fails the run. The down script is NOT one of
+them: it would undo the migration, and its rehearsal lives in
+`post_quota_down.sql`, which rolls back.
+
 ## The competitor retention cron suite
 
 `competitor_retention_cron.sql` proves the schedule of migration M4

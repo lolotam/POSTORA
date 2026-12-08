@@ -241,6 +241,8 @@ SUITES=(
   ai_oauth_atomic_state_consume.sql
   user_ai_oauth_connections.sql
   user_ai_oauth_connections_race.sql
+  post_quota_reservation.sql
+  post_quota_down.sql
 )
 # These fixtures build their own focused schema and apply the migration under
 # test. They must never run against the restored production-shaped database.
@@ -2103,6 +2105,47 @@ done
 if [ "${#NEW_MIGRATIONS[@]}" -eq 0 ]; then
   echo "db-harness: nothing newer than the baseline — running suites against the baseline as-is"
 fi
+
+# --- 5b. the deployment steps of the post-quota rollout ------------------------
+#
+# PR 1 of the post-quota plan (docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md)
+# has five production steps, and three of them are operator scripts rather
+# than migrations: the backfill, the concurrent index build and the
+# constraint validation. A migration cannot observe them, because a migration
+# is applied in the same batch as the schema step, so the verification of
+# section 4.7 could never see the index.
+#
+# The harness runs them here, in the production order, so the whole pipeline
+# is exercised on every run. This is the resolution of Appendix A
+# r4805463468: the verification does NOT depend on a manual concurrent index
+# build that never ran inside the harness -- it runs, right here.
+#
+# The down script is NOT run by the harness: it would undo the migration, and
+# the rehearsal of test 57 lives in the post_quota_down suite, which runs
+# against a database of its own.
+DEPLOYMENT_STEPS=(
+  20261209120000_post_quota_backfill.sql
+  20261209121000_post_quota_index.sql
+  20261209122000_post_quota_validate_constraint.sql
+  20261209124000_post_quota_verify.sql
+)
+MANUAL_SQL_DIR="$REPO_ROOT/supabase/manual-sql"
+for s in "${DEPLOYMENT_STEPS[@]}"; do
+  STEP="deployment step $s"
+  assert_harness_locks_alive
+  f="$MANUAL_SQL_DIR/$s"
+  if [ ! -f "$f" ]; then
+    echo "db-harness: FAIL: the deployment step $s is missing from $MANUAL_SQL_DIR." >&2
+    exit 1
+  fi
+  if ! run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -f "$f" >"$OUT" 2>"$ERR"; then
+    echo "db-harness: DEPLOYMENT STEP FAILED (sql error): $s" >&2
+    cat "$OUT" >&2
+    cat "$ERR" >&2
+    exit 1
+  fi
+  echo "db-harness: deployment step passed: $s"
+done
 
 # --- 6. seed the one auth user the partner suite needs -----------------------
 STEP="seed auth user"
