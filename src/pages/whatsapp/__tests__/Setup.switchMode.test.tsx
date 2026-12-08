@@ -17,8 +17,14 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
 import {
+  beginSetupUserScope,
+  handleSetupAuthStateChange,
   readActiveSetupUserScope,
+  readPendingProvisionedOnboarding,
+  readSetupSessionEpoch,
   resetSetupQrReconnectStoreForTests,
+  storePendingProvisionedOnboarding,
+  verifyLiveSession,
 } from "@/pages/whatsapp/setupQrReconnectStore";
 import { QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
 import { LIVE_SESSION_READ_TIMEOUT_MS } from "@/lib/whatsappAuthSession";
@@ -87,7 +93,7 @@ type LiveSessionAnswer = {
     session: { user: { id: string }; access_token?: string; session_id?: string } | null;
     user: { id: string } | null;
   };
-  error: null;
+  error: { message: string } | null;
 };
 const liveSessionState = vi.hoisted(() => ({
   userId: "user-1" as string | null,
@@ -95,6 +101,9 @@ const liveSessionState = vi.hoisted(() => ({
   accessToken: null as string | null,
   // The Supabase session id of the live session, when the client exposes one.
   sessionId: null as string | null,
+  // The failure of the session read, when the client cannot answer it at all. A read
+  // that failed is not a proof that the session is gone.
+  readError: null as { message: string } | null,
   // How many session reads happened, so a test can assert how often it was verified.
   reads: 0,
   // Holds the next session read pending, so a test can end the session while it waits.
@@ -108,6 +117,7 @@ function liveSessionAnswer(
   userId: string | null,
   accessToken: string | null = null,
   sessionId: string | null = null,
+  error: { message: string } | null = null,
 ): LiveSessionAnswer {
   return {
     data: {
@@ -120,7 +130,7 @@ function liveSessionAnswer(
         : null,
       user: userId ? { id: userId } : null,
     },
-    error: null,
+    error,
   };
 }
 vi.mock("@/integrations/supabase/client", () => ({
@@ -161,6 +171,7 @@ vi.mock("@/integrations/supabase/client", () => ({
             liveSessionState.userId,
             liveSessionState.accessToken,
             liveSessionState.sessionId,
+            liveSessionState.readError,
           ),
         );
       }),
@@ -2704,9 +2715,11 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
   });
 
   it("releases the route-level reconnect lock and shows the generic error after QR_RECONNECT_TIMEOUT_MS if functions.invoke stalls (Issue #644)", async () => {
-    let capturedSignal: AbortSignal | undefined;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const captured: { signal: AbortSignal | null } = { signal: null };
     invokeMock.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
-      capturedSignal = options?.signal;
+      captured.signal = options?.signal ?? null;
       return new Promise<never>(() => {});
     });
 
@@ -2723,8 +2736,8 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(capturedSignal).toBeInstanceOf(AbortSignal);
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal).toBeInstanceOf(AbortSignal);
+      expect(captured.signal?.aborted).toBe(false);
 
       // Leave Setup while the invocation is stalled.
       fireEvent.click(screen.getByRole("button", { name: "Leave setup" }));
@@ -2734,7 +2747,7 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
         await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
       });
 
-      expect(capturedSignal?.aborted).toBe(true);
+      expect(captured.signal?.aborted).toBe(true);
       expect(toastSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Couldn't start the reconnect. Try again in a minute.",
@@ -4429,6 +4442,7 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     liveSessionState.userId = "user-1";
     liveSessionState.accessToken = null;
     liveSessionState.sessionId = null;
+    liveSessionState.readError = null;
     liveSessionState.holdRead = false;
     liveSessionState.hold = null;
   });
@@ -5223,12 +5237,14 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
 
   it("releases the owner's QR slot when the onboarding request does not settle", async () => {
     let onboardingCalls = 0;
-    let capturedSignal: AbortSignal | null = null;
+    // The signal is captured in a holder, so the narrowing of a `let` variable never
+    // hides the signal from a strict type check.
+    const captured: { signal: AbortSignal | null } = { signal: null };
     invokeMock.mockImplementation(
       (_fn: string, options?: { body?: { action?: string }; signal?: AbortSignal }) => {
         if (options?.body?.action === "create_and_get_qr") {
           onboardingCalls += 1;
-          capturedSignal = options?.signal ?? null;
+          captured.signal = options?.signal ?? null;
           // The request stays running on the server and never answers.
           return new Promise(() => {});
         }
@@ -5248,7 +5264,7 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
       await act(async () => {});
       expect(onboardingCalls).toBe(1);
       // The request is still running, so it is not aborted yet.
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.signal?.aborted).toBe(false);
 
       await act(async () => {
         vi.advanceTimersByTime(QR_ONBOARDING_TIMEOUT_MS);
@@ -5258,7 +5274,7 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     }
 
     // The deadline aborted the request instead of leaving it running.
-    expect(capturedSignal?.aborted).toBe(true);
+    expect(captured.signal?.aborted).toBe(true);
 
     // The owner's slot is released even though the request never answered.
     await waitFor(() =>
@@ -5376,6 +5392,12 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
     accountRead.error = null;
     accountRead.resolveNext = null;
     authOwner.id = "user-1";
+    liveSessionState.userId = "user-1";
+    liveSessionState.accessToken = null;
+    liveSessionState.sessionId = null;
+    liveSessionState.readError = null;
+    liveSessionState.holdRead = false;
+    liveSessionState.hold = null;
     messagingState.isLoading = false;
     messagingState.userId = "user-1";
     messagingState.isError = false;
@@ -5610,5 +5632,118 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
     await userEvent.click(within(restoredRow).getByRole("button", { name: "Reconnect" }));
     await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
     view.unmount();
+  });
+
+  it("reports a live-session read that failed as unavailable, not as an ended session (PRRT_kwDOTBx00c7ANMIC)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+
+    // The client cannot answer the read. That is not a proof that the session is over,
+    // so the session is reported as unavailable: it is neither confirmed nor refuted.
+    liveSessionState.readError = { message: "session read failed" };
+
+    const result = await verifyLiveSession(
+      "user-1",
+      readSetupSessionEpoch("user-1"),
+      "user-1",
+    );
+
+    expect(result.status).toBe("unavailable");
+    expect(result.active).toBe(false);
+    // A session that could not be read is not ended, so the owner's session stands.
+    expect(readSetupSessionEpoch("user-1")).toBe(0);
+  });
+
+  it("purges a stale provisioned account on a fresh onboarding instead of ending the owner's session (PRRT_kwDOTBx00c7ANMIE)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+    const epoch = readSetupSessionEpoch("user-1");
+    // An account that was provisioned under an earlier login of the same owner.
+    storePendingProvisionedOnboarding("user-1", "wa-old-1", epoch, "session-a");
+    liveSessionState.sessionId = "session-b";
+
+    const result = await verifyLiveSession("user-1", epoch, "user-1", { mode: "onboarding" });
+
+    // The fresh onboarding goes on: the session the owner is in is untouched.
+    expect(result.status).toBe("active");
+    expect(result.sessionId).toBe("session-b");
+    expect(readSetupSessionEpoch("user-1")).toBe(epoch);
+    // The account of the replaced session is dropped, so it cannot be resumed later.
+    expect(readPendingProvisionedOnboarding("user-1")).toBeNull();
+  });
+
+  it("drops a stale provisioned account and ends the session on a resume (PRRT_kwDOTBx00c7ANMIE)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+    const epoch = readSetupSessionEpoch("user-1");
+    // An account that was provisioned under an earlier login of the same owner.
+    storePendingProvisionedOnboarding("user-1", "wa-old-1", epoch, "session-a");
+    liveSessionState.sessionId = "session-b";
+
+    const result = await verifyLiveSession("user-1", epoch, "user-1", { mode: "resume" });
+
+    // A resume hands the account to the owner, so the account of the replaced session
+    // is never resumed: the session it belonged to is over.
+    expect(result.status).toBe("ended");
+    expect(result.active).toBe(false);
+    expect(readPendingProvisionedOnboarding("user-1")).toBeNull();
+    expect(readSetupSessionEpoch("user-1")).toBeGreaterThan(epoch);
+  });
+
+  it("remembers the session of a same-owner remount, so a new login of that owner is seen as the session it replaces (PRRT_kwDOTBx00c7ANMIF)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+    liveSessionState.sessionId = "session-a";
+
+    // The first verification seeds the session the owner is in.
+    const first = await verifyLiveSession(
+      "user-1",
+      readSetupSessionEpoch("user-1"),
+      "user-1",
+    );
+    expect(first.status).toBe("active");
+
+    // The route remounts for the same owner, which must not forget the session.
+    beginSetupUserScope("user-1");
+    const second = await verifyLiveSession(
+      "user-1",
+      readSetupSessionEpoch("user-1"),
+      "user-1",
+    );
+    expect(second.status).toBe("active");
+
+    // The owner signs in again with a new session id, so the session that started the
+    // pending work is over and its result may not be applied any more.
+    handleSetupAuthStateChange("SIGNED_IN", {
+      user: { id: "user-1" },
+      session_id: "session-b",
+    });
+
+    expect(readSetupSessionEpoch("user-1")).toBeGreaterThan(0);
+  });
+
+  it("advances lastObservedAuthSessionId when onboarding replaces an earlier session so TOKEN_REFRESHED stays valid (PRRT_kwDOTBx00c7ANMIF)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+    liveSessionState.sessionId = "session-a";
+
+    const epoch = readSetupSessionEpoch("user-1");
+    await expect(
+      verifyLiveSession("user-1", epoch, "user-1", { mode: "onboarding" }),
+    ).resolves.toMatchObject({ status: "active", sessionId: "session-a" });
+
+    // Owner re-logged in with session-b without firing an observed auth event first.
+    liveSessionState.sessionId = "session-b";
+    await expect(
+      verifyLiveSession("user-1", epoch, "user-1", { mode: "onboarding" }),
+    ).resolves.toMatchObject({ status: "active", sessionId: "session-b" });
+
+    // A routine TOKEN_REFRESHED for session-b must keep the new session alive.
+    handleSetupAuthStateChange("TOKEN_REFRESHED", {
+      user: { id: "user-1" },
+      session_id: "session-b",
+    });
+
+    expect(readSetupSessionEpoch("user-1")).toBe(epoch);
   });
 });

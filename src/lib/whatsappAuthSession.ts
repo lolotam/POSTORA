@@ -39,6 +39,17 @@ export const LIVE_SESSION_READ_TIMEOUT_MS = 5_000;
  */
 export type QrLiveSessionStatus = "active" | "ended" | "unavailable";
 
+/**
+ * Why a live session is verified.
+ *
+ * An onboarding asks whether the session that started it is still the owner's, while
+ * a resume asks whether the account that waits to be scanned still belongs to the
+ * session it was provisioned under. The two answers differ when a provisioned account
+ * is left over from a session that a new login of the same owner replaced: the resume
+ * has to drop that account, while the onboarding only has to get it out of the way.
+ */
+export type QrLiveSessionVerificationMode = "onboarding" | "resume";
+
 /** The outcome of a live-session verification. */
 export interface QrLiveSessionCheck {
   /** Why the live session is (not) the session that started the request. */

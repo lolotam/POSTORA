@@ -26,6 +26,7 @@ import {
   readAuthSessionChange,
   readAuthSessionUserId,
   type QrLiveSessionCheck,
+  type QrLiveSessionVerificationMode,
 } from "@/lib/whatsappAuthSession";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -147,13 +148,20 @@ export function readSetupQrAttemptSeq(userScopeKey: string): number {
  * Makes a scope the active scope and takes it as the owner the route renders for.
  *
  * The session of the new scope is unknown until an auth event reports it, so the
- * session id of the previous scope is dropped with it.
+ * session id of the previous scope is dropped with it. It is only dropped when the
+ * owner actually changes: a remount of the route for the same owner keeps the session
+ * it is in, so a later sign-in of that owner with a new session is still recognized as
+ * the session it replaces.
  */
 export function beginSetupUserScope(userScopeKey: string): void {
-  activeSetupUserScope = userScopeKey;
-  lastObservedAuthUserId =
+  const nextOwnerId =
     userScopeKey !== ANONYMOUS_QR_RECONNECT_SCOPE ? userScopeKey : null;
-  lastObservedAuthSessionId = undefined;
+  const ownerUnchanged = nextOwnerId !== null && lastObservedAuthUserId === nextOwnerId;
+  activeSetupUserScope = userScopeKey;
+  lastObservedAuthUserId = nextOwnerId;
+  if (!ownerUnchanged) {
+    lastObservedAuthSessionId = undefined;
+  }
 }
 
 /**
@@ -453,6 +461,11 @@ type LiveSessionRead = { ok: true; session: Session | null } | { ok: false };
  *
  * A read that never settles would hold the caller's QR slot forever, so it is bounded
  * and fails closed: a session that cannot be read is a session that cannot be confirmed.
+ *
+ * A read that failed is not a proof that the session is over: the client may not have
+ * been able to answer at all, so the read is reported as failed instead of as an empty
+ * session. Reading a failure as an empty session would end a session that is still
+ * running.
  */
 async function readLiveSessionBounded(): Promise<LiveSessionRead> {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -461,9 +474,12 @@ async function readLiveSessionBounded(): Promise<LiveSessionRead> {
   });
   try {
     return await Promise.race([
-      supabase.auth
-        .getSession()
-        .then((result) => ({ ok: true as const, session: result.data?.session ?? null })),
+      supabase.auth.getSession().then(
+        (result): LiveSessionRead => {
+          if (result.error) return { ok: false };
+          return { ok: true, session: result.data?.session ?? null };
+        },
+      ),
       timeoutPromise,
     ]);
   } finally {
@@ -520,12 +536,20 @@ export function pendingBelongsToAnotherSession(
  * `active` (the session is the owner's), `ended` (it is gone, or it belongs to somebody
  * else) and `unavailable` (it could not be read at all, so it is neither confirmed nor
  * refuted).
+ *
+ * The mode tells the verification what the caller is about to do with the answer. A
+ * resume is about to hand a provisioned account to the owner, so an account that
+ * belongs to a replaced session has to be dropped with that session. An onboarding is
+ * about to start a fresh request, so such an account is only in the way: it is dropped
+ * on its own, and the session the owner is in stays alive.
  */
 export async function verifyLiveSession(
   startUserScope: string,
   startUserEpoch: number,
   expectedUserId: string | null,
+  options?: { mode?: QrLiveSessionVerificationMode },
 ): Promise<LiveSessionVerification> {
+  const mode = options?.mode ?? "onboarding";
   const isScopeIntact = () =>
     activeSetupUserScope === startUserScope &&
     (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
@@ -551,11 +575,31 @@ export async function verifyLiveSession(
     return endedSessionOutcome();
   }
   const liveSessionId = extractSupabaseSessionId(liveSession.session);
-  if (pendingBelongsToAnotherSession(startUserScope, liveSessionId)) {
-    // The provisioned account belongs to a session that was replaced by a new login of
-    // the same user, so it is dropped with the session that created it.
-    invalidateUserSetupSession(startUserScope);
-    return endedSessionOutcome();
+  const observedDifferentSession =
+    liveSessionId !== null &&
+    lastObservedAuthUserId === liveUserId &&
+    typeof lastObservedAuthSessionId === "string" &&
+    lastObservedAuthSessionId !== liveSessionId;
+  const replacedPendingSession =
+    observedDifferentSession || pendingBelongsToAnotherSession(startUserScope, liveSessionId);
+  // The session the owner is in is remembered, so a later sign-in of the same owner
+  // with a different session id is recognized as the session it replaces, while a
+  // token refresh for this current session keeps it alive.
+  if (liveSessionId !== null && lastObservedAuthUserId === liveUserId) {
+    lastObservedAuthSessionId = liveSessionId;
+  }
+  if (replacedPendingSession) {
+    if (mode === "resume") {
+      // The provisioned account belongs to a session that was replaced by a new login of
+      // the same user, so it is dropped with the session that created it.
+      invalidateUserSetupSession(startUserScope);
+      return endedSessionOutcome();
+    }
+    // A fresh onboarding is about to start, so the account of the replaced session is
+    // only in the way. It is dropped on its own, and the session the owner is in stays
+    // alive: ending it would abort an onboarding that has nothing to do with it.
+    pendingProvisionedOnboardingByUser.delete(startUserScope);
+    notifyQrReconnectListeners();
   }
   const accessToken =
     typeof liveSession.session?.access_token === "string" ? liveSession.session.access_token : null;

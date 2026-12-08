@@ -14,7 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
 import { WhatsAppDiagnostics } from "@/components/messaging/WhatsAppDiagnostics";
-import { WhatsAppSetup, type QrLiveSessionCheck, type QrOnboardingSession, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
+import { WhatsAppSetup, type QrLiveSessionCheck, type QrLiveSessionVerificationMode, type QrOnboardingSession, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
 import { BringOverSetupBanner } from "@/components/messaging/BringOverSetupBanner";
 import { UndeliveredStoreOrdersBanner } from "@/components/dashboard/UndeliveredStoreOrdersBanner";
 import { WhatsAppPageHeader } from "@/components/whatsapp/WhatsAppPageHeader";
@@ -470,8 +470,15 @@ export default function Setup() {
     // this request is over.
     let verifiedSessionId: string | null | undefined = undefined;
     return {
-      verify: async (): Promise<QrLiveSessionCheck> => {
-        const result = await verifyLiveSession(startUserScope, startUserEpoch, expectedUserId);
+      verify: async (
+        options?: { mode?: QrLiveSessionVerificationMode },
+      ): Promise<QrLiveSessionCheck> => {
+        const result = await verifyLiveSession(
+          startUserScope,
+          startUserEpoch,
+          expectedUserId,
+          options,
+        );
         if (result.status !== "active") return result;
         const liveSessionId = result.sessionId;
         if (liveSessionId !== null) {
