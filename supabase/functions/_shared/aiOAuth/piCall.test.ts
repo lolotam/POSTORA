@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { callPiOAuth, defaultPiCallDeps, extractStreamErrorInfo, sanitizeHttpStatus, type PiCallDeps } from "./piCall.ts";
+import { callCodingPlanBearer, callPiOAuth, CODING_PLAN_ENDPOINTS, defaultPiCallDeps, extractStreamErrorInfo, sanitizeHttpStatus, type PiCallDeps } from "./piCall.ts";
 import { OAuthContinuation, type TranscriptMessage } from "./toolTranscript.ts";
 
 interface Captured {
@@ -560,4 +560,97 @@ Deno.test("OAuthContinuation isolates lookup and hasCodexCall between platform a
   assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_plat_1", "user"), false);
   assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "user"), true);
   assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_user_1", "platform"), false);
+});
+
+Deno.test("callPiOAuth forwards scope to OAuthContinuation for toToolContext, remember, and hasCodexCall (P1-5)", async () => {
+  const continuation = new OAuthContinuation();
+  const priorAssistant: TranscriptMessage = {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "oauth_prior", type: "function", function: { name: "ping", arguments: "{}" } }],
+  };
+  const platformPriorNative = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "call_shared|item_p", name: "ping", arguments: {} }],
+  };
+  continuation.remember("openai-codex", "gpt-5.2-codex", priorAssistant, platformPriorNative, "platform");
+
+  let observedMessages: Array<Record<string, unknown>> = [];
+  const deps: PiCallDeps = {
+    getModel: (provider, modelId) => ({ provider, id: modelId }),
+    complete: async (_model, context) => {
+      observedMessages = (context as { messages: Array<Record<string, unknown>> }).messages;
+      // Returning call_shared|item_u under "user" scope must succeed even though
+      // "platform" scope already saw call_shared|item_p!
+      return {
+        content: [{ type: "toolCall", id: "call_shared|item_u", name: "ping", arguments: {} }],
+        stopReason: "toolUse",
+        usage: { input: 5, output: 3, totalTokens: 8 },
+      };
+    },
+  };
+
+  const res = await callPiOAuth(
+    deps,
+    "openai-codex",
+    "gpt-5.2-codex",
+    {
+      messages: [
+        { role: "user", content: "hi" },
+        priorAssistant,
+        { role: "tool", tool_call_id: "oauth_prior", content: "pong" },
+      ],
+      tools: [{ type: "function", function: { name: "ping", description: "p", parameters: { type: "object", properties: {} } } }],
+    },
+    "tok-user",
+    1000,
+    undefined,
+    { toolsEnabled: true, continuation, scope: "user" },
+  );
+  assertEquals(res.status, 200);
+  // toToolContext under "user" scope must NOT pull platformPriorNative ("call_shared|item_p").
+  const assistantHistoryContent = observedMessages[1].content as Array<{ id?: string }>;
+  assert(assistantHistoryContent[0].id !== "call_shared|item_p");
+  assertEquals(continuation.hasCodexCall("gpt-5.2-codex", "call_shared", "user"), true);
+});
+
+Deno.test("callCodingPlanBearer routes moonshot, zai, and minimax to fixed coding endpoints with redirect=error and MiniMax think stripping", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (
+      const [provider, expectedUrl, rawText, expectedText, expectSplit] of [
+        ["moonshot", CODING_PLAN_ENDPOINTS.moonshot, "kimi ok", "kimi ok", false],
+        ["zai", CODING_PLAN_ENDPOINTS.zai, "zai ok", "zai ok", false],
+        ["minimax", CODING_PLAN_ENDPOINTS.minimax, "<think>internal</think>minimax ok", "minimax ok", true],
+      ] as const
+    ) {
+      let seenUrl = "";
+      let seenRedirect: RequestRedirect | undefined;
+      let seenBody: Record<string, unknown> = {};
+      globalThis.fetch = async (input, init) => {
+        seenUrl = String(input);
+        seenRedirect = init?.redirect;
+        seenBody = JSON.parse(String(init?.body));
+        return Response.json({
+          choices: [{ message: { content: rawText }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        });
+      };
+      const res = await callCodingPlanBearer(
+        provider,
+        "test-model",
+        { messages: [{ role: "user", content: "hello" }], temperature: 0.2, max_tokens: 100 },
+        "user-key",
+        1000,
+      );
+      assertEquals(res.status, 200);
+      assertEquals(seenUrl, expectedUrl);
+      assertEquals(seenRedirect, "error");
+      assertEquals(seenBody.reasoning_split, expectSplit ? true : undefined);
+      const json = await res.json();
+      assertEquals(json.choices[0].message.content, expectedText);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
 });

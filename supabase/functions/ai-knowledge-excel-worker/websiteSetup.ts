@@ -7,8 +7,15 @@ import {
 import {
   type AiRoutingAdmin,
   composeAiTiers,
+  invalidateRejectedUserChainTiers,
   resolveUserAiRoute,
 } from "../_shared/ai-user-routing.ts";
+import {
+  AI_CONNECTION_REQUIRED,
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+} from "../_shared/ai-routing-errors.ts";
 import {
   parseExtractedDraft,
   type SetupField,
@@ -71,6 +78,10 @@ const SAFE_SETUP_ERRORS = new Set([
   "Setup target unavailable.",
   "Website setup database operation failed",
   "The configured AI providers could not generate setup",
+  AI_CONNECTION_REQUIRED,
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
 ]);
 
 export function safeSetupFailure(error: unknown): string {
@@ -167,12 +178,35 @@ async function extractWithRouting(
   input: ReturnType<typeof boundedWebsiteInput>,
   report?: (diagnostic: SetupDiagnostic) => void,
 ) {
+  const routingAdmin = admin as unknown as AiRoutingAdmin;
   report?.({ stage: "user_routing" });
-  const route = await resolveUserAiRoute(admin, userId, "agent");
+  const route = await resolveUserAiRoute(routingAdmin, userId, "agent");
+  if (route.mode === "user_only" && !route.userTier) {
+    const errorCode = route.reason === "user_oauth_reauth_required"
+      ? AI_USER_OAUTH_REAUTH_REQUIRED
+      : AI_CONNECTION_REQUIRED;
+    await logAiCall(
+      admin as never,
+      "website_setup",
+      "ai-knowledge-excel-worker",
+      userId,
+      false,
+      {
+        response: new Response(null, { status: 409 }),
+        tierUsed: "primary",
+        modelUsed: "",
+        providerUsed: "",
+        tiers: [],
+        errorCode: errorCode === AI_USER_OAUTH_REAUTH_REQUIRED ? AI_USER_OAUTH_REAUTH_REQUIRED : undefined,
+      },
+      { error_code: errorCode },
+    );
+    throw new Error(errorCode);
+  }
   report?.({ stage: "model_config" });
-  const config = await resolveChatModelConfig(admin, userId);
+  const config = await resolveChatModelConfig(admin as never, userId);
   report?.({ stage: "ai_call" });
-  const result = await callAiChain(admin, {
+  const result = await callAiChain(routingAdmin, {
     messages: [{ role: "system", content: WEBSITE_SETUP_SYSTEM_PROMPT }, {
       role: "user",
       content: JSON.stringify({ untrusted_website_pages: input.pages }),
@@ -180,10 +214,23 @@ async function extractWithRouting(
     temperature: 0.1,
     max_tokens: 4500,
     response_format: { type: "json_object" },
-  }, composeAiTiers(route, platformChatTiers(config)));
+  }, composeAiTiers(route, platformChatTiers(config)), {
+    capability: "agent",
+    logSource: "ai-knowledge-excel-worker",
+    userId,
+  });
+  if (
+    route.reason === "user_key_missing" ||
+    route.reason === "user_oauth_missing" ||
+    route.reason === "user_oauth_reauth_required" ||
+    route.reason === "user_oauth_disabled"
+  ) {
+    result.fallbackReason = route.reason;
+  }
+  await invalidateRejectedUserChainTiers(routingAdmin, userId, route, result.tiers);
   report?.({ stage: "ai_log" });
   await logAiCall(
-    admin,
+    admin as never,
     "website_setup",
     "ai-knowledge-excel-worker",
     userId,
@@ -192,6 +239,13 @@ async function extractWithRouting(
   );
   report?.({ stage: "response_status" });
   if (!result.response.ok) {
+    if (
+      result.errorCode === AI_USER_KEY_INVALID ||
+      result.errorCode === AI_USER_OAUTH_REAUTH_REQUIRED ||
+      result.errorCode === AI_USER_PROVIDER_TOOLS_UNSUPPORTED
+    ) {
+      throw new Error(result.errorCode);
+    }
     throw new Error("The configured AI providers could not generate setup");
   }
   report?.({ stage: "response_json" });

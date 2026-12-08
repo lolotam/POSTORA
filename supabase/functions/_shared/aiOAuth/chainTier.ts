@@ -1,10 +1,22 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode, USER_MODEL_ID_REGEX } from "../ai-routing-errors.ts";
 import { serviceClient } from "../providerEndpoint.ts";
-import { oauthProviderForCode, type OAuthProviderId } from "./clients.ts";
+import {
+  oauthProviderForCode,
+  USER_OAUTH_PROVIDERS,
+  type OAuthProviderId,
+  type OAuthScope,
+  type UserOAuthProviderId,
+} from "./clients.ts";
 import { AiOAuthError } from "./errors.ts";
-import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
-import { isAiProviderOAuthEnabled } from "./flag.ts";
+import {
+  defaultCredentialDeps,
+  forceRefreshOAuthCredential,
+  getFreshOAuthCredential,
+  type CredentialDeps,
+  type ForceRefreshResult,
+} from "./credentials.ts";
+import { isAiProviderOAuthEnabled, readUserAiOAuthAllowList, readUserAiOAuthFlag, type OAuthFlagAdmin } from "./flag.ts";
 import { fallbackOAuthModels, readSyncedOAuthModels, resolveAllowedOAuthModels } from "./models.ts";
 import { raceSignal, withDeadline } from "../deadline.ts";
 import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, type PiCallDeps } from "./piCall.ts";
@@ -13,6 +25,8 @@ import { readAiTextFlags } from "./textFlags.ts";
 
 /** Test seam for the chain: everything below is defaulted to the real deps. */
 export interface OAuthChainDeps {
+  scope?: OAuthScope;
+  userId?: string;
   credentials?: CredentialDeps;
   pi?: PiCallDeps;
   enabled?: () => Promise<boolean>;
@@ -25,7 +39,13 @@ export interface OAuthChainDeps {
 /** Either the OpenAI-shaped Response, or the stable error code and sanitized detail to record. */
 export type OAuthTierOutcome =
   | { response: Response }
-  | { error: string; detail?: string; upstreamStatus?: number; upstreamCode?: string };
+  | {
+    error: string;
+    detail?: string;
+    upstreamStatus?: number;
+    upstreamCode?: string;
+    credentialRevision?: number | null;
+  };
 
 /** Warm-isolate TTL for OAuth model eligibility checks (matches providerEndpoint.ts). */
 export const OAUTH_CATALOG_CACHE_TTL_MS = 60_000;
@@ -44,6 +64,10 @@ export function clearOAuthTierCatalogCache(): void {
   clearedAtSeq = nextReadSeq;
   oauthCatalogCache.clear();
   latestCompletedSeq.clear();
+}
+
+function isUserOAuthProvider(provider: OAuthProviderId): provider is UserOAuthProviderId {
+  return (USER_OAUTH_PROVIDERS as readonly string[]).includes(provider);
 }
 
 async function readCachedSyncedOAuthModels(
@@ -165,16 +189,16 @@ async function unsupportedOutcome(response: Response, apiKey = ""): Promise<{
   };
 }
 
-type CredentialOutcome = { apiKey: string } | { error: string };
+type CredentialOutcome = { apiKey: string; revision: number | null } | { error: string };
 
 /**
- * Bounds the gate checks and credential resolution by the tier deadline.
+ * Bounds async credential operations by the tier deadline.
  * pi-ai's refresh takes no abort signal (Codex sets no timeout at all), so the
  * refresh itself keeps running after the deadline; it keeps its lease
  * (credentials.ts LEASE_SECONDS) and its save stays fenced by the lease token.
  * Its eventual rejection is swallowed here.
  */
-function withinDeadline(work: Promise<CredentialOutcome>, timeoutMs: number): Promise<CredentialOutcome> {
+function withinDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new AiOAuthError("refresh_timeout", "credential resolution outlasted the tier deadline")), timeoutMs);
@@ -183,14 +207,58 @@ function withinDeadline(work: Promise<CredentialOutcome>, timeoutMs: number): Pr
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
+function buildCredentialDeps(
+  admin: SupabaseClient | undefined,
+  injected: OAuthChainDeps | undefined,
+  scope: OAuthScope,
+): Promise<CredentialDeps> | CredentialDeps {
+  if (injected?.credentials) {
+    return scope.kind === "user" && !injected.credentials.scope
+      ? { ...injected.credentials, scope }
+      : injected.credentials;
+  }
+  if (admin) {
+    return { ...defaultCredentialDeps(admin), scope };
+  }
+  return serviceClient().then((db) => ({
+    ...defaultCredentialDeps(db as unknown as SupabaseClient),
+    scope,
+  }));
+}
+
 async function resolveTierCredential(
   admin: SupabaseClient | undefined,
   providerCode: string,
   oauthProvider: NonNullable<ReturnType<typeof oauthProviderForCode>>,
+  scope: OAuthScope,
   injected: OAuthChainDeps | undefined,
   signal?: AbortSignal,
 ): Promise<CredentialOutcome> {
   signal?.throwIfAborted();
+  if (scope.kind === "user") {
+    const db = (injected?.enabled && injected?.providerActive && injected?.credentials)
+      ? undefined
+      : (admin ?? await serviceClient() as unknown as SupabaseClient);
+    const enabled = injected?.enabled ?? (() => readUserAiOAuthFlag(db as unknown as OAuthFlagAdmin, scope.userId, signal));
+    if (!(await enabled())) return { error: "oauth_disabled" };
+    signal?.throwIfAborted();
+    if (injected?.providerActive) {
+      if (!(await injected.providerActive(providerCode))) return { error: "oauth_provider_disabled" };
+    } else {
+      const allowList = await readUserAiOAuthAllowList(db as unknown as OAuthFlagAdmin, signal);
+      if (!allowList.includes(oauthProvider as UserOAuthProviderId)) {
+        return { error: "oauth_provider_disabled" };
+      }
+    }
+    signal?.throwIfAborted();
+    const credentials = await buildCredentialDeps(db, injected, scope);
+    try {
+      return await getFreshOAuthCredential(credentials, oauthProvider, signal);
+    } catch (cause) {
+      return { error: cause instanceof AiOAuthError ? cause.code : "refresh_failed" };
+    }
+  }
+
   const enabled = injected?.enabled ?? (() => isAiProviderOAuthEnabled(admin as unknown as SupabaseClient, signal));
   if (!(await enabled())) return { error: "oauth_disabled" };
   signal?.throwIfAborted();
@@ -206,13 +274,34 @@ async function resolveTierCredential(
   }
 }
 
+async function extractUserRejectionOrRefusal(
+  response: Response,
+  apiKey: string,
+): Promise<
+  | { kind: "rejected"; status: 401 | 403 }
+  | { kind: "refusal"; outcome: Awaited<ReturnType<typeof unsupportedOutcome>> }
+  | null
+> {
+  if (response.status === 401 || response.status === 403) {
+    return { kind: "rejected", status: response.status };
+  }
+  if (response.status === 422 && response.headers.get("x-oauth-local-refusal") === "1") {
+    const outcome = await unsupportedOutcome(response, apiKey);
+    if (outcome.upstreamStatus === 401 || outcome.upstreamStatus === 403) {
+      return { kind: "rejected", status: outcome.upstreamStatus };
+    }
+    return { kind: "refusal", outcome };
+  }
+  return null;
+}
+
 /**
- * One platform tier through the admin's subscription credential. Kept out of
- * ai-fallback.ts (ARCHITECTURE §40): the chain grows by a few lines, the
- * OAuth machinery stays here. Every credential or
- * provider failure becomes a code the chain records on the attempt and skips
- * past; only a settings read failure throws. timeoutMs bounds the whole
- * tier, credential refresh included.
+ * One OAuth tier through either the platform admin's subscription credential or
+ * a user's own OAuth connection (when `injected.scope.kind === "user"`). Kept
+ * out of ai-fallback.ts (ARCHITECTURE §40). Every credential or provider failure
+ * becomes a code the chain records on the attempt and skips past; only a
+ * settings read failure throws. timeoutMs bounds the whole tier, credential
+ * refresh included.
  */
 export async function callOAuthTier(
   admin: SupabaseClient | undefined,
@@ -222,17 +311,49 @@ export async function callOAuthTier(
   injected?: OAuthChainDeps,
   signal?: AbortSignal,
 ): Promise<OAuthTierOutcome> {
+  const scope: OAuthScope = injected?.scope ?? { kind: "platform" };
   const oauthProvider = oauthProviderForCode(tier.provider);
-  if (!oauthProvider) return { error: "oauth_unsupported_provider" };
+  if (!oauthProvider || (scope.kind === "user" && !isUserOAuthProvider(oauthProvider))) {
+    return { error: "oauth_unsupported_provider" };
+  }
+
+  // P0-2: User-scope native OAuth and text-only coding-plan providers never
+  // execute tool-bearing requests in v1; refuse before any credential fetch or I/O.
+  if (scope.kind === "user" && (needsToolTransport(requestBody) || injected?.requireTools)) {
+    return { error: "oauth_tools_unsupported" };
+  }
+
   const startedAt = Date.now();
   const deadline = AbortSignal.timeout(Math.max(1, timeoutMs));
   signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+
+  // Plan v2 §3.2: User openai-codex drops output caps instead of refusing
+  // max_tokens_unsupported (platform Codex continues to refuse).
+  let effectiveBody = requestBody;
+  if (
+    scope.kind === "user" &&
+    oauthProvider === "openai-codex" &&
+    (requestBody.max_tokens !== undefined || requestBody.max_completion_tokens !== undefined)
+  ) {
+    const { max_tokens: _m1, max_completion_tokens: _m2, ...rest } = requestBody;
+    effectiveBody = rest;
+  }
+
+  if (scope.kind === "user" && !USER_MODEL_ID_REGEX.test(tier.model)) {
+    return { error: "oauth_model_unsupported" };
+  }
+
   // Cap/schema/history checks require no credentials or refresh.
-  const preflight = preflightPiRequest(oauthProvider, requestBody, true, injected?.requireTools);
+  const preflight = preflightPiRequest(oauthProvider, effectiveBody, true, injected?.requireTools);
   if (preflight) return { error: UNSUPPORTED_CODES[preflight] ?? "oauth_request_unsupported" };
+
   let pi = injected?.pi;
   if (!pi) {
-    if (admin) {
+    if (scope.kind === "user") {
+      pi = defaultPiCallDeps({
+        allowedModels: { [oauthProvider]: [...fallbackOAuthModels(oauthProvider), tier.model] },
+      });
+    } else if (admin) {
       let synced: SyncedOAuthCatalog;
       try {
         synced = await readCachedSyncedOAuthModels(admin, oauthProvider, signal);
@@ -246,8 +367,9 @@ export async function callOAuthTier(
     }
   }
   if (!pi.getModel(oauthProvider, tier.model)) return { error: "oauth_model_unsupported" };
+
   let toolsEnabled = false;
-  if (needsToolTransport(requestBody) || injected?.requireTools) {
+  if (needsToolTransport(effectiveBody) || injected?.requireTools) {
     try {
       toolsEnabled = await raceSignal(injected?.toolsEnabled ? injected.toolsEnabled() : (async () => {
         const flags = await readAiTextFlags((admin ?? await serviceClient()) as unknown as SupabaseClient, signal);
@@ -263,7 +385,7 @@ export async function callOAuthTier(
   let resolved: CredentialOutcome;
   try {
     resolved = await raceSignal(
-      withinDeadline(resolveTierCredential(admin, tier.provider, oauthProvider, injected, signal), remainingBeforeCreds),
+      withinDeadline(resolveTierCredential(admin, tier.provider, oauthProvider, scope, injected, signal), remainingBeforeCreds),
       signal,
     );
   } catch (cause) {
@@ -273,22 +395,101 @@ export async function callOAuthTier(
   }
   if ("error" in resolved) return resolved;
 
+  let currentApiKey = resolved.apiKey;
+  let sentRevision = resolved.revision ?? null;
+
   try {
     const remainingMs = timeoutMs - (Date.now() - startedAt);
     if (remainingMs <= 0) return { error: "refresh_timeout" };
     signal?.throwIfAborted();
-    const response = await callPiOAuth(pi, oauthProvider, tier.model, requestBody, resolved.apiKey, remainingMs, signal, { toolsEnabled, continuation: injected?.continuation });
-    if (response.status === 422 && response.headers.get("x-oauth-local-refusal") === "1") {
-      return await unsupportedOutcome(response, resolved.apiKey);
+    const response = await callPiOAuth(
+      pi,
+      oauthProvider,
+      tier.model,
+      effectiveBody,
+      currentApiKey,
+      remainingMs,
+      signal,
+      { toolsEnabled, continuation: injected?.continuation, scope: scope.kind },
+    );
+
+    if (scope.kind === "platform") {
+      if (response.status === 422 && response.headers.get("x-oauth-local-refusal") === "1") {
+        return await unsupportedOutcome(response, currentApiKey);
+      }
+      return { response };
     }
-    return { response };
+
+    const rejection = await extractUserRejectionOrRefusal(response, currentApiKey);
+    if (!rejection) return { response };
+    if (rejection.kind === "refusal") return rejection.outcome;
+
+    // Upstream 401/403 in user scope: try a single force-refresh & retry when
+    // we have a tracked revision and no tool calls/side effects occurred.
+    if (sentRevision === null) {
+      return {
+        error: "oauth_credential_rejected",
+        upstreamStatus: rejection.status,
+        credentialRevision: null,
+      };
+    }
+
+    const remainingBeforeRefresh = timeoutMs - (Date.now() - startedAt);
+    if (remainingBeforeRefresh <= 0 || signal.aborted) return { error: "refresh_timeout" };
+    const credentials = await buildCredentialDeps(admin, injected, scope);
+    let refreshResult: ForceRefreshResult;
+    try {
+      refreshResult = await raceSignal(
+        withinDeadline(forceRefreshOAuthCredential(credentials, oauthProvider, sentRevision, signal), remainingBeforeRefresh),
+        signal,
+      );
+    } catch (cause) {
+      if (signal.aborted) return { error: "refresh_timeout" };
+      if (cause instanceof AiOAuthError) {
+        return { error: cause.code, detail: redactProviderError(cause.message, currentApiKey, 300) };
+      }
+      throw cause;
+    }
+
+    if (!refreshResult.refreshed) {
+      return {
+        error: "oauth_credential_rejected",
+        upstreamStatus: rejection.status,
+        credentialRevision: sentRevision,
+      };
+    }
+
+    sentRevision = refreshResult.revision ?? sentRevision;
+    currentApiKey = refreshResult.apiKey;
+
+    const remainingForRetry = timeoutMs - (Date.now() - startedAt);
+    if (remainingForRetry <= 0 || signal.aborted) return { error: "refresh_timeout" };
+    const retryResponse = await callPiOAuth(
+      pi,
+      oauthProvider,
+      tier.model,
+      effectiveBody,
+      currentApiKey,
+      remainingForRetry,
+      signal,
+      { toolsEnabled, continuation: injected?.continuation, scope: scope.kind },
+    );
+
+    const retryRejection = await extractUserRejectionOrRefusal(retryResponse, currentApiKey);
+    if (!retryRejection) return { response: retryResponse };
+    if (retryRejection.kind === "refusal") return retryRejection.outcome;
+    return {
+      error: "oauth_credential_rejected",
+      upstreamStatus: retryRejection.status,
+      credentialRevision: sentRevision,
+    };
   } catch (cause) {
     if (cause instanceof AiOAuthError) {
-      return { error: cause.code, detail: redactProviderError(cause.message, resolved.apiKey, 300) };
+      return { error: cause.code, detail: redactProviderError(cause.message, currentApiKey, 300) };
     }
     return {
       error: "refresh_failed",
-      detail: cause instanceof Error ? redactProviderError(cause.message, resolved.apiKey, 300) : undefined,
+      detail: cause instanceof Error ? redactProviderError(cause.message, currentApiKey, 300) : undefined,
     };
   }
 }

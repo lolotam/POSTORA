@@ -51,13 +51,15 @@ import {
 import { logAgentAuthEvent } from "./authAttemptLog.ts";
 import { selectAgentCompletion } from "./modelRound.ts";
 import { agentOAuthCompletion, AgentOAuthRefusal } from "./oauthCompletion.ts";
-import { canonicalAssistant, containsInferenceSecret, OAuthContinuation, toolDefinitions as validateToolDefinitions, validatedTranscript } from "../_shared/aiOAuth/toolTranscript.ts";
+import { canonicalAssistant, containsInferenceSecret, needsToolTransport, OAuthContinuation, toolDefinitions as validateToolDefinitions, validatedTranscript } from "../_shared/aiOAuth/toolTranscript.ts";
 import { AuthActionLedger, authActionSafety } from "./authToolSafety.ts";
 import { agentRecoveryReady } from "./agentRecoveryReadiness.ts";
-import { raceSignal } from "../_shared/aiOAuth/piCall.ts";
+import { callCodingPlanBearer, codingPlanOAuthProvider, raceSignal } from "../_shared/aiOAuth/piCall.ts";
 import { withDeadline } from "../_shared/deadline.ts";
 import { boundAgentSender, createAgentClients } from "./requestBudget.ts";
-import type { OAuthChainDeps } from "../_shared/aiOAuth/chainTier.ts";
+import { callOAuthTier, type OAuthChainDeps } from "../_shared/aiOAuth/chainTier.ts";
+import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
+import { AiOAuthError } from "../_shared/aiOAuth/errors.ts";
 import { catalogEvidenceFromOutput, type CatalogEvidence } from "./catalogEvidence.ts";
 import { answerWithinBudget, refreshStaffDraft } from "./staffRefresh.ts";
 import { repairChatReply } from "./chatLinks.ts";
@@ -115,10 +117,25 @@ import {
   retrieveKnowledgeChunks,
 } from "../_shared/knowledgeEmbeddings.ts";
 
-import { type AiTier, callChatCompletion, fetchWithTimeout, resolvePlatformApiKey } from "../_shared/ai-fallback.ts";
+import {
+  type AiTier,
+  callChatCompletion,
+  fetchWithTimeout,
+  hasFixedUserProviderEndpoint,
+  logUserAiTierSkipped,
+  resolvePlatformApiKey,
+  userTierSupportsTools,
+} from "../_shared/ai-fallback.ts";
 import { callAnthropicJson } from "../_shared/anthropic-adapter.ts";
 import { composeAiTiers, invalidateRejectedUserTier, resolveUserAiRoute, type AiRoutingAdmin } from "../_shared/ai-user-routing.ts";
-import { AI_CONNECTION_REQUIRED, AI_USER_KEY_INVALID, ProviderHttpError, redactProviderError } from "../_shared/ai-routing-errors.ts";
+import {
+  AI_CONNECTION_REQUIRED,
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+  ProviderHttpError,
+  redactProviderError,
+} from "../_shared/ai-routing-errors.ts";
 import { loadOpenAiCompatibleBase, type RowReader } from "../_shared/providerEndpoint.ts";
 import { runTriage, selectConnectorTools, triageBudgetFor, TRIAGE_CHAT_BUDGET_MS, TRIAGE_SETTING_KEYS, triageChainFromSettings, triageSlotsFromSettings, type TriageRun } from "../_shared/agentTriage.ts";
 import { persistTriageRefusals } from "./triageRefusal.ts";
@@ -283,6 +300,13 @@ async function answerAgainAfterStaffReply(input: {
   });
 }
 
+export class AgentUserToolsUnsupportedError extends Error {
+  constructor(readonly provider: string) {
+    super(AI_USER_PROVIDER_TOOLS_UNSUPPORTED);
+    this.name = "AgentUserToolsUnsupportedError";
+  }
+}
+
 interface AgentCompletion {
   choices: Array<{ message: { role: string; content: string | null; tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> } }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -300,15 +324,170 @@ export async function chatCompletion(
   });
 }
 
+function parseCompletionJson(text: string, ok: boolean): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (ok) throw new Error("Invalid chat completion response");
+    return { error: { message: "Chat completion failed" } };
+  }
+}
+
+function finalizeCompletionPayload(
+  parsed: unknown,
+  status: number,
+  provider: string,
+  credentialSource: "user" | "platform",
+  secretToRedact: string,
+  details?: { authMethod?: "api_key" | "oauth"; credentialRevision?: number | null },
+): AgentCompletion {
+  if (status < 200 || status >= 300) {
+    const errMsg = (parsed as { error?: { message?: unknown } } | null)?.error?.message;
+    const msg = typeof errMsg === "string" ? errMsg : "Chat completion failed";
+    throw new ProviderHttpError(redactProviderError(msg, secretToRedact), {
+      status,
+      provider,
+      credentialSource,
+      ...(details?.authMethod ? { authMethod: details.authMethod } : {}),
+      ...(details?.credentialRevision !== undefined ? { credentialRevision: details.credentialRevision } : {}),
+    });
+  }
+  const failure = completionFailure(parsed);
+  if (failure) throw new Error(redactProviderError(failure, secretToRedact));
+  return parsed as AgentCompletion;
+}
+
 async function dispatchChatCompletion(tier: AiTier, payload: Record<string, unknown>, timeoutMs: number,
   admin: AiRoutingAdmin | undefined, oauthDeps: OAuthChainDeps | undefined, signal: AbortSignal): Promise<AgentCompletion> {
   signal.throwIfAborted();
   if (tier.credentialSource === "platform" && tier.authMethod === "oauth") {
     return await agentOAuthCompletion(admin as unknown as SupabaseClient, tier, payload, timeoutMs, oauthDeps, signal) as AgentCompletion;
   }
+
   const provider = tier.provider;
+  if (tier.credentialSource === "user") {
+    // P0-1: User credentials resolve endpoints strictly from the fixed code-level map
+    // and NEVER call loadOpenAiCompatibleBase (ai_providers.api_endpoint).
+    if (!hasFixedUserProviderEndpoint(provider)) {
+      throw new Error(`User AI provider '${provider}' has no fixed endpoint`);
+    }
+
+    // P0-2: Text-only coding-plan providers and v1 user native OAuth skip tool-bearing
+    // requests before any credential fetch or network call.
+    if ((needsToolTransport(payload) || oauthDeps?.requireTools) && !userTierSupportsTools(tier)) {
+      await logUserAiTierSkipped(admin, {
+        source: "ai-agent-reply",
+        userId: tier.authMethod === "oauth" ? tier.userId : (oauthDeps?.userId ?? null),
+        providerCode: provider,
+        authMethod: tier.authMethod ?? "api_key",
+        capability: "agent",
+        reason: "tools_unsupported",
+      });
+      throw new AgentUserToolsUnsupportedError(provider);
+    }
+
+    if (tier.authMethod === "oauth") {
+      if (tier.oauthProvider === "openrouter") {
+        const credDeps = oauthDeps?.credentials
+          ? (oauthDeps.credentials.scope ? oauthDeps.credentials : { ...oauthDeps.credentials, scope: { kind: "user" as const, userId: tier.userId } })
+          : { ...defaultCredentialDeps(admin as unknown as SupabaseClient), scope: { kind: "user" as const, userId: tier.userId } };
+        let cred: { apiKey: string; revision: number | null };
+        try {
+          cred = await raceSignal(getFreshOAuthCredential(credDeps, "openrouter", signal), signal);
+        } catch (cause) {
+          if (cause instanceof AiOAuthError && cause.code === "reauth_required") {
+            throw new ProviderHttpError(AI_USER_OAUTH_REAUTH_REQUIRED, {
+              status: 401,
+              provider,
+              credentialSource: "user",
+              authMethod: "oauth",
+            });
+          }
+          throw new AgentOAuthRefusal(
+            cause instanceof AiOAuthError ? cause.code : "refresh_failed",
+            cause instanceof Error ? redactProviderError(cause.message, "", 300) : undefined,
+          );
+        }
+        signal.throwIfAborted();
+        const endpoint = PROVIDER_ENDPOINTS.openrouter;
+        let response: Response;
+        try {
+          response = await fetchWithTimeout(endpoint.url, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cred.apiKey}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://postora.cloud",
+              "X-Title": "Postora",
+            },
+            body: JSON.stringify(payload),
+            redirect: "error",
+            signal,
+          }, timeoutMs);
+        } catch (error) {
+          throw new Error(redactProviderError(`${provider}/${payload.model}: ${errorMessage(error)}`, cred.apiKey));
+        }
+        const parsed = parseCompletionJson(await response.text(), response.ok);
+        return finalizeCompletionPayload(parsed, response.status, provider, "user", cred.apiKey, {
+          authMethod: "oauth",
+          credentialRevision: cred.revision,
+        });
+      }
+
+      const outcome = await raceSignal(
+        callOAuthTier(
+          admin as unknown as SupabaseClient | undefined,
+          tier,
+          payload,
+          timeoutMs,
+          { ...oauthDeps, scope: { kind: "user", userId: tier.userId } },
+          signal,
+        ),
+        signal,
+      );
+      if ("error" in outcome) {
+        if (outcome.error === "oauth_credential_rejected" || outcome.error === "reauth_required") {
+          throw new ProviderHttpError(AI_USER_OAUTH_REAUTH_REQUIRED, {
+            status: outcome.upstreamStatus ?? 401,
+            provider,
+            credentialSource: "user",
+            authMethod: "oauth",
+            credentialRevision: outcome.credentialRevision ?? null,
+          });
+        }
+        if (outcome.error === "oauth_tools_unsupported") {
+          await logUserAiTierSkipped(admin, {
+            source: "ai-agent-reply",
+            userId: tier.userId,
+            providerCode: provider,
+            authMethod: "oauth",
+            capability: "agent",
+            reason: "tools_unsupported",
+          });
+          throw new AgentUserToolsUnsupportedError(provider);
+        }
+        throw new AgentOAuthRefusal(outcome.error, outcome.detail, outcome.upstreamStatus, outcome.upstreamCode);
+      }
+      const parsed = parseCompletionJson(await outcome.response.text(), outcome.response.ok);
+      return finalizeCompletionPayload(parsed, outcome.response.status, provider, "user", "", {
+        authMethod: "oauth",
+      });
+    }
+
+    if (codingPlanOAuthProvider(provider) !== null) {
+      const response = await callCodingPlanBearer(provider, tier.model, payload, tier.apiKey, timeoutMs, signal);
+      const parsed = parseCompletionJson(await response.text(), response.ok);
+      return finalizeCompletionPayload(parsed, response.status, provider, "user", tier.apiKey, {
+        authMethod: "api_key",
+      });
+    }
+  }
+
   let endpoint = PROVIDER_ENDPOINTS[provider];
   if (!endpoint) {
+    if (tier.credentialSource === "user") {
+      throw new Error(`User AI provider '${provider}' has no fixed endpoint`);
+    }
     const base = await raceSignal(loadOpenAiCompatibleBase(admin, provider, signal), signal);
     // Only the legacy bare-id case ("gpt-4o" parsed as openai) may fall back to OpenAI;
     // a named provider without a usable row must fail, not send its key to OpenAI.
@@ -330,6 +509,7 @@ async function dispatchChatCompletion(tier: AiTier, payload: Record<string, unkn
         method: "POST",
         headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        ...(tier.credentialSource === "user" ? { redirect: "error" as const } : {}),
         signal,
       }, timeoutMs);
       status = response.status;
@@ -344,7 +524,12 @@ async function dispatchChatCompletion(tier: AiTier, payload: Record<string, unkn
   }
   if (status < 200 || status >= 300) throw new ProviderHttpError(
     redactProviderError(typeof data?.error?.message === "string" ? data.error.message : "Chat completion failed", key),
-    { status, provider, credentialSource: tier.credentialSource },
+    {
+      status,
+      provider,
+      credentialSource: tier.credentialSource,
+      ...(tier.credentialSource === "user" ? { authMethod: "api_key" as const } : {}),
+    },
   );
   // A 200 is not yet a completion -- see completionFailure. Throwing here is what puts
   // the failure inside the caller's per-model try, so the next model in the chain gets
@@ -1815,10 +2000,13 @@ Deno.serve(async (req) => {
     const routingAdmin = admin as unknown as AiRoutingAdmin;
     const route = await resolveUserAiRoute(routingAdmin, request.user_id, 'agent');
     if (!modelOverride.model && route.mode === 'user_only' && !route.userTier) {
-      await logOutcome(settlementAdmin, { ...baseLog, status: 'skipped', error: AI_CONNECTION_REQUIRED,
-        latency_ms: Date.now() - startedAt }, { error_code: AI_CONNECTION_REQUIRED, dry_run: dryRun });
-      if (outboxId) await cancelOutboxRow(settlementAdmin, outboxId, AI_CONNECTION_REQUIRED, request.user_id);
-      return jsonResponse({ ok: true, skipped: 'no_reply_generated', error: AI_CONNECTION_REQUIRED });
+      const upfrontError = route.reason === 'user_oauth_reauth_required'
+        ? AI_USER_OAUTH_REAUTH_REQUIRED
+        : AI_CONNECTION_REQUIRED;
+      await logOutcome(settlementAdmin, { ...baseLog, status: 'skipped', error: upfrontError,
+        latency_ms: Date.now() - startedAt }, { error_code: upfrontError, dry_run: dryRun });
+      if (outboxId) await cancelOutboxRow(settlementAdmin, outboxId, upfrontError, request.user_id);
+      return jsonResponse({ ok: true, skipped: 'no_reply_generated', error: upfrontError });
     }
     const rawChain = modelOverride.model || route.mode === 'user_only' ? [] : await loadGlobalModelChain(admin);
     // A sandbox comparison must measure exactly one platform model; user tiers and fallbacks
@@ -1831,7 +2019,15 @@ Deno.serve(async (req) => {
         credentialSource: 'platform' as const,
         authMethod: slot.authMethod,
       })));
-    if (!modelOverride.model && route.reason === 'user_key_missing') fallbackReason = route.reason;
+    if (
+      !modelOverride.model &&
+      (route.reason === 'user_key_missing' ||
+        route.reason === 'user_oauth_missing' ||
+        route.reason === 'user_oauth_reauth_required' ||
+        route.reason === 'user_oauth_disabled')
+    ) {
+      fallbackReason = route.reason;
+    }
     if (!modelChain.length) {
       // No hardcoded last resort. Calling a model no admin selected is how an
       // unlisted gpt-4o-mini kept answering; a human is the better fallback.
@@ -1899,7 +2095,10 @@ Deno.serve(async (req) => {
       });
       return { output, ...(plan.action !== "upsert" ? { mutationEffect: "none" as const } : {}) };
     };
-    const authConfigured = modelChain.some(tier => tier.credentialSource === "platform" && tier.authMethod === "oauth");
+    const authConfigured = modelChain.some(tier =>
+      (tier.credentialSource === "platform" && tier.authMethod === "oauth") ||
+      (tier.credentialSource === "user" && tier.authMethod === "oauth" && tier.oauthProvider === "openrouter")
+    );
     const oauthContinuation = new OAuthContinuation();
     let authToolsActive = false;
     const authLedger = new AuthActionLedger(crypto.randomUUID(), code =>
@@ -1961,7 +2160,7 @@ Deno.serve(async (req) => {
             temperature: config.temperature ?? 0.4,
             messages,
             ...(roundToolDefinitions.length ? { tools: roundToolDefinitions, tool_choice: "auto" } : {}),
-          }, Math.min(CHAT_TIMEOUT_MS, budgetMs), routingAdmin, { continuation: oauthContinuation }, signal), signal));
+          }, Math.min(CHAT_TIMEOUT_MS, budgetMs), routingAdmin, { continuation: oauthContinuation, userId: request.user_id }, signal), signal));
           if (authConfigured) {
             try { candidate.choices[0].message = canonicalAssistant(candidate.choices[0].message); }
             catch (cause) {
@@ -2005,10 +2204,14 @@ Deno.serve(async (req) => {
             ...(err.detail ? { detail: err.detail } : {}),
             ...(err.upstreamStatus !== undefined ? { upstream_status: err.upstreamStatus } : {}),
             ...(err.upstreamCode ? { upstream_code: err.upstreamCode } : {}),
-            auth_method: failedTier.credentialSource === "platform" && failedTier.authMethod === "oauth" ? "oauth" : "api_key",
+            auth_method: failedTier.authMethod === "oauth" ? "oauth" : "api_key",
           }, modelBudgetRemaining(startedAt, Date.now()));
           await invalidateRejectedUserTier(routingAdmin, request.user_id, route, err);
-          if (modelChain[mi].credentialSource === 'user') fallbackReason = `user_tier_failed:${err instanceof ProviderHttpError ? err.status : 0}`;
+          if (modelChain[mi].credentialSource === 'user') {
+            fallbackReason = err instanceof AgentUserToolsUnsupportedError
+              ? "user_tier_skipped:tools_unsupported"
+              : `user_tier_failed:${err instanceof ProviderHttpError ? err.status : 0}`;
+          }
           modelErrors.push({ model: formatModelRef(modelChain[mi]), error: errorMessage(err) });
         },
       });
@@ -2019,20 +2222,29 @@ Deno.serve(async (req) => {
         usedCredentialSource = modelChain[selected.index].credentialSource;
       } else lastError = selected.error;
       if (!completion) {
-        // A user_only chain rejected by its own provider is a credential error,
-        // not a model outage: the key has just been invalidated, the next
-        // request is skipped as AI_CONNECTION_REQUIRED, and running the outage
-        // floor here would apologise or escalate for a problem only the user
-        // can fix. Mirrors the 409 the caption path returns.
-        if (
-          route.mode === 'user_only' && lastError instanceof ProviderHttpError &&
-          lastError.credentialSource === 'user' && [401, 403].includes(lastError.status)
-        ) {
-          await logOutcome(settlementAdmin, { ...baseLog, status: 'skipped', error: AI_USER_KEY_INVALID,
-            latency_ms: Date.now() - startedAt }, { error_code: AI_USER_KEY_INVALID, dry_run: dryRun,
-            model_errors: modelErrors });
-          if (outboxId) await cancelOutboxRow(settlementAdmin, outboxId, AI_USER_KEY_INVALID, request.user_id);
-          return jsonResponse({ ok: true, skipped: 'no_reply_generated', error: AI_USER_KEY_INVALID });
+        // A user_only chain rejected by its own provider or incompatible with tools
+        // is an actionable user error, not a model outage. Mirrors the 409 the
+        // caption path returns.
+        if (route.mode === 'user_only') {
+          let userOnlyError: string | null = null;
+          if (lastError instanceof AgentUserToolsUnsupportedError) {
+            userOnlyError = AI_USER_PROVIDER_TOOLS_UNSUPPORTED;
+          } else if (
+            lastError instanceof ProviderHttpError &&
+            lastError.credentialSource === 'user' &&
+            [401, 403].includes(lastError.status)
+          ) {
+            userOnlyError = (lastError.authMethod ?? route.userTier?.authMethod) === 'oauth'
+              ? AI_USER_OAUTH_REAUTH_REQUIRED
+              : AI_USER_KEY_INVALID;
+          }
+          if (userOnlyError) {
+            await logOutcome(settlementAdmin, { ...baseLog, status: 'skipped', error: userOnlyError,
+              latency_ms: Date.now() - startedAt }, { error_code: userOnlyError, dry_run: dryRun,
+              model_errors: modelErrors });
+            if (outboxId) await cancelOutboxRow(settlementAdmin, outboxId, userOnlyError, request.user_id);
+            return jsonResponse({ ok: true, skipped: 'no_reply_generated', error: userOnlyError });
+          }
         }
         // Typed so the catch can tell a total model outage apart from the
         // database, send, and validation errors that share it. Per-model detail

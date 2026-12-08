@@ -1,11 +1,21 @@
 import { parseTextLadder, legacyTextSlots, textTierKeys, TEXT_LAST_RESORT, supportsOutputCap, type TextCategory } from "./textLadders.ts";
 import { normalizeStoredTextTier } from "./textTierValue.ts";
 import { callAnthropic } from "./anthropic-adapter.ts";
-import { AI_USER_KEY_INVALID, redactProviderError } from "./ai-routing-errors.ts";
+import {
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+  redactProviderError,
+} from "./ai-routing-errors.ts";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { AiRoutingAdmin } from "./ai-user-routing.ts";
 import type { OAuthChainDeps } from "./aiOAuth/chainTier.ts";
 import { callOAuthTier, isActiveOAuthTierModel } from "./aiOAuth/chainTier.ts";
+import type { OAuthProviderId } from "./aiOAuth/clients.ts";
+import { defaultCredentialDeps, getFreshOAuthCredential } from "./aiOAuth/credentials.ts";
+import { AiOAuthError } from "./aiOAuth/errors.ts";
+import { callCodingPlanBearer, CODING_PLAN_ENDPOINTS, codingPlanOAuthProvider } from "./aiOAuth/piCall.ts";
+import { needsToolTransport } from "./aiOAuth/toolTranscript.ts";
 import { BUILTIN_CHAT_PROVIDERS, loadOpenAiCompatibleBase } from "./providerEndpoint.ts";
 import { resolveProviderKey } from "./providerKeys.ts";
 import { bufferedResponse, withDeadline } from "./deadline.ts";
@@ -13,8 +23,70 @@ import { bufferedResponse, withDeadline } from "./deadline.ts";
 export type AiAuthMethod = 'api_key' | 'oauth';
 
 export type AiTier =
-  | { provider: string; model: string; credentialSource: 'user'; apiKey: string }
+  | { provider: string; model: string; credentialSource: 'user'; authMethod?: 'api_key'; apiKey: string }
+  | { provider: string; model: string; credentialSource: 'user'; authMethod: 'oauth'; oauthProvider: OAuthProviderId; userId: string; apiKey?: undefined }
   | { provider: string; model: string; credentialSource: 'platform'; apiKey?: string; authMethod?: AiAuthMethod };
+
+export const USER_PROVIDER_FIXED_ENDPOINTS = {
+  openai: 'https://api.openai.com/v1/chat/completions',
+  claude: 'https://api.anthropic.com/v1/messages',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+  google: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+  openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+  moonshot: CODING_PLAN_ENDPOINTS.moonshot,
+  zai: CODING_PLAN_ENDPOINTS.zai,
+  minimax: CODING_PLAN_ENDPOINTS.minimax,
+} as const;
+
+export function hasFixedUserProviderEndpoint(provider: string): boolean {
+  return Object.hasOwn(USER_PROVIDER_FIXED_ENDPOINTS, provider);
+}
+
+export function userTierSupportsTools(tier: AiTier & { credentialSource: 'user' }): boolean {
+  if (codingPlanOAuthProvider(tier.provider) !== null) return false;
+  if (tier.authMethod === 'oauth') return tier.oauthProvider === 'openrouter';
+  return true;
+}
+
+export async function logUserAiTierSkipped(
+  admin: AiRoutingAdmin | SupabaseClient | undefined,
+  details: {
+    source: string;
+    userId: string | null;
+    providerCode: string;
+    authMethod: AiAuthMethod;
+    capability: 'chat' | 'agent';
+    reason: 'tools_unsupported' | 'tools_flag_off' | 'tool_safety_unmet';
+  },
+): Promise<void> {
+  const table = (admin as {
+    from?: (name: string) => {
+      insert?: (row: Record<string, unknown>) => PromiseLike<{ error?: unknown }>;
+    };
+  } | undefined)?.from?.('system_logs');
+  if (!table?.insert) return;
+  try {
+    const { error } = await table.insert({
+      level: 'info',
+      category: 'ai',
+      source: details.source,
+      message: 'User AI tier skipped',
+      user_id: details.userId,
+      metadata: {
+        event: 'user_ai_tier_skipped',
+        reason: details.reason,
+        provider_code: details.providerCode,
+        auth_method: details.authMethod,
+        capability: details.capability,
+      },
+    });
+    if (error) {
+      console.error('Failed to log user AI tier skip:', (error as { message?: string }).message ?? 'unknown');
+    }
+  } catch (e) {
+    console.error('Failed to log user AI tier skip:', e instanceof Error ? e.message : e);
+  }
+}
 
 export interface AiEndpoint {
   kind?: 'anthropic';
@@ -32,7 +104,8 @@ export interface AiTierResult {
   error?: string;
   credentialSource?: 'user' | 'platform';
   authMethod?: AiAuthMethod;
-  reason?: 'tier_cap';
+  credentialRevision?: number | null;
+  reason?: 'tier_cap' | 'tools_unsupported';
 }
 
 export interface AiCallResult {
@@ -43,8 +116,12 @@ export interface AiCallResult {
   tiers: AiTierResult[];
   credentialSource?: 'user' | 'platform';
   fallbackReason?: string;
-  /** Set when every attempted tier was the user's own key and the provider rejected it. */
-  errorCode?: 'AI_USER_KEY_INVALID' | 'ai_output_cap_unsupported';
+  /** Set when every attempted tier was the user's own credential and failed for an actionable user reason. */
+  errorCode?:
+    | 'AI_USER_KEY_INVALID'
+    | 'AI_USER_OAUTH_REAUTH_REQUIRED'
+    | 'AI_USER_PROVIDER_TOOLS_UNSUPPORTED'
+    | 'ai_output_cap_unsupported';
 }
 
 /** Category-aware hardcoded last resort models */
@@ -483,8 +560,24 @@ export async function callChatCompletion(
   return await fetchWithTimeout(endpoint.apiUrl, { method: 'POST', headers: endpoint.headers, body: JSON.stringify(body), signal }, signal ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : timeoutMs);
 }
 
-export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody: Record<string, unknown>, candidates: AiTier[], oauth?: OAuthChainDeps & { deadlineAt?: number; enforceOutputCap?: boolean }): Promise<AiCallResult> {
-  if (candidates.some((tier) => tier.credentialSource === 'user' && !tier.apiKey?.trim())) throw new Error('User AI tier requires an API key');
+export async function callAiChain(
+  admin: AiRoutingAdmin | undefined,
+  requestBody: Record<string, unknown>,
+  candidates: AiTier[],
+  oauth?: OAuthChainDeps & {
+    deadlineAt?: number;
+    enforceOutputCap?: boolean;
+    capability?: 'chat' | 'agent';
+    logSource?: string;
+    userId?: string;
+  },
+): Promise<AiCallResult> {
+  if (candidates.some((tier) => tier.credentialSource === 'user' && tier.authMethod !== 'oauth' && !tier.apiKey?.trim())) {
+    throw new Error('User AI tier requires an API key');
+  }
+  if (candidates.some((tier) => tier.credentialSource === 'user' && tier.authMethod === 'oauth' && (!tier.userId?.trim() || !tier.oauthProvider))) {
+    throw new Error('User OAuth AI tier requires userId and oauthProvider');
+  }
   const labels = ['primary', 'fallback', 'last_resort'] as const;
   const skipped: AiTierResult[] = candidates.slice(3).map((tier) => ({
     tier: 'last_resort', provider: tier.provider, model: tier.model, status: 0, reason: 'tier_cap', credentialSource: tier.credentialSource,
@@ -495,15 +588,138 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
   const capUnsupported = capped && !candidates.slice(0, 3).some(supportsOutputCap);
   let fallbackReason: string | undefined;
   for (const [index, tier] of candidates.slice(0, 3).entries()) {
-    const attempt: AiTierResult = { tier: labels[index], provider: tier.provider, model: tier.model, status: 0, credentialSource: tier.credentialSource };
-    if (tier.credentialSource === 'platform') attempt.authMethod = tier.authMethod;
+    const attempt: AiTierResult = {
+      tier: labels[index],
+      provider: tier.provider,
+      model: tier.model,
+      status: 0,
+      credentialSource: tier.credentialSource,
+    };
+    attempt.authMethod = tier.authMethod ?? (tier.credentialSource === 'user' ? 'api_key' : undefined);
     tiers.push(attempt);
+
+    // P0-1: User credentials (api_key or oauth) resolve endpoints strictly from
+    // the fixed code-level map and NEVER consult ai_providers.api_endpoint.
+    if (tier.credentialSource === 'user' && !hasFixedUserProviderEndpoint(tier.provider)) {
+      throw new Error(`User AI provider '${tier.provider}' has no fixed endpoint`);
+    }
+
     const timeoutMs = Math.min(AI_TIER_TIMEOUT_MS, (oauth?.deadlineAt ?? Infinity) - Date.now());
     if (timeoutMs <= 0) { attempt.error = 'request_deadline_exceeded'; break; }
     if (capped && !supportsOutputCap(tier)) { attempt.error = 'oauth_max_tokens_unsupported'; continue; }
+
+    // P0-2: Text-only coding-plan providers and v1 user native OAuth skip tool-bearing
+    // requests before any credential fetch or network call, writing a structured log row.
+    if (
+      tier.credentialSource === 'user' &&
+      (needsToolTransport(requestBody) || oauth?.requireTools) &&
+      !userTierSupportsTools(tier)
+    ) {
+      attempt.error = AI_USER_PROVIDER_TOOLS_UNSUPPORTED;
+      attempt.reason = 'tools_unsupported';
+      await logUserAiTierSkipped(admin, {
+        source: oauth?.logSource ?? 'ai-fallback',
+        userId: oauth?.userId ?? (tier.authMethod === 'oauth' ? tier.userId : null),
+        providerCode: tier.provider,
+        authMethod: attempt.authMethod ?? 'api_key',
+        capability: oauth?.capability ?? 'chat',
+        reason: 'tools_unsupported',
+      });
+      fallbackReason = 'user_tier_skipped:tools_unsupported';
+      continue;
+    }
+
+    if (tier.credentialSource === 'user' && tier.authMethod === 'oauth') {
+      const body = chatRequestForTier(requestBody, tier);
+      if (tier.oauthProvider === 'openrouter') {
+        let credApiKey = '';
+        try {
+          const credDeps = oauth?.credentials
+            ? (oauth.credentials.scope ? oauth.credentials : { ...oauth.credentials, scope: { kind: 'user' as const, userId: tier.userId } })
+            : { ...defaultCredentialDeps(admin as unknown as SupabaseClient), scope: { kind: 'user' as const, userId: tier.userId } };
+          const cred = await getFreshOAuthCredential(credDeps, 'openrouter');
+          credApiKey = cred.apiKey;
+          attempt.credentialRevision = cred.revision ?? null;
+          const remainingMs = Math.min(timeoutMs, (oauth?.deadlineAt ?? Infinity) - Date.now());
+          if (remainingMs <= 0) { attempt.error = 'request_deadline_exceeded'; break; }
+          const endpoint = getAiEndpoint('openrouter', cred.apiKey);
+          const response = await fetchWithTimeout(
+            endpoint.apiUrl,
+            { method: 'POST', headers: endpoint.headers, body: JSON.stringify(body), redirect: 'error' },
+            remainingMs,
+          );
+          attempt.status = response.status;
+          if (response.ok) {
+            return {
+              response,
+              tierUsed: attempt.tier,
+              modelUsed: tier.model,
+              providerUsed: tier.provider,
+              credentialSource: tier.credentialSource,
+              fallbackReason,
+              tiers: [...tiers, ...skipped],
+            };
+          }
+          attempt.error = [401, 403].includes(response.status)
+            ? AI_USER_OAUTH_REAUTH_REQUIRED
+            : redactProviderError(await response.text(), cred.apiKey);
+        } catch (error) {
+          if (error instanceof AiOAuthError && error.code === 'reauth_required') {
+            attempt.status = 401;
+            attempt.error = AI_USER_OAUTH_REAUTH_REQUIRED;
+          } else if (error instanceof AiOAuthError) {
+            attempt.error = error.code;
+          } else {
+            attempt.error = redactProviderError(error instanceof Error ? error.message : 'AI request failed', credApiKey);
+          }
+        }
+        fallbackReason = `user_tier_failed:${attempt.status}`;
+        continue;
+      }
+
+      const outcome = await callOAuthTier(
+        admin as unknown as SupabaseClient | undefined,
+        tier,
+        body,
+        timeoutMs,
+        { ...oauth, scope: { kind: 'user', userId: tier.userId } },
+      );
+      if ('response' in outcome) {
+        attempt.status = outcome.response.status;
+        if (outcome.response.ok) {
+          return {
+            response: outcome.response,
+            tierUsed: attempt.tier,
+            modelUsed: tier.model,
+            providerUsed: tier.provider,
+            credentialSource: tier.credentialSource,
+            fallbackReason,
+            tiers: [...tiers, ...skipped],
+          };
+        }
+        attempt.error = redactProviderError(await outcome.response.text(), '');
+      } else {
+        if (outcome.upstreamStatus !== undefined) attempt.upstreamStatus = outcome.upstreamStatus;
+        if (outcome.credentialRevision !== undefined) attempt.credentialRevision = outcome.credentialRevision;
+        if (outcome.error === 'oauth_credential_rejected' || outcome.error === 'reauth_required') {
+          attempt.status = outcome.upstreamStatus ?? 401;
+          attempt.credentialRevision = outcome.credentialRevision ?? null;
+          attempt.error = AI_USER_OAUTH_REAUTH_REQUIRED;
+        } else {
+          attempt.error = redactProviderError(
+            outcome.detail ? `${outcome.error}: ${outcome.detail}` : outcome.error,
+            '',
+            500,
+          );
+        }
+      }
+      fallbackReason = `user_tier_failed:${attempt.status}`;
+      continue;
+    }
+
     // The subscription pathway never resolves a platform API key: its
     // credential comes from the Vault through callOAuthTier.
-    if (attempt.authMethod === 'oauth') {
+    if (tier.credentialSource === 'platform' && attempt.authMethod === 'oauth') {
       const body = chatRequestForTier(requestBody, tier);
       const outcome = await callOAuthTier(admin as unknown as SupabaseClient | undefined, tier, body, timeoutMs, oauth);
       if ('response' in outcome) {
@@ -529,19 +745,41 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
     }
     if (!apiKey) { attempt.error = 'API key not configured'; continue; }
     try {
-      let baseUrl: string | undefined;
-      if (!BUILTIN_CHAT_PROVIDERS.has(tier.provider)) {
-        const base = await loadOpenAiCompatibleBase(admin, tier.provider);
-        if (!base) { attempt.error = 'Provider endpoint not configured'; continue; }
-        baseUrl = base;
-      }
-      const endpoint = getAiEndpoint(tier.provider, apiKey, baseUrl);
       const body = chatRequestForTier(requestBody, tier);
       const remainingMs = Math.min(timeoutMs, (oauth?.deadlineAt ?? Infinity) - Date.now());
       if (remainingMs <= 0) { attempt.error = 'request_deadline_exceeded'; break; }
-      const response = endpoint.kind === 'anthropic'
-        ? await callAnthropic(body, apiKey, remainingMs)
-        : await fetchWithTimeout(endpoint.apiUrl, { method: 'POST', headers: endpoint.headers, body: JSON.stringify(body) }, remainingMs);
+
+      let response: Response;
+      if (tier.credentialSource === 'user' && codingPlanOAuthProvider(tier.provider) !== null) {
+        response = await callCodingPlanBearer(
+          tier.provider,
+          normalizeModelName(tier.model, tier.provider),
+          body,
+          apiKey,
+          remainingMs,
+        );
+      } else {
+        let baseUrl: string | undefined;
+        // Guard P0-1: never consult ai_providers.api_endpoint for user credentials.
+        if (tier.credentialSource !== 'user' && !BUILTIN_CHAT_PROVIDERS.has(tier.provider)) {
+          const base = await loadOpenAiCompatibleBase(admin, tier.provider);
+          if (!base) { attempt.error = 'Provider endpoint not configured'; continue; }
+          baseUrl = base;
+        }
+        const endpoint = getAiEndpoint(tier.provider, apiKey, baseUrl);
+        response = endpoint.kind === 'anthropic'
+          ? await callAnthropic(body, apiKey, remainingMs)
+          : await fetchWithTimeout(
+            endpoint.apiUrl,
+            {
+              method: 'POST',
+              headers: endpoint.headers,
+              body: JSON.stringify(body),
+              ...(tier.credentialSource === 'user' ? { redirect: 'error' as const } : {}),
+            },
+            remainingMs,
+          );
+      }
       attempt.status = response.status;
       if (response.ok) return { response, tierUsed: attempt.tier, modelUsed: tier.model, providerUsed: tier.provider,
         credentialSource: tier.credentialSource, fallbackReason, tiers: [...tiers, ...skipped] };
@@ -553,11 +791,23 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
     if (tier.credentialSource === 'user') fallbackReason = `user_tier_failed:${attempt.status}`;
   }
   const last = tiers[tiers.length - 1];
-  // A chain made only of the user's rejected key is not a provider outage: keep
-  // the actionable code so callers can tell the user to fix the saved key.
-  const userKeyRejected = tiers.length > 0 &&
+  // A chain made only of the user's rejected or tool-unsupported credential is not
+  // a provider outage: keep the actionable code so callers can tell the user.
+  const allUserKeyRejected = tiers.length > 0 &&
     tiers.every((t) => t.credentialSource === 'user' && t.error === AI_USER_KEY_INVALID);
-  const errorCode = capUnsupported ? 'ai_output_cap_unsupported' : userKeyRejected ? AI_USER_KEY_INVALID : undefined;
+  const allUserOAuthReauth = tiers.length > 0 &&
+    tiers.every((t) => t.credentialSource === 'user' && t.error === AI_USER_OAUTH_REAUTH_REQUIRED);
+  const allUserToolsUnsupported = tiers.length > 0 &&
+    tiers.every((t) => t.credentialSource === 'user' && t.error === AI_USER_PROVIDER_TOOLS_UNSUPPORTED);
+  const errorCode = capUnsupported
+    ? 'ai_output_cap_unsupported'
+    : allUserOAuthReauth
+    ? AI_USER_OAUTH_REAUTH_REQUIRED
+    : allUserToolsUnsupported
+    ? AI_USER_PROVIDER_TOOLS_UNSUPPORTED
+    : allUserKeyRejected
+    ? AI_USER_KEY_INVALID
+    : undefined;
   return { response: new Response(JSON.stringify({ error: errorCode ?? 'All AI tiers failed' }), { status: 502 }),
     tierUsed: last?.tier ?? 'last_resort', modelUsed: last?.model ?? '', providerUsed: last?.provider ?? '',
     credentialSource: last?.credentialSource, fallbackReason, errorCode, tiers: [...tiers, ...skipped] };

@@ -1,8 +1,13 @@
 import type { SupabaseClient as AiConfigurationAdmin } from "https://esm.sh/@supabase/supabase-js@2";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { corsHeaders, handleCorsOptions, jsonResponse, errorResponse, unauthorizedResponse } from "../_shared/cors.ts";
-import { resolveUserAiRoute, composeAiTiers, markUserKeyInvalid, type AiRoutingAdmin } from "../_shared/ai-user-routing.ts";
-import { AI_CONNECTION_REQUIRED, AI_USER_KEY_INVALID } from "../_shared/ai-routing-errors.ts";
+import { resolveUserAiRoute, composeAiTiers, invalidateRejectedUserChainTiers, type AiRoutingAdmin, type UserAiRoute } from "../_shared/ai-user-routing.ts";
+import {
+  AI_CONNECTION_REQUIRED,
+  AI_USER_KEY_INVALID,
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+} from "../_shared/ai-routing-errors.ts";
 import { createLogger } from "../_shared/logging.ts";
 import { callAiChain, logAiCall, resolveTextModelConfig, platformChatTiers, type AiCallResult } from "../_shared/ai-fallback.ts";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
@@ -108,13 +113,53 @@ function emptyAiResult(): AiCallResult {
   };
 }
 
+const USER_AI_ERROR_MESSAGES: Record<string, string> = {
+  ai_output_cap_unsupported: "Configure a text tier that supports the required output cap.",
+  [AI_USER_KEY_INVALID]: "Your saved API key was rejected by the provider. Update it or change your routing mode.",
+  [AI_USER_OAUTH_REAUTH_REQUIRED]: "Your connected AI subscription requires signing in again. Reconnect it or change your routing mode.",
+  [AI_USER_PROVIDER_TOOLS_UNSUPPORTED]: "Your selected AI provider does not support tool calls. Choose a different provider or change your routing mode.",
+};
+
+function upfrontUserRouteError(route: UserAiRoute): string {
+  return route.reason === "user_oauth_reauth_required"
+    ? AI_USER_OAUTH_REAUTH_REQUIRED
+    : AI_CONNECTION_REQUIRED;
+}
+
+function upfrontUserRouteMessage(errorCode: string): string {
+  return errorCode === AI_USER_OAUTH_REAUTH_REQUIRED
+    ? USER_AI_ERROR_MESSAGES[AI_USER_OAUTH_REAUTH_REQUIRED]
+    : "Connect an AI provider key or change your routing mode.";
+}
+
+function applyRouteFallbackReason(route: UserAiRoute, aiResult: AiCallResult): void {
+  if (
+    route.reason === "user_key_missing" ||
+    route.reason === "user_oauth_missing" ||
+    route.reason === "user_oauth_reauth_required" ||
+    route.reason === "user_oauth_disabled"
+  ) {
+    aiResult.fallbackReason = route.reason;
+  }
+}
+
+function userAiErrorResponse(errorCode: AiCallResult["errorCode"]): Response | null {
+  if (!errorCode) return null;
+  const message = USER_AI_ERROR_MESSAGES[errorCode];
+  return message ? jsonResponse({ error: errorCode, message }, 409) : null;
+}
+
 function sanitizedAiResult(result: AiCallResult): AiCallResult {
   return {
     ...result,
     tiers: result.tiers.map((tier) => ({
       ...tier,
       error: tier.error
-        ? tier.error === AI_USER_KEY_INVALID ? AI_USER_KEY_INVALID : classifyProviderStatus(tier.status ?? 0)
+        ? tier.error === AI_USER_KEY_INVALID ||
+            tier.error === AI_USER_OAUTH_REAUTH_REQUIRED ||
+            tier.error === AI_USER_PROVIDER_TOOLS_UNSUPPORTED
+          ? tier.error
+          : classifyProviderStatus(tier.status ?? 0)
         : undefined,
     })),
   };
@@ -212,13 +257,14 @@ async function invokeYouTubeAi(
   try {
     const route = await resolveUserAiRoute(dependencies.routingAdmin, dependencies.userId, "chat");
     if (route.mode === "user_only" && !route.userTier) {
+      const errorCode = upfrontUserRouteError(route);
       await logYouTubeAiFailure(dependencies, {
         ...failureOptions,
         result: null,
-        errorCode: AI_CONNECTION_REQUIRED,
+        errorCode,
         errorClass: "auth",
       });
-      return jsonResponse({ error: AI_CONNECTION_REQUIRED, message: "Connect an AI provider key or change your routing mode." }, 409);
+      return jsonResponse({ error: errorCode, message: upfrontUserRouteMessage(errorCode) }, 409);
     }
 
     const config = await resolveTextModelConfig(dependencies.configurationAdmin, dependencies.userId, "caption", dependencies.signal);
@@ -227,27 +273,21 @@ async function invokeYouTubeAi(
       dependencies.routingAdmin,
       { messages: options.messages, max_tokens: maxTokens, temperature },
       composeAiTiers(route, platformChatTiers(config)),
-      { deadlineAt: dependencies.deadlineAt, enforceOutputCap: config.categoryEnabled },
+      { deadlineAt: dependencies.deadlineAt, enforceOutputCap: config.categoryEnabled, capability: "chat", logSource: "generate-caption", userId: dependencies.userId },
     );
-    if (route.reason === "user_key_missing") aiResult.fallbackReason = route.reason;
-    for (const tier of aiResult.tiers) {
-      if (tier.credentialSource === "user" && tier.error === AI_USER_KEY_INVALID && route.fetchedAt) {
-        await markUserKeyInvalid(dependencies.routingAdmin, dependencies.userId, tier.provider, route.fetchedAt);
-      }
-    }
+    applyRouteFallbackReason(route, aiResult);
+    await invalidateRejectedUserChainTiers(dependencies.routingAdmin, dependencies.userId, route, aiResult.tiers);
 
-    if (aiResult.errorCode === "ai_output_cap_unsupported" || aiResult.errorCode === AI_USER_KEY_INVALID) {
-      const errorCode = aiResult.errorCode;
+    const userErrorResponse = userAiErrorResponse(aiResult.errorCode);
+    if (userErrorResponse) {
+      const errorCode = aiResult.errorCode!;
       await logYouTubeAiFailure(dependencies, {
         ...failureOptions,
         result: aiResult,
         errorCode,
-        errorClass: errorCode === AI_USER_KEY_INVALID ? "auth" : "provider_error",
+        errorClass: errorCode === AI_USER_KEY_INVALID || errorCode === AI_USER_OAUTH_REAUTH_REQUIRED ? "auth" : "provider_error",
       });
-      if (errorCode === "ai_output_cap_unsupported") {
-        return jsonResponse({ error: errorCode, message: "Configure a text tier that supports the required output cap." }, 409);
-      }
-      return jsonResponse({ error: errorCode, message: "Your saved API key was rejected by the provider. Update it or change your routing mode." }, 409);
+      return userErrorResponse;
     }
 
     if (!aiResult.response.ok) {
@@ -882,23 +922,25 @@ Generate exactly this JSON structure:
       // Resolve chat-model config: user override → admin /admin/settings Chat → hardcoded last-resort
       const route = await resolveUserAiRoute(routingAdmin, user.id, 'chat');
       if (route.mode === 'user_only' && !route.userTier) {
+        const errorCode = upfrontUserRouteError(route);
         await logAiCall(configurationAdmin, 'brand_intelligence', 'generate-caption', user.id, false, {
           response: new Response(null, { status: 409 }), tierUsed: 'primary', modelUsed: '', providerUsed: '', tiers: [],
-        }, { error_code: AI_CONNECTION_REQUIRED });
-        return jsonResponse({ error: AI_CONNECTION_REQUIRED, message: 'Connect an AI provider key or change your routing mode.' }, 409);
+        }, { error_code: errorCode });
+        return jsonResponse({ error: errorCode, message: upfrontUserRouteMessage(errorCode) }, 409);
       }
       const biCfg = await resolveTextModelConfig(configurationAdmin, user.id, 'caption', signal);
       console.log('BI chat model config:', biCfg.source, biCfg.primaryProvider, biCfg.primaryModel);
 
       const biLogger = createLogger(supabaseAdmin, 'generate-caption', 'edge');
       try {
-        const biAiResult = await callAiChain(routingAdmin, biRequestBody, composeAiTiers(route, platformChatTiers(biCfg)), { deadlineAt, enforceOutputCap: biCfg.categoryEnabled });
-        if (route.reason === 'user_key_missing') biAiResult.fallbackReason = route.reason;
-        for (const tier of biAiResult.tiers) {
-          if (tier.credentialSource === 'user' && tier.error === AI_USER_KEY_INVALID && route.fetchedAt) {
-            await markUserKeyInvalid(routingAdmin, user.id, tier.provider, route.fetchedAt);
-          }
-        }
+        const biAiResult = await callAiChain(
+          routingAdmin,
+          biRequestBody,
+          composeAiTiers(route, platformChatTiers(biCfg)),
+          { deadlineAt, enforceOutputCap: biCfg.categoryEnabled, capability: 'chat', logSource: 'generate-caption', userId: user.id },
+        );
+        applyRouteFallbackReason(route, biAiResult);
+        await invalidateRejectedUserChainTiers(routingAdmin, user.id, route, biAiResult.tiers);
         const biAiSuccess = biAiResult.response.ok;
 
         await logAiCall(configurationAdmin, 'brand_intelligence', 'generate-caption', user.id, biAiSuccess, biAiResult, {
@@ -908,10 +950,8 @@ Generate exactly this JSON structure:
           feature: 'brand_intelligence',
         });
 
-        if (biAiResult.errorCode === 'ai_output_cap_unsupported') return jsonResponse({ error: 'ai_output_cap_unsupported', message: 'Configure a text tier that supports the required output cap.' }, 409);
-        if (biAiResult.errorCode === AI_USER_KEY_INVALID) {
-          return jsonResponse({ error: AI_USER_KEY_INVALID, message: 'Your saved API key was rejected by the provider. Update it or change your routing mode.' }, 409);
-        }
+        const biUserErr = userAiErrorResponse(biAiResult.errorCode);
+        if (biUserErr) return biUserErr;
         if (!biAiSuccess) {
           const errText = await biAiResult.response.text();
           await biLogger.error('Brand intelligence AI generation failed', {
@@ -1208,10 +1248,11 @@ Return ONLY valid JSON: {"suggestions": ["desc1", "desc2", "desc3"]}`;
     // Resolve chat-model config: user override → admin /admin/settings Chat → hardcoded last-resort
     const route = await resolveUserAiRoute(routingAdmin, user.id, 'chat');
     if (route.mode === 'user_only' && !route.userTier) {
+      const errorCode = upfrontUserRouteError(route);
       await logAiCall(configurationAdmin, 'caption_generation', 'generate-caption', user.id, false, {
         response: new Response(null, { status: 409 }), tierUsed: 'primary', modelUsed: '', providerUsed: '', tiers: [],
-      }, { error_code: AI_CONNECTION_REQUIRED });
-      return jsonResponse({ error: AI_CONNECTION_REQUIRED, message: 'Connect an AI provider key or change your routing mode.' }, 409);
+      }, { error_code: errorCode });
+      return jsonResponse({ error: errorCode, message: upfrontUserRouteMessage(errorCode) }, 409);
     }
     const chatCfg = await resolveTextModelConfig(configurationAdmin, user.id, 'caption', signal);
     if (model) {
@@ -1278,13 +1319,14 @@ Return exactly 5 captions separated by --- on its own line. No numbering, no lab
     };
 
     // 3-tier AI call with fallback chain
-    const aiResult = await callAiChain(routingAdmin, requestBody, composeAiTiers(route, platformChatTiers(chatCfg)), { deadlineAt, enforceOutputCap: chatCfg.categoryEnabled });
-    if (route.reason === 'user_key_missing') aiResult.fallbackReason = route.reason;
-    for (const tier of aiResult.tiers) {
-      if (tier.credentialSource === 'user' && tier.error === AI_USER_KEY_INVALID && route.fetchedAt) {
-        await markUserKeyInvalid(routingAdmin, user.id, tier.provider, route.fetchedAt);
-      }
-    }
+    const aiResult = await callAiChain(
+      routingAdmin,
+      requestBody,
+      composeAiTiers(route, platformChatTiers(chatCfg)),
+      { deadlineAt, enforceOutputCap: chatCfg.categoryEnabled, capability: 'chat', logSource: 'generate-caption', userId: user.id },
+    );
+    applyRouteFallbackReason(route, aiResult);
+    await invalidateRejectedUserChainTiers(routingAdmin, user.id, route, aiResult.tiers);
 
     const aiSuccess = aiResult.response.ok;
 
@@ -1295,10 +1337,8 @@ Return exactly 5 captions separated by --- on its own line. No numbering, no lab
       language: language || 'english',
     });
 
-    if (aiResult.errorCode === 'ai_output_cap_unsupported') return jsonResponse({ error: 'ai_output_cap_unsupported', message: 'Configure a text tier that supports the required output cap.' }, 409);
-        if (aiResult.errorCode === AI_USER_KEY_INVALID) {
-      return jsonResponse({ error: AI_USER_KEY_INVALID, message: 'Your saved API key was rejected by the provider. Update it or change your routing mode.' }, 409);
-    }
+    const userErr = userAiErrorResponse(aiResult.errorCode);
+    if (userErr) return userErr;
     if (!aiSuccess) {
       const errorText = await aiResult.response.text();
       console.error('All AI tiers failed for caption generation:', errorText);

@@ -815,3 +815,138 @@ Deno.test("youtube_title_thumbnail_score never leaks title, thumbnail_text, desc
     }
   }
 });
+
+Deno.test("all 4 text call sites branch on OAuth vs API key for invalidation and surface AI_USER_OAUTH_REAUTH_REQUIRED", async () => {
+  for (const branch of ["youtube_title", "brand_intelligence", "caption", "hashtags"] as const) {
+    // Part A: Upfront user_oauth_reauth_required returns 409 AI_USER_OAUTH_REAUTH_REQUIRED.
+    {
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split("/").at(-1);
+        if (table === "user") return Response.json({ id: userId });
+        if (table === "user_roles") return Response.json({ role: "admin" });
+        if (table === "app_settings") {
+          const k = url.searchParams.get("key") ?? "";
+          if (k.includes("user_ai_oauth_providers")) return Response.json({ value: ["openrouter", "anthropic"] });
+          return Response.json({ value: true });
+        }
+        if (table === "user_feature_overrides") return Response.json(null);
+        if (table === "user_ai_routing_preferences") {
+          return Response.json([{
+            capability: "chat",
+            mode: "user_only",
+            preferred_provider_code: "openrouter",
+            preferred_model_id: "anthropic/claude-sonnet-4.5",
+            preferred_auth_method: "oauth",
+            allow_platform_fallback: false,
+          }]);
+        }
+        if (table === "get_user_ai_oauth_statuses") {
+          return Response.json([{ oauth_provider: "openrouter", status: "reauth_required", revision: 3 }]);
+        }
+        return Response.json(null);
+      };
+      try {
+        const handler = branch === "hashtags" ? handleGenerateHashtagsRequest : handleGenerateCaptionRequest;
+        const response = await handler(new Request("https://edge.invalid/generate", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${crypto.randomUUID()}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            context: "Topic",
+            caption: "Topic",
+            requestType: branch === "caption" ? undefined : branch,
+            platform: "instagram",
+          }),
+        }));
+        const body = await response.json();
+        assertEquals(response.status, 409, `${branch} upfront reauth status`);
+        assertEquals(body.error, "AI_USER_OAUTH_REAUTH_REQUIRED", `${branch} upfront reauth code`);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    }
+
+    // Part B: Connected OpenRouter OAuth returning 401 marks exact revision via mark_user_ai_oauth_reauth (never user_ai_provider_keys).
+    {
+      const previousFetch = globalThis.fetch;
+      const reauthRpcPayloads: Array<Record<string, unknown>> = [];
+      let keyTableTouched = false;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split("/").at(-1);
+        if (url.hostname !== "fixture.invalid") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (table === "user") return Response.json({ id: userId });
+        if (table === "user_roles") return Response.json({ role: "admin" });
+        if (table === "app_settings") {
+          const k = url.searchParams.get("key") ?? "";
+          if (k.includes("user_ai_oauth_providers")) return Response.json({ value: ["openrouter", "anthropic"] });
+          return Response.json({ value: true });
+        }
+        if (table === "user_feature_overrides" || table === "user_ai_model_overrides") return Response.json(null);
+        if (table === "user_ai_routing_preferences") {
+          return Response.json([{
+            capability: "chat",
+            mode: "user_only",
+            preferred_provider_code: "openrouter",
+            preferred_model_id: "anthropic/claude-sonnet-4.5",
+            preferred_auth_method: "oauth",
+            allow_platform_fallback: false,
+          }]);
+        }
+        if (table === "get_user_ai_oauth_statuses") {
+          return Response.json([{ oauth_provider: "openrouter", status: "connected", revision: 9 }]);
+        }
+        if (table === "get_user_ai_oauth_credentials") {
+          return Response.json({
+            status: "connected",
+            access: "or-user-token",
+            refresh: "",
+            expires: 8_640_000_000_000_000,
+            revision: 9,
+          });
+        }
+        if (table === "mark_user_ai_oauth_reauth") {
+          reauthRpcPayloads.push(JSON.parse(String(init?.body)));
+          return Response.json(true);
+        }
+        if (table === "user_ai_provider_keys") {
+          keyTableTouched = true;
+          return Response.json(null);
+        }
+        if (table === "system_settings") {
+          if (url.searchParams.get("key")?.startsWith("eq.")) return Response.json({ value: false });
+          return Response.json([{ key: "default_ai_model_chat", value: tier("chat") }]);
+        }
+        return Response.json(null);
+      };
+      try {
+        const handler = branch === "hashtags" ? handleGenerateHashtagsRequest : handleGenerateCaptionRequest;
+        const response = await handler(new Request("https://edge.invalid/generate", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${crypto.randomUUID()}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            context: "Topic",
+            caption: "Topic",
+            requestType: branch === "caption" ? undefined : branch,
+            platform: "instagram",
+          }),
+        }));
+        const body = await response.json();
+        assertEquals(response.status, 409, `${branch} 401 status`);
+        assertEquals(body.error, "AI_USER_OAUTH_REAUTH_REQUIRED", `${branch} 401 code`);
+        assertEquals(keyTableTouched, false, `${branch} must not touch user_ai_provider_keys`);
+        assertEquals(reauthRpcPayloads, [{
+          p_user_id: userId,
+          p_oauth_provider: "openrouter",
+          p_expected_revision: 9,
+          p_error: "AI_USER_OAUTH_REAUTH_REQUIRED",
+        }]);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    }
+  }
+});

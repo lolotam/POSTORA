@@ -19,7 +19,14 @@ import {
   invalidateRejectedUserTier,
   type UserAiRoute,
 } from "../_shared/ai-user-routing.ts";
-import { ProviderHttpError } from "../_shared/ai-routing-errors.ts";
+import {
+  AI_USER_OAUTH_REAUTH_REQUIRED,
+  AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+  ProviderHttpError,
+} from "../_shared/ai-routing-errors.ts";
+import type { CredentialDeps } from "../_shared/aiOAuth/credentials.ts";
+import { CODING_PLAN_ENDPOINTS } from "../_shared/aiOAuth/piCall.ts";
+import { clearProviderEndpointCache } from "../_shared/providerEndpoint.ts";
 
 const userTier: AiTier & { credentialSource: "user" } = {
   provider: "claude",
@@ -208,4 +215,126 @@ Deno.test("agent platform tier uses the DB key and rejects malformed successful 
 Deno.test("parseModelRef keeps vendor-prefixed gateway ids intact", () => {
   assertEquals(parseModelRef("vercel/openai/gpt-5.5"), { provider: "vercel", model: "openai/gpt-5.5" });
   assertEquals(parseModelRef("deepseek/deepseek-flash"), { provider: "deepseek", model: "deepseek-flash" });
+});
+
+Deno.test("P0-1 & P0-2 in ai-agent-reply: user tiers never call ai_providers canary host, skip tools with log row, and track OAuth revision on 401", async () => {
+  clearProviderEndpointCache();
+  const original = globalThis.fetch;
+  const loggedRows: Array<Record<string, unknown>> = [];
+  const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const canaryAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        throw new Error("user tier must never read ai_providers.api_endpoint");
+      }
+      if (table === "system_logs") {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            loggedRows.push(row);
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      return {
+        select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+      };
+    },
+    rpc(name: string, args: Record<string, unknown>) {
+      rpcCalls.push({ name, args });
+      const res = Promise.resolve({ data: true, error: null });
+      return Object.assign(res, { abortSignal: () => res });
+    },
+  } as unknown as AiRoutingAdmin;
+
+  try {
+    const calledUrls: string[] = [];
+    globalThis.fetch = async (input) => {
+      calledUrls.push(String(input));
+      if (String(input) === "https://openrouter.ai/api/v1/chat/completions") {
+        return new Response(JSON.stringify({ error: { message: "bad oauth token" } }), { status: 401 });
+      }
+      return Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+    };
+
+    // 1. User coding-plan key without tools hits fixed endpoint without touching ai_providers.
+    const codingOk = await chatCompletion(
+      { provider: "moonshot", model: "kimi-for-coding", credentialSource: "user", apiKey: "kimi-key" },
+      { messages: [{ role: "user", content: "hi" }] },
+      1000,
+      canaryAdmin,
+    );
+    assertEquals(codingOk.choices[0].message.content, "ok");
+    assertEquals(calledUrls.at(-1), CODING_PLAN_ENDPOINTS.moonshot);
+
+    // 2. User native OAuth with tools skips before network and writes user_ai_tier_skipped log row.
+    const toolErr = await assertRejects(
+      () =>
+        chatCompletion(
+          { provider: "claude", model: "claude-sonnet-4-5", credentialSource: "user", authMethod: "oauth", oauthProvider: "anthropic", userId: "u-agent" },
+          {
+            messages: [{ role: "user", content: "hi" }],
+            tools: [{ type: "function", function: { name: "ping", description: "p", parameters: { type: "object", properties: {} } } }],
+          },
+          1000,
+          canaryAdmin,
+        ),
+      Error,
+      AI_USER_PROVIDER_TOOLS_UNSUPPORTED,
+    );
+    assertEquals(toolErr.message, AI_USER_PROVIDER_TOOLS_UNSUPPORTED);
+    assertEquals(loggedRows.length, 1);
+    assertEquals((loggedRows[0].metadata as Record<string, unknown>).event, "user_ai_tier_skipped");
+    assertEquals((loggedRows[0].metadata as Record<string, unknown>).reason, "tools_unsupported");
+
+    // 3. User OpenRouter OAuth 401 surfaces ProviderHttpError with authMethod='oauth' and credentialRevision,
+    //    and invalidateRejectedUserTier marks exact revision via mark_user_ai_oauth_reauth.
+    const orCredDeps: CredentialDeps = {
+      admin: {
+        rpc: () => {
+          const res = Promise.resolve({
+            data: { status: "connected", access: "or-tok", refresh: "", expires: 8_640_000_000_000_000, revision: 14 },
+            error: null,
+          });
+          return Object.assign(res, { abortSignal: () => res });
+        },
+      } as never,
+      scope: { kind: "user", userId: "u-agent" },
+      refresh: async () => { throw new Error("unused"); },
+      getApiKey: (_p, c) => String(c.access),
+      now: () => Date.now(),
+      sleep: async () => {},
+    };
+    const orErr = await assertRejects(
+      () =>
+        chatCompletion(
+          { provider: "openrouter", model: "anthropic/claude-sonnet-4.5", credentialSource: "user", authMethod: "oauth", oauthProvider: "openrouter", userId: "u-agent" },
+          { messages: [{ role: "user", content: "hi" }] },
+          1000,
+          canaryAdmin,
+          { credentials: orCredDeps },
+        ),
+      ProviderHttpError,
+    );
+    assertEquals(orErr.status, 401);
+    assertEquals(orErr.authMethod, "oauth");
+    assertEquals(orErr.credentialRevision, 14);
+    await invalidateRejectedUserTier(
+      canaryAdmin,
+      "u-agent",
+      { mode: "user_only", allowPlatformFallback: false, oauthRevision: 14 },
+      orErr,
+    );
+    assertEquals(rpcCalls, [{
+      name: "mark_user_ai_oauth_reauth",
+      args: {
+        p_user_id: "u-agent",
+        p_oauth_provider: "openrouter",
+        p_expected_revision: 14,
+        p_error: AI_USER_OAUTH_REAUTH_REQUIRED,
+      },
+    }]);
+  } finally {
+    globalThis.fetch = original;
+    clearProviderEndpointCache();
+  }
 });

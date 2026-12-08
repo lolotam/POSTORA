@@ -204,3 +204,16 @@ Deno.test("worker failure log retains parse stage and safe response metrics with
     console.error = originalError;
   }
 });
+
+Deno.test("safeSetupFailure preserves user OAuth/BYOK safe error codes", () => {
+  for (
+    const code of [
+      "AI_CONNECTION_REQUIRED",
+      "AI_USER_KEY_INVALID",
+      "AI_USER_OAUTH_REAUTH_REQUIRED",
+      "AI_USER_PROVIDER_TOOLS_UNSUPPORTED",
+    ]
+  ) {
+    assertEquals(safeSetupFailure(new Error(code)), code);
+  }
+});
