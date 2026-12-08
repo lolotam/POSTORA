@@ -336,3 +336,40 @@ Deno.test("canary redaction: secrets, codes, verifiers, and state in errors neve
     assert(!combined.includes(canary), `canary ${canary} leaked in response or logs`);
   }
 });
+
+Deno.test("test and list_models failures write refusal log rows with sanitized errors", async () => {
+  const connectedStatuses = async () => [{
+    oauth_provider: "openrouter",
+    provider_code: "openrouter",
+    status: "connected",
+    account_label: "user@example.com",
+    expires_at: null,
+    revision: 2,
+    connected_at: "2026-12-08T00:00:00Z",
+    updated_at: "2026-12-08T00:00:00Z",
+  }];
+
+  const listFailureFixture = createFixture({
+    statuses: connectedStatuses,
+    listModels: async () => {
+      throw new Error("upstream /models returned 502 Bearer secret-token-abc");
+    },
+  });
+  const listRes = await listFailureFixture.run({ action: "list_models", oauth_provider: "openrouter" });
+  assertEquals(listRes.status, 503);
+  assertEquals(listRes.body, { error: "exchange_failed" });
+  assertEquals(listFailureFixture.refusals.at(-1)?.action, "list_models");
+  assertEquals(listFailureFixture.refusals.at(-1)?.reason, "exchange_failed");
+
+  const testFailureFixture = createFixture({
+    statuses: connectedStatuses,
+    testConnection: async () => {
+      throw new AiOAuthError("reauth_required", "stored token expired");
+    },
+  });
+  const testRes = await testFailureFixture.run({ action: "test", oauth_provider: "openrouter" });
+  assertEquals(testRes.status, 409);
+  assertEquals(testRes.body, { error: "not_connected" });
+  assertEquals(testFailureFixture.refusals.at(-1)?.action, "test");
+  assertEquals(testFailureFixture.refusals.at(-1)?.reason, "not_connected");
+});

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Check, Copy, ExternalLink, Loader2 } from "lucide-react";
@@ -54,6 +54,7 @@ export function DeviceCodeDialog({
   const describeError = useUserOAuthErrorMessage();
   const [copied, setCopied] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const copiedTimerRef = useRef<number | undefined>(undefined);
 
   const polling = useDeviceCodePolling({
     gateway,
@@ -71,15 +72,23 @@ export function DeviceCodeDialog({
   }, [open, attempt]);
 
   useEffect(() => {
+    window.clearTimeout(copiedTimerRef.current);
     setCopied(false);
   }, [attempt?.attempt]);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
     if (!attempt?.user_code) return;
     try {
       await navigator.clipboard?.writeText(attempt.user_code);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard write may be blocked by browser permissions.
     }

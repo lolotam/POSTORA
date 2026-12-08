@@ -606,6 +606,7 @@ jobs:
           deno check --node-modules-dir=none "${fn}/user-ai-provider-auth/index.ts" "${fn}/user-ai-providers/index.ts" "${fn}/generate-hashtags/index.ts" "${fn}/ai-knowledge-excel-worker/index.ts"
           tests=(
             "${fn}/_shared/aiOAuth/clients.test.ts"
+            "${fn}/_shared/aiOAuth/deviceClients.test.ts"
             "${fn}/_shared/aiOAuth/loginFlow.test.ts"
             "${fn}/_shared/aiOAuth/credentials.test.ts"
             "${fn}/_shared/aiOAuth/models.test.ts"

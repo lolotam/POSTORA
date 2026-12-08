@@ -14781,6 +14781,7 @@ export type Database = {
       }
       purge_expired_oauth_states: {
         Args: {
+          p_exclude_state?: string | null
           p_now?: string
         }
         Returns: number

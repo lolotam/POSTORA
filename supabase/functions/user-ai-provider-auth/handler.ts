@@ -347,12 +347,26 @@ export async function handleUserAiProviderAuth(
         oauthProvider: request.oauth_provider,
       });
     }
-    if (request.action === "test") {
-      const outcome = await deps.testConnection(request.oauth_provider, userId, request.model_id);
-      return { status: 200, body: outcome };
+    try {
+      if (request.action === "test") {
+        const outcome = await deps.testConnection(request.oauth_provider, userId, request.model_id);
+        return { status: 200, body: outcome };
+      }
+      const listResult = await deps.listModels(request.oauth_provider, userId, row.revision);
+      return { status: 200, body: listResult };
+    } catch (cause) {
+      if (cause instanceof AiOAuthError) {
+        const mapped = mapAiOAuthErrorToRefusal(cause);
+        return await refusal(deps, request.action, mapped.reason, userId, mapped.status, {
+          oauthProvider: request.oauth_provider,
+          detail: cause.message,
+        });
+      }
+      return await refusal(deps, request.action, "exchange_failed", userId, 503, {
+        oauthProvider: request.oauth_provider,
+        detail: cause instanceof Error ? cause.message : "upstream request failed",
+      });
     }
-    const listResult = await deps.listModels(request.oauth_provider, userId, row.revision);
-    return { status: 200, body: listResult };
   }
 
   // Admission-gated actions: start, finish, start_device, poll.
