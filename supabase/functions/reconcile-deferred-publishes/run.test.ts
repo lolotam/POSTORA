@@ -432,13 +432,19 @@ function retryAdmin(
     if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}`) {
       return op === "not" && value === null ? retry != null : true;
     }
+    const jsonTextField = (record: Record<string, unknown> | undefined, key: string): string | null => {
+      const raw = record?.[key];
+      if (raw === undefined || raw === null) return null;
+      if (typeof raw === "string") return raw;
+      return JSON.stringify(raw);
+    };
     if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`) {
-      if (op === "is") return value === null && (retry?.attempts === undefined || retry?.attempts === null);
-      return op === "eq" && String(retry?.attempts ?? "") === value;
+      const current = jsonTextField(retry, "attempts");
+      return op === "is" ? value === null && current === null : op === "eq" && current === value;
     }
     if (column === `response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`) {
-      const current = retry?.claimed_until ?? null;
-      return op === "is" ? current === null : current === value;
+      const current = jsonTextField(retry, "claimed_until");
+      return op === "is" ? value === null && current === null : op === "eq" && current === value;
     }
     return true;
   };
@@ -1536,5 +1542,124 @@ Deno.test("createReconcilePorts.claim logs the scan error and still returns the 
   } finally {
     globalThis.fetch = previousFetch;
   }
+});
+
+Deno.test("wrapped candidate-less scan reaches past the first wrapped page and stops at initialAfterId", async () => {
+  const rows: RetryRow[] = Array.from({ length: 12 }, (_, index) => ({
+    id: `pp-${String(index + 1).padStart(4, "0")}`,
+    post_id: `post-${index + 1}`,
+    status: "failed",
+    response_data: { [CANDIDATE_LESS_RETRY_KEY]: retryState() },
+  }));
+
+  const hitAdmin = retryAdmin({
+    platformPosts: rows.slice(0, 10),
+    posts: rows.slice(0, 10).map((row, index) => ({
+      id: row.post_id,
+      status: index === 5 ? "failed" : "processing",
+      processing_started_at: "2026-11-19T11:00:00.000Z",
+      metadata: {},
+    })),
+  });
+  const hitCursor: CandidateLessScanCursor = { afterId: "pp-0010" };
+  const hitClaimed = await discoverCandidateLessNotificationRetries(hitAdmin.admin, {
+    limit: 1,
+    nowMs: NOW_MS,
+    cursor: hitCursor,
+  });
+  assertEquals(hitClaimed, [{ kind: "deferred_publish", platform_post_id: "pp-0006", post_id: "post-6" }]);
+  assertEquals(hitCursor.afterId, "pp-0008");
+
+  const fullWrapAdmin = retryAdmin({
+    platformPosts: rows,
+    posts: rows.map((row) => ({
+      id: row.post_id,
+      status: "processing",
+      processing_started_at: "2026-11-19T11:00:00.000Z",
+      metadata: {},
+    })),
+  });
+  const wrapCursor: CandidateLessScanCursor = { afterId: "pp-0010" };
+  const wrapClaimed = await discoverCandidateLessNotificationRetries(fullWrapAdmin.admin, {
+    limit: 1,
+    nowMs: NOW_MS,
+    cursor: wrapCursor,
+  });
+  assertEquals(wrapClaimed, []);
+  assertEquals(wrapCursor.afterId, null);
+  assertEquals(fullWrapAdmin.getPlatformPostsReads(), 4);
+});
+
+Deno.test("second-precision ISO retry timestamps remain actionable against sub-second nowIso in PostgREST filter", async () => {
+  const secondPrecisionNowMs = Date.parse("2026-11-19T12:00:00.500Z");
+  const { admin, leases } = retryAdmin({
+    platformPosts: [{
+      id: "pp-sec",
+      post_id: "post-sec",
+      status: "failed",
+      response_data: {
+        [CANDIDATE_LESS_RETRY_KEY]: retryState({
+          next_check_at: "2026-11-19T12:00:00Z",
+          give_up_at: "2026-11-19T12:10:00Z",
+        }),
+      },
+    }],
+    posts: [{ id: "post-sec", status: "failed", processing_started_at: "2026-11-19T11:00:00Z", metadata: {} }],
+  });
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 5,
+    nowMs: secondPrecisionNowMs,
+    cursor: ownCursor(),
+  });
+  assertEquals(claimed, [{ kind: "deferred_publish", platform_post_id: "pp-sec", post_id: "post-sec" }]);
+  assertEquals(leases.length, 1);
+});
+
+Deno.test("raw JSONB field CAS retires empty claimed_until or non-numeric attempts and leases omitted attempts", async () => {
+  const { admin, leases, retirements, getRows } = retryAdmin({
+    platformPosts: [
+      {
+        id: "pp-malformed",
+        post_id: "post-malformed",
+        status: "failed",
+        response_data: {
+          [CANDIDATE_LESS_RETRY_KEY]: {
+            first_withheld_at: "2026-11-19T11:20:00.000Z",
+            give_up_at: "2026-11-19T11:50:00.000Z",
+            next_check_at: "not-a-date",
+            claimed_until: "",
+            attempts: "two",
+          },
+        },
+      },
+      {
+        id: "pp-omitted-attempts",
+        post_id: "post-omitted-attempts",
+        status: "failed",
+        response_data: {
+          [CANDIDATE_LESS_RETRY_KEY]: {
+            first_withheld_at: "2026-11-19T11:40:00.000Z",
+            give_up_at: "2026-11-19T12:10:00.000Z",
+            next_check_at: "2026-11-19T11:59:00.000Z",
+            claimed_until: "",
+          },
+        },
+      },
+    ],
+    posts: [
+      { id: "post-omitted-attempts", status: "failed", processing_started_at: "2026-11-19T11:00:00.000Z", metadata: {} },
+    ],
+  });
+  const claimed = await discoverCandidateLessNotificationRetries(admin, {
+    limit: 5,
+    nowMs: NOW_MS,
+    cursor: ownCursor(),
+  });
+  assertEquals(retirements.map((r) => r.id), ["pp-malformed"]);
+  assertEquals(claimed, [{ kind: "deferred_publish", platform_post_id: "pp-omitted-attempts", post_id: "post-omitted-attempts" }]);
+  assertEquals(leases.map((l) => l.id), ["pp-omitted-attempts"]);
+  const rowMap = new Map(getRows().map((r) => [r.id, r]));
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-malformed")!.response_data, false);
+  assertEquals(CANDIDATE_LESS_RETRY_KEY in rowMap.get("pp-omitted-attempts")!.response_data, true);
 });
 

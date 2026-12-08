@@ -134,16 +134,16 @@ interface RetryCandidate {
 const CANDIDATE_LESS_RETRY_PATH = `response_data->${CANDIDATE_LESS_RETRY_KEY}`;
 
 /**
- * The stored timestamp shape that `Date.parse()` reads as an instant.
+ * The canonical UTC `.toISOString()` timestamp shape (24 characters with
+ * fixed 3-digit fractional seconds).
  *
- * It mirrors the ISO form ECMAScript accepts, so a row whose timestamp is
- * malformed for the reconciler is malformed for the database filter too. A
- * timestamp that is not in this shape is never compared as a date: it sorts as
- * text, and a malformed value such as `not-a-date` sorts after every real
- * timestamp, so treating it as one would hide the row from the scan.
+ * Only canonical `.toISOString()` strings share chronological and ASCII order
+ * with `nowIso`. Any non-canonical form (for example second-only timestamps
+ * ending in `Z`, 1–2 or 6 fractional digits, timezone offsets, or garbage)
+ * fails `.not.match` so the row fails open into JavaScript `Date.parse()`.
  */
 const ISO_INSTANT_PATTERN =
-  "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,3})?Z$";
+  "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{3}Z$";
 
 /**
  * The PostgREST filter that keeps only the rows this pass can act on.
@@ -184,6 +184,31 @@ function readRetryResponseObject(responseData: unknown): Record<string, unknown>
 }
 
 /**
+ * Binds an optimistic CAS filter onto one scalar `->>` path of the stored
+ * `candidate_less_notification_retry` JSON object using its raw stored value.
+ *
+ * PostgreSQL `->>` returns SQL `NULL` only for absent keys or JSON `null`; an
+ * empty string `""` or non-numeric scalar reads back as text rather than SQL
+ * `NULL`.
+ */
+function applyRawRetryFieldCas(
+  query: QueryBuilderLike,
+  column: string,
+  rawValue: unknown,
+): QueryBuilderLike {
+  if (rawValue === undefined || rawValue === null) {
+    return query.is(column, null);
+  }
+  if (typeof rawValue === "string") {
+    return query.eq(column, rawValue);
+  }
+  if ((typeof rawValue === "number" && Number.isFinite(rawValue)) || typeof rawValue === "boolean") {
+    return query.eq(column, String(rawValue));
+  }
+  return query;
+}
+
+/**
  * Leases one due retry row under its own stored state.
  *
  * The lease is conditional on the state the row still holds, so two passes
@@ -201,6 +226,8 @@ async function leaseCandidateLessRetry(
   if (!retry) return false;
   const responseData = readRetryResponseObject(row.response_data);
   if (!responseData) return false;
+  const rawRetry = readRetryResponseObject(responseData[CANDIDATE_LESS_RETRY_KEY]);
+  if (!rawRetry) return false;
   let lease = db
     .from("platform_posts")
     .update({
@@ -212,11 +239,9 @@ async function leaseCandidateLessRetry(
     .eq("id", row.id)
     .eq("status", row.status)
     .in("status", ["success", "failed"])
-    .eq("response_data", JSON.stringify(responseData))
-    .eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(retry.attempts));
-  lease = retry.claimed_until
-    ? lease.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, retry.claimed_until)
-    : lease.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+    .eq("response_data", JSON.stringify(responseData));
+  lease = applyRawRetryFieldCas(lease, `response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, rawRetry.attempts);
+  lease = applyRawRetryFieldCas(lease, `response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, rawRetry.claimed_until);
   const { data: leased, error } = await lease.select("id");
   if (error) throw new Error(`candidate-less notification retry lease failed: ${error.message}`);
   return Array.isArray(leased) && leased.length === 1;
@@ -268,15 +293,10 @@ async function retireCandidateLessRetry(
     .eq("response_data", JSON.stringify(responseData))
     .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
 
-  const rawRetry = (row.response_data as Record<string, unknown> | null | undefined)?.[CANDIDATE_LESS_RETRY_KEY];
-  if (rawRetry && typeof rawRetry === "object" && !Array.isArray(rawRetry)) {
-    const rawAcc = rawRetry as Record<string, unknown>;
-    retire = typeof rawAcc.attempts === "number" && Number.isFinite(rawAcc.attempts)
-      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(rawAcc.attempts))
-      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, null);
-    retire = typeof rawAcc.claimed_until === "string" && rawAcc.claimed_until.length > 0
-      ? retire.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, rawAcc.claimed_until)
-      : retire.is(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, null);
+  const rawRetry = readRetryResponseObject(responseData[CANDIDATE_LESS_RETRY_KEY]);
+  if (rawRetry) {
+    retire = applyRawRetryFieldCas(retire, `response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, rawRetry.attempts);
+    retire = applyRawRetryFieldCas(retire, `response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, rawRetry.claimed_until);
   }
 
   const { data: retired, error } = await retire.select("id");
@@ -489,7 +509,7 @@ function scanStepAfterPage(state: ScanState, page: ScanPage): ScanStep {
     if (!state.wrapped && state.initialAfterId !== null) {
       // The cursor sat past the end of the table: read the head once more so
       // the rows below the cursor are still checked in this pass.
-      return { readMore: true, cursorId: null, nextCursorId: state.nextCursorId, wrapped: true };
+      return { readMore: true, cursorId: null, nextCursorId: null, wrapped: true };
     }
     return { readMore: false, cursorId: state.cursorId, nextCursorId: null, wrapped: state.wrapped };
   }
@@ -501,8 +521,8 @@ function scanStepAfterPage(state: ScanState, page: ScanPage): ScanStep {
     // The page did not move forward, so the scan cannot make progress.
     return { readMore: false, cursorId: state.cursorId, nextCursorId: lastId, wrapped: state.wrapped };
   }
-  if (state.wrapped && state.initialAfterId !== null && lastId <= state.initialAfterId) {
-    // The scan wrapped and passed the cursor again: the table is covered.
+  if (state.wrapped && state.initialAfterId !== null && lastId >= state.initialAfterId) {
+    // The scan wrapped to the head and reached or passed where it started: the table is covered.
     return { readMore: false, cursorId: lastId, nextCursorId: null, wrapped: state.wrapped };
   }
   return { readMore: true, cursorId: lastId, nextCursorId: lastId, wrapped: state.wrapped };
