@@ -4216,6 +4216,183 @@ describe("WhatsApp Setup reconnect races with cleanup and failed refreshes (Issu
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
   });
+
+  it.each([
+    { externalCommit: "commits right away", delayed: false },
+    { externalCommit: "commits later", delayed: true },
+  ])(
+    "does not restore the account filter when an external navigation that $externalCommit supersedes the proceeding cleanup (Issue #687)",
+    async ({ delayed }) => {
+      let serverAccounts: TestMessagingAccount[] = [cloudLineAccount, coexLineAccount];
+      messagingState.fetchAccounts = async () => [...serverAccounts];
+
+      const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+      const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+      invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+        const action = options?.body?.action;
+        if (action === "disconnect") return disconnectDeferred.promise;
+        if (action === "reconnect") return reconnectDeferred.promise;
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      // The resumed cleanup waits on a loader of its own, so an external navigation can
+      // supersede it while that loader is still in flight.
+      const resumedCleanupDeferred = makeDeferred<null>();
+      const externalNavDeferred = makeDeferred<null>();
+      let loaderCalls = 0;
+      const { router } = await renderDataRouterSetup({
+        initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+        controls: (
+          <>
+            <CleanupBlocker />
+            <Link to="/messaging/whatsapp/setup">Open unfiltered setup</Link>
+          </>
+        ),
+        loader: () => {
+          loaderCalls += 1;
+          if (loaderCalls === 1) return null;
+          if (loaderCalls === 2) return resumedCleanupDeferred.promise;
+          return delayed ? externalNavDeferred.promise : null;
+        },
+      });
+
+      expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+      await startModeSwitchDisconnect();
+
+      serverAccounts = [coexLineAccount];
+      reconnectableState.meta = [disconnectedCloudLineRow];
+      await act(async () => {
+        disconnectDeferred.resolve({ data: { success: true }, error: null });
+        await disconnectDeferred.promise;
+      });
+
+      // The cleanup replace is held by the blocker, so ?account= is still committed.
+      await waitFor(() => {
+        expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+      });
+      expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+      // The number reconnects while the blocker still holds the cleanup.
+      serverAccounts = [cloudLineAccount, coexLineAccount];
+      const reconnectRow = await screen.findByTestId("reconnectable-account");
+      reconnectableState.meta = [];
+      await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        reconnectDeferred.resolve({ data: { success: true }, error: null });
+        await reconnectDeferred.promise;
+      });
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+
+      // The user lets the cleanup through: its own loader now holds the navigation.
+      await userEvent.click(screen.getByRole("button", { name: "Proceed with cleanup navigation" }));
+      await waitFor(() => {
+        expect(router.state.navigation.state).toBe("loading");
+      });
+
+      // An external navigation to the same unfiltered URL supersedes the resumed cleanup.
+      await userEvent.click(screen.getByRole("link", { name: "Open unfiltered setup" }));
+      if (delayed) {
+        await waitFor(() => {
+          expect(router.state.navigation.state).toBe("loading");
+        });
+        await act(async () => {
+          externalNavDeferred.resolve(null);
+          await externalNavDeferred.promise;
+        });
+      }
+
+      await waitFor(() => {
+        expect(router.state.navigation.state).toBe("idle");
+        expect(router.state.location.search).toBe("");
+      });
+      // Flush the microtask a committed cleanup would restore its filter in, then let the
+      // superseded cleanup's loader settle too so neither corrupts the committed URL.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await waitFor(() => {
+        expect(router.state.navigation.state).toBe("idle");
+      });
+      expect(router.state.location.search).toBe("");
+      await act(async () => {
+        resumedCleanupDeferred.resolve(null);
+        await resumedCleanupDeferred.promise;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(router.state.navigation.state).toBe("idle");
+      // The external destination never carried the filter, so the cleanup must not put it back.
+      expect(router.state.location.search).toBe("");
+    },
+  );
+
+  it("restores the account filter when the proceeding cleanup's own loader completes (Issue #687)", async () => {
+    let serverAccounts: TestMessagingAccount[] = [cloudLineAccount, coexLineAccount];
+    messagingState.fetchAccounts = async () => [...serverAccounts];
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    // The resumed cleanup waits on a loader of its own and is the only navigation that
+    // reaches this route, so its commit is the one that may restore the filter.
+    const resumedCleanupDeferred = makeDeferred<null>();
+    let loaderCalls = 0;
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+      loader: () => {
+        loaderCalls += 1;
+        if (loaderCalls === 1) return null;
+        if (loaderCalls === 2) return resumedCleanupDeferred.promise;
+        return null;
+      },
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    serverAccounts = [coexLineAccount];
+    reconnectableState.meta = [disconnectedCloudLineRow];
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    serverAccounts = [cloudLineAccount, coexLineAccount];
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+
+    await userEvent.click(screen.getByRole("button", { name: "Proceed with cleanup navigation" }));
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("loading");
+    });
+
+    await act(async () => {
+      resumedCleanupDeferred.resolve(null);
+      await resumedCleanupDeferred.promise;
+    });
+
+    // The number is active again, so the filter the cleanup removed comes back.
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-1");
+    });
+  });
 });
 
 describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions (Issue #670)", () => {
