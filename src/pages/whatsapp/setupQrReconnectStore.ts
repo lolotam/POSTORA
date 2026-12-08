@@ -575,18 +575,20 @@ export async function verifyLiveSession(
     return endedSessionOutcome();
   }
   const liveSessionId = extractSupabaseSessionId(liveSession.session);
-  // The session the owner is in is remembered, so a later sign-in of the same owner
-  // with a different session id is recognized as the session it replaces. A remount of
-  // the route for the same owner keeps the id that was observed before, and this
-  // verification seeds it when no auth event reported one at all.
-  if (
+  const observedDifferentSession =
     liveSessionId !== null &&
     lastObservedAuthUserId === liveUserId &&
-    (lastObservedAuthSessionId === undefined || lastObservedAuthSessionId === liveSessionId)
-  ) {
+    typeof lastObservedAuthSessionId === "string" &&
+    lastObservedAuthSessionId !== liveSessionId;
+  const replacedPendingSession =
+    observedDifferentSession || pendingBelongsToAnotherSession(startUserScope, liveSessionId);
+  // The session the owner is in is remembered, so a later sign-in of the same owner
+  // with a different session id is recognized as the session it replaces, while a
+  // token refresh for this current session keeps it alive.
+  if (liveSessionId !== null && lastObservedAuthUserId === liveUserId) {
     lastObservedAuthSessionId = liveSessionId;
   }
-  if (pendingBelongsToAnotherSession(startUserScope, liveSessionId)) {
+  if (replacedPendingSession) {
     if (mode === "resume") {
       // The provisioned account belongs to a session that was replaced by a new login of
       // the same user, so it is dropped with the session that created it.

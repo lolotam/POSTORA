@@ -1387,12 +1387,13 @@ export function WhatsAppSetup({
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let verificationRetries = 0;
     const confirmQuarantinedAccount = async () => {
-      const check = await session.verify();
+      const check = await session.verify({ mode: "resume" });
       if (cancelled || !isMountedRef.current) return;
       const status = readLiveSessionStatus(check);
       if (status === "ended") {
         // The session is over. The quarantine is dropped without a word: the owner who
         // is looking at the page may not be the one the account was provisioned for.
+        latestResumeContextRef.current.qrReconnectLock?.clearProvisionedAccount?.(accountId);
         setQuarantinedProvisioning(null);
         return;
       }

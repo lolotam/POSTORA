@@ -9,6 +9,7 @@ import {
   QR_RECONNECT_RECONCILE_TIMEOUT_MS,
   QR_RECONNECT_TIMEOUT_MS,
   WhatsAppSetup,
+  type QrLiveSessionCheck,
   type WhatsAppQrReconnectLock,
 } from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
@@ -2875,6 +2876,50 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     // The disclaimer closes, so the resume goes ahead right away.
     fireEvent.click(within(disclaimer).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
+    );
+  });
+
+  it("defers opening a resumed scanner when the name dialog opens while verification is in flight, then opens on close (PRRT_kwDOTBx00c7ANMIA)", async () => {
+    let resolveVerify!: (value: QrLiveSessionCheck) => void;
+    const verifyDeferred = new Promise<QrLiveSessionCheck>((resolve) => {
+      resolveVerify = resolve;
+    });
+    let verifications = 0;
+    const makeLock = (pendingProvisionedAccountId: string | null): WhatsAppQrReconnectLock => ({
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: () => {
+          verifications += 1;
+          if (verifications === 1) return verifyDeferred;
+          return Promise.resolve({ status: "active" as const, active: true, accessToken: null });
+        },
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+      pendingProvisionedAccountId,
+    });
+
+    renderSetup(makeLock("wa-new-1"));
+    await waitFor(() => expect(verifications).toBe(1));
+
+    // Open the name dialog before the in-flight verification resolves.
+    fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
+
+    await act(async () => {
+      resolveVerify({ status: "active", active: true, accessToken: null });
+      await Promise.resolve();
+    });
+
+    // Even after verification succeeds, the open dialog keeps the scanner deferred.
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+
+    // Closing the dialog immediately re-evaluates and opens the scanner.
+    fireEvent.click(within(nameDialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() =>
       expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
     );

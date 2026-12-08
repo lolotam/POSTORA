@@ -5721,4 +5721,29 @@ describe("WhatsApp Setup auth scope recovery (Issue #674)", () => {
 
     expect(readSetupSessionEpoch("user-1")).toBeGreaterThan(0);
   });
+
+  it("advances lastObservedAuthSessionId when onboarding replaces an earlier session so TOKEN_REFRESHED stays valid (PRRT_kwDOTBx00c7ANMIF)", async () => {
+    resetSetupQrReconnectStoreForTests();
+    beginSetupUserScope("user-1");
+    liveSessionState.sessionId = "session-a";
+
+    const epoch = readSetupSessionEpoch("user-1");
+    await expect(
+      verifyLiveSession("user-1", epoch, "user-1", { mode: "onboarding" }),
+    ).resolves.toMatchObject({ status: "active", sessionId: "session-a" });
+
+    // Owner re-logged in with session-b without firing an observed auth event first.
+    liveSessionState.sessionId = "session-b";
+    await expect(
+      verifyLiveSession("user-1", epoch, "user-1", { mode: "onboarding" }),
+    ).resolves.toMatchObject({ status: "active", sessionId: "session-b" });
+
+    // A routine TOKEN_REFRESHED for session-b must keep the new session alive.
+    handleSetupAuthStateChange("TOKEN_REFRESHED", {
+      user: { id: "user-1" },
+      session_id: "session-b",
+    });
+
+    expect(readSetupSessionEpoch("user-1")).toBe(epoch);
+  });
 });
