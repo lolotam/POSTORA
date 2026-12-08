@@ -39,6 +39,27 @@ function assertScopeUser(deps: Pick<LoginDeps, "scope">, userId: string): OAuthS
   return scope;
 }
 
+interface ScopedStateResult {
+  data: unknown;
+  error: { message: string } | null;
+}
+
+interface ScopedStateQuery extends PromiseLike<ScopedStateResult> {
+  eq(column: string, value: unknown): ScopedStateQuery;
+  is(column: string, value: null): ScopedStateQuery;
+  gt(column: string, value: string): ScopedStateQuery;
+  like(column: string, pattern: string): ScopedStateQuery;
+  select(columns: string): ScopedStateQuery;
+  maybeSingle(): PromiseLike<ScopedStateResult>;
+}
+
+interface ScopedStateTable {
+  select(columns: string): ScopedStateQuery;
+  update(patch: Record<string, unknown>): ScopedStateQuery;
+  delete(): ScopedStateQuery;
+  insert(values: Record<string, unknown>): PromiseLike<{ error: { message: string } | null }>;
+}
+
 /**
  * Single PostgREST boundary for `oauth_states` in this module. Always applies
  * `scope_kind` (and `user_id` from `deps.scope.userId` in user scope or from
@@ -57,11 +78,9 @@ function scopedStates(
     effectiveUserId = scope.userId;
   }
   // Supabase's PostgREST query generic blows up (TS2589) when wrapped through a
-  // dynamic `select(columns: string)` helper, so keep the untyped boundary here.
-  // deno-lint-ignore no-explicit-any
-  const table = deps.admin.from("oauth_states") as any;
-  // deno-lint-ignore no-explicit-any
-  const applyScope = (query: any) => {
+  // dynamic `select(columns: string)` helper, so narrow it to a typed query port.
+  const table = deps.admin.from("oauth_states") as unknown as ScopedStateTable;
+  const applyScope = (query: ScopedStateQuery): ScopedStateQuery => {
     let q = query.eq("scope_kind", scope.kind);
     if (effectiveUserId !== undefined) {
       q = q.eq("user_id", effectiveUserId);
@@ -72,11 +91,11 @@ function scopedStates(
     select: (columns: string) => applyScope(table.select(columns)),
     update: (patch: Record<string, unknown>) => applyScope(table.update(patch)),
     delete: () => applyScope(table.delete()),
-    insertPlatform: (values: Record<string, unknown>): Promise<{ error: { message: string } | null }> => {
+    insertPlatform: async (values: Record<string, unknown>): Promise<{ error: { message: string } | null }> => {
       if (scope.kind !== "platform") {
         throw new AiOAuthError("invalid_state", "user-scope login states must be created via begin_user_ai_oauth_state");
       }
-      return table.insert({
+      return await table.insert({
         ...values,
         scope_kind: "platform",
         ...(effectiveUserId !== undefined ? { user_id: effectiveUserId } : {}),
