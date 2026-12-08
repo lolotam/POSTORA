@@ -204,6 +204,11 @@ function findBlockedNavigationKey(
   return null;
 }
 
+/** The navigation key this cleanup currently rides on: the proceeding one once it took over. */
+function activeCleanupNavigationKey(cleanup: CleanupNavigation): string {
+  return cleanup.proceedingNavigationKey ?? cleanup.key;
+}
+
 /**
  * Records the location key of the navigation a blocker let through.
  *
@@ -755,7 +760,8 @@ export default function Setup() {
       const ownedCleanup = cleanupNavigationRef.current;
       const supersededCleanup =
         ownedCleanup &&
-        (prevNavigationKey === ownedCleanup.key || prevBlockerLocations.has(ownedCleanup.key))
+        (prevNavigationKey === activeCleanupNavigationKey(ownedCleanup) ||
+          prevBlockerLocations.has(ownedCleanup.key))
           ? ownedCleanup
           : null;
       replaceLiveLocationSearch(liveLocation, nextParams);
@@ -817,7 +823,8 @@ export default function Setup() {
       const navigation = routerState.navigation;
       const pendingLocation =
         navigation?.state === "loading" ? navigation.location : undefined;
-      if (!pendingLocation || pendingLocation.key !== cleanupNavigation.key) return;
+      const trackedCleanupKey = activeCleanupNavigationKey(cleanupNavigation);
+      if (!pendingLocation || pendingLocation.key !== trackedCleanupKey) return;
       // The pending destination is this page's own cleanup, so reading and rewriting the
       // in-flight URL is safe — but only while that navigation still points at Setup.
       const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
@@ -825,7 +832,9 @@ export default function Setup() {
       const nextParams = new URLSearchParams(liveLocation.search);
       nextParams.set("account", accountId);
       // The cleanup can be a tab write this page owns, so its tab ownership moves with it.
-      const wasOwnTab = tabNavigationKeyRef.current === cleanupNavigation.key;
+      const wasOwnTab =
+        tabNavigationKeyRef.current === cleanupNavigation.key ||
+        tabNavigationKeyRef.current === trackedCleanupKey;
       cleanupNavigationRef.current = null;
       replaceLiveLocationSearch(liveLocation, nextParams);
       if (wasOwnTab) {
@@ -1065,13 +1074,15 @@ export default function Setup() {
       // Another filter already owns the committed URL; it is not this cleanup's to replace.
       if (nextParams.has("account")) return;
       if (finishedCleanup.blockerProceeding) {
-        // A cleanup a blocker let through commits under a new location key, so its own
-        // destination is the only identity that commit has.
+        // A cleanup a blocker let through commits under a new location key: both its
+        // destination search and the resumed navigation key recorded for it must match.
         if (nextParams.toString() !== finishedCleanup.destinationSearch) return;
-        // Only the navigation the blocker let through owns that commit. An external
-        // navigation that superseded it committed under a key of its own, and that
-        // destination never carried the filter this cleanup removed.
-        if (liveLocation.key !== finishedCleanup.proceedingNavigationKey) return;
+        if (
+          !finishedCleanup.proceedingNavigationKey ||
+          liveLocation.key !== finishedCleanup.proceedingNavigationKey
+        ) {
+          return;
+        }
       } else if (liveLocation.key !== finishedCleanup.key) {
         // A cleanup that was cancelled or superseded committed under a different key, and
         // that navigation is not this page's to change.
@@ -1119,7 +1130,7 @@ export default function Setup() {
         }
         // The cleanup waits for its own write, or for the navigation a blocker let
         // through once that one took over.
-        const trackedKey = cleanupNavigation.proceedingNavigationKey ?? cleanupNavigation.key;
+        const trackedKey = activeCleanupNavigationKey(cleanupNavigation);
         const stillLoading =
           nextState.navigation.state === "loading" &&
           nextState.navigation.location?.key === trackedKey;

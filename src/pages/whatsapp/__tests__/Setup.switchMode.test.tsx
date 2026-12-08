@@ -4305,13 +4305,21 @@ describe("WhatsApp Setup reconnect races with cleanup and failed refreshes (Issu
         expect(router.state.navigation.state).toBe("idle");
         expect(router.state.location.search).toBe("");
       });
-      // Flush the microtask a committed cleanup would restore its filter in.
+      // Flush the microtask a committed cleanup would restore its filter in, then let the
+      // superseded cleanup's loader settle too so neither corrupts the committed URL.
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(router.state.navigation.state).toBe("idle");
       });
+      expect(router.state.location.search).toBe("");
+      await act(async () => {
+        resumedCleanupDeferred.resolve(null);
+        await resumedCleanupDeferred.promise;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(router.state.navigation.state).toBe("idle");
       // The external destination never carried the filter, so the cleanup must not put it back.
       expect(router.state.location.search).toBe("");
     },
