@@ -25,3 +25,7 @@ The three delivery tiers are recorded as a standing rule in `CLAUDE.md` and `AGE
 ## Update 2026-11-20 (opening sessions)
 
 - Waleed made it a standing rule that every session the manager opens goes through `delegate_task` (it notifies the manager when the work finishes); another tool is allowed only with "message me when done" in the brief, and running sessions are never polled.
+
+## Update 2026-12-08: Heavy plan author
+
+- Waleed replaced Claude Fable 5.2 with Antigravity Carbon (`gemini-4-carbon`, medium effort) as the implementation plan author for Heavy tasks («بس شيل Claude fabel من كتابة الخطة وخلي antigravity carbone for plane»).
