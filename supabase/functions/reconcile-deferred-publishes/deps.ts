@@ -35,6 +35,7 @@ interface QueryBuilderLike {
   is(column: string, value: null): QueryBuilderLike;
   in(column: string, values: string[]): QueryBuilderLike;
   not(column: string, operator: string, value: unknown): QueryBuilderLike;
+  or(filters: string): QueryBuilderLike;
   order(column: string, options: { ascending: boolean }): QueryBuilderLike;
   limit(count: number): PromiseLike<QueryResult>;
   select(columns: string): PromiseLike<QueryResult>;
@@ -129,11 +130,67 @@ interface RetryCandidate {
   response_data: unknown;
 }
 
+/** The JSON path of the retry state inside platform_posts.response_data. */
+const CANDIDATE_LESS_RETRY_PATH = `response_data->${CANDIDATE_LESS_RETRY_KEY}`;
+
+/**
+ * The stored timestamp shape that `Date.parse()` reads as an instant.
+ *
+ * It mirrors the ISO form ECMAScript accepts, so a row whose timestamp is
+ * malformed for the reconciler is malformed for the database filter too. A
+ * timestamp that is not in this shape is never compared as a date: it sorts as
+ * text, and a malformed value such as `not-a-date` sorts after every real
+ * timestamp, so treating it as one would hide the row from the scan.
+ */
+const ISO_INSTANT_PATTERN =
+  "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,3})?Z$";
+
+/**
+ * The PostgREST filter that keeps only the rows this pass can act on.
+ *
+ * A row is actionable when its lease is free (null, expired, or malformed)
+ * and it is not still waiting for a future check that has not run out of
+ * time. Filtering in the database keeps a backlog of leased or not-yet-due
+ * markers from filling every page of the scan and starving the due rows
+ * behind them.
+ *
+ * The values are quoted because a timestamp and the pattern both carry
+ * characters PostgREST reserves inside a filter.
+ */
+function candidateLessActionableFilter(nowIso: string): string {
+  const claimedUntil = `${CANDIDATE_LESS_RETRY_PATH}->>claimed_until`;
+  const nextCheckAt = `${CANDIDATE_LESS_RETRY_PATH}->>next_check_at`;
+  const giveUpAt = `${CANDIDATE_LESS_RETRY_PATH}->>give_up_at`;
+  const leaseFree =
+    `or(${claimedUntil}.is.null,${claimedUntil}.not.match."${ISO_INSTANT_PATTERN}",${claimedUntil}.lte."${nowIso}")`;
+  const notWaiting =
+    `or(${nextCheckAt}.is.null,${nextCheckAt}.not.match."${ISO_INSTANT_PATTERN}",${nextCheckAt}.lte."${nowIso}",` +
+    `${giveUpAt}.is.null,${giveUpAt}.not.match."${ISO_INSTANT_PATTERN}",${giveUpAt}.lte."${nowIso}")`;
+  return `and(${leaseFree},${notWaiting})`;
+}
+
+/**
+ * The stored retry document, or null when the row carries no plain JSON
+ * object.
+ *
+ * The document is guarded as a whole, so a row whose `response_data` is not
+ * an object is refused instead of being spread into an update that would
+ * replace whatever the row really holds.
+ */
+function readRetryResponseObject(responseData: unknown): Record<string, unknown> | null {
+  return responseData && typeof responseData === "object" && !Array.isArray(responseData)
+    ? responseData as Record<string, unknown>
+    : null;
+}
+
 /**
  * Leases one due retry row under its own stored state.
  *
  * The lease is conditional on the state the row still holds, so two passes
- * cannot both take it: the second one's update matches no row.
+ * cannot both take it: the second one's update matches no row. The whole
+ * stored document and the row's own status are part of that condition, so a
+ * pass that read a stale snapshot cannot overwrite a sibling field another
+ * writer changed in the meantime.
  */
 async function leaseCandidateLessRetry(
   db: ReconcileAdmin,
@@ -142,7 +199,8 @@ async function leaseCandidateLessRetry(
 ): Promise<boolean> {
   const retry = readCandidateLessNotificationRetry(row.response_data);
   if (!retry) return false;
-  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  const responseData = readRetryResponseObject(row.response_data);
+  if (!responseData) return false;
   let lease = db
     .from("platform_posts")
     .update({
@@ -152,7 +210,9 @@ async function leaseCandidateLessRetry(
       },
     })
     .eq("id", row.id)
+    .eq("status", row.status)
     .in("status", ["success", "failed"])
+    .eq("response_data", JSON.stringify(responseData))
     .eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>attempts`, String(retry.attempts));
   lease = retry.claimed_until
     ? lease.eq(`response_data->${CANDIDATE_LESS_RETRY_KEY}->>claimed_until`, retry.claimed_until)
@@ -183,11 +243,19 @@ function isCandidateLessRetryExpiredOrMalformed(
   return !Number.isFinite(giveUpAt) || !Number.isFinite(nextCheckAt) || giveUpAt <= nowMs;
 }
 
+/**
+ * Retires one retry marker.
+ *
+ * The whole stored document and the row's own status are part of the
+ * condition, so a retirement that read a stale snapshot loses instead of
+ * dropping a sibling field another writer changed in the meantime.
+ */
 async function retireCandidateLessRetry(
   db: ReconcileAdmin,
   row: RetryCandidate,
 ): Promise<boolean> {
-  const responseData = (row.response_data ?? {}) as Record<string, unknown>;
+  const responseData = readRetryResponseObject(row.response_data);
+  if (!responseData) return false;
   const nextResponseData = { ...responseData };
   delete nextResponseData[CANDIDATE_LESS_RETRY_KEY];
 
@@ -195,7 +263,9 @@ async function retireCandidateLessRetry(
     .from("platform_posts")
     .update({ response_data: nextResponseData })
     .eq("id", row.id)
+    .eq("status", row.status)
     .in("status", ["success", "failed"])
+    .eq("response_data", JSON.stringify(responseData))
     .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
 
   const rawRetry = (row.response_data as Record<string, unknown> | null | undefined)?.[CANDIDATE_LESS_RETRY_KEY];
@@ -215,6 +285,230 @@ async function retireCandidateLessRetry(
 }
 
 /**
+ * Where the scan resumes.
+ *
+ * A pass that stops before the end of the table leaves the cursor on the last
+ * row it read, so the next pass carries on from there instead of reading the
+ * same blocked head of the table again.
+ */
+export interface CandidateLessScanCursor {
+  /** The last row id the previous pass read, or null to start at the head. */
+  afterId: string | null;
+}
+
+/**
+ * The cursor every pass in this isolate shares.
+ *
+ * The reconciler runs once a minute in one isolate, so the cursor lives here
+ * rather than in the request: it has to survive from one run to the next.
+ */
+export const candidateLessScanCursor: CandidateLessScanCursor = { afterId: null };
+
+/**
+ * The parent post of a retry row, as the scan reads it.
+ */
+interface RetryPost {
+  id: string;
+  status?: string | null;
+  processing_started_at?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+/** What a pass needs to act on the rows it reads. */
+interface RetryPass {
+  db: ReconcileAdmin;
+  limit: number;
+  nowMs: number;
+  leaseUntil: string;
+  excluded: Set<string>;
+  claimed: ClaimedRow[];
+  reportError: (
+    error: unknown,
+    context: { stage: string; platform_post_id?: string; post_id?: string },
+  ) => Promise<void>;
+  onGiveUp?: (entry: { post_id: string; platform_post_id: string; attempts: number }) => Promise<void> | void;
+}
+
+/**
+ * Retires the rows whose retry marker ran out or cannot be read.
+ *
+ * A row that fails on its own is reported and skipped: one bad row must not
+ * end the pass.
+ */
+async function retireExpiredRetryRows(pass: RetryPass, rows: RetryCandidate[]): Promise<void> {
+  for (const row of rows) {
+    const retry = readCandidateLessNotificationRetry(row.response_data);
+    if (hasActiveRetryLease(retry, pass.nowMs)) continue;
+    if (!isCandidateLessRetryExpiredOrMalformed(retry, pass.nowMs)) continue;
+    try {
+      if (await retireCandidateLessRetry(pass.db, row)) {
+        await pass.onGiveUp?.({
+          post_id: row.post_id,
+          platform_post_id: row.id,
+          attempts: retry?.attempts ?? 0,
+        });
+      }
+    } catch (error) {
+      await pass.reportError(error, {
+        stage: "retire_candidate_less_retry",
+        platform_post_id: row.id,
+        post_id: row.post_id,
+      });
+    }
+  }
+}
+
+/** The rows of a page whose retry is due again. */
+function collectDueRetryRows(pass: RetryPass, rows: RetryCandidate[]): RetryCandidate[] {
+  const due: RetryCandidate[] = [];
+  for (const row of rows) {
+    if (pass.excluded.has(row.post_id)) continue;
+    const retry = readCandidateLessNotificationRetry(row.response_data);
+    if (!retry || !isCandidateLessNotificationRetryDue(retry, pass.nowMs)) continue;
+    due.push(row);
+  }
+  return due;
+}
+
+/** Reads the parent posts of the due rows. */
+async function readRetryPosts(db: ReconcileAdmin, postIds: string[]): Promise<Map<string, RetryPost>> {
+  const { data, error } = await db
+    .from("posts")
+    .select("id, status, processing_started_at, metadata")
+    .in("id", postIds)
+    .limit(postIds.length);
+  if (error) throw new Error(`candidate-less notification retry post read failed: ${error.message}`);
+  const postsById = new Map<string, RetryPost>();
+  for (const rawPost of Array.isArray(data) ? data : []) {
+    const post = rawPost as {
+      id?: unknown;
+      status?: string | null;
+      processing_started_at?: string | null;
+      metadata?: Record<string, unknown> | null;
+    };
+    if (typeof post?.id === "string") {
+      postsById.set(post.id, {
+        id: post.id,
+        status: post.status,
+        processing_started_at: post.processing_started_at,
+        metadata: post.metadata,
+      });
+    }
+  }
+  return postsById;
+}
+
+/**
+ * Leases the due rows whose post still needs this notification.
+ *
+ * A row that fails on its own is reported and skipped, so one bad row does
+ * not cost the pass the rows it already leased.
+ */
+async function leaseDueRetryRows(
+  pass: RetryPass,
+  dueRows: RetryCandidate[],
+  postsById: Map<string, RetryPost>,
+): Promise<void> {
+  for (const row of dueRows) {
+    if (pass.claimed.length >= pass.limit) break;
+    if (pass.excluded.has(row.post_id)) continue;
+    const post = postsById.get(row.post_id);
+    if (!post) continue;
+    if (!isCandidateLessNotificationPostEligible(post)) {
+      const retry = readCandidateLessNotificationRetry(row.response_data);
+      if ((post.status === "completed" || post.status === "failed") && !hasActiveRetryLease(retry, pass.nowMs)) {
+        try {
+          await retireCandidateLessRetry(pass.db, row);
+        } catch (error) {
+          await pass.reportError(error, {
+            stage: "retire_obsolete_candidate_less_retry",
+            platform_post_id: row.id,
+            post_id: row.post_id,
+          });
+        }
+      }
+      continue;
+    }
+    try {
+      if (await leaseCandidateLessRetry(pass.db, row, pass.leaseUntil)) {
+        pass.claimed.push({ kind: "deferred_publish", platform_post_id: row.id, post_id: row.post_id });
+        pass.excluded.add(row.post_id);
+      }
+    } catch (error) {
+      await pass.reportError(error, {
+        stage: "lease_candidate_less_retry",
+        platform_post_id: row.id,
+        post_id: row.post_id,
+      });
+    }
+  }
+}
+
+/** Where the scan is in the table. */
+interface ScanState {
+  /** The id the next page reads after, or null to read from the head. */
+  cursorId: string | null;
+  /** The id the pass started after, or null when it started at the head. */
+  initialAfterId: string | null;
+  /** Whether the pass already read the head again. */
+  wrapped: boolean;
+  /** The id the next pass resumes after, or null to start at the head. */
+  nextCursorId: string | null;
+}
+
+/** The page the scan just read. */
+interface ScanPage {
+  rowCount: number;
+  pageSize: number;
+  lastId: string | null;
+}
+
+/** Where the scan goes after a page. */
+interface ScanStep {
+  /** Whether the scan reads another page. */
+  readMore: boolean;
+  /** The id the next page reads after, or null to read from the head. */
+  cursorId: string | null;
+  /** The id the next pass resumes after, or null to start at the head. */
+  nextCursorId: string | null;
+  /** Whether the pass has read the head again. */
+  wrapped: boolean;
+}
+
+/**
+ * Where the scan goes after a page.
+ *
+ * The scan reads the table in id order. A pass that starts below the head
+ * reads the head once more when it reaches the end of the table, so the rows
+ * above the cursor are checked in the same pass. A pass that reads the whole
+ * table leaves the next pass at the head, and a pass that stops in the middle
+ * leaves the next pass where it stopped.
+ */
+function scanStepAfterPage(state: ScanState, page: ScanPage): ScanStep {
+  if (page.rowCount < page.pageSize) {
+    if (!state.wrapped && state.initialAfterId !== null) {
+      // The cursor sat past the end of the table: read the head once more so
+      // the rows below the cursor are still checked in this pass.
+      return { readMore: true, cursorId: null, nextCursorId: state.nextCursorId, wrapped: true };
+    }
+    return { readMore: false, cursorId: state.cursorId, nextCursorId: null, wrapped: state.wrapped };
+  }
+  const lastId = page.lastId;
+  if (!lastId) {
+    return { readMore: false, cursorId: state.cursorId, nextCursorId: null, wrapped: state.wrapped };
+  }
+  if (state.cursorId !== null && lastId <= state.cursorId) {
+    // The page did not move forward, so the scan cannot make progress.
+    return { readMore: false, cursorId: state.cursorId, nextCursorId: lastId, wrapped: state.wrapped };
+  }
+  if (state.wrapped && state.initialAfterId !== null && lastId <= state.initialAfterId) {
+    // The scan wrapped and passed the cursor again: the table is covered.
+    return { readMore: false, cursorId: lastId, nextCursorId: null, wrapped: state.wrapped };
+  }
+  return { readMore: true, cursorId: lastId, nextCursorId: lastId, wrapped: state.wrapped };
+}
+
+/**
  * Finds the terminal rows whose withheld notification nobody else will retry.
  *
  * These are the rows the claim RPC skips: they are terminal, so no deferred
@@ -222,6 +516,12 @@ async function retireCandidateLessRetry(
  * deterministic id order across pages, retires expired/malformed or
  * permanently obsolete markers under CAS, and leases due rows under their
  * stored retry state so two passes cannot claim one twice.
+ *
+ * The database keeps only the rows this pass can act on, so a backlog of
+ * leased or not-yet-due markers cannot fill every page of the scan, and the
+ * cursor rotates around the table so the rows behind that backlog are still
+ * reached. A row that fails on its own is reported and skipped, and a read
+ * that fails mid-scan hands back the rows this pass already leased.
  */
 export async function discoverCandidateLessNotificationRetries(
   admin: unknown,
@@ -229,6 +529,11 @@ export async function discoverCandidateLessNotificationRetries(
     limit: number;
     excludedPostIds?: string[];
     nowMs: number;
+    cursor?: CandidateLessScanCursor;
+    onError?: (
+      error: unknown,
+      context: { stage: string; platform_post_id?: string; post_id?: string },
+    ) => Promise<void> | void;
     onGiveUp?: (entry: { post_id: string; platform_post_id: string; attempts: number }) => Promise<void> | void;
   },
 ): Promise<ClaimedRow[]> {
@@ -240,105 +545,109 @@ export async function discoverCandidateLessNotificationRetries(
   const seenIds = new Set<string>();
   const claimed: ClaimedRow[] = [];
   const leaseUntil = new Date(options.nowMs + NOTIFICATION_RETRY_LEASE_MS).toISOString();
-  let cursorId: string | null = null;
+  const nowIso = new Date(options.nowMs).toISOString();
+  const cursor = options.cursor ?? candidateLessScanCursor;
+  const scanState: ScanState = {
+    cursorId: cursor.afterId,
+    initialAfterId: cursor.afterId,
+    wrapped: false,
+    nextCursorId: null,
+  };
+
+  /**
+   * Reports a failure without letting it end the pass.
+   *
+   * A reporter that fails itself must not cost this pass the rows it already
+   * leased, so its own failure is swallowed.
+   */
+  const reportError = async (
+    error: unknown,
+    context: { stage: string; platform_post_id?: string; post_id?: string },
+  ): Promise<void> => {
+    try {
+      await options.onError?.(error, context);
+    } catch {
+      // The reporter is best effort: the pass keeps the rows it leased.
+    }
+  };
+
+  const pass: RetryPass = {
+    db,
+    limit,
+    nowMs: options.nowMs,
+    leaseUntil,
+    excluded,
+    claimed,
+    reportError,
+    onGiveUp: options.onGiveUp,
+  };
 
   for (let page = 0; page < MAX_SCAN_PAGES && claimed.length < limit; page++) {
     let query = db
       .from("platform_posts")
       .select("id, post_id, status, response_data")
       .in("status", ["success", "failed"])
-      .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null);
-    if (cursorId !== null) query = query.gt("id", cursorId);
-    const { data, error } = await query.order("id", { ascending: true }).limit(pageSize);
-    if (error) throw new Error(`candidate-less notification retry discovery failed: ${error.message}`);
+      .not(`response_data->${CANDIDATE_LESS_RETRY_KEY}`, "is", null)
+      .or(candidateLessActionableFilter(nowIso));
+    if (scanState.cursorId !== null) query = query.gt("id", scanState.cursorId);
 
-    const rows = (Array.isArray(data) ? data : []) as RetryCandidate[];
-    if (rows.length === 0) break;
-
-    const unseenRows: RetryCandidate[] = [];
-    for (const row of rows) {
-      if (typeof row.id !== "string" || !row.id || seenIds.has(row.id)) continue;
-      seenIds.add(row.id);
-      unseenRows.push(row);
-    }
-    if (unseenRows.length === 0) break;
-
-    const pageDue: RetryCandidate[] = [];
-    for (const row of unseenRows) {
-      const retry = readCandidateLessNotificationRetry(row.response_data);
-      if (!hasActiveRetryLease(retry, options.nowMs) && isCandidateLessRetryExpiredOrMalformed(retry, options.nowMs)) {
-        if (await retireCandidateLessRetry(db, row)) {
-          await options.onGiveUp?.({
-            post_id: row.post_id,
-            platform_post_id: row.id,
-            attempts: retry?.attempts ?? 0,
-          });
-        }
-        continue;
-      }
-      if (excluded.has(row.post_id) || !retry || !isCandidateLessNotificationRetryDue(retry, options.nowMs)) {
-        continue;
-      }
-      pageDue.push(row);
+    let rows: RetryCandidate[];
+    try {
+      const { data, error } = await query.order("id", { ascending: true }).limit(pageSize);
+      if (error) throw new Error(`candidate-less notification retry discovery failed: ${error.message}`);
+      rows = (Array.isArray(data) ? data : []) as RetryCandidate[];
+    } catch (error) {
+      // A read that fails before anything was leased is a failed read, not an
+      // empty result; one that fails afterwards still owns the rows it leased.
+      if (claimed.length === 0) throw error;
+      await reportError(error, { stage: "platform_posts_read" });
+      break;
     }
 
-    if (pageDue.length > 0) {
-      const postIds = Array.from(new Set(pageDue.map((row) => row.post_id)));
-      const { data: postRows, error: postError } = await db
-        .from("posts")
-        .select("id, status, processing_started_at, metadata")
-        .in("id", postIds)
-        .limit(postIds.length);
-      if (postError) throw new Error(`candidate-less notification retry post read failed: ${postError.message}`);
-      const postsById = new Map<string, {
-        id: string;
-        status?: string | null;
-        processing_started_at?: string | null;
-        metadata?: Record<string, unknown> | null;
-      }>();
-      for (const rawPost of Array.isArray(postRows) ? postRows : []) {
-        const post = rawPost as {
-          id?: unknown;
-          status?: string | null;
-          processing_started_at?: string | null;
-          metadata?: Record<string, unknown> | null;
-        };
-        if (typeof post?.id === "string") {
-          postsById.set(post.id, {
-            id: post.id,
-            status: post.status,
-            processing_started_at: post.processing_started_at,
-            metadata: post.metadata,
-          });
-        }
+    if (rows.length > 0) {
+      const unseenRows: RetryCandidate[] = [];
+      for (const row of rows) {
+        if (typeof row.id !== "string" || !row.id || seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+        unseenRows.push(row);
+      }
+      if (unseenRows.length === 0) {
+        // Every row on this page was read before, so the rest of the table was
+        // read before too.
+        scanState.nextCursorId = scanState.wrapped ? null : scanState.cursorId;
+        break;
       }
 
-      for (const row of pageDue) {
-        if (claimed.length >= limit) break;
-        if (excluded.has(row.post_id)) continue;
-        const post = postsById.get(row.post_id);
-        if (!post) continue;
-        if (!isCandidateLessNotificationPostEligible(post)) {
-          const retry = readCandidateLessNotificationRetry(row.response_data);
-          if ((post.status === "completed" || post.status === "failed") && !hasActiveRetryLease(retry, options.nowMs)) {
-            await retireCandidateLessRetry(db, row);
-          }
-          continue;
+      await retireExpiredRetryRows(pass, unseenRows);
+      const pageDue = collectDueRetryRows(pass, unseenRows);
+
+      if (pageDue.length > 0) {
+        const postIds = Array.from(new Set(pageDue.map((row) => row.post_id)));
+        let postsById: Map<string, RetryPost>;
+        try {
+          postsById = await readRetryPosts(db, postIds);
+        } catch (error) {
+          if (claimed.length === 0) throw error;
+          await reportError(error, { stage: "posts_read" });
+          break;
         }
-        if (await leaseCandidateLessRetry(db, row, leaseUntil)) {
-          claimed.push({ kind: "deferred_publish", platform_post_id: row.id, post_id: row.post_id });
-          excluded.add(row.post_id);
-        }
+        await leaseDueRetryRows(pass, pageDue, postsById);
       }
     }
 
     const lastId = rows[rows.length - 1]?.id;
-    if (rows.length < pageSize || typeof lastId !== "string" || !lastId || (cursorId !== null && lastId <= cursorId)) {
-      break;
-    }
-    cursorId = lastId;
+    const step = scanStepAfterPage(scanState, {
+      rowCount: rows.length,
+      pageSize,
+      lastId: typeof lastId === "string" && lastId ? lastId : null,
+    });
+    scanState.cursorId = step.cursorId;
+    scanState.wrapped = step.wrapped;
+    scanState.nextCursorId = step.nextCursorId;
+    if (!step.readMore) break;
   }
 
+  cursor.afterId = scanState.nextCursorId;
   return claimed;
 }
 
@@ -360,6 +669,20 @@ export function createReconcilePorts(
         limit: slotLimit,
         excludedPostIds,
         nowMs: Date.now(),
+        onError: (error, context) =>
+          logToDatabase(admin, {
+            level: "error",
+            category: "post",
+            source: "reconcile-deferred-publishes",
+            message: "Candidate-less notification retry pass hit an error",
+            metadata: {
+              event: "candidate_less_notification_scan_error",
+              stage: context.stage,
+              platform_post_id: context.platform_post_id ?? null,
+              post_id: context.post_id ?? null,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          }),
         onGiveUp: ({ post_id, platform_post_id, attempts }) =>
           logToDatabase(admin, {
             level: "error",
