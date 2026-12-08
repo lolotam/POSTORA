@@ -335,7 +335,12 @@ BEGIN
     RETURN 'UTC';
   END IF;
 
-  IF v_tz !~ '^[A-Za-z][A-Za-z0-9_+-]*/[A-Za-z0-9_+-]+$' THEN
+  -- WHY three segments are allowed: IANA has three-segment names such as
+  -- America/Argentina/Buenos_Aires, and a two-segment-only rule rejects a
+  -- zone the browser accepts. The POSIX and SystemV namespaces are rejected on
+  -- purpose: they are not the zone the browser would resolve.
+  IF v_tz !~ '^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){1,2}$'
+     OR v_tz ~ '^(posix|right|SystemV)/' THEN
     RETURN 'UTC';
   END IF;
 
@@ -604,9 +609,14 @@ BEGIN
 
   SELECT COALESCE(array_agg(DISTINCT t ORDER BY t), ARRAY[]::uuid[]) INTO v_targets
     FROM (
-      -- The surviving result rows of the post.
+      -- The surviving result rows of the post. Only an account of the owner
+      -- that is a TikTok account can be a target (Appendix A r4805463501).
       SELECT pp.social_account_id AS t
         FROM public.platform_posts pp
+        JOIN public.social_accounts sa
+          ON sa.id = pp.social_account_id
+         AND sa.user_id = p_post.user_id
+         AND sa.platform = 'tiktok'
        WHERE pp.post_id = p_post.id
          AND pp.social_account_id IS NOT NULL
          AND pp.platform = 'tiktok'
@@ -614,20 +624,36 @@ BEGIN
       -- The account of a linked review submission.
       SELECT s.social_account_id AS t
         FROM public.tiktok_review_submissions s
+        JOIN public.social_accounts sa
+          ON sa.id = s.social_account_id
+         AND sa.user_id = p_post.user_id
+         AND sa.platform = 'tiktok'
        WHERE s.post_id = p_post.id
          AND s.social_account_id IS NOT NULL
       UNION
       -- The accounts of a retry marker that carries run evidence.
+      --
+      -- WHY the id is filtered before the cast: a legacy marker is a browser
+      -- written document, so a stray string in it must never abort the
+      -- classification of the row. The CASE keeps the cast behind the test, so
+      -- the cast is only ever evaluated on an id that is a uuid.
       SELECT e.account_id AS t
         FROM (
-          SELECT (jsonb_array_elements_text(
-                    CASE WHEN jsonb_typeof(p_post.metadata -> 'retry_request' -> 'account_ids') = 'array'
-                         THEN p_post.metadata -> 'retry_request' -> 'account_ids'
-                         ELSE '[]'::jsonb
-                    END))::uuid AS account_id
+          SELECT sa.id AS account_id
+            FROM jsonb_array_elements_text(
+                   CASE WHEN jsonb_typeof(p_post.metadata -> 'retry_request' -> 'account_ids') = 'array'
+                        THEN p_post.metadata -> 'retry_request' -> 'account_ids'
+                        ELSE '[]'::jsonb
+                   END) AS s(raw_id)
+            JOIN public.social_accounts sa
+              ON sa.id = CASE
+                           WHEN s.raw_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                           THEN s.raw_id::uuid
+                         END
+             AND sa.user_id = p_post.user_id
+             AND sa.platform = 'tiktok'
         ) e
        WHERE (v_has_run OR v_has_review)
-         AND e.account_id IS NOT NULL
     ) u
    WHERE t IS NOT NULL;
 
@@ -656,10 +682,16 @@ REVOKE ALL ON FUNCTION public.post_legacy_reservation(posts) FROM PUBLIC, anon, 
 -- ---------------------------------------------------------------------------
 -- The one place the counting predicate is written: a row counts while
 -- reservation_at IS NOT NULL AND status IS DISTINCT FROM 'failed'.
+-- WHY the old signature is dropped: the fourth argument has a default, so the
+-- old three-argument form would be an ambiguous overload for every existing
+-- three-argument call.
+DROP FUNCTION IF EXISTS public.post_quota_usage(uuid, date, text);
+
 CREATE OR REPLACE FUNCTION public.post_quota_usage(
   p_user_id uuid,
   p_day     date,
-  p_scope   text
+  p_scope   text,
+  p_exclude_post_id uuid DEFAULT NULL
 )
 RETURNS integer
 LANGUAGE plpgsql
@@ -670,6 +702,8 @@ AS $$
 DECLARE
   v_tz   text;
   v_count integer := 0;
+  v_m0   date;
+  v_m1   date;
 BEGIN
   IF p_user_id IS NULL OR p_day IS NULL THEN
     RETURN 0;
@@ -678,19 +712,36 @@ BEGIN
   v_tz := public.post_quota_timezone(p_user_id);
 
   IF p_scope = 'monthly' THEN
+    -- WHY the month is compared as a naive local calendar value on BOTH sides:
+    -- `p_day::timestamp AT TIME ZONE v_tz` converts the midnight of the day
+    -- into an instant and back, which shifts the month boundary for every
+    -- zone east or west of UTC. The naive local month is the bucket.
+    v_m0 := date_trunc('month', p_day)::date;
+    v_m1 := (v_m0 + interval '1 month')::date;
+
+    -- WHY the coarse instant bounds: the exact local filter above is not
+    -- sargable, so the index cannot be used on reservation_at alone. The
+    -- +-15h window is wider than any real UTC offset, so it never drops a
+    -- row the exact filter would keep, and it lets the index do the work.
     SELECT count(*)::integer INTO v_count
       FROM public.posts p
      WHERE p.user_id = p_user_id
        AND p.reservation_at IS NOT NULL
        AND p.status IS DISTINCT FROM 'failed'
+       AND (p_exclude_post_id IS NULL OR p.id <> p_exclude_post_id)
+       AND p.reservation_at >= (v_m0::timestamp AT TIME ZONE 'UTC') - interval '15 hours'
+       AND p.reservation_at <  (v_m1::timestamp AT TIME ZONE 'UTC') + interval '15 hours'
        AND date_trunc('month', p.reservation_at AT TIME ZONE v_tz)
-           = date_trunc('month', p_day::timestamp AT TIME ZONE v_tz);
+           = date_trunc('month', p_day::timestamp);
   ELSE
     SELECT count(*)::integer INTO v_count
       FROM public.posts p
      WHERE p.user_id = p_user_id
        AND p.reservation_at IS NOT NULL
        AND p.status IS DISTINCT FROM 'failed'
+       AND (p_exclude_post_id IS NULL OR p.id <> p_exclude_post_id)
+       AND p.reservation_at >= (p_day::timestamp AT TIME ZONE 'UTC') - interval '15 hours'
+       AND p.reservation_at <  ((p_day + 1)::timestamp AT TIME ZONE 'UTC') + interval '15 hours'
        AND (p.reservation_at AT TIME ZONE v_tz)::date = p_day;
   END IF;
 
@@ -698,12 +749,12 @@ BEGIN
 END;
 $$;
 
-COMMENT ON FUNCTION public.post_quota_usage(uuid, date, text) IS
-  'How many reservations a user holds in one bucket: scope ''daily'' (a local day) or ''monthly'' (a local month).';
+COMMENT ON FUNCTION public.post_quota_usage(uuid, date, text, uuid) IS
+  'How many reservations a user holds in one bucket: scope ''daily'' (a local day) or ''monthly'' (a local month). p_exclude_post_id drops one post from the count.';
 
-ALTER FUNCTION public.post_quota_usage(uuid, date, text) OWNER TO supabase_admin;
-REVOKE ALL ON FUNCTION public.post_quota_usage(uuid, date, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.post_quota_usage(uuid, date, text) TO service_role;
+ALTER FUNCTION public.post_quota_usage(uuid, date, text, uuid) OWNER TO supabase_admin;
+REVOKE ALL ON FUNCTION public.post_quota_usage(uuid, date, text, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.post_quota_usage(uuid, date, text, uuid) TO service_role;
 
 -- Today's counting rule, kept beside the reservation rule so the two are
 -- never confused: a row counts while created_at is inside the bucket.
@@ -749,10 +800,16 @@ GRANT EXECUTE ON FUNCTION public.post_quota_usage_creation_date(uuid, text) TO s
 
 -- The TikTok scope of section 4.8: the reservations of one connected account
 -- on one local day, plus the retry additions of that account on that day.
+-- WHY the old signature is dropped: the fourth argument has a default, so the
+-- old three-argument form would be an ambiguous overload for every existing
+-- three-argument call.
+DROP FUNCTION IF EXISTS public.post_tiktok_daily_usage(uuid, uuid, date);
+
 CREATE OR REPLACE FUNCTION public.post_tiktok_daily_usage(
   p_user_id    uuid,
   p_account_id uuid,
-  p_day        date
+  p_day        date,
+  p_exclude_post_id uuid DEFAULT NULL
 )
 RETURNS integer
 LANGUAGE plpgsql
@@ -771,11 +828,18 @@ BEGIN
 
   v_tz := public.post_quota_timezone(p_user_id);
 
+  -- WHY the coarse instant bounds: the exact local filter is not sargable, so
+  -- the index on (user_id, reservation_at) cannot be used on its own. The
+  -- +-15h window is wider than any real UTC offset, so it never drops a row
+  -- the exact filter would keep.
   SELECT count(*)::integer INTO v_posts
     FROM public.posts p
    WHERE p.user_id = p_user_id
      AND p.reservation_at IS NOT NULL
      AND p.status IS DISTINCT FROM 'failed'
+     AND (p_exclude_post_id IS NULL OR p.id <> p_exclude_post_id)
+     AND p.reservation_at >= (p_day::timestamp AT TIME ZONE 'UTC') - interval '15 hours'
+     AND p.reservation_at <  ((p_day + 1)::timestamp AT TIME ZONE 'UTC') + interval '15 hours'
      AND (p.reservation_at AT TIME ZONE v_tz)::date = p_day
      AND p.tiktok_reserved_account_ids IS NOT NULL
      AND p_account_id = ANY (p.tiktok_reserved_account_ids);
@@ -785,19 +849,22 @@ BEGIN
     JOIN public.posts p ON p.id = a.post_id
    WHERE p.user_id = p_user_id
      AND p.status IS DISTINCT FROM 'failed'
+     AND (p_exclude_post_id IS NULL OR a.post_id <> p_exclude_post_id)
      AND a.account_id = p_account_id
+     AND a.reserved_at >= (p_day::timestamp AT TIME ZONE 'UTC') - interval '15 hours'
+     AND a.reserved_at <  ((p_day + 1)::timestamp AT TIME ZONE 'UTC') + interval '15 hours'
      AND (a.reserved_at AT TIME ZONE v_tz)::date = p_day;
 
   RETURN v_posts + v_adds;
 END;
 $$;
 
-COMMENT ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date) IS
-  'How many reservations one connected TikTok account holds on one local day, posts and retry additions together.';
+COMMENT ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date, uuid) IS
+  'How many reservations one connected TikTok account holds on one local day, posts and retry additions together. p_exclude_post_id drops one post from the count.';
 
-ALTER FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date) OWNER TO supabase_admin;
-REVOKE ALL ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date) TO service_role;
+ALTER FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date, uuid) OWNER TO supabase_admin;
+REVOKE ALL ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.post_tiktok_daily_usage(uuid, uuid, date, uuid) TO service_role;
 
 -- The first instant whose local date is after the bucket: the next local
 -- midnight, corrected in both directions -- forward when the local midnight
@@ -879,9 +946,12 @@ DECLARE
   v_limit_source text;
   v_plan_slug   text;
   v_plan_name   text;
+  v_has_plan    boolean := false;
   v_unlimited   boolean;
   v_allowed     boolean;
+  v_scope       text := 'daily';
   v_tz          text;
+  v_raw_tz      text;
   v_tz_source   text := 'default';
   v_day         date;
   v_month       date;
@@ -890,6 +960,9 @@ DECLARE
   v_resets_day    timestamptz;
   v_resets_month timestamptz;
   v_is_admin    boolean := false;
+  v_cap         jsonb;
+  v_cap_limit   integer := 0;
+  v_tiktok      jsonb := '[]'::jsonb;
 BEGIN
   IF p_user_id IS NULL THEN
     RETURN jsonb_build_object(
@@ -910,16 +983,9 @@ BEGIN
     FROM public.user_quotas uq
    WHERE uq.user_id = p_user_id;
 
-  IF v_ov_day IS NOT NULL OR v_ov_month IS NOT NULL THEN
-    v_limit_source := 'override';
-  ELSE
-    v_limit_source := 'plan';
-  END IF;
-
-  v_is_admin := public.has_role(p_user_id, 'admin'::public.app_role);
-  v_unlimited := (v_daily_limit = -1) OR (v_month_limit = -1) OR v_is_admin;
-
-  -- The plan that carries the entitlement.
+  -- The plan that carries the entitlement. The predicate and the tie-breaker
+  -- are the ones of effective_user_quotas(), so the name and the limit always
+  -- come from the same plan.
   SELECT sp.slug, sp.name INTO v_plan_slug, v_plan_name
     FROM public.subscription_plans sp
    WHERE sp.id = (
@@ -935,13 +1001,36 @@ BEGIN
      LIMIT 1;
   END IF;
 
-  -- The timezone. An empty string is a missing value, not a zone.
-  SELECT preferred_timezone INTO v_tz
+  v_has_plan := (v_plan_slug IS NOT NULL);
+
+  -- WHY the three sources and not two: an override is a column of
+  -- user_quotas, a plan is a subscription (or the free plan), and a user with
+  -- neither falls back to the default limits of effective_user_quotas().
+  IF v_ov_day IS NOT NULL OR v_ov_month IS NOT NULL THEN
+    v_limit_source := 'override';
+  ELSIF v_has_plan THEN
+    v_limit_source := 'plan';
+  ELSE
+    v_limit_source := 'fallback';
+  END IF;
+
+  v_is_admin := public.has_role(p_user_id, 'admin'::public.app_role);
+
+  -- WHY both limits must be -1 for the account to be unlimited: one unlimited
+  -- scope and one finite scope is a finite account, and the finite scope is
+  -- the one that must refuse.
+  v_unlimited := ((v_daily_limit = -1 AND v_month_limit = -1) OR v_is_admin);
+
+  -- The timezone. An empty string is a missing value, not a zone, and a zone
+  -- the validator rejects is the default, not the profile.
+  SELECT preferred_timezone INTO v_raw_tz
     FROM public.profiles WHERE id = p_user_id;
-  IF v_tz IS NOT NULL AND btrim(v_tz) <> '' THEN
+  v_tz := public.post_quota_timezone(p_user_id);
+  IF v_raw_tz IS NOT NULL
+     AND btrim(v_raw_tz) <> ''
+     AND v_tz = btrim(v_raw_tz) THEN
     v_tz_source := 'profile';
   END IF;
-  v_tz := public.post_quota_timezone(p_user_id);
 
   -- The buckets. In creation_date mode the answer is today's: the UTC day and
   -- month of the database and the creation-date counts. In reservation mode
@@ -949,11 +1038,14 @@ BEGIN
   IF v_mode = 'reservation' THEN
     v_day   := (COALESCE(p_at, now()) AT TIME ZONE v_tz)::date;
     v_month := date_trunc('month', COALESCE(p_at, now()) AT TIME ZONE v_tz)::date;
-    v_daily_used := public.post_quota_usage(p_user_id, v_day, 'daily');
-    v_month_used := public.post_quota_usage(p_user_id, v_month, 'monthly');
+    v_daily_used := public.post_quota_usage(p_user_id, v_day, 'daily', p_exclude_post_id);
+    v_month_used := public.post_quota_usage(p_user_id, v_month, 'monthly', p_exclude_post_id);
     v_resets_day := public.post_quota_next_local_midnight(v_tz, v_day);
+    -- WHY the last day of the month and not the first of the next one: the
+    -- reset is the local midnight that ENDS the month, which is the midnight
+    -- after the last day of the month.
     v_resets_month := public.post_quota_next_local_midnight(
-      v_tz, (v_month + interval '1 month')::date);
+      v_tz, (v_month + interval '1 month' - interval '1 day')::date);
   ELSE
     v_day   := date_trunc('day', now())::date;
     v_month := date_trunc('month', now())::date;
@@ -965,17 +1057,42 @@ BEGIN
 
   v_allowed := true;
   IF NOT v_unlimited THEN
-    IF v_daily_limit IS NOT NULL AND v_daily_used >= v_daily_limit THEN
+    -- WHY each scope is guarded by its own limit: one unlimited scope and
+    -- one finite scope is a finite account, and the finite scope is the one
+    -- that must refuse.
+    IF v_daily_limit IS NOT NULL AND v_daily_limit <> -1
+       AND v_daily_used >= v_daily_limit THEN
       v_allowed := false;
-    ELSIF v_month_limit IS NOT NULL AND v_month_used >= v_month_limit THEN
+      v_scope := 'daily';
+    ELSIF v_month_limit IS NOT NULL AND v_month_limit <> -1
+          AND v_month_used >= v_month_limit THEN
       v_allowed := false;
+      v_scope := 'monthly';
     END IF;
   END IF;
+
+  -- The TikTok accounts of the caller, with the cap limit and the count on the
+  -- target day, so the composer can show the cap before the customer submits.
+  v_cap := public.post_tiktok_daily_cap_setting();
+  v_cap_limit := COALESCE((v_cap ->> 'limit')::integer, 0);
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+           'account_id', a.id,
+           'account_handle', a.platform_username,
+           'limit', v_cap_limit,
+           'used', public.post_tiktok_daily_usage(
+                    p_user_id, a.id, v_day, p_exclude_post_id)
+         ) ORDER BY a.id), '[]'::jsonb)
+    INTO v_tiktok
+    FROM public.social_accounts a
+   WHERE a.user_id = p_user_id
+     AND a.platform = 'tiktok'
+     AND a.is_active;
 
   RETURN jsonb_build_object(
     'allowed', v_allowed,
     'mode', v_mode,
-    'scope', 'daily',
+    'scope', v_scope,
     'unlimited', v_unlimited,
     'plan_slug', v_plan_slug,
     'plan_name', v_plan_name,
@@ -988,8 +1105,8 @@ BEGIN
       'day', v_day, 'resets_at', v_resets_day),
     'monthly', jsonb_build_object(
       'limit', v_month_limit, 'used', v_month_used,
-      'month', v_month, 'resets_at', v_resets_month),
-    'tiktok', '[]'::jsonb
+      'month', to_char(v_month, 'YYYY-MM'), 'resets_at', v_resets_month),
+    'tiktok', v_tiktok
   );
 END;
 $$;
@@ -1149,18 +1266,25 @@ BEGIN
   v_public := current_user IN ('authenticated', 'anon');
 
   IF TG_OP = 'INSERT' THEN
-    -- The creation date: every insert gets one, so the NOT VALID check of §3
-    -- is satisfied by the trigger and not only by the column default.
-    NEW.created_at := COALESCE(NEW.created_at, now());
+    -- The creation date. With the guard on, a browser write may not choose it:
+    -- a past date would move the row into an older creation-date bucket and
+    -- a future date would push it past the check of §3. With the guard off,
+    -- the write keeps its old meaning and only a missing date is filled.
+    IF v_public AND public.post_public_guard_enabled() THEN
+      NEW.created_at := now();
 
-    IF v_public THEN
-      IF public.post_public_guard_enabled()
-         AND NEW.status IS NOT NULL
-         AND NEW.status NOT IN ('pending', 'scheduled') THEN
+      -- The status of a new row may only be pending or scheduled, and a
+      -- missing status is not an allowed status: the row would be invisible
+      -- to every rule that reads it.
+      IF NEW.status IS NULL OR NEW.status NOT IN ('pending', 'scheduled') THEN
         RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: A new post may only be created as pending or scheduled.'
           USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
       END IF;
+    ELSE
+      NEW.created_at := COALESCE(NEW.created_at, now());
+    END IF;
 
+    IF v_public THEN
       NEW.retry_request_at := NULL;
       IF jsonb_typeof(NEW.metadata) = 'object' THEN
         NEW.metadata := NEW.metadata - 'retry_request';
@@ -1175,12 +1299,10 @@ BEGIN
   v_guard := public.post_public_guard_enabled();
 
   -- The queued-retry test of the OLD row: a queued retry is a row whose
-  -- attempt identity equals its request.
-  v_queued_before := (OLD.retry_request_at IS NOT NULL
-                      AND OLD.retry_request_at = OLD.publish_requested_at)
-                     OR (OLD.reservation_rule_version IS NULL
-                         AND COALESCE((OLD.metadata -> 'retry_request' ->> 'requested_at')::timestamptz,
-                                      '-infinity'::timestamptz) = OLD.publish_requested_at);
+  -- attempt identity equals its request. The helper is the one that owns the
+  -- rule, so a malformed legacy marker reads as "no marker" instead of
+  -- aborting the write.
+  v_queued_before := public.publish_request_is_retry(OLD);
 
   IF v_guard THEN
     -- The refusals of §4.4 b, for every role: while the row is a queued
@@ -1210,16 +1332,22 @@ BEGIN
           USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
       END IF;
 
-      -- The status may change only between pending and scheduled.
+      -- The status may change only between pending and scheduled, and only
+      -- while the row is itself pending or scheduled. A missing status is not
+      -- an allowed status on either side: the row would be invisible to every
+      -- rule that reads it.
       IF NEW.status IS DISTINCT FROM OLD.status
-         AND NEW.status NOT IN ('pending', 'scheduled') THEN
+         AND (OLD.status IS NULL
+              OR OLD.status NOT IN ('pending', 'scheduled')
+              OR NEW.status IS NULL
+              OR NEW.status NOT IN ('pending', 'scheduled')) THEN
         RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: The status of a post may only change between pending and scheduled.'
           USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
       END IF;
 
       -- The time, the request, the platforms and the selection may change
       -- only while the row is pending or scheduled.
-      IF OLD.status NOT IN ('pending', 'scheduled')
+      IF (OLD.status IS NULL OR OLD.status NOT IN ('pending', 'scheduled'))
          AND (NEW.scheduled_at IS DISTINCT FROM OLD.scheduled_at
               OR NEW.publish_requested_at IS DISTINCT FROM OLD.publish_requested_at
               OR NEW.platforms IS DISTINCT FROM OLD.platforms
@@ -1523,12 +1651,40 @@ DECLARE
   v_user record;
   v_tz   text;
   v_net  integer;
-  v_before integer := 0;
-  v_after  integer := 0;
-  v_exempt integer := 0;
-  v_limit integer;
   v_used integer;
+  v_used_before integer;
   v_day  date;
+  v_today date;
+  v_month date;
+  v_daily_limit integer;
+  v_month_limit integer;
+  v_is_admin boolean;
+  v_cap_enabled boolean;
+  v_cap_limit integer;
+  v_limit_source text;
+  v_plan_slug text;
+  v_plan_name text;
+  v_ov_day integer;
+  v_ov_month integer;
+  v_raw_tz text;
+  v_tz_source text;
+  v_account uuid;
+  v_handle text;
+  -- The BEFORE side of the statement. It is carried as JSON so that the rest of
+  -- the function reads one shape in both cases and never names a transition
+  -- table that the trigger it runs under does not have.
+  v_old jsonb := '[]'::jsonb;
+  -- The buckets the statement touched, per user. A statement may touch more
+  -- than one day, one month and one TikTok account, so the check is done for
+  -- every bucket it touched, not only for today.
+  v_days date[];
+  v_day_deltas integer[];
+  v_months date[];
+  v_month_deltas integer[];
+  v_accounts uuid[];
+  v_account_days date[];
+  v_account_deltas integer[];
+  v_i integer;
 BEGIN
   v_mode := public.post_quota_mode();
 
@@ -1537,88 +1693,407 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  v_cap_enabled := COALESCE((public.post_tiktok_daily_cap_setting() ->> 'enabled')::boolean, false);
+  v_cap_limit := COALESCE((public.post_tiktok_daily_cap_setting() ->> 'limit')::integer, 10);
+
   -- -----------------------------------------------------------------------
   -- The net change per bucket, per user.
   --
-  -- A row that leaves a terminal status (failed, completed) is treated as
-  -- having counted before: it re-occupies its stored reservation and is not
-  -- checked again (section 4.3, decision 6). A row that was never counted
-  -- (status failed) and is retried contributes to the bucket it re-occupies
-  -- on the BEFORE side as well, so the net is zero.
+  -- A row that leaves a terminal status is treated as having counted before
+  -- (section 4.3, decision 6): it re-occupies its stored reservation and is
+  -- not checked again.
+  --
+  -- The delta is computed over EVERY bucket the statement touched, not only
+  -- over today: a bulk reschedule that moves ten posts onto one future day
+  -- must be checked against that day, and a move from one month to another
+  -- must be checked against the new month.
   --
   -- The INSERT trigger has no OLD table, so the two sides are counted in two
   -- branches. Postgres plans a PL/pgSQL statement the first time it runs, so
   -- the branch that names a transition table is only planned by the trigger
   -- that has it.
   -- -----------------------------------------------------------------------
+  -- The BEFORE side. The INSERT trigger has no OLD table, so this statement is
+  -- only ever planned and run by the UPDATE trigger; for an INSERT the side is
+  -- empty and every row of the statement counts as an addition.
+  IF TG_OP = 'UPDATE' THEN
+    SELECT COALESCE(jsonb_agg(to_jsonb(o)), '[]'::jsonb) INTO v_old
+      FROM old_rows o;
+  END IF;
+
   FOR v_user IN
-    SELECT DISTINCT n.user_id
-      FROM new_rows n
-     WHERE n.reservation_at IS NOT NULL
-       AND n.status IS DISTINCT FROM 'failed'
+    SELECT DISTINCT u.user_id
+      FROM (
+        SELECT n.user_id FROM new_rows n
+        UNION
+        SELECT o.user_id FROM jsonb_to_recordset(v_old) AS o(user_id uuid)
+      ) u
   LOOP
     v_tz := public.post_quota_timezone(v_user.user_id);
 
-    -- The rows of this user that count in the local day of today, after the
-    -- statement.
-    SELECT count(*)::integer INTO v_after
-      FROM new_rows n
-     WHERE n.user_id = v_user.user_id
-       AND n.reservation_at IS NOT NULL
-       AND n.status IS DISTINCT FROM 'failed'
-       AND (n.reservation_at AT TIME ZONE v_tz)::date = (now() AT TIME ZONE v_tz)::date;
+    -- The daily buckets: every distinct local day this statement touched.
+    SELECT array_agg(d.day ORDER BY d.day),
+           array_agg(d.delta ORDER BY d.day)
+      INTO v_days, v_day_deltas
+      FROM (
+        SELECT b.day, SUM(b.delta)::integer AS delta
+          FROM (
+            -- The rows of this user that count on a local day, after the
+            -- statement.
+            SELECT (n.reservation_at AT TIME ZONE v_tz)::date AS day, 1 AS delta
+              FROM new_rows n
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+            UNION ALL
+            -- The rows of this user that counted on a local day before the
+            -- statement. A prior row that was 'failed' never counted, and a
+            -- row the backfill has not reached yet (its rule version is still
+            -- NULL) never counted either, so neither is subtracted here: the
+            -- exemptions below put the row back on the BEFORE side of the
+            -- bucket it occupies.
+            SELECT (o.reservation_at AT TIME ZONE v_tz)::date AS day, -1 AS delta
+              FROM jsonb_to_recordset(v_old)
+                AS o(id uuid, user_id uuid, reservation_at timestamptz,
+                     status text, reservation_rule_version smallint,
+                     tiktok_ids jsonb)
+             WHERE o.user_id = v_user.user_id
+               AND o.reservation_at IS NOT NULL
+               AND o.status IS DISTINCT FROM 'failed'
+               AND o.reservation_rule_version IS NOT NULL
+            UNION ALL
+            -- The exemptions. A row that leaves a terminal status, or a row
+            -- the backfill has not reached yet, counts as having occupied the
+            -- bucket it now occupies before the statement, so its net is
+            -- zero and it is never checked.
+            SELECT (n.reservation_at AT TIME ZONE v_tz)::date AS day, -1 AS delta
+              FROM new_rows n
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_to_recordset(v_old)
+                   AS o2(id uuid, status text, reservation_rule_version smallint)
+                  WHERE o2.id = n.id
+                    AND (o2.status = 'failed'
+                         OR o2.reservation_rule_version IS NULL))
+          ) b
+         GROUP BY b.day
+      ) d
+     WHERE d.delta > 0;
 
-    IF TG_OP = 'UPDATE' THEN
-      -- The rows of this user that counted in the same day before the
-      -- statement.
-      SELECT count(*)::integer INTO v_before
-        FROM old_rows o
-       WHERE o.user_id = v_user.user_id
-         AND o.reservation_at IS NOT NULL
-         AND o.status IS DISTINCT FROM 'failed'
-         AND (o.reservation_at AT TIME ZONE v_tz)::date = (now() AT TIME ZONE v_tz)::date;
+    -- The monthly buckets: every distinct local month this statement
+    -- touched. The month is the naive local calendar month, the same value
+    -- the counting function of §4.6 compares.
+    SELECT array_agg(d.mon ORDER BY d.mon),
+           array_agg(d.delta ORDER BY d.mon)
+      INTO v_months, v_month_deltas
+      FROM (
+        SELECT b.mon, SUM(b.delta)::integer AS delta
+          FROM (
+            SELECT date_trunc('month', n.reservation_at AT TIME ZONE v_tz)::date AS mon, 1 AS delta
+              FROM new_rows n
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+            UNION ALL
+            SELECT date_trunc('month', o.reservation_at AT TIME ZONE v_tz)::date AS mon, -1 AS delta
+              FROM jsonb_to_recordset(v_old)
+                AS o(id uuid, user_id uuid, reservation_at timestamptz,
+                     status text, reservation_rule_version smallint,
+                     tiktok_ids jsonb)
+             WHERE o.user_id = v_user.user_id
+               AND o.reservation_at IS NOT NULL
+               AND o.status IS DISTINCT FROM 'failed'
+               AND o.reservation_rule_version IS NOT NULL
+            UNION ALL
+            SELECT date_trunc('month', n.reservation_at AT TIME ZONE v_tz)::date AS mon, -1 AS delta
+              FROM new_rows n
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_to_recordset(v_old)
+                   AS o2(id uuid, status text, reservation_rule_version smallint)
+                  WHERE o2.id = n.id
+                    AND (o2.status = 'failed'
+                         OR o2.reservation_rule_version IS NULL))
+          ) b
+         GROUP BY b.mon
+      ) d
+     WHERE d.delta > 0;
 
-      -- The retries that leave a terminal status: they counted in the bucket
-      -- they re-occupy before the statement, so they add nothing.
-      SELECT count(*)::integer INTO v_exempt
-        FROM (
-          SELECT 1
-            FROM new_rows n
-           WHERE n.user_id = v_user.user_id
-             AND n.reservation_at IS NOT NULL
-             AND n.status IS DISTINCT FROM 'failed'
-             AND (n.reservation_at AT TIME ZONE v_tz)::date = (now() AT TIME ZONE v_tz)::date
-             AND EXISTS (
-               SELECT 1 FROM old_rows o2
-                WHERE o2.id = n.id
-                  AND o2.status IN ('failed', 'completed'))
-        ) s;
+    -- The TikTok buckets: every distinct (account, local day) this statement
+    -- touched. A row counts for every account it reserves, so a row with two
+    -- reserved accounts counts twice, once for each.
+    SELECT array_agg(d.acct ORDER BY d.acct, d.day),
+           array_agg(d.day ORDER BY d.acct, d.day),
+           array_agg(d.delta ORDER BY d.acct, d.day)
+      INTO v_accounts, v_account_days, v_account_deltas
+      FROM (
+        SELECT b.acct, b.day, SUM(b.delta)::integer AS delta
+          FROM (
+            SELECT a.acct, (n.reservation_at AT TIME ZONE v_tz)::date AS day, 1 AS delta
+              FROM new_rows n
+              CROSS JOIN LATERAL unnest(COALESCE(n.tiktok_reserved_account_ids, ARRAY[]::uuid[])) AS a(acct)
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+            UNION ALL
+            SELECT a.acct, (o.reservation_at AT TIME ZONE v_tz)::date AS day, -1 AS delta
+              FROM jsonb_to_recordset(v_old)
+                AS o(id uuid, user_id uuid, reservation_at timestamptz,
+                     status text, reservation_rule_version smallint,
+                     tiktok_ids jsonb)
+              CROSS JOIN LATERAL unnest(COALESCE(
+                     ARRAY(SELECT x::uuid FROM jsonb_array_elements_text(o.tiktok_ids) AS x),
+                     ARRAY[]::uuid[])) AS a(acct)
+             WHERE o.user_id = v_user.user_id
+               AND o.reservation_at IS NOT NULL
+               AND o.status IS DISTINCT FROM 'failed'
+               AND o.reservation_rule_version IS NOT NULL
+            UNION ALL
+            -- The exemptions of §4.8, on the TikTok scope. A retry that
+            -- leaves a terminal status re-occupies its ORIGINAL accounts, so
+            -- only the accounts it reserved before are exempted: a new
+            -- destination of a retry is a real addition and is checked.
+            --
+            -- An unproven settlement (the targets of the row were NULL and
+            -- are written by the server) is a bookkeeping write, not a new
+            -- reservation, so it adds nothing.
+            SELECT a.acct, (n.reservation_at AT TIME ZONE v_tz)::date AS day, -1 AS delta
+              FROM new_rows n
+              CROSS JOIN LATERAL unnest(COALESCE(n.tiktok_reserved_account_ids, ARRAY[]::uuid[])) AS a(acct)
+             WHERE n.user_id = v_user.user_id
+               AND n.reservation_at IS NOT NULL
+               AND n.status IS DISTINCT FROM 'failed'
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_to_recordset(v_old)
+                   AS o2(id uuid, status text, reservation_rule_version smallint,
+                         tiktok_ids jsonb)
+                  WHERE o2.id = n.id
+                    AND (
+                      -- A retry that leaves a terminal status: only the
+                      -- accounts it reserved before are exempted.
+                      (o2.status = 'failed'
+                       AND a.acct = ANY (COALESCE(
+                             ARRAY(SELECT x::uuid
+                                     FROM jsonb_array_elements_text(o2.tiktok_ids) AS x),
+                             ARRAY[]::uuid[])))
+                      -- An unproven settlement: the targets are written by the
+                      -- server on a row that is not pending or scheduled, or
+                      -- on a queued retry.
+                      OR (o2.tiktok_ids IS NULL
+                          AND n.tiktok_reserved_account_ids IS NOT NULL
+                          AND (n.status IS NULL
+                               OR n.status NOT IN ('pending', 'scheduled')
+                               OR public.publish_request_is_retry(n)))
+                    ))
+          ) b
+         GROUP BY b.acct, b.day
+      ) d
+     WHERE d.delta > 0;
 
-      v_before := v_before + v_exempt;
-    END IF;
+    -- -----------------------------------------------------------------------
+    -- The limits of this user. An admin and an unlimited scope skip the
+    -- PLAN scopes only: the TikTok cap is enforced for every plan and for
+    -- every admin (decision 10).
+    -- -----------------------------------------------------------------------
+    SELECT e.max_posts_per_day, e.max_posts_per_month
+      INTO v_daily_limit, v_month_limit
+      FROM public.effective_user_quotas(v_user.user_id) e;
 
-    v_net := v_after - v_before;
+    v_is_admin := public.has_role(v_user.user_id, 'admin'::public.app_role);
 
-    IF v_net > 0 THEN
-      SELECT e.max_posts_per_day INTO v_limit
-        FROM public.effective_user_quotas(v_user.user_id) e;
+    -- -----------------------------------------------------------------------
+    -- The lock, in user order, and the count in a statement of its own.
+    --
+    -- Under READ COMMITTED each statement of a VOLATILE function takes a new
+    -- snapshot, so the count sees a row a competing transaction committed
+    -- while this one waited for the lock. The count includes this statement's
+    -- own rows, so the rule is: refuse when a bucket with a net increase now
+    -- holds more than its limit.
+    -- -----------------------------------------------------------------------
+    IF v_days IS NOT NULL OR v_months IS NOT NULL
+       OR (v_cap_enabled AND v_accounts IS NOT NULL) THEN
+      INSERT INTO public.user_quotas (user_id) VALUES (v_user.user_id)
+      ON CONFLICT (user_id) DO NOTHING;
+      PERFORM 1 FROM public.user_quotas WHERE user_id = v_user.user_id FOR UPDATE;
 
-      IF v_limit IS NOT NULL AND v_limit <> -1 THEN
-        v_day := (now() AT TIME ZONE v_tz)::date;
-        v_used := public.post_quota_usage(v_user.user_id, v_day, 'daily');
+      -- The plan name and the source of the limit, for the message.
+      SELECT uq.max_posts_per_day, uq.max_posts_per_month
+        INTO v_ov_day, v_ov_month
+        FROM public.user_quotas uq
+       WHERE uq.user_id = v_user.user_id;
 
-        IF v_used > v_limit THEN
-          RAISE EXCEPTION 'POST_QUOTA_DAILY_EXCEEDED: Daily post limit reached: your % plan allows % posts per day and % are already reserved for % (%). Choose another day or upgrade your plan.',
-            COALESCE(public.post_plan_name(v_user.user_id), 'current'), v_limit, v_used - v_net, v_day, v_tz
-            USING ERRCODE = '23514',
-                  DETAIL = jsonb_build_object(
-                    'allowed', false, 'mode', v_mode, 'scope', 'daily',
-                    'unlimited', false, 'limit_source', 'plan',
-                    'timezone', v_tz, 'timezone_source', 'profile',
-                    'requested', v_net,
-                    'daily', jsonb_build_object('limit', v_limit, 'used', v_used, 'day', v_day));
-        END IF;
+      SELECT sp.slug, sp.name INTO v_plan_slug, v_plan_name
+        FROM public.subscription_plans sp
+       WHERE sp.id = (
+         SELECT us.plan_id FROM public.user_subscriptions us
+          WHERE us.user_id = v_user.user_id AND us.status IN ('active', 'past_due')
+          ORDER BY us.current_period_end DESC NULLS LAST, us.created_at DESC, us.id DESC
+          LIMIT 1);
+
+      IF v_plan_slug IS NULL THEN
+        SELECT sp.slug, sp.name INTO v_plan_slug, v_plan_name
+          FROM public.subscription_plans sp
+         WHERE sp.slug = 'free'
+         LIMIT 1;
       END IF;
+
+      IF v_ov_day IS NOT NULL OR v_ov_month IS NOT NULL THEN
+        v_limit_source := 'override';
+      ELSIF v_plan_slug IS NOT NULL THEN
+        v_limit_source := 'plan';
+      ELSE
+        v_limit_source := 'fallback';
+      END IF;
+
+      SELECT preferred_timezone INTO v_raw_tz
+        FROM public.profiles WHERE id = v_user.user_id;
+      IF v_raw_tz IS NOT NULL
+         AND btrim(v_raw_tz) <> ''
+         AND v_tz = btrim(v_raw_tz) THEN
+        v_tz_source := 'profile';
+      ELSE
+        v_tz_source := 'default';
+      END IF;
+
+      -- The local day of this statement, for the scopes the statement did not
+      -- touch (the daily scope inside a monthly refusal, for instance).
+      v_today := (now() AT TIME ZONE v_tz)::date;
+
+      -- The daily buckets, in day order.
+      IF v_days IS NOT NULL AND NOT v_is_admin
+         AND v_daily_limit IS NOT NULL AND v_daily_limit <> -1 THEN
+        FOR v_i IN 1..coalesce(array_length(v_days, 1), 0) LOOP
+          v_day := v_days[v_i];
+          v_net := v_day_deltas[v_i];
+
+          v_used := public.post_quota_usage(v_user.user_id, v_day, 'daily');
+          v_used_before := v_used - v_net;
+
+          IF v_used > v_daily_limit THEN
+            RAISE EXCEPTION 'POST_QUOTA_DAILY_EXCEEDED: Daily post limit reached: your % allows % posts per day and % are already reserved for % (%). Choose another day or upgrade your plan.',
+              CASE WHEN v_limit_source = 'override' THEN 'account'
+                   ELSE COALESCE(v_plan_name, 'current') || ' plan' END,
+              v_daily_limit, v_used_before, v_day, v_tz
+              USING ERRCODE = '23514',
+                    DETAIL = jsonb_build_object(
+                      'allowed', false, 'mode', v_mode, 'scope', 'daily',
+                      'unlimited', false,
+                      'plan_slug', v_plan_slug, 'plan_name', v_plan_name,
+                      'limit_source', v_limit_source,
+                      'timezone', v_tz, 'timezone_source', v_tz_source,
+                      'requested', v_net,
+                      'daily', jsonb_build_object(
+                        'limit', v_daily_limit, 'used', v_used_before,
+                        'day', v_day,
+                        'resets_at', public.post_quota_next_local_midnight(v_tz, v_day)),
+                      'monthly', jsonb_build_object(
+                        'limit', v_month_limit,
+                        'used', public.post_quota_usage(v_user.user_id, v_day, 'monthly'),
+                        'month', to_char(v_day, 'YYYY-MM'),
+                        'resets_at', public.post_quota_next_local_midnight(
+                          v_tz, (date_trunc('month', v_day)::date + interval '1 month' - interval '1 day')::date)),
+                      'tiktok', '[]'::jsonb);
+          END IF;
+        END LOOP;
+      END IF;
+
+      -- The monthly buckets, in month order.
+      IF v_months IS NOT NULL AND NOT v_is_admin
+         AND v_month_limit IS NOT NULL AND v_month_limit <> -1 THEN
+        FOR v_i IN 1..coalesce(array_length(v_months, 1), 0) LOOP
+          v_month := v_months[v_i];
+          v_net := v_month_deltas[v_i];
+
+          v_used := public.post_quota_usage(v_user.user_id, v_month, 'monthly');
+          v_used_before := v_used - v_net;
+
+          IF v_used > v_month_limit THEN
+            RAISE EXCEPTION 'POST_QUOTA_MONTHLY_EXCEEDED: Monthly post limit reached: your % allows % posts per month and % are already reserved for % (%). Choose another month or upgrade your plan.',
+              CASE WHEN v_limit_source = 'override' THEN 'account'
+                   ELSE COALESCE(v_plan_name, 'current') || ' plan' END,
+              v_month_limit, v_used_before, to_char(v_month, 'YYYY-MM'), v_tz
+              USING ERRCODE = '23514',
+                    DETAIL = jsonb_build_object(
+                      'allowed', false, 'mode', v_mode, 'scope', 'monthly',
+                      'unlimited', false,
+                      'plan_slug', v_plan_slug, 'plan_name', v_plan_name,
+                      'limit_source', v_limit_source,
+                      'timezone', v_tz, 'timezone_source', v_tz_source,
+                      'requested', v_net,
+                      'daily', jsonb_build_object(
+                        'limit', v_daily_limit,
+                        'used', public.post_quota_usage(v_user.user_id, v_today, 'daily'),
+                        'day', v_today,
+                        'resets_at', public.post_quota_next_local_midnight(v_tz, v_today)),
+                      'monthly', jsonb_build_object(
+                        'limit', v_month_limit, 'used', v_used_before,
+                        'month', to_char(v_month, 'YYYY-MM'),
+                        'resets_at', public.post_quota_next_local_midnight(
+                          v_tz, (v_month + interval '1 month' - interval '1 day')::date)),
+                      'tiktok', '[]'::jsonb);
+          END IF;
+        END LOOP;
+      END IF;
+
+      -- The TikTok buckets, in (day, account) order. The cap is enforced for
+      -- every plan and every admin (decision 10).
+      IF v_cap_enabled AND v_accounts IS NOT NULL THEN
+        FOR v_i IN 1..coalesce(array_length(v_accounts, 1), 0) LOOP
+          v_account := v_accounts[v_i];
+          v_day := v_account_days[v_i];
+          v_net := v_account_deltas[v_i];
+
+          v_used := public.post_tiktok_daily_usage(v_user.user_id, v_account, v_day);
+          v_used_before := v_used - v_net;
+
+          IF v_used > v_cap_limit THEN
+            SELECT platform_username INTO v_handle
+              FROM public.social_accounts WHERE id = v_account;
+
+            RAISE EXCEPTION 'TIKTOK_DAILY_CAP_EXCEEDED: TikTok daily limit reached: @% can take % posts per day and % are already reserved for % (%). Choose another day or another TikTok account.',
+              COALESCE(v_handle, 'account'), v_cap_limit, v_used_before, v_day, v_tz
+              USING ERRCODE = '23514',
+                    DETAIL = jsonb_build_object(
+                      'allowed', false, 'mode', v_mode, 'scope', 'tiktok_daily',
+                      'unlimited', false,
+                      'plan_slug', v_plan_slug, 'plan_name', v_plan_name,
+                      'limit_source', v_limit_source,
+                      'timezone', v_tz, 'timezone_source', v_tz_source,
+                      'requested', v_net,
+                      'account_id', v_account,
+                      'account_handle', v_handle,
+                      'limit', v_cap_limit, 'used', v_used_before,
+                      'day', v_day,
+                      'resets_at', public.post_quota_next_local_midnight(v_tz, v_day),
+                      'daily', jsonb_build_object(
+                        'limit', v_daily_limit,
+                        'used', public.post_quota_usage(v_user.user_id, v_day, 'daily'),
+                        'day', v_day,
+                        'resets_at', public.post_quota_next_local_midnight(v_tz, v_day)),
+                      'monthly', jsonb_build_object(
+                        'limit', v_month_limit,
+                        'used', public.post_quota_usage(v_user.user_id, v_day, 'monthly'),
+                        'month', to_char(v_day, 'YYYY-MM'),
+                        'resets_at', public.post_quota_next_local_midnight(
+                          v_tz, (date_trunc('month', v_day)::date + interval '1 month' - interval '1 day')::date)),
+                      'tiktok', jsonb_build_array(jsonb_build_object(
+                        'account_id', v_account,
+                        'account_handle', v_handle,
+                        'limit', v_cap_limit, 'used', v_used_before,
+                        'day', v_day)));
+          END IF;
+        END LOOP;
+      END IF;
+
+      -- The lock row is written on every admission that passed a check. Under
+      -- REPEATABLE READ or SERIALIZABLE the snapshot cannot be refreshed, so a
+      -- transaction that waited on the row fails with a serialization error
+      -- instead of admitting on stale data.
+      UPDATE public.user_quotas SET updated_at = now() WHERE user_id = v_user.user_id;
     END IF;
   END LOOP;
 
@@ -1663,7 +2138,15 @@ DECLARE
   v_used  integer;
   v_new   uuid[];
   v_stored uuid[];
+  v_acct  uuid;
   v_handle text;
+  v_raw_tz text;
+  v_tz_source text := 'default';
+  v_plan_slug text;
+  v_plan_name text;
+  v_limit_source text := 'fallback';
+  v_ov_day integer;
+  v_ov_month integer;
 BEGIN
   SELECT * INTO v_post
     FROM public.posts
@@ -1678,67 +2161,132 @@ BEGIN
     RETURN jsonb_build_object('status', 'accepted');
   END IF;
 
-  -- The cap is enforced only in reservation mode and only when it is on.
-  IF public.post_quota_mode() <> 'reservation'
-     OR NOT COALESCE((public.post_tiktok_daily_cap_setting() ->> 'enabled')::boolean, false) THEN
-    RETURN jsonb_build_object('status', 'accepted');
-  END IF;
-
+  v_tz := public.post_quota_timezone(p_user_id);
+  v_day := (now() AT TIME ZONE v_tz)::date;
   v_stored := COALESCE(v_post.tiktok_reserved_account_ids, ARRAY[]::uuid[]);
 
-  -- The new destinations: a TikTok target that is not an original one. An
-  -- addition whose attempt failed is not an original destination either: it
-  -- was released with the failed post, so the account is checked again.
-  SELECT COALESCE(array_agg(a.id), ARRAY[]::uuid[]) INTO v_new
+  -- The new destinations: a TikTok target that is not an original one.
+  --
+  -- WHY an existing addition is NOT automatically exempt: the exemption of
+  -- §4.8 covers an addition whose attempt is still live on THIS day. An
+  -- addition on a post that has since failed was released with the failed
+  -- post, so the account is checked again, and an addition of an earlier day
+  -- is not an addition of today.
+  SELECT COALESCE(array_agg(a.id ORDER BY a.id), ARRAY[]::uuid[]) INTO v_new
     FROM public.social_accounts a
    WHERE a.id = ANY (p_account_ids)
      AND a.user_id = p_user_id
      AND a.platform = 'tiktok'
      AND NOT (a.id = ANY (v_stored))
-     AND NOT EXISTS (
-       SELECT 1 FROM public.post_tiktok_retry_additions x
-        WHERE x.post_id = p_post_id AND x.account_id = a.id
-          AND EXISTS (
-            SELECT 1 FROM public.platform_posts pp
-             WHERE pp.post_id = p_post_id
-               AND pp.social_account_id = a.id
-               AND pp.status = 'failed'));
+     AND NOT (
+       v_post.status IS DISTINCT FROM 'failed'
+       AND EXISTS (
+         SELECT 1 FROM public.post_tiktok_retry_additions x
+          WHERE x.post_id = p_post_id AND x.account_id = a.id
+            AND (
+              (x.reserved_at AT TIME ZONE v_tz)::date = v_day
+              OR EXISTS (
+                SELECT 1 FROM public.platform_posts pp
+                 WHERE pp.post_id = p_post_id
+                   AND pp.social_account_id = a.id
+                   AND pp.status = 'success'))));
 
-  IF cardinality(v_new) = 0 THEN
-    RETURN jsonb_build_object('status', 'accepted');
+  -- WHY the additions are recorded in BOTH modes: §4.8 line 325 requires the
+  -- record in both modes, and the dispatch allowlist of the claim reads it.
+  -- The cap is checked only in reservation mode and only when it is on, but
+  -- the record is written either way.
+  --
+  -- WHY the record is written only after the cap has passed: a refused
+  -- addition never became a reservation, so writing it would charge the
+  -- account for a destination the retry did not get.
+  IF public.post_quota_mode() = 'reservation'
+     AND cardinality(v_new) > 0
+     AND COALESCE((public.post_tiktok_daily_cap_setting() ->> 'enabled')::boolean, false) THEN
+    -- The lock: the same order as §4.5, the post row first and then the quota
+    -- row of the user.
+    INSERT INTO public.user_quotas (user_id) VALUES (p_user_id)
+    ON CONFLICT (user_id) DO NOTHING;
+    PERFORM 1 FROM public.user_quotas WHERE user_id = p_user_id FOR UPDATE;
+
+    SELECT (public.post_tiktok_daily_cap_setting() ->> 'limit')::integer INTO v_limit;
+
+    -- The source of the limit, for the answer of §4.8.
+    SELECT uq.max_posts_per_day, uq.max_posts_per_month
+      INTO v_ov_day, v_ov_month
+      FROM public.user_quotas uq
+     WHERE uq.user_id = p_user_id;
+
+    -- EVERY new destination is checked: the cap is a cap on the account, so a
+    -- second full account in the same statement is refused as well.
+    FOREACH v_acct IN ARRAY v_new LOOP
+      -- The usage is a scalar: the function returns the number, it is not a set
+      -- of rows, so it is read into a variable and not counted.
+      v_used := public.post_tiktok_daily_usage(p_user_id, v_acct, v_day);
+
+      IF v_used >= v_limit THEN
+        SELECT platform_username INTO v_handle
+          FROM public.social_accounts WHERE id = v_acct;
+
+        SELECT preferred_timezone INTO v_raw_tz
+          FROM public.profiles WHERE id = p_user_id;
+        IF v_raw_tz IS NOT NULL AND btrim(v_raw_tz) <> '' AND v_tz = btrim(v_raw_tz) THEN
+          v_tz_source := 'profile';
+        END IF;
+
+        SELECT sp.slug, sp.name INTO v_plan_slug, v_plan_name
+          FROM public.subscription_plans sp
+         WHERE sp.id = (
+           SELECT us.plan_id FROM public.user_subscriptions us
+            WHERE us.user_id = p_user_id AND us.status IN ('active', 'past_due')
+            ORDER BY us.current_period_end DESC NULLS LAST, us.created_at DESC, us.id DESC
+            LIMIT 1);
+
+        IF v_plan_slug IS NULL THEN
+          SELECT sp.slug, sp.name INTO v_plan_slug, v_plan_name
+            FROM public.subscription_plans sp
+           WHERE sp.slug = 'free'
+           LIMIT 1;
+        END IF;
+
+        IF v_ov_day IS NOT NULL OR v_ov_month IS NOT NULL THEN
+          v_limit_source := 'override';
+        ELSIF v_plan_slug IS NOT NULL THEN
+          v_limit_source := 'plan';
+        ELSE
+          v_limit_source := 'fallback';
+        END IF;
+
+        RETURN jsonb_build_object(
+          'status', 'refused',
+          'reason', 'tiktok_daily_cap',
+          'quota', jsonb_build_object(
+            'allowed', false, 'mode', public.post_quota_mode(), 'scope', 'tiktok_daily',
+            'unlimited', false, 'limit_source', v_limit_source,
+            'plan_slug', v_plan_slug, 'plan_name', v_plan_name,
+            'timezone', v_tz, 'timezone_source', v_tz_source,
+            'requested', cardinality(v_new),
+            'account_id', v_acct,
+            'account_handle', v_handle,
+            'limit', v_limit, 'used', v_used,
+            'day', v_day,
+            'resets_at', public.post_quota_next_local_midnight(v_tz, v_day),
+            'tiktok', jsonb_build_array(jsonb_build_object(
+              'account_id', v_acct,
+              'account_handle', v_handle,
+              'limit', v_limit, 'used', v_used, 'day', v_day))));
+      END IF;
+    END LOOP;
   END IF;
 
-  v_tz := public.post_quota_timezone(p_user_id);
-  v_day := (now() AT TIME ZONE v_tz)::date;
-
-  -- The lock: the same order as §4.5, the post row first and then the quota
-  -- row of the user.
-  INSERT INTO public.user_quotas (user_id) VALUES (p_user_id)
-  ON CONFLICT (user_id) DO NOTHING;
-  PERFORM 1 FROM public.user_quotas WHERE user_id = p_user_id FOR UPDATE;
-
-  SELECT (public.post_tiktok_daily_cap_setting() ->> 'limit')::integer INTO v_limit;
-
-  SELECT count(*)::integer INTO v_used
-    FROM public.post_tiktok_daily_usage(p_user_id, v_new[1], v_day);
-
-  IF v_used >= v_limit THEN
-    SELECT platform_username INTO v_handle
-      FROM public.social_accounts WHERE id = v_new[1];
-
-    RETURN jsonb_build_object(
-      'status', 'refused',
-      'reason', 'tiktok_daily_cap',
-      'quota', jsonb_build_object(
-        'allowed', false, 'mode', public.post_quota_mode(), 'scope', 'tiktok_daily',
-        'unlimited', false, 'limit_source', 'plan',
-        'timezone', v_tz, 'timezone_source', 'profile',
-        'requested', cardinality(v_new),
-        'tiktok', jsonb_build_array(jsonb_build_object(
-          'account_id', v_new[1],
-          'account_handle', v_handle,
-          'limit', v_limit, 'used', v_used, 'day', v_day))));
+  IF cardinality(v_new) > 0 THEN
+    INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
+    SELECT p_post_id, acct, now()
+      FROM unnest(v_new) AS acct
+    ON CONFLICT (post_id, account_id) DO UPDATE SET reserved_at = EXCLUDED.reserved_at;
   END IF;
+
+  -- The serialization bump of §4.5: the quota row was read under its lock.
+  UPDATE public.user_quotas SET updated_at = now() WHERE user_id = p_user_id;
 
   RETURN jsonb_build_object('status', 'accepted');
 END;
@@ -1768,6 +2316,7 @@ AS $$
 DECLARE
   v_post public.posts%ROWTYPE;
   v_res  timestamptz;
+  v_targets uuid[];
 BEGIN
   SELECT * INTO v_post
     FROM public.posts
@@ -1778,7 +2327,11 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  IF v_post.status IN ('processing', 'completed', 'failed') THEN
+  -- WHY a queued retry keeps its reservation: a retry goes back to the day the
+  -- post was reserved for, and a repair must not move it (Appendix A
+  -- r4805463538).
+  IF v_post.status IN ('processing', 'completed', 'failed')
+     OR public.publish_request_is_retry(v_post) THEN
     RETURN v_post.reservation_at;
   END IF;
 
@@ -1788,13 +2341,30 @@ BEGIN
     v_res := v_post.scheduled_at;
   ELSIF v_post.scheduled_at IS NOT NULL THEN
     v_res := now();
+  ELSIF EXISTS (SELECT 1 FROM public.tiktok_review_submissions s
+                 WHERE s.post_id = p_post_id) THEN
+    -- An unscheduled review post keeps the day it was created on: it was
+    -- written on that day, and a missing creation date falls back to now
+    -- (Appendix A r4805463492).
+    v_res := COALESCE(v_post.created_at, now());
   ELSE
     v_res := NULL;  -- parked
   END IF;
 
+  -- WHY the targets are recomputed: the row is written as if it were written
+  -- now, so it reserves the TikTok accounts it targets. A parked row keeps no
+  -- reservation and therefore no targets.
+  IF v_res IS NULL THEN
+    v_targets := v_post.tiktok_reserved_account_ids;
+  ELSE
+    v_targets := public.post_tiktok_targets(
+                   v_post.user_id, v_post.platforms, v_post.metadata);
+  END IF;
+
   UPDATE public.posts
      SET reservation_at = v_res,
-         reservation_rule_version = 2
+         reservation_rule_version = 2,
+         tiktok_reserved_account_ids = v_targets
    WHERE id = p_post_id;
 
   RETURN v_res;
@@ -1808,6 +2378,224 @@ ALTER FUNCTION public.post_repair_reservation(uuid) OWNER TO supabase_admin;
 REVOKE ALL ON FUNCTION public.post_repair_reservation(uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.post_repair_reservation(uuid) TO service_role;
 
+-- ---------------------------------------------------------------------------
+-- 7.6 The mode-gated review submission (Appendix A r4805463394)
+-- ---------------------------------------------------------------------------
+-- A scheduled review is a reservation of a publish time, so in reservation
+-- mode a review that was consented for a time in the past is a legitimate
+-- write: the consent exists and the reservation counts the day the post was
+-- written on. In creation_date mode the rule of today stands unchanged, so
+-- the lifecycle suite of the baseline stays exactly as green as it was.
+--
+-- The body is the baseline body of
+-- 20261002150000_tiktok_review_lifecycle.sql, with exactly one change: the
+-- schedule validation reads the mode in force.
+CREATE OR REPLACE FUNCTION public.tiktok_review_submit(
+  p_user_id uuid,
+  p_draft_id uuid,
+  p_expected_revision integer,
+  p_request_id uuid,
+  p_mode text,
+  p_scheduled_at timestamptz,
+  p_time_zone text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_existing public.tiktok_review_submissions%ROWTYPE;
+  v_draft public.tiktok_review_drafts%ROWTYPE;
+  v_settings jsonb;
+  v_disclose boolean;
+  v_your_brand boolean;
+  v_branded_content boolean;
+  v_submission_id uuid;
+  v_post_id uuid;
+  v_dispatch_state text;
+  v_post_status text;
+  v_metadata jsonb;
+BEGIN
+  -- 1. Idempotent replay: the same user + request_id returns the original
+  -- submission, never a second post.
+  SELECT * INTO v_existing
+  FROM public.tiktok_review_submissions s
+  WHERE s.user_id = p_user_id AND s.request_id = p_request_id;
+  IF FOUND THEN
+    IF v_existing.draft_id <> p_draft_id THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_REQUEST_REUSED' USING ERRCODE = 'P0001';
+    END IF;
+    RETURN jsonb_build_object(
+      'submission_id', v_existing.id,
+      'post_id', v_existing.post_id,
+      'mode', v_existing.mode,
+      'scheduled_at', v_existing.scheduled_at,
+      'dispatch_state', v_existing.dispatch_state,
+      'created', false
+    );
+  END IF;
+
+  -- 2. Lock the draft and validate the transition.
+  SELECT * INTO v_draft
+  FROM public.tiktok_review_drafts d
+  WHERE d.id = p_draft_id AND d.user_id = p_user_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_NOT_FOUND' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_draft.revision <> p_expected_revision THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_REVISION_CONFLICT' USING ERRCODE = 'P0001';
+  END IF;
+  -- A concurrent call with the same request_id may have committed while this
+  -- one waited on the row lock; replay its result instead of refusing.
+  SELECT * INTO v_existing
+  FROM public.tiktok_review_submissions s
+  WHERE s.user_id = p_user_id AND s.request_id = p_request_id;
+  IF FOUND THEN
+    IF v_existing.draft_id <> p_draft_id THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_REQUEST_REUSED' USING ERRCODE = 'P0001';
+    END IF;
+    RETURN jsonb_build_object(
+      'submission_id', v_existing.id,
+      'post_id', v_existing.post_id,
+      'mode', v_existing.mode,
+      'scheduled_at', v_existing.scheduled_at,
+      'dispatch_state', v_existing.dispatch_state,
+      'created', false
+    );
+  END IF;
+  IF v_draft.state <> 'pending_review' THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_INVALID_STATE' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_draft.media_file_id IS NULL THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_MEDIA_REQUIRED' USING ERRCODE = 'P0001';
+  END IF;
+  IF p_mode = 'scheduled' THEN
+    -- WHY the mode is read here: in reservation mode the publish time of a
+    -- review is the instant the reservation counts, and a review that was
+    -- consented for a time in the past is a legitimate write. In
+    -- creation_date mode the rule of today stands: a scheduled review may not
+    -- be consented for a time in the past.
+    IF p_scheduled_at IS NULL
+       OR (public.post_quota_mode() <> 'reservation' AND p_scheduled_at <= now()) THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+    END IF;
+  ELSIF p_mode = 'now' THEN
+    IF p_scheduled_at IS NOT NULL THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+  END IF;
+
+  -- 3. Build the published snapshot from the locked draft row, not from
+  -- handler input, so the published post is exactly the reviewed revision.
+  v_settings := COALESCE(v_draft.settings, '{}'::jsonb);
+  v_disclose := COALESCE(v_settings->'disclose' = 'true'::jsonb, false);
+  v_your_brand := COALESCE(v_settings->'yourBrand' = 'true'::jsonb, false);
+  v_branded_content := COALESCE(v_settings->'brandedContent' = 'true'::jsonb, false);
+
+  -- gen_random_uuid() is built into pg_catalog (PG13+), which is always on
+  -- the search path, so the pinned search_path needs no extensions schema.
+  v_submission_id := gen_random_uuid();
+  v_dispatch_state :=
+    CASE WHEN p_mode = 'scheduled' THEN 'scheduled' ELSE 'pending_dispatch' END;
+  v_post_status :=
+    CASE WHEN p_mode = 'scheduled' THEN 'scheduled' ELSE 'pending' END;
+
+  v_metadata := jsonb_build_object(
+    'selected_account_ids', jsonb_build_array(v_draft.social_account_id),
+    'schedule_timezone', p_time_zone,
+    'tiktok_review_submission_id', v_submission_id,
+    'tiktok_privacy_level', v_settings->>'privacy',
+    'tiktok_title', v_draft.caption,
+    'tiktok_allow_comment', COALESCE(v_settings->'allowComment' = 'true'::jsonb, false),
+    'tiktok_allow_duet', COALESCE(v_settings->'allowDuet' = 'true'::jsonb, false),
+    'tiktok_allow_stitch', COALESCE(v_settings->'allowStitch' = 'true'::jsonb, false),
+    'tiktok_ai_generated', COALESCE(v_settings->'aiGenerated' = 'true'::jsonb, false),
+    'tiktok_disclose_content', v_disclose,
+    'tiktok_your_brand', (v_disclose AND v_your_brand),
+    'tiktok_branded_content', (v_disclose AND v_branded_content)
+  );
+
+  INSERT INTO public.posts (
+    user_id, caption, platforms, media_file_ids, status, scheduled_at,
+    source, metadata
+  ) VALUES (
+    p_user_id,
+    v_draft.caption,
+    ARRAY['tiktok'],
+    ARRAY[v_draft.media_file_id],
+    v_post_status,
+    p_scheduled_at,
+    'tiktok_review',
+    v_metadata
+  )
+  RETURNING id INTO v_post_id;
+
+  -- 4. Consent receipt: bound to user, account, revision, media, settings and
+  -- the requested publish time.
+  INSERT INTO public.tiktok_review_submissions (
+    id, draft_id, user_id, social_account_id, revision, request_id,
+    post_id, mode, scheduled_at, time_zone, snapshot, consented_at, dispatch_state
+  ) VALUES (
+    v_submission_id,
+    v_draft.id,
+    p_user_id,
+    v_draft.social_account_id,
+    v_draft.revision,
+    p_request_id,
+    v_post_id,
+    p_mode,
+    p_scheduled_at,
+    p_time_zone,
+    jsonb_build_object(
+      'caption', v_draft.caption,
+      'media_file_id', v_draft.media_file_id,
+      'media_duration_sec', v_draft.media_duration_sec,
+      'settings', v_settings,
+      'social_account_id', v_draft.social_account_id,
+      'revision', v_draft.revision
+    ),
+    now(),
+    v_dispatch_state
+  );
+
+  -- 5. The draft is consumed.
+  UPDATE public.tiktok_review_drafts
+  SET state = 'submitted'
+  WHERE id = p_draft_id AND user_id = p_user_id;
+
+  RETURN jsonb_build_object(
+    'submission_id', v_submission_id,
+    'post_id', v_post_id,
+    'mode', p_mode,
+    'scheduled_at', p_scheduled_at,
+    'dispatch_state', v_dispatch_state,
+    'created', true
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)
+  TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 7.7 The browser writes to platform_posts are closed (Appendix A r4805463481)
+-- ---------------------------------------------------------------------------
+-- A browser may read its own platform_posts and delete the rows it no longer
+-- needs, but it may not write them. A row of platform_posts is the record of a
+-- publication: a forged row would let a caller claim a publication it never
+-- made, and a rewritten row would hide one it did. The publisher writes these
+-- rows with its own role, and the deletion a browser may still do removes the
+-- rows of its own posts only.
+DROP POLICY IF EXISTS "Users can insert own platform posts" ON public.platform_posts;
+DROP POLICY IF EXISTS "Users can update own platform posts" ON public.platform_posts;
+REVOKE INSERT, UPDATE ON TABLE public.platform_posts FROM anon, authenticated;
+
 -- ============================================================================
 -- 8. The triggers of §8
 -- ============================================================================
@@ -1816,7 +2604,7 @@ GRANT EXECUTE ON FUNCTION public.post_repair_reservation(uuid) TO service_role;
 --              trg_posts_a_guard_public_write
 --              trg_posts_drop_request_on_reschedule (existing)
 --              trg_posts_pin_publish_requested_at  (existing)
---              trg_posts_z_compute_reservation
+--              trg_zzz_posts_compute_reservation
 --   AFTER ROW:   trg_partner_post_scheduled         (existing)
 --   AFTER STATEMENT: trg_posts_admit_insert, trg_posts_admit_update
 --
@@ -1833,8 +2621,8 @@ CREATE TRIGGER trg_posts_a_guard_public_write
   FOR EACH ROW
   EXECUTE FUNCTION public.posts_guard_public_write();
 
-DROP TRIGGER IF EXISTS trg_posts_z_compute_reservation ON public.posts;
-CREATE TRIGGER trg_posts_z_compute_reservation
+DROP TRIGGER IF EXISTS trg_zzz_posts_compute_reservation ON public.posts;
+CREATE TRIGGER trg_zzz_posts_compute_reservation
   BEFORE INSERT OR UPDATE ON public.posts
   FOR EACH ROW
   EXECUTE FUNCTION public.posts_compute_reservation();
@@ -2039,7 +2827,15 @@ $$;
 COMMENT ON FUNCTION public.publish_request_is_retry(posts) IS
   'True when the post''s current request is a queued retry. The retry_request_at column is the authority; the metadata marker is read only for a row the backfill has not reached yet.';
 
+ALTER FUNCTION public.publish_request_is_retry(public.posts) OWNER TO supabase_admin;
 REVOKE ALL ON FUNCTION public.publish_request_is_retry(posts) FROM PUBLIC, anon, authenticated;
+-- WHY the browser roles may call it: the guard trigger is SECURITY INVOKER, so
+-- it runs as the role that issued the statement and needs to call this
+-- predicate to tell a queued retry from an ordinary row. The function is a
+-- pure test of the row it is handed and reads no table, so it discloses
+-- nothing a caller does not already hold.
+GRANT EXECUTE ON FUNCTION public.publish_request_is_retry(posts)
+  TO anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- 9.4 request_immediate_publish(): the column-based predicate (§4.7)
@@ -2304,6 +3100,8 @@ DECLARE
   v_blocked jsonb;
   v_processing_started_at timestamptz := clock_timestamp();
   v_admission jsonb;
+  v_additions uuid[];
+  v_allowlist uuid[];
 BEGIN
   IF p_post_id IS NULL OR p_user_id IS NULL OR p_action_claim_id IS NULL THEN
     RETURN jsonb_build_object('status', 'refused', 'reason', 'missing_argument');
@@ -2378,6 +3176,23 @@ BEGIN
     RETURN v_admission;
   END IF;
 
+  -- The dispatch allowlist: the accounts the row reserved and the accounts a
+  -- retry of it added. A retry that added a destination reserved it too, so
+  -- the union is the allowlist. NULL means "not proven": a row with no
+  -- reserved account and no addition has no allowlist at all.
+  SELECT COALESCE(array_agg(DISTINCT a.account_id ORDER BY a.account_id), ARRAY[]::uuid[])
+    INTO v_additions
+    FROM public.post_tiktok_retry_additions a
+   WHERE a.post_id = p_post_id;
+
+  IF v_post.tiktok_reserved_account_ids IS NULL AND cardinality(v_additions) = 0 THEN
+    v_allowlist := NULL;
+  ELSE
+    SELECT COALESCE(array_agg(DISTINCT x ORDER BY x), ARRAY[]::uuid[]) INTO v_allowlist
+      FROM unnest(COALESCE(v_post.tiktok_reserved_account_ids, ARRAY[]::uuid[])
+                  || v_additions) AS x;
+  END IF;
+
   -- The whole gate passed. Only now does the parent move to `processing`.
   UPDATE public.posts
      SET status = 'processing',
@@ -2395,7 +3210,7 @@ BEGIN
     'publish_requested_at', v_post.publish_requested_at,
     'retry_request_at', v_post.retry_request_at,
     'reservation_at', v_post.reservation_at,
-    'tiktok_reserved_account_ids', to_jsonb(v_post.tiktok_reserved_account_ids),
+    'tiktok_reserved_account_ids', to_jsonb(v_allowlist),
     'tiktok_allowlist_enforced',
       (public.post_quota_mode() = 'reservation'
        AND COALESCE((public.post_tiktok_daily_cap_setting() ->> 'enabled')::boolean, false))
@@ -2567,8 +3382,16 @@ DECLARE
   v_post public.posts%ROWTYPE;
   v_sub  public.tiktok_review_submissions%ROWTYPE;
   v_strict boolean := public.post_public_guard_enabled();
-  v_targets uuid[];
+  v_processing_started_at timestamptz;
+  v_additions uuid[];
+  v_allowlist uuid[];
+  v_is_review boolean := false;
+  v_review_scheduled boolean := false;
 BEGIN
+  -- WHY the stamp is taken once: the answer must carry the same instant the row
+  -- was stamped with, or the caller compares two different moments.
+  v_processing_started_at := clock_timestamp();
+
   SELECT * INTO v_post
     FROM public.posts
    WHERE id = p_post_id
@@ -2581,45 +3404,82 @@ BEGIN
   -- A TikTok review post: the dispatch state of its submission must allow a
   -- dispatch, and the row must still match what was consented.
   IF v_post.source IS NOT DISTINCT FROM 'tiktok_review' THEN
+    v_is_review := true;
+
     SELECT * INTO v_sub
       FROM public.tiktok_review_submissions s
      WHERE s.post_id = v_post.id
      ORDER BY s.revision DESC
      LIMIT 1;
 
-    IF NOT FOUND
-       OR v_sub.dispatch_state NOT IN ('scheduled', 'pending_dispatch', 'dispatching', 'publishing') THEN
+    IF NOT FOUND THEN
       RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
     END IF;
 
-    -- The consented schedule: an open post may not be moved to another time
-    -- than the one the owner consented to.
-    IF v_post.scheduled_at IS NOT NULL
-       AND v_sub.scheduled_at IS DISTINCT FROM v_post.scheduled_at THEN
-      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+    -- The dispatch state: a scheduled review waits for its time and an
+    -- immediate one waits for its dispatch. Any other state is not
+    -- dispatchable.
+    IF v_sub.mode = 'scheduled' THEN
+      v_review_scheduled := true;
+      IF v_sub.dispatch_state <> 'scheduled' THEN
+        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+      END IF;
+    ELSIF v_sub.mode = 'now' THEN
+      IF v_sub.dispatch_state <> 'pending_dispatch' THEN
+        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+      END IF;
+    ELSE
+      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
     END IF;
 
-    -- The consented account: the post must still target the account of the
-    -- submission.
-    IF v_post.platforms IS NOT NULL AND 'tiktok' = ANY (v_post.platforms) THEN
-      IF NOT (v_sub.social_account_id = ANY (
-             public.post_tiktok_targets(v_post.user_id, v_post.platforms, v_post.metadata))) THEN
+    -- The consented schedule: a scheduled review may not be moved to another
+    -- time than the one the owner consented to, and an immediate review may
+    -- not carry a schedule at all. The test is unconditional: a row whose
+    -- schedule was cleared is a mismatch, not a pass.
+    IF v_sub.mode = 'scheduled' THEN
+      IF v_sub.scheduled_at IS DISTINCT FROM v_post.scheduled_at THEN
+        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+      END IF;
+    ELSIF v_sub.mode = 'now' THEN
+      IF v_post.scheduled_at IS NOT NULL THEN
         RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
       END IF;
     END IF;
+
+    -- The consented account: the post must target exactly the account of the
+    -- submission and nothing else (Appendix A r4805463424).
+    IF v_post.platforms IS DISTINCT FROM ARRAY['tiktok'::text]
+       OR public.post_tiktok_targets(v_post.user_id, v_post.platforms, v_post.metadata)
+          IS DISTINCT FROM ARRAY[v_sub.social_account_id] THEN
+      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+    END IF;
+  END IF;
+
+  -- WHY a strict claim of a due schedule may not carry a request: the request
+  -- path and the due path disagree about the time, and a sweep that selected
+  -- the row before the request was accepted would claim a row the request
+  -- owns (Appendix A r4805463550).
+  IF v_strict
+     AND v_post.publish_requested_at IS NOT NULL
+     AND NOT (v_post.status IN ('pending', 'scheduled')
+              AND p_expected_publish_requested_at IS NOT NULL
+              AND v_post.publish_requested_at = p_expected_publish_requested_at) THEN
+    RETURN jsonb_build_object('status', 'refused', 'reason', 'request_mismatch');
   END IF;
 
   -- The accepted request: the row is pending or scheduled and its request
-  -- equals the expectation.
+  -- equals the expectation. A scheduled review is not covered: its time is
+  -- the consented one, and a request may not move it.
   IF v_post.status IN ('pending', 'scheduled')
      AND v_post.publish_requested_at IS NOT NULL
      AND p_expected_publish_requested_at IS NOT NULL
-     AND v_post.publish_requested_at = p_expected_publish_requested_at THEN
+     AND v_post.publish_requested_at = p_expected_publish_requested_at
+     AND NOT (v_is_review AND v_review_scheduled) THEN
     -- accepted
   ELSIF v_post.status IN ('pending', 'scheduled')
         AND COALESCE(p_expect_unscheduled, false)
         AND v_post.scheduled_at IS NULL
-        AND v_post.source IS NOT DISTINCT FROM 'tiktok_review' THEN
+        AND v_is_review THEN
     -- a review post without a schedule
   ELSIF v_post.status IN ('pending', 'scheduled')
         AND NOT COALESCE(p_expect_unscheduled, false)
@@ -2635,9 +3495,26 @@ BEGIN
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_claimable');
   END IF;
 
+  -- The dispatch allowlist: the accounts the row reserved and the accounts a
+  -- retry of it added. A retry that added a destination reserved it too, so
+  -- the union is the allowlist. NULL means "not proven": a row with no
+  -- reserved account and no addition has no allowlist at all.
+  SELECT COALESCE(array_agg(DISTINCT a.account_id ORDER BY a.account_id), ARRAY[]::uuid[])
+    INTO v_additions
+    FROM public.post_tiktok_retry_additions a
+   WHERE a.post_id = p_post_id;
+
+  IF v_post.tiktok_reserved_account_ids IS NULL AND cardinality(v_additions) = 0 THEN
+    v_allowlist := NULL;
+  ELSE
+    SELECT COALESCE(array_agg(DISTINCT x ORDER BY x), ARRAY[]::uuid[]) INTO v_allowlist
+      FROM unnest(COALESCE(v_post.tiktok_reserved_account_ids, ARRAY[]::uuid[])
+                  || v_additions) AS x;
+  END IF;
+
   UPDATE public.posts
      SET status = 'processing',
-         processing_started_at = clock_timestamp()
+         processing_started_at = v_processing_started_at
    WHERE id = p_post_id;
 
   RETURN jsonb_build_object(
@@ -2648,9 +3525,9 @@ BEGIN
     'scheduled_at', v_post.scheduled_at,
     'publish_requested_at', v_post.publish_requested_at,
     'retry_request_at', v_post.retry_request_at,
-    'processing_started_at', clock_timestamp(),
+    'processing_started_at', v_processing_started_at,
     'reservation_at', v_post.reservation_at,
-    'tiktok_reserved_account_ids', to_jsonb(v_post.tiktok_reserved_account_ids),
+    'tiktok_reserved_account_ids', to_jsonb(v_allowlist),
     'tiktok_allowlist_enforced',
       (public.post_quota_mode() = 'reservation'
        AND COALESCE((public.post_tiktok_daily_cap_setting() ->> 'enabled')::boolean, false))

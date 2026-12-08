@@ -41,7 +41,7 @@
 -- ---------------------------------------------------------------------------
 DROP TRIGGER IF EXISTS trg_posts_admit_update ON public.posts;
 DROP TRIGGER IF EXISTS trg_posts_admit_insert ON public.posts;
-DROP TRIGGER IF EXISTS trg_posts_z_compute_reservation ON public.posts;
+DROP TRIGGER IF EXISTS trg_zzz_posts_compute_reservation ON public.posts;
 DROP TRIGGER IF EXISTS trg_posts_a_guard_public_write ON public.posts;
 
 -- ---------------------------------------------------------------------------
@@ -60,7 +60,13 @@ DROP FUNCTION IF EXISTS public.post_quota_check_self(timestamptz, uuid);
 DROP FUNCTION IF EXISTS public.post_quota_check_service(uuid, timestamptz, uuid);
 DROP FUNCTION IF EXISTS public.post_quota_next_local_midnight(text, date);
 DROP FUNCTION IF EXISTS public.post_quota_usage_creation_date(uuid, text);
+-- The counting functions take the exclusion argument, so the four-argument
+-- form is the one that is live. The three-argument form is dropped as well:
+-- it is the shape an earlier build of PR 1 installed, and leaving it behind
+-- would keep an ambiguous overload alive.
+DROP FUNCTION IF EXISTS public.post_quota_usage(uuid, date, text, uuid);
 DROP FUNCTION IF EXISTS public.post_quota_usage(uuid, date, text);
+DROP FUNCTION IF EXISTS public.post_tiktok_daily_usage(uuid, uuid, date, uuid);
 DROP FUNCTION IF EXISTS public.post_tiktok_daily_usage(uuid, uuid, date);
 DROP FUNCTION IF EXISTS public.post_legacy_reservation(posts);
 DROP FUNCTION IF EXISTS public.post_plan_name(uuid);
@@ -173,8 +179,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.can_create_post(uuid) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.can_create_post(uuid) TO authenticated, service_role, anon;
+-- The access of the baseline: PUBLIC may execute it, and so may the browser
+-- roles. PR 1 took the PUBLIC right away; the rollback gives it back, because
+-- the baseline never took it away.
+GRANT EXECUTE ON FUNCTION public.can_create_post(uuid) TO PUBLIC, anon, authenticated, service_role;
 
 -- enforce_post_quota_on_insert: 20260823140300, unchanged.
 CREATE OR REPLACE FUNCTION public.enforce_post_quota_on_insert()
@@ -687,6 +695,258 @@ REVOKE ALL ON FUNCTION public.claim_post_action_processing(uuid, uuid, uuid, uui
 GRANT EXECUTE ON FUNCTION public.claim_post_action_processing(uuid, uuid, uuid, uuid[]) TO service_role;
 
 -- ---------------------------------------------------------------------------
+-- 8b. The review submission of the baseline (Appendix A r4805463394)
+-- ---------------------------------------------------------------------------
+-- The baseline body of 20261002150000_tiktok_review_lifecycle.sql, with the
+-- schedule validation of the baseline: a scheduled review may not be
+-- consented for a time in the past.
+CREATE OR REPLACE FUNCTION public.tiktok_review_submit(
+  p_user_id uuid,
+  p_draft_id uuid,
+  p_expected_revision integer,
+  p_request_id uuid,
+  p_mode text,
+  p_scheduled_at timestamptz,
+  p_time_zone text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_existing public.tiktok_review_submissions%ROWTYPE;
+  v_draft public.tiktok_review_drafts%ROWTYPE;
+  v_settings jsonb;
+  v_disclose boolean;
+  v_your_brand boolean;
+  v_branded_content boolean;
+  v_submission_id uuid;
+  v_post_id uuid;
+  v_dispatch_state text;
+  v_post_status text;
+  v_metadata jsonb;
+BEGIN
+  -- 1. Idempotent replay: the same user + request_id returns the original
+  -- submission, never a second post.
+  SELECT * INTO v_existing
+  FROM public.tiktok_review_submissions s
+  WHERE s.user_id = p_user_id AND s.request_id = p_request_id;
+  IF FOUND THEN
+    IF v_existing.draft_id <> p_draft_id THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_REQUEST_REUSED' USING ERRCODE = 'P0001';
+    END IF;
+    RETURN jsonb_build_object(
+      'submission_id', v_existing.id,
+      'post_id', v_existing.post_id,
+      'mode', v_existing.mode,
+      'scheduled_at', v_existing.scheduled_at,
+      'dispatch_state', v_existing.dispatch_state,
+      'created', false
+    );
+  END IF;
+
+  -- 2. Lock the draft and validate the transition.
+  SELECT * INTO v_draft
+  FROM public.tiktok_review_drafts d
+  WHERE d.id = p_draft_id AND d.user_id = p_user_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_NOT_FOUND' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_draft.revision <> p_expected_revision THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_REVISION_CONFLICT' USING ERRCODE = 'P0001';
+  END IF;
+  -- A concurrent call with the same request_id may have committed while this
+  -- one waited on the row lock; replay its result instead of refusing.
+  SELECT * INTO v_existing
+  FROM public.tiktok_review_submissions s
+  WHERE s.user_id = p_user_id AND s.request_id = p_request_id;
+  IF FOUND THEN
+    IF v_existing.draft_id <> p_draft_id THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_REQUEST_REUSED' USING ERRCODE = 'P0001';
+    END IF;
+    RETURN jsonb_build_object(
+      'submission_id', v_existing.id,
+      'post_id', v_existing.post_id,
+      'mode', v_existing.mode,
+      'scheduled_at', v_existing.scheduled_at,
+      'dispatch_state', v_existing.dispatch_state,
+      'created', false
+    );
+  END IF;
+  IF v_draft.state <> 'pending_review' THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_INVALID_STATE' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_draft.media_file_id IS NULL THEN
+    RAISE EXCEPTION 'TIKTOK_REVIEW_MEDIA_REQUIRED' USING ERRCODE = 'P0001';
+  END IF;
+  IF p_mode = 'scheduled' THEN
+    IF p_scheduled_at IS NULL OR p_scheduled_at <= now() THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+    END IF;
+  ELSIF p_mode = 'now' THEN
+    IF p_scheduled_at IS NOT NULL THEN
+      RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'TIKTOK_REVIEW_SCHEDULE_INVALID' USING ERRCODE = 'P0001';
+  END IF;
+
+  -- 3. Build the published snapshot from the locked draft row, not from
+  -- handler input, so the published post is exactly the reviewed revision.
+  v_settings := COALESCE(v_draft.settings, '{}'::jsonb);
+  v_disclose := COALESCE(v_settings->'disclose' = 'true'::jsonb, false);
+  v_your_brand := COALESCE(v_settings->'yourBrand' = 'true'::jsonb, false);
+  v_branded_content := COALESCE(v_settings->'brandedContent' = 'true'::jsonb, false);
+
+  -- gen_random_uuid() is built into pg_catalog (PG13+), which is always on
+  -- the search path, so the pinned search_path needs no extensions schema.
+  v_submission_id := gen_random_uuid();
+  v_dispatch_state :=
+    CASE WHEN p_mode = 'scheduled' THEN 'scheduled' ELSE 'pending_dispatch' END;
+  v_post_status :=
+    CASE WHEN p_mode = 'scheduled' THEN 'scheduled' ELSE 'pending' END;
+
+  v_metadata := jsonb_build_object(
+    'selected_account_ids', jsonb_build_array(v_draft.social_account_id),
+    'schedule_timezone', p_time_zone,
+    'tiktok_review_submission_id', v_submission_id,
+    'tiktok_privacy_level', v_settings->>'privacy',
+    'tiktok_title', v_draft.caption,
+    'tiktok_allow_comment', COALESCE(v_settings->'allowComment' = 'true'::jsonb, false),
+    'tiktok_allow_duet', COALESCE(v_settings->'allowDuet' = 'true'::jsonb, false),
+    'tiktok_allow_stitch', COALESCE(v_settings->'allowStitch' = 'true'::jsonb, false),
+    'tiktok_ai_generated', COALESCE(v_settings->'aiGenerated' = 'true'::jsonb, false),
+    'tiktok_disclose_content', v_disclose,
+    'tiktok_your_brand', (v_disclose AND v_your_brand),
+    'tiktok_branded_content', (v_disclose AND v_branded_content)
+  );
+
+  INSERT INTO public.posts (
+    user_id, caption, platforms, media_file_ids, status, scheduled_at,
+    source, metadata
+  ) VALUES (
+    p_user_id,
+    v_draft.caption,
+    ARRAY['tiktok'],
+    ARRAY[v_draft.media_file_id],
+    v_post_status,
+    p_scheduled_at,
+    'tiktok_review',
+    v_metadata
+  )
+  RETURNING id INTO v_post_id;
+
+  -- 4. Consent receipt: bound to user, account, revision, media, settings and
+  -- the requested publish time.
+  INSERT INTO public.tiktok_review_submissions (
+    id, draft_id, user_id, social_account_id, revision, request_id,
+    post_id, mode, scheduled_at, time_zone, snapshot, consented_at, dispatch_state
+  ) VALUES (
+    v_submission_id,
+    v_draft.id,
+    p_user_id,
+    v_draft.social_account_id,
+    v_draft.revision,
+    p_request_id,
+    v_post_id,
+    p_mode,
+    p_scheduled_at,
+    p_time_zone,
+    jsonb_build_object(
+      'caption', v_draft.caption,
+      'media_file_id', v_draft.media_file_id,
+      'media_duration_sec', v_draft.media_duration_sec,
+      'settings', v_settings,
+      'social_account_id', v_draft.social_account_id,
+      'revision', v_draft.revision
+    ),
+    now(),
+    v_dispatch_state
+  );
+
+  -- 5. The draft is consumed.
+  UPDATE public.tiktok_review_drafts
+  SET state = 'submitted'
+  WHERE id = p_draft_id AND user_id = p_user_id;
+
+  RETURN jsonb_build_object(
+    'submission_id', v_submission_id,
+    'post_id', v_post_id,
+    'mode', p_mode,
+    'scheduled_at', p_scheduled_at,
+    'dispatch_state', v_dispatch_state,
+    'created', true
+  );
+END;
+$$;
+
+-- The baseline carries no comment on this function, so the rollback removes
+-- the one PR 1 wrote.
+COMMENT ON FUNCTION public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text) IS NULL;
+
+REVOKE ALL ON FUNCTION public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)
+  TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 8c. The browser writes to platform_posts (Appendix A r4805463481)
+-- ---------------------------------------------------------------------------
+-- The baseline policies, exactly: a browser may write a result row of its own
+-- post, and PR 1 closed that door. The rollback opens it again.
+DROP POLICY IF EXISTS "Users can insert own platform posts" ON public.platform_posts;
+DROP POLICY IF EXISTS "Users can update own platform posts" ON public.platform_posts;
+
+CREATE POLICY "Users can insert own platform posts"
+  ON public.platform_posts FOR INSERT
+  WITH CHECK (EXISTS (
+    SELECT 1 FROM public.posts
+    WHERE posts.id = platform_posts.post_id
+    AND posts.user_id = auth.uid()
+  ));
+
+CREATE POLICY "Users can update own platform posts"
+ON public.platform_posts
+FOR UPDATE
+USING (EXISTS (
+  SELECT 1 FROM public.posts
+  WHERE posts.id = platform_posts.post_id
+  AND posts.user_id = auth.uid()
+));
+
+-- The table privileges of the baseline: a browser may write and delete its own
+-- result rows again.
+GRANT ALL ON TABLE public.platform_posts TO anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 8d. The comments of the baseline
+-- ---------------------------------------------------------------------------
+-- PR 1 rewrote the comment of every function it changed, and a comment is
+-- part of the catalog: the inventory digest of test 57 reads it. The comments
+-- below are the ones the catalog carried before PR 1, read from the catalog
+-- itself and not from the migration that installed the function.
+COMMENT ON FUNCTION public.can_create_post(uuid) IS
+  'True if under daily/monthly post limits from effective_user_quotas(). Admins always true.';
+
+COMMENT ON FUNCTION public.enforce_post_quota_on_insert() IS NULL;
+
+COMMENT ON FUNCTION public.partner_create_post(uuid, uuid, uuid, text, text[], uuid[], uuid[], timestamptz) IS NULL;
+
+COMMENT ON FUNCTION public.request_post_retry(uuid, uuid, uuid[]) IS
+  'The accepted retry contract, plus the exclusion of a YouTube upload that needs manual reconciliation or that already holds a receipt: such an upload may have created a video on the channel, so it is neither targeted nor deleted. A result whose publish outcome is unknown or cancelled is neither targeted nor deleted either, for the same reason: the provider may already hold the publication. The durable reasons live in post_retry_block_reason, so that every gate asks them the same way.';
+
+COMMENT ON FUNCTION public.request_immediate_publish(uuid, uuid) IS NULL;
+
+COMMENT ON FUNCTION public.posts_drop_request_on_reschedule() IS NULL;
+
+COMMENT ON FUNCTION public.publish_request_is_retry(timestamptz, jsonb) IS NULL;
+
+COMMENT ON FUNCTION public.claim_post_action_processing(uuid, uuid, uuid, uuid[]) IS
+  'Moves a post into processing for an agent action that holds its live lease, when every destination it names is still safe to publish to. The decision is made under the lock of the post, so a destination that became unsafe after the caller read its results refuses the publish instead of publishing it twice. A refusal changes nothing.';
+
+-- ---------------------------------------------------------------------------
 -- 9. The two settings rows
 -- ---------------------------------------------------------------------------
 DELETE FROM public.app_settings WHERE key = 'post_quota_rollout';
@@ -704,7 +964,7 @@ BEGIN
       SELECT 'trigger ' || tgname AS t
         FROM pg_trigger
        WHERE tgrelid = 'public.posts'::regclass
-         AND tgname IN ('trg_posts_a_guard_public_write', 'trg_posts_z_compute_reservation',
+         AND tgname IN ('trg_posts_a_guard_public_write', 'trg_zzz_posts_compute_reservation',
                         'trg_posts_admit_insert', 'trg_posts_admit_update')
       UNION ALL
       SELECT 'column ' || attname

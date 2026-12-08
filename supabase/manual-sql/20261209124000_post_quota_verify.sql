@@ -89,12 +89,22 @@ $classified$;
 -- ---------------------------------------------------------------------------
 -- 3. The count of the busiest user is an index scan, and the plan is kept
 -- ---------------------------------------------------------------------------
+-- The plan is really produced and really executed: the string of the query is
+-- not printed, the plan of the server is. The second run switches the
+-- sequential scan off, because on a table that holds a handful of rows the
+-- planner prefers a sequential scan and the index would never be exercised.
 DO $explain$
 DECLARE
   v_user uuid;
   v_day  date;
+  v_tz   text;
   v_plan text;
+  v_forced_plan text;
+  v_line text;
+  v_query text;
 BEGIN
+  v_tz := 'UTC';
+
   SELECT p.user_id INTO v_user
     FROM public.posts p
    GROUP BY p.user_id
@@ -102,24 +112,48 @@ BEGIN
    LIMIT 1;
 
   IF v_user IS NULL THEN
-    RAISE NOTICE 'post-quota verification: no posts, nothing to explain';
-    RETURN;
+    -- No post at all: the count is planned against a user that has none, so
+    -- the index is exercised even on an empty database.
+    v_user := '00000000-0000-0000-0000-000000000000'::uuid;
+    v_tz := public.post_quota_timezone(v_user);
+    v_day := (now() AT TIME ZONE v_tz)::date;
+    RAISE NOTICE 'post-quota verification: no posts, the plan is taken against an empty user';
+  ELSE
+    v_tz := public.post_quota_timezone(v_user);
+    v_day := (now() AT TIME ZONE v_tz)::date;
   END IF;
 
-  v_day := (now() AT TIME ZONE public.post_quota_timezone(v_user))::date;
+  -- The same shape as the count of §4.6, with the coarse bounds of §4.6.
+  v_query := format(
+    'SELECT count(*) FROM public.posts WHERE user_id = %L::uuid AND reservation_at IS NOT NULL AND status IS DISTINCT FROM ''failed'' AND reservation_at >= %L::timestamptz AND reservation_at < %L::timestamptz AND (reservation_at AT TIME ZONE %L)::date = %L::date',
+    v_user::text,
+    ((v_day::timestamp AT TIME ZONE 'UTC') - interval '15 hours')::text,
+    (((v_day + 1)::timestamp AT TIME ZONE 'UTC') + interval '15 hours')::text,
+    v_tz,
+    v_day::text);
 
   -- The plan of the count, kept as a record of the run.
-  SELECT array_agg(l) INTO v_plan
-    FROM (
-      SELECT format('EXPLAIN (ANALYZE, BUFFERS) %s',
-                    'SELECT count(*) FROM public.posts WHERE user_id = ''' || v_user::text
-                    || '''::uuid AND reservation_at IS NOT NULL AND status IS DISTINCT FROM ''failed'''
-                    || ' AND (reservation_at AT TIME ZONE ''' || public.post_quota_timezone(v_user)
-                    || ''')::date = ''' || v_day::text || '''') AS l
-    ) s;
+  FOR v_line IN EXECUTE format('EXPLAIN (ANALYZE, BUFFERS) %s', v_query) LOOP
+    v_plan := coalesce(v_plan, '') || v_line || E'\n';
+  END LOOP;
 
   RAISE NOTICE 'post-quota verification: the count of the busiest user (%) is planned by:', v_user;
   RAISE NOTICE '%', v_plan;
+
+  -- The same plan with the sequential scan switched off. This is the proof
+  -- that the index is the one the count walks on.
+  SET LOCAL enable_seqscan = off;
+
+  FOR v_line IN EXECUTE format('EXPLAIN (ANALYZE, BUFFERS) %s', v_query) LOOP
+    v_forced_plan := coalesce(v_forced_plan, '') || v_line || E'\n';
+  END LOOP;
+
+  RAISE NOTICE 'post-quota verification: the plan with the sequential scan switched off:';
+  RAISE NOTICE '%', v_forced_plan;
+
+  IF v_forced_plan NOT LIKE '%idx_posts_user_reservation%' THEN
+    RAISE EXCEPTION 'post-quota verification: the count of the busiest user does not walk on idx_posts_user_reservation: %', v_forced_plan;
+  END IF;
 END
 $explain$;
 
@@ -129,6 +163,7 @@ $explain$;
 DO $inventory$
 DECLARE
   v_rows integer;
+  v_blocking integer;
 BEGIN
   SELECT count(*) INTO v_rows
     FROM public.posts p
@@ -137,10 +172,28 @@ BEGIN
 
   RAISE NOTICE 'post-quota verification: % TikTok rows have unproven targets. PR 3b may not enable anything while this inventory is not empty.', v_rows;
 
+  -- The blocking subset: the rows PR 3b would touch the moment it enables
+  -- anything. A row that is being published, that is a queued retry, or that
+  -- was reserved in the last two days is settled by the code of PR 3b itself
+  -- and must be settled before the rollout, not after it.
+  SELECT count(*) INTO v_blocking
+    FROM public.posts p
+   WHERE p.tiktok_reserved_account_ids IS NULL
+     AND 'tiktok' = ANY (COALESCE(p.platforms, ARRAY[]::text[]))
+     AND (p.status = 'processing'
+          OR public.publish_request_is_retry(p)
+          OR p.reservation_at >= now() - interval '2 days');
+
+  RAISE NOTICE 'post-quota verification: % of those rows are in the enabling scope of PR 3b (being published, a queued retry, or reserved in the last two days).', v_blocking;
+
   IF v_rows > 0 THEN
     RAISE NOTICE 'post-quota verification: the rows are listed by id, so the settlement can find them:';
     RAISE NOTICE '%',
-      (SELECT string_agg(p.id::text || ' (status ' || p.status || ', source ' || p.source || ')', E'\n  ' ORDER BY p.id)
+      (SELECT string_agg(p.id::text
+                         || ' (status ' || COALESCE(p.status, 'NULL')
+                         || ', source ' || COALESCE(p.source, 'NULL')
+                         || ', reservation_at ' || COALESCE(p.reservation_at::text, 'NULL') || ')',
+                         E'\n  ' ORDER BY p.id)
          FROM public.posts p
         WHERE p.tiktok_reserved_account_ids IS NULL
           AND 'tiktok' = ANY (COALESCE(p.platforms, ARRAY[]::text[])));

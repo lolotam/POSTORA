@@ -238,6 +238,7 @@ DO $triggers$
 DECLARE
   v_missing text;
   v_names  text[];
+  v_before_names text[];
 BEGIN
   SELECT string_agg(t, ', ') INTO v_missing
     FROM (
@@ -246,10 +247,10 @@ BEGIN
                            WHERE tgrelid = 'public.posts'::regclass
                              AND tgname = 'trg_posts_a_guard_public_write')
       UNION ALL
-      SELECT 'trg_posts_z_compute_reservation'
+      SELECT 'trg_zzz_posts_compute_reservation'
         WHERE NOT EXISTS (SELECT 1 FROM pg_trigger
                            WHERE tgrelid = 'public.posts'::regclass
-                             AND tgname = 'trg_posts_z_compute_reservation')
+                             AND tgname = 'trg_zzz_posts_compute_reservation')
       UNION ALL
       SELECT 'trg_posts_admit_insert'
         WHERE NOT EXISTS (SELECT 1 FROM pg_trigger
@@ -293,8 +294,25 @@ BEGIN
   END IF;
 
   IF array_position(v_names, 'trg_posts_pin_publish_requested_at')
-       > array_position(v_names, 'trg_posts_z_compute_reservation') THEN
+       > array_position(v_names, 'trg_zzz_posts_compute_reservation') THEN
     RAISE EXCEPTION 'post-quota verification: the request pin must fire before the compute trigger';
+  END IF;
+
+  -- The compute trigger is the LAST BEFORE ROW trigger on posts, and not only
+  -- among the triggers of PR 1: the review guard of the TikTok lifecycle sorts
+  -- between them, and the compute trigger has to see the result of every other
+  -- BEFORE ROW trigger. Postgres fires same-kind triggers in name order, so the
+  -- name carries the order.
+  SELECT array_agg(tgname ORDER BY tgname) INTO v_before_names
+    FROM pg_trigger
+   WHERE tgrelid = 'public.posts'::regclass
+     AND NOT tgisinternal
+     AND (tgtype & 3) = 3;
+
+  IF v_before_names IS NULL
+     OR v_before_names[cardinality(v_before_names)] <> 'trg_zzz_posts_compute_reservation' THEN
+    RAISE EXCEPTION 'post-quota verification: the compute trigger must be the last BEFORE ROW trigger on posts, found: %',
+      v_before_names;
   END IF;
 END
 $triggers$;
@@ -325,5 +343,100 @@ BEGIN
   END IF;
 END
 $additions$;
+
+-- ---------------------------------------------------------------------------
+-- 8. The mode-gated review submission (Appendix A r4805463394)
+-- ---------------------------------------------------------------------------
+-- The function is the baseline one with a mode-aware schedule validation, so
+-- its shape and its access are the baseline ones: an invoker function that
+-- only the server may call.
+DO $review_submit$
+DECLARE
+  v_oid oid;
+BEGIN
+  v_oid := 'public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)'::regprocedure;
+
+  IF (SELECT prosecdef FROM pg_proc WHERE oid = v_oid) THEN
+    RAISE EXCEPTION 'post-quota verification: tiktok_review_submit must be SECURITY INVOKER';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1
+                    FROM pg_proc p, unnest(p.proconfig) AS c
+                   WHERE p.oid = v_oid
+                     AND c = 'search_path=public, pg_temp') THEN
+    RAISE EXCEPTION 'post-quota verification: tiktok_review_submit must pin search_path=public, pg_temp';
+  END IF;
+
+  -- A browser may not call it: the review is written by the server.
+  IF has_function_privilege('anon', 'public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'post-quota verification: a browser role may execute tiktok_review_submit';
+  END IF;
+
+  IF NOT has_function_privilege('service_role', 'public.tiktok_review_submit(uuid, uuid, integer, uuid, text, timestamptz, text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'post-quota verification: the server may not execute tiktok_review_submit';
+  END IF;
+END
+$review_submit$;
+
+-- ---------------------------------------------------------------------------
+-- 9. The browser writes to platform_posts are closed (Appendix A r4805463481)
+-- ---------------------------------------------------------------------------
+DO $platform_posts$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_policies
+              WHERE schemaname = 'public'
+                AND tablename = 'platform_posts'
+                AND policyname IN ('Users can insert own platform posts',
+                                   'Users can update own platform posts')) THEN
+    RAISE EXCEPTION 'post-quota verification: the browser write policies of platform_posts are still installed';
+  END IF;
+
+  IF has_table_privilege('anon', 'public.platform_posts', 'INSERT')
+     OR has_table_privilege('anon', 'public.platform_posts', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.platform_posts', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.platform_posts', 'UPDATE') THEN
+    RAISE EXCEPTION 'post-quota verification: a browser role may write platform_posts';
+  END IF;
+
+  -- The read and the delete stay: a browser may see its own publications and
+  -- may remove the rows it no longer needs.
+  IF NOT has_table_privilege('authenticated', 'public.platform_posts', 'SELECT')
+     OR NOT has_table_privilege('authenticated', 'public.platform_posts', 'DELETE') THEN
+    RAISE EXCEPTION 'post-quota verification: a browser role may not read or delete platform_posts any more';
+  END IF;
+END
+$platform_posts$;
+
+-- ---------------------------------------------------------------------------
+-- 10. The counting functions take the exclusion argument
+-- ---------------------------------------------------------------------------
+DO $usage$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc
+                  WHERE oid = 'public.post_quota_usage(uuid, date, text, uuid)'::regprocedure) THEN
+    RAISE EXCEPTION 'post-quota verification: post_quota_usage(uuid, date, text, uuid) is missing';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_proc
+                  WHERE oid = 'public.post_tiktok_daily_usage(uuid, uuid, date, uuid)'::regprocedure) THEN
+    RAISE EXCEPTION 'post-quota verification: post_tiktok_daily_usage(uuid, uuid, date, uuid) is missing';
+  END IF;
+
+  -- The three-argument forms are gone: a fourth argument with a default would
+  -- make every three-argument call ambiguous.
+  IF EXISTS (SELECT 1 FROM pg_proc
+              WHERE pronamespace = 'public'::regnamespace
+                AND proname = 'post_quota_usage' AND pronargs = 3) THEN
+    RAISE EXCEPTION 'post-quota verification: the three-argument form of post_quota_usage is still installed';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_proc
+              WHERE pronamespace = 'public'::regnamespace
+                AND proname = 'post_tiktok_daily_usage' AND pronargs = 3) THEN
+    RAISE EXCEPTION 'post-quota verification: the three-argument form of post_tiktok_daily_usage is still installed';
+  END IF;
+END
+$usage$;
 
 NOTIFY pgrst, 'reload schema';

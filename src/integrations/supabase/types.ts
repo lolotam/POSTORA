@@ -14858,6 +14858,7 @@ export type Database = {
         Args: { p_user_id: string }
         Returns: string | null
       }
+      post_public_guard_enabled: { Args: Record<PropertyKey, never>; Returns: boolean }
       post_quota_check_self: {
         Args: {
           p_at: string | null
@@ -14890,7 +14891,12 @@ export type Database = {
         Returns: string
       }
       post_quota_usage: {
-        Args: { p_user_id: string; p_day: string; p_scope: string }
+        Args: {
+          p_user_id: string
+          p_day: string
+          p_scope: string
+          p_exclude_post_id?: string
+        }
         Returns: number
       }
       post_quota_usage_creation_date: {
@@ -14910,6 +14916,7 @@ export type Database = {
           p_user_id: string
           p_account_id: string
           p_day: string
+          p_exclude_post_id?: string
         }
         Returns: number
       }
