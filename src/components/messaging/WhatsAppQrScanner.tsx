@@ -8,6 +8,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
 import {
   WHATSAPP_OPERATION_IN_PROGRESS,
+  isDirectQrAccountNotFoundError,
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
 import {
@@ -107,6 +108,22 @@ interface QrStatusAnswer {
   qr_source?: "stored" | "issued";
   /** Pre-issuance stored QR snapshot when a skipped refresh returns an issued code. */
   qr_stored?: string | null;
+}
+
+/** The answer of a status poll, with the fields the bridge adds to it. */
+type QrStatusPayload = QrStatusAnswer & { error?: string; expected_last4?: string | null };
+
+/**
+ * The fences an answer must pass before it may reach the scanner.
+ *
+ * The attempt the poll was issued in, and the account and the session that are
+ * on screen right now.
+ */
+interface PollFence {
+  /** The attempt the poll was issued in; a newer attempt invalidates it. */
+  generation: number;
+  /** Whether the answer still belongs to the account and the session on screen. */
+  isStale: () => boolean;
 }
 
 /**
@@ -356,6 +373,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     if (completionTimer.current !== null) {
       window.clearTimeout(completionTimer.current);
       completionTimer.current = null;
+      // The completion was armed but never reported, so the owner may still be
+      // waiting for it and the next poll is allowed to arm it again. A completion
+      // that already fired has no pending timer, so it stays reported and is
+      // never reported twice.
+      completionReported.current = false;
     }
   }, []);
 
@@ -515,6 +537,39 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     }, SKIPPED_REFRESH_BACKOFF_MS[attempt]);
   }, []);
 
+  // The session is gone. Every way of learning that lands here: the bridge's
+  // terminal answer and its missing-account refusal. Nothing may report the
+  // connection as complete, and no later poll may wait for a scan.
+  const applyTerminalMissingSession = useCallback((effectRunId: number) => {
+    // A completion armed by an earlier "open" is dropped, and no later one is
+    // armed.
+    cancelCompletionTimer();
+    completionReported.current = false;
+    // The terminal answer invalidates every poll already issued for this run: an
+    // overlapping answer that lands later must not replace this state, and must
+    // not arm a completion of its own.
+    pollGeneration.current += 1;
+    clearPollingTimers(effectRunId);
+    clearSkippedRefreshRetry();
+    storedQrRef.current = null;
+    pinnedQrRef.current = null;
+    const terminalStatus: QrStatus = { qr: null, state: "instance_not_found", expectedLast4: null };
+    statusRef.current = terminalStatus;
+    setStatus(terminalStatus);
+    setError(null);
+  }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry]);
+
+  /**
+   * Whether the answer still belongs to the account and the session on screen,
+   * and to the attempt it was issued in.
+   *
+   * A previous account, an ended session, and an abandoned attempt all fence an
+   * answer out, so they share one name.
+   */
+  const isFencedOut = useCallback((fence: PollFence): boolean => (
+    fence.isStale() || fence.generation !== pollGeneration.current
+  ), []);
+
   const pollStatus = useCallback(async (refreshQr = false): Promise<PollAnswer | null> => {
     const effectRunId = pollingEffectRun.current;
     const generation = pollGeneration.current;
@@ -533,14 +588,30 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // A signed-out owner has no session to poll under, so no request is sent for it.
     if (startedSignedOut) return null;
     const sequence = ++pollSequence.current;
-    let invokeResult: { data: (QrStatusAnswer & { error?: string; expected_last4?: string | null }) | null; error: { message?: string } | null } | null | undefined;
+    // The fences this answer must pass: the attempt it was issued in, and the
+    // account and the session that are on screen.
+    const fence: PollFence = { generation, isStale };
+    // The account row was deleted: the bridge refuses the poll with 404 and its
+    // own text. That refusal is terminal, and it lands even when it is older than
+    // a newer answer, because a missing session is a fact and not a race between
+    // answers. Reading the refusal body waits, so the fences are checked again
+    // once it has been read.
+    const applyMissingSessionIfRefused = async (outcome: { data?: unknown; error?: unknown }) => {
+      if (!await isDirectQrAccountNotFoundError(outcome)) return false;
+      if (isFencedOut(fence)) return false;
+      lastAppliedPollSequence.current = Math.max(lastAppliedPollSequence.current, sequence);
+      applyTerminalMissingSession(effectRunId);
+      return true;
+    };
+    let invokeResult: { data: QrStatusPayload | null; error: { message?: string } | null } | null | undefined;
     try {
       invokeResult = await supabase.functions.invoke("whatsapp-evolution-bridge", {
         body: { action: "get_qr_status", social_account_id: targetAccountId, refresh_qr: refreshQr },
       });
     } catch (err) {
-      if (isStale()) return null;
-      if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+      if (isFencedOut(fence)) return null;
+      if (await applyMissingSessionIfRefused({ data: null, error: err })) return { skipped: false };
+      if (sequence <= lastAppliedPollSequence.current) return null;
       // A failure is not an answer: it does not move the applied watermark, so a
       // terminal answer that is still in flight can still land and cancel the
       // completion. It only invalidates the answers older than it.
@@ -552,10 +623,12 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       throw err;
     }
-    if (isStale()) return null;
-    if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+    if (isFencedOut(fence)) return null;
+
     const { data, error: invokeError } = invokeResult ?? { data: null, error: null };
     if (invokeError || !data || data.error) {
+      if (await applyMissingSessionIfRefused({ data, error: invokeError })) return { skipped: false };
+      if (sequence <= lastAppliedPollSequence.current) return null;
       if (sequence <= lastFailedPollSequence.current) return null;
       lastFailedPollSequence.current = sequence;
       const message = invokeError?.message || data?.error || statusFallbackRef.current;
@@ -565,30 +638,19 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       throw new Error(message);
     }
-    // A valid answer older than a newer failure is dropped: the failure is the newer
-    // news. The terminal answer is the exception — the session is gone, so nothing
-    // may keep waiting for a scan.
-    if (sequence <= lastFailedPollSequence.current && data.state !== "instance_not_found") return null;
-    lastAppliedPollSequence.current = sequence;
+    // The session is gone. The terminal answer lands even when it is older than a
+    // newer one, so it is read before the sequence watermarks: the missing session
+    // is a fact and not a race between answers.
     if (data.state === "instance_not_found") {
-      // The session is gone, so nothing may report it as connected: a completion
-      // armed by an earlier "open" is dropped, and no later one is armed.
-      cancelCompletionTimer();
-      completionReported.current = false;
-      // The terminal answer invalidates every poll already issued for this run: an
-      // overlapping answer that lands later must not replace this state, and must
-      // not arm a completion of its own.
-      pollGeneration.current += 1;
-      clearPollingTimers(effectRunId);
-      clearSkippedRefreshRetry();
-      storedQrRef.current = null;
-      pinnedQrRef.current = null;
-      const terminalStatus: QrStatus = { qr: null, state: "instance_not_found", expectedLast4: null };
-      statusRef.current = terminalStatus;
-      setStatus(terminalStatus);
-      setError(null);
+      lastAppliedPollSequence.current = Math.max(lastAppliedPollSequence.current, sequence);
+      applyTerminalMissingSession(effectRunId);
       return { skipped: false };
     }
+    // A valid answer older than a newer failure is dropped: the failure is the newer
+    // news. The terminal answer is the exception, and it was read above.
+    if (sequence <= lastAppliedPollSequence.current) return null;
+    if (sequence <= lastFailedPollSequence.current) return null;
+    lastAppliedPollSequence.current = sequence;
     const meaning = readAnswer(data, refreshQr, {
       storedQr: storedQrRef.current,
       pinned: pinnedQrRef.current,
@@ -611,6 +673,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       // ends before the timer fires must not report the connection as complete.
       const completionEpoch = authSessionEpochRef.current;
       completionTimer.current = window.setTimeout(() => {
+        // The timer has fired: there is nothing left to cancel, so a later
+        // teardown must not treat the completion as still pending.
+        completionTimer.current = null;
         if (authSessionSignedOutRef.current) return;
         if (authSessionEpochRef.current !== completionEpoch) return;
         onCompleteRef.current();
@@ -620,11 +685,12 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // the one nobody can scan any more.
     if (refreshQr && meaning.fresh) restartQrClock();
     return { skipped: refreshQr && !meaning.fresh };
-  }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry, isStaleAccount, isStaleAuthSession, restartQrClock, socialAccountId]);
+  }, [applyTerminalMissingSession, isFencedOut, isStaleAccount, isStaleAuthSession, restartQrClock, socialAccountId]);
 
-  // The polling and countdown intervals of a run. They are installed by the polling
-  // effect and installed again when a reconnect brings the scanner back to life, so
-  // a fresh code is never shown without a polling timer behind it.
+  // The polling and countdown intervals of a run. They are installed by the
+  // scanner's layout effect and installed again when a reconnect brings the
+  // scanner back to life, so a fresh code is never shown without a polling timer
+  // behind it.
   const installPollingTimers = useCallback((effectRunId: number) => {
     if (pollTimerRef.current === null || pollTimerRef.current.runId !== effectRunId) {
       if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current.id);
@@ -681,24 +747,29 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     restartQrClock();
   }, [cancelCompletionTimer, clearSkippedRefreshRetry, restartQrClock, socialAccountId]);
 
-  useEffect(() => {
-    const effectRunId = ++pollingEffectRun.current;
-    void pollStatus();
-    installPollingTimers(effectRunId);
-    return () => {
-      // Invalidate any in-flight poll from this account/effect run before the next run installs timers.
-      pollGeneration.current += 1;
-      clearPollingTimers(effectRunId);
-    };
-  }, [clearPollingTimers, installPollingTimers, pollStatus]);
-
-  // Closing the popup unmounts the scanner: a completion still pending, or a poll answer
-  // still in flight, belongs to that closed popup and must not close a newer one.
-  // The teardown runs in the layout phase, so it takes effect in the same commit that
-  // removes the scanner: an answer that settles in the window before the passive
-  // cleanup would otherwise still see a mounted scanner and act on it.
+  // The scanner's mounting, and the polling and countdown intervals that belong
+  // to it, share one lifecycle owner in the layout phase.
+  //
+  // React 18 hides a mounted subtree when a <Suspense> boundary above it
+  // suspends: the layout cleanups run without an unmount, and the reveal runs
+  // the layout setups again. A passive effect is not re-run by that reveal, so an
+  // owner that installed its intervals from a passive effect would come back
+  // with dead timers and a scanner that never polls again. The layout phase owns
+  // both halves of the lifecycle, so a hide stops the intervals and a reveal
+  // installs them again.
+  //
+  // The teardown runs in the layout phase for the same reason it always did: an
+  // answer that settles in the window before the deferred passive cleanup would
+  // otherwise still see a mounted scanner and act on it.
   useLayoutEffect(() => {
     isMounted.current = true;
+    const effectRunId = ++pollingEffectRun.current;
+    // A session that was already reported gone is not polled again: the owner has
+    // to restart the setup.
+    if (statusRef.current.state !== "instance_not_found") {
+      void pollStatus();
+      installPollingTimers(effectRunId);
+    }
     return () => {
       isMounted.current = false;
       cancelCompletionTimer();
@@ -709,7 +780,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       stopPollingTimers();
       pollGeneration.current += 1;
     };
-  }, [cancelCompletionTimer, clearSkippedRefreshRetry, stopPollingTimers]);
+  }, [cancelCompletionTimer, clearSkippedRefreshRetry, installPollingTimers, pollStatus, stopPollingTimers]);
 
   const refreshQr = async () => {
     // The session is gone: there is nothing left to renew, and a renewal would
