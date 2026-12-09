@@ -22,9 +22,11 @@
 --     r4805463405, r4805463416, r4805463447), and the refusals with the guard
 --     off (L26b)
 --   M the finite limits (Plan section 5)
---   N the TikTok daily cap and the retry admission, and the trusted stamps of
---     an unclassified legacy row (N33-N39)
---   O the claim, the review consent and the allowlist
+--   N the TikTok daily cap and the retry admission, the trusted stamps of
+--     an unclassified legacy row (N33-N39), and the released additions of a
+--     failed post (N40-N44)
+--   O the claim, the review consent, the allowlist and the log of every
+--     refusal (O15-O19)
 --   P the legacy classification and the repair path
 --   Q the publish request and the partner outbox
 --
@@ -134,7 +136,11 @@ VALUES
   -- The two accounts of the inert case: the retry adds the second one, so the
   -- reservation mode WOULD lock and write the quota row.
   ('d2000000-0000-4000-8000-00000000000c', 'd1000000-0000-4000-8000-00000000000d', 'tiktok', 'tt-12', 'inert_one', 'fixture-token', true),
-  ('d2000000-0000-4000-8000-00000000000d', 'd1000000-0000-4000-8000-00000000000d', 'tiktok', 'tt-13', 'inert_two', 'fixture-token', true);
+  ('d2000000-0000-4000-8000-00000000000d', 'd1000000-0000-4000-8000-00000000000d', 'tiktok', 'tt-13', 'inert_two', 'fixture-token', true),
+  -- The fresh accounts of the cap user: their day is empty, so the refusal
+  -- cases of the O block have a destination that is not full.
+  ('d2000000-0000-4000-8000-000000000011', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-17', 'claim_fresh', 'fixture-token', true),
+  ('d2000000-0000-4000-8000-000000000012', 'd1000000-0000-4000-8000-00000000000a', 'tiktok', 'tt-18', 'claim_fresh_two', 'fixture-token', true);
 
 -- ===========================================================================
 -- The server-side cases
@@ -1394,6 +1400,159 @@ END
 $legacy_retry$;
 
 -- ===========================================================================
+-- N (continued 2). The released additions of a failed post
+--
+-- §4.8 releases the addition of a retry when the post ends failed. A retry
+-- that does not select that destination again must not leave the addition
+-- behind: the row would go on counting the destination against the daily cap,
+-- and the claim would go on allowing it.
+--
+-- The cases below are the two halves of that rule. A destination that was
+-- never published is released, and a destination that WAS published keeps its
+-- addition, because that addition is the evidence of the publication and the
+-- day of that publication may not be spent twice.
+-- ===========================================================================
+DO $released$
+DECLARE
+  u_rel uuid := 'd1000000-0000-4000-8000-00000000000e';
+  acct_rel_a uuid := 'd2000000-0000-4000-8000-00000000000e';
+  acct_rel_b uuid := 'd2000000-0000-4000-8000-00000000000f';
+  p_rel uuid := 'd3000000-0000-4000-8000-0000000000e1';
+  p_rel2 uuid := 'd3000000-0000-4000-8000-0000000000e2';
+  v_result jsonb;
+  v_today date;
+  v_expected timestamptz;
+  v_ids uuid[];
+BEGIN
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  v_today := (now() AT TIME ZONE 'UTC')::date;
+
+  INSERT INTO auth.users (id, email)
+  VALUES ('d1000000-0000-4000-8000-00000000000e', 'post-quota-n@example.invalid');
+
+  INSERT INTO public.user_quotas
+    (user_id, max_posts_per_day, max_posts_per_month, max_media_uploads_per_day)
+  VALUES ('d1000000-0000-4000-8000-00000000000e', -1, -1, -1)
+  ON CONFLICT (user_id) DO UPDATE SET
+    max_posts_per_day = EXCLUDED.max_posts_per_day,
+    max_posts_per_month = EXCLUDED.max_posts_per_month,
+    max_media_uploads_per_day = EXCLUDED.max_media_uploads_per_day;
+
+  INSERT INTO public.social_accounts
+    (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+  VALUES
+    ('d2000000-0000-4000-8000-00000000000e', 'd1000000-0000-4000-8000-00000000000e',
+     'tiktok', 'tt-14', 'released_one', 'fixture-token', true),
+    ('d2000000-0000-4000-8000-00000000000f', 'd1000000-0000-4000-8000-00000000000e',
+     'tiktok', 'tt-15', 'released_two', 'fixture-token', true);
+
+  -- -----------------------------------------------------------------------
+  -- The retry that adds a destination
+  -- -----------------------------------------------------------------------
+  -- The post: a TikTok post of the first account that ends failed.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_rel, u_rel, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_rel_a)));
+  UPDATE public.posts SET status = 'failed' WHERE id = p_rel;
+
+  ASSERT (SELECT tiktok_reserved_account_ids = ARRAY[acct_rel_a]::uuid[]
+            FROM public.posts WHERE id = p_rel),
+    'N40a the failed post keeps its original TikTok destination';
+
+  v_result := public.request_post_retry(p_rel, u_rel, ARRAY[acct_rel_a, acct_rel_b]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N40b the retry that adds a destination is accepted: ' || v_result::text;
+
+  ASSERT EXISTS (SELECT 1 FROM public.post_tiktok_retry_additions
+                  WHERE post_id = p_rel AND account_id = acct_rel_b),
+    'N40c the retry records the destination it added';
+
+  ASSERT public.post_tiktok_daily_usage(u_rel, acct_rel_b, v_today) = 1,
+    'N40d the added destination is counted against the day';
+
+  -- The retry fails completely: the post is failed again and both results are
+  -- failed. The addition of the added destination is released with the failed
+  -- post, so the day of that destination is free again.
+  UPDATE public.posts SET status = 'failed' WHERE id = p_rel;
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status)
+  VALUES (p_rel, acct_rel_a, 'tiktok', 'failed'),
+         (p_rel, acct_rel_b, 'tiktok', 'failed');
+
+  ASSERT public.post_tiktok_daily_usage(u_rel, acct_rel_b, v_today) = 0,
+    'N40e the failed retry releases the day of the added destination';
+
+  -- -----------------------------------------------------------------------
+  -- The retry that does not select the added destination again
+  -- -----------------------------------------------------------------------
+  v_result := public.request_post_retry(p_rel, u_rel, ARRAY[acct_rel_a]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N40f the retry that selects the original destination alone is accepted: ' || v_result::text;
+
+  ASSERT NOT EXISTS (SELECT 1 FROM public.post_tiktok_retry_additions
+                      WHERE post_id = p_rel AND account_id = acct_rel_b),
+    'N40 the addition of the destination that was not selected again is released';
+
+  ASSERT public.post_tiktok_daily_usage(u_rel, acct_rel_b, v_today) = 0,
+    'N41 the released destination does not count the post against the day';
+
+  SELECT publish_requested_at INTO v_expected FROM public.posts WHERE id = p_rel;
+  v_result := public.claim_post_processing(p_rel, NULL, false, v_expected);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'N41a the post of the second retry is claimed: ' || v_result::text;
+  SELECT array_agg(x::uuid ORDER BY x::uuid) INTO v_ids
+    FROM jsonb_array_elements_text(v_result -> 'tiktok_reserved_account_ids') AS t(x);
+  ASSERT v_ids = ARRAY[acct_rel_a]::uuid[],
+    'N42 the allowlist of the claim holds the original destination alone';
+
+  -- -----------------------------------------------------------------------
+  -- The control: a destination that was published keeps its addition
+  -- -----------------------------------------------------------------------
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES (p_rel2, u_rel, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_rel_a)));
+  UPDATE public.posts SET status = 'failed' WHERE id = p_rel2;
+
+  v_result := public.request_post_retry(p_rel2, u_rel, ARRAY[acct_rel_a, acct_rel_b]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N43a the retry of the second post that adds a destination is accepted: ' || v_result::text;
+
+  -- The second destination was published, the first one failed.
+  UPDATE public.posts SET status = 'failed' WHERE id = p_rel2;
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status)
+  VALUES (p_rel2, acct_rel_a, 'tiktok', 'failed'),
+         (p_rel2, acct_rel_b, 'tiktok', 'success');
+
+  v_result := public.request_post_retry(p_rel2, u_rel, ARRAY[acct_rel_a]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N43b the retry of the second post that selects the original destination is accepted: '
+      || v_result::text;
+
+  ASSERT EXISTS (SELECT 1 FROM public.post_tiktok_retry_additions
+                  WHERE post_id = p_rel2 AND account_id = acct_rel_b),
+    'N43 the addition of the published destination is kept';
+
+  ASSERT public.post_tiktok_daily_usage(u_rel, acct_rel_b, v_today) = 1,
+    'N44 the published destination still counts the post against the day';
+
+  SELECT publish_requested_at INTO v_expected FROM public.posts WHERE id = p_rel2;
+  v_result := public.claim_post_processing(p_rel2, NULL, false, v_expected);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'N44a the post of the second retry is claimed: ' || v_result::text;
+  SELECT array_agg(x::uuid ORDER BY x::uuid) INTO v_ids
+    FROM jsonb_array_elements_text(v_result -> 'tiktok_reserved_account_ids') AS t(x);
+  ASSERT v_ids = ARRAY[acct_rel_a, acct_rel_b]::uuid[],
+    'N44b the allowlist of the claim holds the published destination';
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+END
+$released$;
+
+-- ===========================================================================
 -- O. The claim, the review consent and the allowlist
 -- ===========================================================================
 DO $claim$
@@ -1401,6 +1560,8 @@ DECLARE
   u_tt     uuid := 'd1000000-0000-4000-8000-00000000000a';
   acct_one uuid := 'd2000000-0000-4000-8000-000000000008';
   acct_two uuid := 'd2000000-0000-4000-8000-000000000009';
+  acct_fresh uuid := 'd2000000-0000-4000-8000-000000000011';
+  acct_fresh_two uuid := 'd2000000-0000-4000-8000-000000000012';
   v_result jsonb;
   v_ids uuid[];
   v_due timestamptz;
@@ -1654,6 +1815,154 @@ BEGIN
     'O14 a row that is being published is refused';
   ASSERT v_result ->> 'reason' = 'not_claimable',
     'O14b the refusal of a row that is being published is not a mismatch';
+
+  -- -----------------------------------------------------------------------
+  -- Every refusal is written down (AGENTS.md rule 4)
+  --
+  -- A refusal that returns without a log row is an afternoon of blind
+  -- debugging: the answer says what was refused and never why. The five
+  -- refusals of the claim, the refusals of the retry and the refusals of the
+  -- action claim each leave a row in public.system_logs that names the post
+  -- and the reason.
+  -- -----------------------------------------------------------------------
+  -- The post that is not there.
+  v_result := public.claim_post_processing(
+                'd3000000-0000-4000-8000-0000000000f1', NULL, false, NULL);
+  ASSERT v_result ->> 'status' = 'refused',
+    'O15 a claim of a post that is not there is refused';
+  ASSERT v_result ->> 'reason' = 'not_found',
+    'O15b the refusal of a missing post names the missing post';
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.category = 'post'
+                    AND l.level = 'warn'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f1'
+                    AND l.metadata ->> 'reason' = 'not_found'
+                    AND l.metadata ->> 'detail' = 'post_not_found'),
+    'O15c the refusal of a missing post is written down';
+
+  -- The review that does not match its consent (the refusals of O5 to O8).
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-000000000060'
+                    AND l.metadata ->> 'reason' = 'review_consent_mismatch'
+                    AND l.metadata ->> 'detail' = 'scheduled_mismatch'),
+    'O16 the refusal of a review that does not match its consent is written down';
+
+  -- The review that was already published (the refusal of O13).
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000b5'
+                    AND l.metadata ->> 'reason' = 'review_not_dispatchable'
+                    AND l.metadata ->> 'detail' = 'already_published'),
+    'O17 the refusal of a published review is written down';
+
+  -- The strict claim of a row that carries a request (the refusal of O3).
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-000000000051'
+                    AND l.metadata ->> 'reason' = 'request_mismatch'),
+    'O18 the refusal of a request mismatch is written down';
+
+  -- The row that is being published (the refusal of O14).
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000b3'
+                    AND l.metadata ->> 'reason' = 'not_claimable'
+                    AND l.metadata ->> 'detail' = 'non_open_status'),
+    'O19 the refusal of a row that is being published is written down';
+
+  -- The admission of the retry.
+  v_result := public.post_admit_retry_targets(
+                'd3000000-0000-4000-8000-0000000000f2', u_tt, ARRAY[acct_one]);
+  ASSERT v_result ->> 'status' = 'refused',
+    'O19a the admission of a post that is not there is refused';
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'post_admit_retry_targets'
+                    AND l.category = 'post'
+                    AND l.level = 'warn'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f2'
+                    AND l.metadata ->> 'reason' = 'not_found'),
+    'O19b the refusal of the admission is written down';
+
+  -- The retry of a row that has not settled.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000f3', u_tt, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_fresh)));
+
+  v_result := public.request_post_retry(
+                'd3000000-0000-4000-8000-0000000000f3', u_tt, ARRAY[acct_fresh]);
+  ASSERT v_result ->> 'reason' = 'not_retryable',
+    'O19c the retry of a row that has not settled is refused';
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'request_post_retry'
+                    AND l.category = 'post'
+                    AND l.level = 'warn'
+                    AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f3'
+                    AND l.metadata ->> 'reason' = 'not_retryable'),
+    'O19d the refusal of the retry is written down';
+
+  -- The claim of an action lease without its arguments.
+  v_result := public.claim_post_action_processing(NULL, u_tt, NULL, ARRAY[acct_fresh]);
+  ASSERT v_result ->> 'reason' = 'missing_argument',
+    'O19e the claim of an action lease without its arguments is refused';
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_action_processing'
+                    AND l.category = 'post'
+                    AND l.level = 'warn'
+                    AND l.metadata ->> 'reason' = 'missing_argument'),
+    'O19f the refusal of the action claim is written down';
+
+  -- -----------------------------------------------------------------------
+  -- The refusals the two callers pass through are written down ONCE.
+  --
+  -- The admission writes the row and the caller passes the answer through, so
+  -- a second row would report the same refusal twice.
+  -- -----------------------------------------------------------------------
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":2}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000f4', u_tt, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_fresh_two)));
+  UPDATE public.posts SET status = 'failed'
+   WHERE id = 'd3000000-0000-4000-8000-0000000000f4';
+
+  v_result := public.request_post_retry(
+                'd3000000-0000-4000-8000-0000000000f4', u_tt, ARRAY[acct_one]);
+  ASSERT v_result ->> 'reason' = 'tiktok_daily_cap',
+    'O19g the retry onto a full account is refused';
+  ASSERT (SELECT count(*) FROM public.system_logs l
+           WHERE l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f4'
+             AND l.metadata ->> 'reason' = 'tiktok_daily_cap') = 1,
+    'O19h the refusal of the admission is written down once, and not twice';
+  ASSERT (SELECT l.source FROM public.system_logs l
+           WHERE l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f4'
+             AND l.metadata ->> 'reason' = 'tiktok_daily_cap'
+           LIMIT 1) = 'post_admit_retry_targets',
+    'O19i the row of the refusal is the row of the admission';
+
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata)
+  VALUES ('d3000000-0000-4000-8000-0000000000f5', u_tt, ARRAY['tiktok'], 'pending',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_fresh)));
+  UPDATE public.posts
+     SET status = 'failed',
+         action_claim_id = 'da000000-0000-4000-8000-0000000000f1',
+         action_claimed_at = now()
+   WHERE id = 'd3000000-0000-4000-8000-0000000000f5';
+
+  v_result := public.claim_post_action_processing(
+                'd3000000-0000-4000-8000-0000000000f5', u_tt,
+                'da000000-0000-4000-8000-0000000000f1', ARRAY[acct_one]);
+  ASSERT v_result ->> 'reason' = 'tiktok_daily_cap',
+    'O19j the claim of an action lease onto a full account is refused';
+  ASSERT (SELECT count(*) FROM public.system_logs l
+           WHERE l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f5'
+             AND l.metadata ->> 'reason' = 'tiktok_daily_cap') = 1,
+    'O19k the refusal of the action claim is written down once, and not twice';
+
+  UPDATE public.app_settings SET value = '{"enabled":false,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
 
   UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
    WHERE key = 'post_quota_rollout';

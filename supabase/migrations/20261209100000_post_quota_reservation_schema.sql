@@ -2332,7 +2332,29 @@ BEGIN
    WHERE id = p_post_id AND user_id = p_user_id
    FOR UPDATE;
 
+  -- EVERY REFUSAL IS WRITTEN DOWN (AGENTS.md rule 4): a refusal that returns
+  -- without a log row is an afternoon of blind debugging. The row carries the
+  -- post, the reason and nothing that could identify a person or a secret.
+  --
+  -- THE HELPER THAT IS NOT THERE: the four functions of this PR write this
+  -- row themselves. One shared writer would be one more object in public, and
+  -- the catalog of this PR is proved by the digest of the rollback rehearsal:
+  -- one more function would change that digest, and the down script would have
+  -- to restore it too. The repetition is the cheaper half of the trade.
   IF NOT FOUND THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'post_admit_retry_targets',
+      'post',
+      'warn',
+      'Retry target admission refused: not_found',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_found'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_found');
   END IF;
 
@@ -2460,6 +2482,25 @@ BEGIN
           v_limit_source := 'fallback';
         END IF;
 
+        -- The refusal is written down before it is answered: the account that
+        -- hit the cap and the day it hit it are what the operator needs.
+        INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+        VALUES (
+          'post_admit_retry_targets',
+          'post',
+          'warn',
+          'Retry target admission refused: tiktok_daily_cap',
+          COALESCE(v_post.user_id, p_user_id),
+          jsonb_strip_nulls(jsonb_build_object(
+            'post_id', p_post_id,
+            'reason', 'tiktok_daily_cap',
+            'account_id', v_acct,
+            'day', v_day,
+            'limit', v_limit,
+            'used', v_used
+          ))
+        );
+
         RETURN jsonb_build_object(
           'status', 'refused',
           'reason', 'tiktok_daily_cap',
@@ -2487,6 +2528,35 @@ BEGIN
     -- destination and a retry whose destinations are all original ones never
     -- lock the quota row and never write it.
     UPDATE public.user_quotas SET updated_at = now() WHERE user_id = p_user_id;
+  END IF;
+
+  -- THE RELEASED ADDITIONS OF A FAILED POST (§4.8).
+  --
+  -- WHY HERE: after the cap check, so a refused retry changes nothing, and
+  -- before the additions below, so the row of a destination that IS being
+  -- retried is never deleted and re-inserted with a fresh stamp.
+  --
+  -- WHAT IT DOES: an addition of a failed post was released with the failed
+  -- post. A retry that does not select that destination again must not leave
+  -- the addition behind: the row would go on counting the destination against
+  -- the daily cap, and the claim would go on allowing it.
+  --
+  -- WHY THE SUCCESSFUL DESTINATION IS KEPT: a destination that was published,
+  -- or whose outcome is uncertain, may already hold a publication. Its
+  -- addition is not a reservation any more, it is the evidence of that
+  -- publication, and the retry is not allowed to spend the day of that
+  -- publication twice.
+  IF v_post.status = 'failed' THEN
+    DELETE FROM public.post_tiktok_retry_additions a
+     WHERE a.post_id = p_post_id
+       AND NOT (a.account_id = ANY (COALESCE(v_new, ARRAY[]::uuid[])))
+       AND NOT EXISTS (
+         SELECT 1 FROM public.platform_posts pp
+          WHERE pp.post_id = p_post_id
+            AND pp.social_account_id = a.account_id
+            AND (pp.status = 'success'
+                 OR pp.response_data ->> 'publish_outcome' = 'uncertain')
+       );
   END IF;
 
   IF cardinality(v_new) > 0 THEN
@@ -3172,7 +3242,22 @@ BEGIN
    WHERE id = p_post_id AND user_id = p_user_id
    FOR UPDATE;
 
+  -- EVERY REFUSAL IS WRITTEN DOWN (AGENTS.md rule 4): a refusal that returns
+  -- without a log row is an afternoon of blind debugging.
   IF NOT FOUND THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'request_post_retry',
+      'post',
+      'warn',
+      'Retry request refused: not_found',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_found'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_found');
   END IF;
 
@@ -3180,6 +3265,20 @@ BEGIN
   IF v_post.status NOT IN ('failed', 'completed')
      OR v_post.source IS NOT DISTINCT FROM 'tiktok_review'
      OR (v_post.action_claim_id IS NOT NULL AND v_post.action_claimed_at > now() - interval '15 minutes') THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'request_post_retry',
+      'post',
+      'warn',
+      'Retry request refused: not_retryable',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_retryable',
+        'post_status', v_post.status
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_retryable');
   END IF;
 
@@ -3228,6 +3327,19 @@ BEGIN
      );
 
   IF v_targets IS NULL OR cardinality(v_targets) = 0 THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'request_post_retry',
+      'post',
+      'warn',
+      'Retry request refused: no_targets',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'no_targets'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'no_targets');
   END IF;
 
@@ -3255,6 +3367,8 @@ BEGIN
 
   v_admission := public.post_admit_retry_targets(p_post_id, p_user_id, v_targets);
   IF v_admission ->> 'status' = 'refused' THEN
+    -- No second log row: post_admit_retry_targets has already written the
+    -- refusal of this admission.
     RETURN v_admission;
   END IF;
 
@@ -3344,7 +3458,22 @@ DECLARE
   v_additions uuid[];
   v_allowlist uuid[];
 BEGIN
+  -- EVERY REFUSAL IS WRITTEN DOWN (AGENTS.md rule 4): a refusal that returns
+  -- without a log row is an afternoon of blind debugging.
   IF p_post_id IS NULL OR p_user_id IS NULL OR p_action_claim_id IS NULL THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: missing_argument',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'missing_argument'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'missing_argument');
   END IF;
 
@@ -3355,6 +3484,19 @@ BEGIN
    FOR UPDATE;
 
   IF NOT FOUND THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: not_found',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_found'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_found');
   END IF;
 
@@ -3362,11 +3504,38 @@ BEGIN
   IF v_post.action_claim_id IS DISTINCT FROM p_action_claim_id
      OR v_post.action_claimed_at IS NULL
      OR v_post.action_claimed_at <= now() - interval '15 minutes' THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: claim_not_live',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'claim_not_live'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'claim_not_live');
   END IF;
 
   -- A post that has not finished is being published by somebody else.
   IF v_post.status IS NULL OR v_post.status NOT IN ('failed', 'completed') THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: not_terminal',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_terminal',
+        'post_status', v_post.status
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'not_terminal', 'current_status', v_post.status);
   END IF;
 
@@ -3377,6 +3546,19 @@ BEGIN
      AND sa.user_id = p_user_id;
 
   IF v_targets IS NULL OR cardinality(v_targets) = 0 THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: no_targets',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'no_targets'
+      ))
+    );
+
     RETURN jsonb_build_object('status', 'refused', 'reason', 'no_targets');
   END IF;
 
@@ -3404,6 +3586,20 @@ BEGIN
    WHERE s.reason IS NOT NULL;
 
   IF v_blocked IS NOT NULL THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_action_processing',
+      'post',
+      'warn',
+      'Action claim refused: targets_not_admissible',
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'targets_not_admissible',
+        'blocked', v_blocked
+      ))
+    );
+
     RETURN jsonb_build_object(
       'status', 'refused',
       'reason', 'targets_not_admissible',
@@ -3428,6 +3624,8 @@ BEGIN
 
   v_admission := public.post_admit_retry_targets(p_post_id, p_user_id, v_targets);
   IF v_admission ->> 'status' = 'refused' THEN
+    -- No second log row: post_admit_retry_targets has already written the
+    -- refusal of this admission.
     RETURN v_admission;
   END IF;
 
@@ -3646,6 +3844,12 @@ DECLARE
   v_allowlist uuid[];
   v_is_review boolean := false;
   v_review_scheduled boolean := false;
+  -- THE REFUSAL EXIT (AGENTS.md rule 4): every refusal that returns early
+  -- names its reason and its detail here, and the single exit below writes
+  -- the log row and answers. A silent exit is how hours of no publishing turn
+  -- into an afternoon of blind debugging.
+  v_refusal_reason text;
+  v_refusal_detail text;
 BEGIN
   -- WHY the stamp is taken once: the answer must carry the same instant the row
   -- was stamped with, or the caller compares two different moments.
@@ -3656,120 +3860,175 @@ BEGIN
    WHERE id = p_post_id
    FOR UPDATE;
 
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('status', 'refused', 'reason', 'not_found');
-  END IF;
-
-  -- A TikTok review post: the dispatch state of its submission must allow a
-  -- dispatch, and the row must still match what was consented.
-  IF v_post.source IS NOT DISTINCT FROM 'tiktok_review' THEN
-    v_is_review := true;
-
-    SELECT * INTO v_sub
-      FROM public.tiktok_review_submissions s
-     WHERE s.post_id = v_post.id
-     ORDER BY s.revision DESC
-     LIMIT 1;
-
+  -- THE GATE. Every refusal below leaves this block through its single exit,
+  -- so the order of the checks is the order they had before, and every one of
+  -- them is written down.
+  <<claim_gate>>
+  BEGIN
     IF NOT FOUND THEN
-      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+      v_refusal_reason := 'not_found';
+      v_refusal_detail := 'post_not_found';
+      EXIT claim_gate;
     END IF;
 
-    -- The dispatch state: a scheduled review waits for its time and an
-    -- immediate one waits for its dispatch. Any other state is not
-    -- dispatchable.
-    --
-    -- An immediate review is dispatchable in two states: 'pending_dispatch',
-    -- before the dispatch started, and 'dispatching', while it runs. The
-    -- dispatch sets the second state before it calls the publisher, so the
-    -- claim of a row whose dispatch is under way must not be refused.
-    IF v_sub.mode = 'scheduled' THEN
-      v_review_scheduled := true;
-      IF v_sub.dispatch_state <> 'scheduled' THEN
-        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+    -- A TikTok review post: the dispatch state of its submission must allow a
+    -- dispatch, and the row must still match what was consented.
+    IF v_post.source IS NOT DISTINCT FROM 'tiktok_review' THEN
+      v_is_review := true;
+
+      SELECT * INTO v_sub
+        FROM public.tiktok_review_submissions s
+       WHERE s.post_id = v_post.id
+       ORDER BY s.revision DESC
+       LIMIT 1;
+
+      IF NOT FOUND THEN
+        v_refusal_reason := 'review_not_dispatchable';
+        v_refusal_detail := 'missing_review_submission';
+        EXIT claim_gate;
       END IF;
-    ELSIF v_sub.mode = 'now' THEN
-      IF v_sub.dispatch_state NOT IN ('dispatching', 'pending_dispatch') THEN
-        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
+
+      -- The dispatch state: a scheduled review waits for its time and an
+      -- immediate one waits for its dispatch. Any other state is not
+      -- dispatchable.
+      --
+      -- An immediate review is dispatchable in two states: 'pending_dispatch',
+      -- before the dispatch started, and 'dispatching', while it runs. The
+      -- dispatch sets the second state before it calls the publisher, so the
+      -- claim of a row whose dispatch is under way must not be refused.
+      IF v_sub.mode = 'scheduled' THEN
+        v_review_scheduled := true;
+        IF v_sub.dispatch_state <> 'scheduled' THEN
+          v_refusal_reason := 'review_not_dispatchable';
+          v_refusal_detail := 'invalid_dispatch_state';
+          EXIT claim_gate;
+        END IF;
+      ELSIF v_sub.mode = 'now' THEN
+        IF v_sub.dispatch_state NOT IN ('dispatching', 'pending_dispatch') THEN
+          v_refusal_reason := 'review_not_dispatchable';
+          v_refusal_detail := 'invalid_dispatch_state';
+          EXIT claim_gate;
+        END IF;
+      ELSE
+        v_refusal_reason := 'review_not_dispatchable';
+        v_refusal_detail := 'invalid_dispatch_state';
+        EXIT claim_gate;
       END IF;
-    ELSE
-      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
-    END IF;
 
-    -- A review that was already published is not dispatchable again: the
-    -- provider id is the record of the publication, and a second dispatch of
-    -- the same review would publish it twice.
-    IF v_sub.provider_publish_id IS NOT NULL THEN
-      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_not_dispatchable');
-    END IF;
-
-    -- The consented schedule: a scheduled review may not be moved to another
-    -- time than the one the owner consented to, and an immediate review may
-    -- not carry a schedule at all. The test is unconditional: a row whose
-    -- schedule was cleared is a mismatch, not a pass.
-    IF v_sub.mode = 'scheduled' THEN
-      IF v_sub.scheduled_at IS DISTINCT FROM v_post.scheduled_at THEN
-        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+      -- A review that was already published is not dispatchable again: the
+      -- provider id is the record of the publication, and a second dispatch of
+      -- the same review would publish it twice.
+      IF v_sub.provider_publish_id IS NOT NULL THEN
+        v_refusal_reason := 'review_not_dispatchable';
+        v_refusal_detail := 'already_published';
+        EXIT claim_gate;
       END IF;
-    ELSIF v_sub.mode = 'now' THEN
-      IF v_post.scheduled_at IS NOT NULL THEN
-        RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+
+      -- The consented schedule: a scheduled review may not be moved to another
+      -- time than the one the owner consented to, and an immediate review may
+      -- not carry a schedule at all. The test is unconditional: a row whose
+      -- schedule was cleared is a mismatch, not a pass.
+      IF v_sub.mode = 'scheduled' THEN
+        IF v_sub.scheduled_at IS DISTINCT FROM v_post.scheduled_at THEN
+          v_refusal_reason := 'review_consent_mismatch';
+          v_refusal_detail := 'scheduled_mismatch';
+          EXIT claim_gate;
+        END IF;
+      ELSIF v_sub.mode = 'now' THEN
+        IF v_post.scheduled_at IS NOT NULL THEN
+          v_refusal_reason := 'review_consent_mismatch';
+          v_refusal_detail := 'immediate_has_schedule';
+          EXIT claim_gate;
+        END IF;
+      END IF;
+
+      -- The consented account: the post must target exactly the account of the
+      -- submission and nothing else (Appendix A r4805463424).
+      IF v_post.platforms IS DISTINCT FROM ARRAY['tiktok'::text]
+         OR public.post_tiktok_targets(v_post.user_id, v_post.platforms, v_post.metadata)
+            IS DISTINCT FROM ARRAY[v_sub.social_account_id] THEN
+        v_refusal_reason := 'review_consent_mismatch';
+        v_refusal_detail := 'target_mismatch';
+        EXIT claim_gate;
       END IF;
     END IF;
 
-    -- The consented account: the post must target exactly the account of the
-    -- submission and nothing else (Appendix A r4805463424).
-    IF v_post.platforms IS DISTINCT FROM ARRAY['tiktok'::text]
-       OR public.post_tiktok_targets(v_post.user_id, v_post.platforms, v_post.metadata)
-          IS DISTINCT FROM ARRAY[v_sub.social_account_id] THEN
-      RETURN jsonb_build_object('status', 'refused', 'reason', 'review_consent_mismatch');
+    -- A row that has already settled, or that is being published, cannot be
+    -- claimed again. The answer is 'not_claimable', whatever the request the
+    -- caller expected: the row is gone from the set of claimable rows.
+    IF v_post.status IS NULL OR v_post.status NOT IN ('pending', 'scheduled') THEN
+      v_refusal_reason := 'not_claimable';
+      v_refusal_detail := 'non_open_status';
+      EXIT claim_gate;
     END IF;
-  END IF;
 
-  -- A row that has already settled, or that is being published, cannot be
-  -- claimed again. The answer is 'not_claimable', whatever the request the
-  -- caller expected: the row is gone from the set of claimable rows.
-  IF v_post.status IS NULL OR v_post.status NOT IN ('pending', 'scheduled') THEN
-    RETURN jsonb_build_object('status', 'refused', 'reason', 'not_claimable');
-  END IF;
+    -- WHY a strict claim of a due schedule may not carry a request: the request
+    -- path and the due path disagree about the time, and a sweep that selected
+    -- the row before the request was accepted would claim a row the request
+    -- owns (Appendix A r4805463550).
+    IF v_strict
+       AND v_post.publish_requested_at IS NOT NULL
+       AND NOT (p_expected_publish_requested_at IS NOT NULL
+                AND v_post.publish_requested_at = p_expected_publish_requested_at) THEN
+      v_refusal_reason := 'request_mismatch';
+      v_refusal_detail := 'request_mismatch';
+      EXIT claim_gate;
+    END IF;
 
-  -- WHY a strict claim of a due schedule may not carry a request: the request
-  -- path and the due path disagree about the time, and a sweep that selected
-  -- the row before the request was accepted would claim a row the request
-  -- owns (Appendix A r4805463550).
-  IF v_strict
-     AND v_post.publish_requested_at IS NOT NULL
-     AND NOT (p_expected_publish_requested_at IS NOT NULL
-              AND v_post.publish_requested_at = p_expected_publish_requested_at) THEN
-    RETURN jsonb_build_object('status', 'refused', 'reason', 'request_mismatch');
-  END IF;
-
-  -- The accepted request: the row is pending or scheduled and its request
-  -- equals the expectation. A scheduled review is not covered: its time is
-  -- the consented one, and a request may not move it.
-  IF v_post.status IN ('pending', 'scheduled')
-     AND v_post.publish_requested_at IS NOT NULL
-     AND p_expected_publish_requested_at IS NOT NULL
-     AND v_post.publish_requested_at = p_expected_publish_requested_at
-     AND NOT (v_is_review AND v_review_scheduled) THEN
-    -- accepted
-  ELSIF v_post.status IN ('pending', 'scheduled')
+    -- The accepted request: the row is pending or scheduled and its request
+    -- equals the expectation. A scheduled review is not covered: its time is
+    -- the consented one, and a request may not move it.
+    IF v_post.status IN ('pending', 'scheduled')
+       AND v_post.publish_requested_at IS NOT NULL
+       AND p_expected_publish_requested_at IS NOT NULL
+       AND v_post.publish_requested_at = p_expected_publish_requested_at
+       AND NOT (v_is_review AND v_review_scheduled) THEN
+      -- accepted
+    ELSIF v_post.status IN ('pending', 'scheduled')
         AND COALESCE(p_expect_unscheduled, false)
         AND v_post.scheduled_at IS NULL
         AND v_is_review THEN
-    -- a review post without a schedule
-  ELSIF v_post.status IN ('pending', 'scheduled')
+      -- a review post without a schedule
+    ELSIF v_post.status IN ('pending', 'scheduled')
         AND NOT COALESCE(p_expect_unscheduled, false)
         AND v_post.scheduled_at IS NOT NULL
         AND v_post.scheduled_at = p_expected_scheduled_at
         AND (NOT v_strict OR v_post.scheduled_at <= now()) THEN
-    -- a due schedule
-  ELSIF NOT v_strict AND v_post.status IN ('pending', 'scheduled') THEN
-    -- Before the guard is on the function applies today's predicates: a
-    -- pending or scheduled row may be claimed.
-    NULL;
-  ELSE
-    RETURN jsonb_build_object('status', 'refused', 'reason', 'not_claimable');
+      -- a due schedule
+    ELSIF NOT v_strict AND v_post.status IN ('pending', 'scheduled') THEN
+      -- Before the guard is on the function applies today's predicates: a
+      -- pending or scheduled row may be claimed.
+      NULL;
+    ELSE
+      v_refusal_reason := 'not_claimable';
+      v_refusal_detail := 'claim_condition_unmet';
+      EXIT claim_gate;
+    END IF;
+  END claim_gate;
+
+  -- THE SINGLE REFUSAL EXIT (AGENTS.md rule 4). One row per refusal, written
+  -- before the answer is returned, so a refusal that nobody can explain is
+  -- still on the record. The row carries the post, the reason and the detail
+  -- of the check that refused: no token, no secret, no person.
+  IF v_refusal_reason IS NOT NULL THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'claim_post_processing',
+      'post',
+      'warn',
+      'Publishing claim refused: ' || v_refusal_reason,
+      v_post.user_id,
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', v_refusal_reason,
+        'detail', v_refusal_detail,
+        'post_status', v_post.status,
+        'post_source', v_post.source,
+        'strict_guard', v_strict
+      ))
+    );
+
+    RETURN jsonb_build_object('status', 'refused', 'reason', v_refusal_reason);
   END IF;
 
   -- The dispatch allowlist: the accounts the row reserved and the accounts a
