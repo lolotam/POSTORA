@@ -5,11 +5,16 @@
  * A create asks for one of three things, and the difference matters:
  *
  *   1. **No time at all.** The post is DUE NOW. It is stamped with the
- *      instant the request was accepted, and it is executed by the worker:
- *      the API call does not publish it, it hands the row to the worker.
- *      The stamp is the identity of the attempt, so a row that changed
- *      between the create and the worker is not published under a decision
- *      the customer never made.
+ *      instant the request was accepted, and the stamp is the identity of
+ *      the attempt, so a row that changed between the create and the
+ *      publisher is not published under a decision the customer never made.
+ *      WHAT THE ROUTE DOES WITH IT is the route's own answer, and this
+ *      module does not decide it: `n8n-api` starts the publish inside the
+ *      create call and answers the result of every platform, while
+ *      `partner-api` hands the row to the worker, which picks it up on its
+ *      next pass. The sweep is the safety net for either of them: a row
+ *      whose handoff was interrupted is picked up by its schedule or by its
+ *      acceptance stamp.
  *
  *   2. **A time in the future.** The post is SCHEDULED for that time.
  *
@@ -38,7 +43,7 @@
 export const MCP_PAST_TOLERANCE_MS = 5 * 60 * 1000;
 
 export type PublishTiming =
-  /** No time was asked for: the post is due now and the worker publishes it. */
+  /** No time was asked for: the post is due now. */
   | { kind: "due_now"; requestedAt: string }
   /** The time is in the future: the post waits for it. */
   | { kind: "scheduled"; at: string }

@@ -91,6 +91,29 @@ interface PostWithResults {
   platformResults: PlatformPost[];
 }
 
+/**
+ * The row of `user_quotas`, as the admin screen reads it.
+ *
+ * The browser has no generated types for this table, so the row is named here
+ * instead of being read as an untyped bag. A limit is NULL when the account
+ * inherits it from the plan, never zero.
+ */
+interface UserQuotaRow {
+  max_social_accounts?: number | null;
+  max_posts_per_month?: number | null;
+  max_posts_per_day?: number | null;
+  media_uploads_today?: number | null;
+  max_media_uploads_per_day?: number | null;
+  /**
+   * The legacy counters of the row.
+   *
+   * They are NOT written in reservation mode, so they are the placeholder of
+   * a live count that has not answered yet, never the count itself.
+   */
+  posts_today?: number | null;
+  posts_this_month?: number | null;
+}
+
 export default function AdminUserDetail() {
   const { userId } = useParams<{ userId: string }>();
   const navigate = useNavigate();
@@ -249,7 +272,7 @@ export default function AdminUserDetail() {
         .eq("user_id", userId!)
         .maybeSingle();
       if (error) throw error;
-      return data;
+      return data as UserQuotaRow | null;
     },
     enabled: !!userId,
   });
@@ -260,14 +283,16 @@ export default function AdminUserDetail() {
   // reservation mode (plan section 4.11), so they stay at their old value and
   // are no longer the number the limit is measured against. The RPC answers
   // the count of the day and of the month of the account, in the zone of the
-  // account. A failed read is logged by the gateway and falls back to the
-  // legacy counters.
+  // account. The legacy counters are the fallback while the read is still
+  // loading. A read that FAILED is not an empty one: the count is unknown,
+  // the gateway logs it, and the screen says so instead of showing a number
+  // nobody read.
   const { data: postQuotaUsage } = useQuery({
     queryKey: ["admin-user-post-quota-usage", userId],
     queryFn: () => fetchAdminPostQuotaUsage([userId!]),
     enabled: !!userId,
   });
-  const { postsToday, postsThisMonth } = adminPostUsage(postQuotaUsage?.[0], quotas);
+  const { postsToday, postsThisMonth } = adminPostUsage(postQuotaUsage, quotas);
 
   // Fetch system logs for this user
   const { data: userLogs = [], isLoading: logsLoading } = useQuery({
@@ -761,11 +786,11 @@ export default function AdminUserDetail() {
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><FileText className="w-3 h-3" /> Posts/Month</p>
-                      <p className="font-medium">{postsThisMonth} / {formatQuotaValue((quotas as any).max_posts_per_month)}</p>
+                      <p className="font-medium">{postsThisMonth ?? "—"} / {formatQuotaValue(quotas.max_posts_per_month)}</p>
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><Calendar className="w-3 h-3" /> Posts/Day</p>
-                      <p className="font-medium">{postsToday} / {formatQuotaValue((quotas as any).max_posts_per_day)}</p>
+                      <p className="font-medium">{postsToday ?? "—"} / {formatQuotaValue(quotas.max_posts_per_day)}</p>
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><ImagePlus className="w-3 h-3" /> Uploads/Day</p>

@@ -1,5 +1,10 @@
 import { supabase } from '@/integrations/supabase/client';
-import { parsePostQuotaPayload, type PostQuota } from '../domain/postQuota';
+import {
+  parsePostQuotaPayload,
+  type AdminPostQuotaUsage,
+  type AdminPostQuotaUsageResult,
+  type PostQuota,
+} from '../domain/postQuota';
 
 /**
  * The only place in the browser that reads the post quota of the database.
@@ -13,15 +18,6 @@ import { parsePostQuotaPayload, type PostQuota } from '../domain/postQuota';
  * database, and the database refuses the write that crosses a limit. A hint
  * that said "you may not post" would be a second, worse copy of the rule.
  */
-
-/** The live usage of one account, as the admin screen reads it. */
-export interface AdminPostQuotaUsage {
-  userId: string;
-  /** The posts already reserved for today, as the database counts them. */
-  dailyUsed: number | null;
-  /** The posts already reserved for this month, as the database counts them. */
-  monthlyUsed: number | null;
-}
 
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -65,19 +61,27 @@ export async function fetchPostQuotaStatus(
  * the number the limit is checked against. A count the browser made itself
  * would disagree with the server the moment a post was published by somebody
  * else, and the screen would be wrong in a way nobody could explain.
+ *
+ * A read that FAILED answers `ok: false` and no rows: the screen says the
+ * usage is unavailable. A failed read is never dressed up as a successful
+ * read of no rows, because an empty list of rows is what "these accounts
+ * posted nothing" looks like.
  */
 export async function fetchAdminPostQuotaUsage(
   userIds: string[],
-): Promise<AdminPostQuotaUsage[]> {
-  if (userIds.length === 0) return [];
+): Promise<AdminPostQuotaUsageResult> {
+  if (userIds.length === 0) return { ok: true, rows: [] };
   const { data, error } = await supabase.rpc('admin_post_quota_usage', {
     p_user_ids: userIds,
   });
   if (error) {
     console.error('[post-quota] the quota usage could not be read:', error.message);
-    return [];
+    return { ok: false, rows: [] };
   }
-  if (!Array.isArray(data)) return [];
+  if (!Array.isArray(data)) {
+    console.error('[post-quota] the quota usage read did not answer with a list of rows.');
+    return { ok: false, rows: [] };
+  }
   const rows: AdminPostQuotaUsage[] = [];
   for (const entry of data) {
     const row = record(entry);
@@ -90,5 +94,5 @@ export async function fetchAdminPostQuotaUsage(
       monthlyUsed: numberOrNull(monthly?.used),
     });
   }
-  return rows;
+  return { ok: true, rows };
 }

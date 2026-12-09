@@ -132,6 +132,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const { t } = useTranslation("post");
   const { toast } = useToast();
   const location = useLocation();
+  // The composer moves ITSELF onto the persisted row when the server refuses
+  // a publish: the owner stays on the post they wrote instead of being sent
+  // to History for a post that will never publish.
+  const navigate = useNavigate();
   const { flags, isLoading: isFlagsLoading } = useFeatureFlags();
   const { isAdmin } = useUserRole();
   // The quota of a post is NOT decided here: the server decides, and the hint
@@ -1271,6 +1275,24 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
               : t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
             variant: "destructive",
           });
+          if (quotaRefusal) {
+            // A DETERMINISTIC refusal is a decision, not an unknown: the post
+            // will never publish on its own, so the owner is put ON the
+            // persisted row instead of being sent to History for a post that
+            // never ran. The composer opens that row in edit mode, so the
+            // next submit UPDATES it — and can move it to a day that still
+            // has capacity — instead of inserting a second post.
+            //
+            // The submit identity is released here: the next submission is a
+            // new intent on a row that already exists, and the old identity
+            // would make the database reject the update as a duplicate.
+            clearSubmitId(submitId);
+            navigate(`/post?edit=${post.id}`, { replace: true });
+            // The draft stays in the composer and the row stays in the
+            // database: returning early keeps both, and keeps the composer
+            // out of the "unconfirmed" completion screen.
+            return;
+          }
         } else {
           toast({
             title: t("common:publishing.submitted", "Submitted, publishing"),

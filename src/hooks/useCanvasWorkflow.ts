@@ -1304,7 +1304,7 @@ export function useCanvasWorkflow() {
       result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
     });
     throwUnknownPostOutcome();
-  }, [toast, queryClient, t, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome]);
+  }, [toast, queryClient, t, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome, formatQuotaMessage]);
 
   // Finishes a submission whose post row was just written. The row is either
   // scheduled, handed over to the publishing queue, or reported as unknown so

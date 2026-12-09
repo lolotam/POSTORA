@@ -283,7 +283,7 @@ print(response.json())`} />
 
               <div className="mt-4">
                 <Callout tone="info" title="Due now">
-                  Omit <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> and the post is <strong>due now</strong>: it is executed by the worker, which picks it up on its next pass. The post is not published inside the API call. A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> in the future keeps the post scheduled, and a <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it.
+                  Omit <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> and the post is <strong>due now</strong>: <strong>this API call publishes it</strong>, and the answer carries the result of every platform in <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">platform_results</code>. If that handoff is interrupted, the background sweep picks the row up and publishes it. A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> in the future keeps the post scheduled for the worker, and a <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it.
                 </Callout>
               </div>
               <div className="mt-3">

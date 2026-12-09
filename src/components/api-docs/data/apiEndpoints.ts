@@ -44,8 +44,8 @@ export const endpoints: Endpoint[] = [
       account_ids_used: ["uuid-1", "uuid-2"],
     }, null, 2),
     notes: "Supports media_urls (URLs), media_base64 (base64 data), or media_file_ids (pre-uploaded IDs). Platform-specific metadata available (youtube_*, tiktok_*, instagram_*, etc.). " +
-      "Omit scheduled_at and the post is due now: it is executed by the worker, which picks it up on its next pass. " +
-      "A scheduled_at in the future keeps the post scheduled, and a scheduled_at that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it. " +
+      "Omit scheduled_at and the post is due now: this API call publishes it, and the answer carries the result of every platform in platform_results. If that handoff is interrupted, the background sweep picks the row up and publishes it. " +
+      "A scheduled_at in the future keeps the post scheduled for the worker, and a scheduled_at that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it. " +
       "The daily and monthly limits are the workspace owner's, and a post that reaches them is refused with POST_QUOTA_EXCEEDED (429). " +
       "A TikTok account has a daily limit of its own, and a post that reaches it is refused with TIKTOK_DAILY_CAP_EXCEEDED (429).",
   },

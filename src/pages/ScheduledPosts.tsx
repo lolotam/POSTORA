@@ -2,7 +2,6 @@ import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueue
 import {
   bulkRescheduleRefusalMessage,
   parsePostQuotaError,
-  postQuotaRefusalCode,
   usePostQuotaMessages,
 } from "@/features/post-quota";
 import { useState, useEffect } from "react";
@@ -491,16 +490,15 @@ export default function ScheduledPosts() {
     try {
       const acceptance = await enqueuePostPublish({ postId: post.id, mode: "publish_now" });
       if (acceptance.accepted === false) {
-        // A refusal of the quota carries the quota of the day that is full,
-        // so the customer reads the limit they reached. Every other refusal
-        // keeps the "could not confirm" wording, because its outcome really
-        // is unknown.
-        if (acceptance.reason === "quota_exceeded" && acceptance.quota) {
-          throw new Error(formatQuotaMessage({
-            code: postQuotaRefusalCode(acceptance.quota),
-            message: null,
-            quota: acceptance.quota,
-          }));
+        // A DETERMINISTIC refusal carries the code that names it, so the
+        // customer reads the limit they reached instead of a sentence about a
+        // request that could not be confirmed. The refusal may name a daily
+        // or a monthly limit, the TikTok cap of one account, a past
+        // schedule, a queued retry or a closed post, and each of them has its
+        // own sentence. A fault whose outcome really is unknown carries no
+        // refusal and keeps the "could not confirm" wording below.
+        if (acceptance.refusal) {
+          throw new Error(formatQuotaMessage(acceptance.refusal));
         }
         throw new Error(t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."));
       }

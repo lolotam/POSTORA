@@ -16,6 +16,29 @@ Deno.test("a quota refusal is a 429 the customer can act on", () => {
   const mapped = mapDatabaseError({ message: "POST_QUOTA_DAILY_EXCEEDED: Daily post limit reached" });
   assertEquals(mapped.status, 429);
   assertEquals(mapped.code, "QUOTA_EXCEEDED");
+  // The database sent no quota object, so the answer carries none: the client
+  // is never given a placeholder.
+  const details = mapped.details as { quota?: unknown } | undefined;
+  assertEquals(details?.quota, null);
+});
+
+Deno.test("a quota refusal carries the quota of the limit that was reached", () => {
+  // The route keeps its OWN code, but the quota object is the shared one: the
+  // client shows WHICH limit was reached (Plan section 4.9).
+  const mapped = mapDatabaseError({
+    message: "POST_QUOTA_DAILY_EXCEEDED: Daily post limit reached",
+    details: JSON.stringify({
+      allowed: false,
+      scope: "daily",
+      plan_slug: "pro",
+      daily: { limit: 10, used: 10, day: "2026-12-09", resets_at: "2026-12-10T00:00:00Z" },
+    }),
+  });
+  assertEquals(mapped.status, 429);
+  assertEquals(mapped.code, "QUOTA_EXCEEDED");
+  const details = mapped.details as { quota?: { scope?: string; daily?: { limit?: number } } } | undefined;
+  assertEquals(details?.quota?.scope, "daily");
+  assertEquals(details?.quota?.daily?.limit, 10);
 });
 
 Deno.test("the TikTok daily cap is a refusal of its own, with the quota", () => {

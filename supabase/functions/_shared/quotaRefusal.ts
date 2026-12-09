@@ -130,7 +130,11 @@ export function genericQuotaMessage(code: ParsedPostQuotaError["code"]): string 
     case POST_TRANSITION_NOT_ALLOWED:
       return "This post can no longer be changed.";
     default:
-      return "The daily or monthly post limit was reached. The post was not created.";
+      // The refusal does NOT say what happened to the post: the same limit
+      // refuses a create ("the post was not created") and a reschedule or a
+      // publish of a post that already exists ("the post was not published").
+      // The sentence names the limit and stays neutral about the post.
+      return "The daily or monthly posting limit was reached.";
   }
 }
 

@@ -100,7 +100,7 @@ type ImmediatePublishOutcome =
   | { kind: "stamp"; stamp: string | null }
   | {
     kind: "refused";
-    code: "quota_exceeded" | "schedule_in_past" | "retry_pending";
+    code: "quota_exceeded" | "schedule_in_past" | "retry_pending" | "transition_not_allowed";
     /** The route-level code of the refusal. */
     errorCode: string;
     /**
@@ -125,10 +125,14 @@ async function requestImmediatePublish(
     const refusal = readQuotaRefusal(error);
     if (!refusal) throw error;
     const answer = quotaRefusalAnswer(refusal);
+    // A closed post is NOT a limit that was reached: it keeps its own code,
+    // so a caller can tell "try again later" from "this post is closed".
     const code = answer.code === "SCHEDULED_AT_IN_PAST"
       ? "schedule_in_past"
       : answer.code === "POST_RETRY_PENDING"
       ? "retry_pending"
+      : answer.code === "POST_TRANSITION_NOT_ALLOWED"
+      ? "transition_not_allowed"
       : "quota_exceeded";
     return {
       kind: "refused",

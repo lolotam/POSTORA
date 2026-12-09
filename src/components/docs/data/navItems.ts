@@ -137,6 +137,7 @@ export const postErrorCodes = [
   { code: "TIKTOK_DAILY_CAP_EXCEEDED", status: "429", desc: "The daily limit of one of the TikTok accounts was reached for that day" },
   { code: "SCHEDULED_AT_IN_PAST", status: "400", desc: "The post was not moved: the requested schedule has already come" },
   { code: "POST_RETRY_PENDING", status: "409", desc: "The post is being retried and cannot be changed until the retry finishes" },
+  { code: "POST_TRANSITION_NOT_ALLOWED", status: "409", desc: "The post can no longer change state, so the request was refused" },
 ];
 
 // FAQ items

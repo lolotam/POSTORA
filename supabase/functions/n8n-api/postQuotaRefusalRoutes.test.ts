@@ -23,13 +23,6 @@ interface QuotaError {
   details: string;
 }
 
-interface Fixture {
-  // deno-lint-ignore no-explicit-any
-  supabase: any;
-  refusals: Array<Record<string, unknown>>;
-  insertedPosts: Array<Record<string, unknown>>;
-}
-
 // The quota object of section 4.9, as the database sends it in the DETAIL of
 // the refusal.
 function quotaDetails(overrides: Record<string, unknown> = {}): string {
@@ -55,7 +48,14 @@ function quotaError(code: string, message: string, details: string): QuotaError 
   return { message: `${code}: ${message}`, code: "P0001", details };
 }
 
-function fixture(options: { insertError?: QuotaError | null } = {}): Fixture {
+/**
+ * The fixture of the route.
+ *
+ * The shape of the fake client is INFERRED from the object the fixture
+ * builds, not declared as `any`: the route reads it, and a type that says
+ * nothing would hide a field the route expects.
+ */
+function fixture(options: { insertError?: QuotaError | null } = {}) {
   const refusals: Array<Record<string, unknown>> = [];
   const insertedPosts: Array<Record<string, unknown>> = [];
 

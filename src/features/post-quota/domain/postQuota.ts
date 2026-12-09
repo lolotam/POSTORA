@@ -98,6 +98,32 @@ export interface PostQuotaError {
 }
 
 /**
+ * The live usage of one account, as the admin screens read it.
+ *
+ * The counts are the ones the DATABASE counts on the publish day in the zone
+ * of the account, because that is the number a limit is measured against.
+ */
+export interface AdminPostQuotaUsage {
+  userId: string;
+  /** The posts already reserved for today, as the database counts them. */
+  dailyUsed: number | null;
+  /** The posts already reserved for this month, as the database counts them. */
+  monthlyUsed: number | null;
+}
+
+/**
+ * The outcome of the admin usage read.
+ *
+ * A read that FAILED is not a read that found nothing, and the two are
+ * different facts: "these accounts posted nothing" and "nobody read
+ * anything" must never look the same on a screen. A failed read carries no
+ * rows, because no number was read at all.
+ */
+export type AdminPostQuotaUsageResult =
+  | { ok: true; rows: AdminPostQuotaUsage[] }
+  | { ok: false; rows: [] };
+
+/**
  * The refusal a quota answers with.
  *
  * The scope of the quota is the window the database refused on: the day, the

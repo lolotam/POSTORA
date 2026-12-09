@@ -266,6 +266,25 @@ Deno.test("a past schedule is not a quota refusal", async () => {
   assertEquals(f.kicks, []);
 });
 
+Deno.test("a closed post is refused with its own code, not as a quota refusal", async () => {
+  // A post that may no longer change state is NOT a limit that was reached,
+  // so it keeps its own code: a caller that reads the code can tell "try
+  // again later" from "this post is closed".
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_TRANSITION_NOT_ALLOWED: this post can no longer change state.",
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "POST_TRANSITION_NOT_ALLOWED");
+  assertEquals(response.body.code, "POST_TRANSITION_NOT_ALLOWED");
+  // No quota is invented for a refusal that is not a limit.
+  assertEquals(response.body.quota, undefined);
+  assertEquals(f.kicks, []);
+  assertEquals(f.logs.length, 1);
+});
+
 Deno.test("a retry refused by the TikTok cap is a typed refusal with the quota", async () => {
   const quota = {
     allowed: false,

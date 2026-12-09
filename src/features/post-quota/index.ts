@@ -20,6 +20,8 @@ export {
   POST_RETRY_PENDING,
   POST_TRANSITION_NOT_ALLOWED,
   TIKTOK_DAILY_CAP_EXCEEDED,
+  type AdminPostQuotaUsage,
+  type AdminPostQuotaUsageResult,
   type PostQuota,
   type PostQuotaCode,
   type PostQuotaDailyBucket,
@@ -31,7 +33,6 @@ export {
 export {
   fetchAdminPostQuotaUsage,
   fetchPostQuotaStatus,
-  type AdminPostQuotaUsage,
 } from './infrastructure/postQuotaGateway';
 
 export {

@@ -7,8 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useSubscription } from "@/hooks/useSubscription";
 import { whatsappBrowserDeleteFailure } from "@/lib/whatsappAccountDelete";
-import { fetchPostQuotaStatus } from "@/features/post-quota/infrastructure/postQuotaGateway";
-import type { PostQuota } from "@/features/post-quota/domain/postQuota";
+import { fetchPostQuotaStatus, type PostQuota } from "@/features/post-quota";
 
 // Round-2 fix (final review I2): the five max_* columns are NULL-means-inherit
 // (see resolvePlanLimits below and supabase/migrations/20260823140100). This
