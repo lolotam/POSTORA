@@ -73,7 +73,6 @@
     "noValidPostsTitle": "مفيش منشورات صالحة",
     "pendingBadge": "{{count}} قيد الانتظار",
     "previewCount": "معاينة ({{count}} منشور)",
-    "quotaExceeded": "تم تجاوز الحصة المتاحة للمنشورات",
     "readErrorDesc": "يرجى التأكد من تنسيق الملف والمحاولة مرة تانية.",
     "readErrorTitle": "فشل في قراءة الملف",
     "scheduleBtn": "جدولة {{count}} منشور",
@@ -186,6 +185,17 @@
     "selectAccounts": "اختار الحسابات",
     "selectPlatforms": "اختار المنصات"
   },
+  "postQuotaDaily": "وصلت للحد اليومي: باقة {{plan}} بتسمح بـ {{limit}} منشور في اليوم و{{used}} محجوزين уже ليوم {{day}}. اختار يوم تاني أو رقّي الباقة.",
+  "postQuotaDailyOverride": "وصلت للحد اليومي: حسابك بيسمح بـ {{limit}} منشور في اليوم و{{used}} محجوزين уже ليوم {{day}}. اختار يوم تاني.",
+  "postQuotaDailyBulk": "اخترت {{requested}} منشور، بس يوم {{day}} فاضي {{room}} مكان بس (الحد {{limit}}).",
+  "postQuotaMonthly": "وصلت للشهري: باقة {{plan}} بتسمح بـ {{limit}} منشور في الشهر و{{used}} محجوزين لشهر {{month}}. والحد بيرجع تاني في {{resetsAt}}.",
+  "postQuotaMonthlyOverride": "وصلت للشهري: حسابك بيسمح بـ {{limit}} منشور في الشهر و{{used}} محجوزين لشهر {{month}}. والحد بيرجع تاني في {{resetsAt}}.",
+  "postQuotaNoTimezone": "الأيام بتتحسب بتوقيت UTC. غيّر منطقتك الزمنية من الإعدادات.",
+  "postQuotaHintFull": "اليوم ده شكله ممتلئ. تقدر تبعت برضه؛ السيرفر هو اللي هيقرر.",
+  "postRetryPending": "البوست ده بيتعاد نشره دلوقتي. تقدر تعدّله لما إعادة المحاولة تخلص.",
+  "postScheduleInPast": "الوقت ده عدّى خلاص. اختار وقت بعد كده.",
+  "postTransitionNotAllowed": "البوست ده مبقاش ينفع يتعدّل تاني.",
+  "tiktokDailyCap": "وصلت للحد اليومي على TikTok: @{{handle}} بياخد {{limit}} منشور في اليوم و{{used}} محجوزين ليوم {{day}}. اختار يوم تاني أو حساب TikTok تاني.",
   "preview": {
     "originalSound": "الصوت الأصلي"
   },

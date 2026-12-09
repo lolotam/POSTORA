@@ -341,6 +341,34 @@ jobs:
           deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none --allow-env
           supabase/functions/facebook-page-insights/composition.test.ts
 
+      - name: Typecheck and test the post-quota contract and publish targets
+        # The quota contract parses what the database said when it refused, the
+        # quota refusal answers the routes with, and the publish targets resolve
+        # the destinations of a claimed post. All three are pure modules, and
+        # all three are read by every edge function that publishes, so a break
+        # here is a break in the publisher. The publish schedule decides whether
+        # a create is due now or scheduled, which is the rule of tests 55 and 56.
+        #
+        # The claim and the publish request keep their own step in the
+        # process-post job, so they are not listed twice here.
+        run: |
+          set -euo pipefail
+          fn="supabase/functions"
+          deno check --no-config --no-lock --node-modules-dir=none \
+            "${fn}/_shared/postQuotaContract.ts" \
+            "${fn}/_shared/quotaRefusal.ts" \
+            "${fn}/_shared/publishTargets.ts" \
+            "${fn}/_shared/publishSchedule.ts" \
+            "${fn}/tiktok-review/errors.ts" \
+            "${fn}/n8n-api/postActions.ts"
+          deno test --no-config --no-lock --node-modules-dir=none --allow-read=supabase/functions/_shared \
+            "${fn}/_shared/postQuotaContract.test.ts" \
+            "${fn}/_shared/quotaRefusal.test.ts" \
+            "${fn}/_shared/publishTargets.test.ts" \
+            "${fn}/_shared/publishSchedule.test.ts" \
+            "${fn}/tiktok-review/errors.test.ts" \
+            "${fn}/n8n-api/postActions.test.ts"
+
       - name: Typecheck and test the outlier module
         run: |
           set -euo pipefail

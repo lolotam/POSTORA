@@ -484,6 +484,7 @@
     "contactsDeletedMany": "{{count}} جهات اتمسحت",
     "contactsDeletedOne": "{{count}} جهة اتمسحت",
     "removedFromGroup": "اتشالت من المجموعة",
+    "rescheduleFailed": "فشلنا في إعادة الجدولة",
     "tagAdded": "الوسم \"{{tag}}\" اتضاف لـ {{count}} جهة"
   },
   "unified": {

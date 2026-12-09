@@ -246,6 +246,7 @@ SUITES=(
   user_ai_oauth_connections.sql
   user_ai_oauth_connections_race.sql
   post_quota_reservation.sql
+  post_quota_reservation_races.sql
   post_quota_down.sql
 )
 # These fixtures build their own focused schema and apply the migration under

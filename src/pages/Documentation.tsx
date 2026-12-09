@@ -8,7 +8,7 @@ import { PlatformIcon, getPlatformName, ExtendedPlatform } from "@/components/Pl
 import { 
   DocsHeader, DocsHero, DocsSidebar, CodeBlock, ParamTable, SectionTitle, SubSection,
   docsNavItems, supportedPlatforms, platformDescriptions, quickstartSteps, 
-  apiEndpoints, featureCards, aiFeatures, httpStatusCodes, faqItems
+  apiEndpoints, featureCards, aiFeatures, httpStatusCodes, postErrorCodes, faqItems
 } from "@/components/docs";
 import { IntroFeatureGrid } from "@/components/docs/sections/IntroFeatureGrid";
 import { EndpointCard } from "@/components/docs/sections/EndpointCard";
@@ -280,6 +280,17 @@ print(response.json())`} />
                 { name: "scheduled_at", type: "string", required: false, desc: "ISO 8601 timestamp for scheduling" },
                 { name: "first_comment", type: "string", required: false, desc: "First comment to add after posting" },
               ]} />
+
+              <div className="mt-4">
+                <Callout tone="info" title="Due now">
+                  Omit <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> and the post is <strong>due now</strong>: it is executed by the worker, which picks it up on its next pass. The post is not published inside the API call. A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> in the future keeps the post scheduled, and a <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it.
+                </Callout>
+              </div>
+              <div className="mt-3">
+                <Callout tone="warning" title="Post limits">
+                  The daily and monthly limits belong to the workspace owner, and they are counted on the day the post <strong>publishes</strong>, in the timezone of the account. A post that reaches them is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">POST_QUOTA_EXCEEDED</code> (429), and the answer carries the quota of the day that is full.
+                </Callout>
+              </div>
             </section>
             </Reveal>
 
@@ -481,6 +492,11 @@ print(response.json())`} />
                   Use ISO 8601 format with timezone. View scheduled posts in the Calendar page.
                 </Callout>
               </div>
+              <div className="mt-3">
+                <Callout tone="warning" title="A time in the past">
+                  A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come is <strong>not</strong> an immediate publish: the post keeps that schedule and the sweep publishes it. Moving a post that is already scheduled to a time in the past is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">SCHEDULED_AT_IN_PAST</code> (400).
+                </Callout>
+              </div>
             </section>
             </Reveal>
 
@@ -524,6 +540,24 @@ print(response.json())`} />
                     </div>
                   );
                 })}
+              </div>
+
+              <SubSection id="post-error-codes">Post error codes</SubSection>
+              <p className="text-sm text-muted-foreground mb-3">
+                A post the server refuses answers with one of these codes. A refusal of the quota carries the
+                quota of the day that is full, so the caller can name the limit that was reached.
+              </p>
+              <div className="space-y-2">
+                {postErrorCodes.map((c) => (
+                  <div
+                    key={c.code}
+                    className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-lg border border-border/60 bg-card/50"
+                  >
+                    <code className="font-mono font-bold text-sm">{c.code}</code>
+                    <span className="text-xs font-mono text-muted-foreground">{c.status}</span>
+                    <span className="text-sm text-muted-foreground">{c.desc}</span>
+                  </div>
+                ))}
               </div>
             </section>
             </Reveal>

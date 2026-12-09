@@ -13,7 +13,14 @@ const RetryResultSchema = z.discriminatedUnion("status", [
     status: z.literal("accepted"), requested_at: RequestStampSchema,
     account_ids: z.array(z.string().uuid()).min(1), platforms: z.array(z.string().min(1)).min(1),
   }),
-  z.object({ status: z.literal("refused"), reason: z.enum(["not_found", "not_retryable", "no_targets", "invalid_media"]) }),
+  z.object({
+    status: z.literal("refused"),
+    reason: z.enum(["not_found", "not_retryable", "no_targets", "invalid_media", "tiktok_daily_cap"]),
+    // The quota of the refusal, when the database sent one. It is passed
+    // through untouched: the browser shows the customer the limit it reached,
+    // and the database is the only one that knows it.
+    quota: z.record(z.unknown()).nullish(),
+  }),
 ]);
 
 export interface HttpDependencies extends EnqueueDependencies {

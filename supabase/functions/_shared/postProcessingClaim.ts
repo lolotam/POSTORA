@@ -15,61 +15,213 @@
  * different instant -- makes the claim match zero rows, and process-post
  * declines without touching a provider.
  *
- * A scheduler claim (a string expectation) also requires the row to still be
- * `pending` or `scheduled`. Scheduler runs are minute-apart cron ticks and a
- * slow run is still working through its list when the next one SELECTs the
- * same due rows; without the status guard both runs claimed the post and it
- * was published twice (2026-10-31, two posts, 16 s and 38 s apart). Only the
- * first claim moves the row to `processing`, so the second matches nothing.
- * Callers that pass no expectation (immediate publishes, retries of a
- * `failed` post) and the explicit-null TikTok review dispatch keep the
- * transition they always had, without a status guard.
+ * WHY THE CLAIM IS AN RPC AND NOT A POSTGREST UPDATE
+ * ---------------------------------------------------
+ * A PostgREST update compares the columns it filters on and writes the
+ * columns it sets, in one statement. It cannot compare the schedule against
+ * the instant the row will be published at, and it cannot read the row back
+ * under a lock. The database can: `claim_post_processing` locks the post row,
+ * checks the request and the schedule against the state of the row, moves it
+ * to `processing` and answers with the row as it is AT THAT MOMENT.
+ *
+ * That answer is the snapshot. The publisher dispatches from the snapshot and
+ * not from the read it did before the claim, so a change that committed
+ * between the read and the claim is either inside the snapshot -- and was
+ * admitted -- or came after the claim and is refused.
+ *
+ * The refusals of the strict claim are active when the public guard is on.
+ * Before that the function applies exactly today's predicates, so this module
+ * ships ahead of the switch.
  */
-/** The statuses process-scheduled-posts selects; anything else is already taken. */
+
+/** The statuses the scheduler selects; anything else is already taken. */
 export const SCHEDULER_CLAIMABLE_STATUSES = ["pending", "scheduled"];
+
+/**
+ * The row as the claim saw it.
+ *
+ * Every field is what the database answered. Nothing here is derived by this
+ * module: a field the database did not send stays empty.
+ */
+export interface PostProcessingClaimSnapshot {
+  /** The owner of the post. */
+  userId: string | null;
+  /** The platforms the post names. */
+  platforms: string[];
+  /** The metadata of the post, or null when it is not a document. */
+  metadata: Record<string, unknown> | null;
+  /** The instant the post is scheduled for. */
+  scheduledAt: string | null;
+  /** The instant the publish request was accepted. */
+  publishRequestedAt: string | null;
+  /** The attempt identity of a queued retry. */
+  retryRequestAt: string | null;
+  /** The instant the claim moved the row to `processing`. */
+  processingStartedAt: string | null;
+  /** The instant the reservation of the row was made. */
+  reservationAt: string | null;
+  /**
+   * The TikTok accounts the row may publish to.
+   *
+   * `null` means "not proven": the row reserved no TikTok account and no
+   * retry added one. An empty array means the row has an allowlist that
+   * admits nobody.
+   */
+  tiktokReservedAccountIds: string[] | null;
+  /** Whether the TikTok allowlist is in force. */
+  tiktokAllowlistEnforced: boolean;
+}
 
 export interface PostProcessingClaim {
   claimed: boolean;
   error: string | null;
+  /**
+   * Why the claim was refused, in the vocabulary of the database.
+   *
+   * The database writes the refusal row itself, in the same transaction as
+   * the refusal, so this reason is the diagnostic of a row that is already on
+   * the record.
+   */
+  reason: string | null;
   /** Returned by the atomic transition; the image checkpoint uses it as the attempt fence. */
   processingStartedAt: string | null;
+  /** The row as the claim saw it. Empty when the claim was refused. */
+  snapshot: PostProcessingClaimSnapshot | null;
 }
 
-/** A request stamp takes precedence over any scheduled_at expectation, including null. */
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string" && entry.length > 0 && !out.includes(entry)) out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * The allowlist of the row, read out of the answer.
+ *
+ * The database answers with `null` for a row with no allowlist and with an
+ * empty array for a row whose allowlist admits nobody. The two are different
+ * answers and they stay different here.
+ */
+function readAllowlist(value: unknown): string[] | null {
+  if (value === null || value === undefined) return null;
+  if (!Array.isArray(value)) return null;
+  return stringArray(value);
+}
+
+/**
+ * The snapshot, read out of the answer of the claim.
+ *
+ * A field the answer did not carry stays empty. A metadata document that is
+ * not an object stays `null`, and the publisher refuses to dispatch from it.
+ */
+export function readClaimSnapshot(result: unknown): PostProcessingClaimSnapshot | null {
+  const payload = record(result);
+  if (!payload) return null;
+  if (payload.status !== "claimed") return null;
+
+  const metadata = record(payload.metadata);
+
+  return {
+    userId: stringOrNull(payload.user_id),
+    platforms: stringArray(payload.platforms),
+    // A metadata that is not an object is kept as null, never coerced: the
+    // publisher has to be able to tell "no metadata" from "a document".
+    metadata,
+    scheduledAt: stringOrNull(payload.scheduled_at),
+    publishRequestedAt: stringOrNull(payload.publish_requested_at),
+    retryRequestAt: stringOrNull(payload.retry_request_at),
+    processingStartedAt: stringOrNull(payload.processing_started_at),
+    reservationAt: stringOrNull(payload.reservation_at),
+    tiktokReservedAccountIds: readAllowlist(payload.tiktok_reserved_account_ids),
+    tiktokAllowlistEnforced: payload.tiktok_allowlist_enforced === true,
+  };
+}
+
+/**
+ * The client this module needs.
+ *
+ * It is narrowed to the call the claim makes, so the claim can be handed a
+ * plain stub in a test and the real client in production.
+ */
+interface ClaimRpc {
+  rpc(
+    name: string,
+    args: Record<string, unknown>,
+  ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+}
+
+/**
+ * Claims a post for publishing.
+ *
+ * The expectations are the ones the caller selected the row with:
+ *
+ *   * `expectedPublishRequestedAt` -- the caller holds an accepted publish
+ *     request. It is the strongest expectation: the row must still carry it.
+ *   * `expectedScheduledAt` as a string -- the caller selected the row as due
+ *     at that instant. The row must still carry that instant.
+ *   * `expectedScheduledAt` as null -- the caller expects a row without a
+ *     schedule, which is the TikTok review dispatch.
+ *   * neither -- the caller holds no expectation. The claim still checks the
+ *     status of the row, because a row that has already settled is gone from
+ *     the set of claimable rows.
+ */
 export async function claimPostForProcessing(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ClaimRpc,
   postId: string,
   expectedScheduledAt?: string | null,
   expectedPublishRequestedAt?: string,
 ): Promise<PostProcessingClaim> {
-  // processing_started_at lets sweep_stale_processing_posts() tell a post stranded by a
-  // killed worker from one claimed a minute ago.
-  let transition = supabase
-    .from("posts")
-    .update({ status: "processing", processing_started_at: new Date().toISOString() })
-    .eq("id", postId);
+  const { data, error } = await supabase.rpc("claim_post_processing", {
+    p_post_id: postId,
+    p_expected_scheduled_at: expectedScheduledAt ?? null,
+    // The explicit null of the expectation is the difference between "the row
+    // has no schedule" and "the caller holds no expectation". The database
+    // needs to tell them apart.
+    p_expect_unscheduled: expectedScheduledAt === null,
+    p_expected_publish_requested_at: expectedPublishRequestedAt ?? null,
+  });
 
-  if (typeof expectedPublishRequestedAt === "string") {
-    transition = transition
-      .eq("publish_requested_at", expectedPublishRequestedAt)
-      .in("status", SCHEDULER_CLAIMABLE_STATUSES);
-  } else if (expectedScheduledAt === null) {
-    // PostgREST's `eq.null` matches nothing; NULL needs `is`.
-    transition = transition.is("scheduled_at", null);
-  } else if (expectedScheduledAt !== undefined) {
-    transition = transition
-      .eq("scheduled_at", expectedScheduledAt)
-      .in("status", SCHEDULER_CLAIMABLE_STATUSES);
+  if (error) {
+    return {
+      claimed: false,
+      error: error.message ?? String(error),
+      reason: null,
+      processingStartedAt: null,
+      snapshot: null,
+    };
   }
 
-  const { data, error } = await transition.select("id, processing_started_at");
-  if (error) return { claimed: false, error: error.message ?? String(error), processingStartedAt: null };
-  const claimed = (data ?? []).length > 0;
+  const snapshot = readClaimSnapshot(data);
+  if (!snapshot) {
+    const payload = record(data);
+    return {
+      claimed: false,
+      error: null,
+      reason: typeof payload?.reason === "string" ? payload.reason : "refused",
+      processingStartedAt: null,
+      snapshot: null,
+    };
+  }
+
   return {
-    claimed,
+    claimed: true,
     error: null,
-    processingStartedAt: claimed && typeof data[0]?.processing_started_at === "string" ? data[0].processing_started_at : null,
+    reason: null,
+    processingStartedAt: snapshot.processingStartedAt,
+    snapshot,
   };
 }
 
@@ -107,6 +259,16 @@ export interface ActionProcessingClaim {
   /** The destinations that refused, and why each of them refused. */
   blocked: Array<{ account_id: string; reason: string }>;
   processingStartedAt: string | null;
+  /** The row as the claim saw it. Empty when the claim was refused. */
+  snapshot: PostProcessingClaimSnapshot | null;
+  /**
+   * The refusal of the admission of a retry destination.
+   *
+   * It is set when the retry would have added a TikTok account whose day is
+   * full. The refusal is a quota refusal and it carries the quota object, so
+   * the caller can answer with the reason the customer can act on.
+   */
+  quotaRefusal: { reason: string; quota: unknown } | null;
 }
 
 /**
@@ -120,6 +282,7 @@ const ACTION_CLAIM_REFUSAL_REASON: Record<string, string> = {
   not_terminal: "the post is not finished, so it cannot be published again",
   no_targets: "the accounts this retry named are not the owner's",
   targets_not_admissible: "a destination of this post is not safe to publish to again",
+  tiktok_daily_cap: "the TikTok daily limit of one of the accounts is full for that day",
 };
 
 const ACTION_CLAIM_BLOCKED_REASON: Record<string, string> = {
@@ -144,9 +307,6 @@ function readBlockedDestinations(value: unknown): Array<{ account_id: string; re
 
 /**
  * The one call the agent claim makes.
- *
- * The client is narrowed to the call this module makes, so the claim can be
- * handed a plain stub in a test and the real client in production.
  */
 interface ActionProcessingClaimRpc {
   rpc(
@@ -180,6 +340,8 @@ export async function claimPostForActionProcessing(
       reason: null,
       blocked: [],
       processingStartedAt: null,
+      snapshot: null,
+      quotaRefusal: null,
     };
   }
   const result = (data ?? {}) as {
@@ -187,14 +349,22 @@ export async function claimPostForActionProcessing(
     reason?: unknown;
     blocked?: unknown;
     processing_started_at?: unknown;
+    quota?: unknown;
   };
   if (result.status !== "claimed") {
+    const reason = typeof result.reason === "string" ? result.reason : "refused";
     return {
       claimed: false,
       error: null,
-      reason: typeof result.reason === "string" ? result.reason : "refused",
+      reason,
       blocked: readBlockedDestinations(result.blocked),
       processingStartedAt: null,
+      snapshot: null,
+      // The admission of a retry destination refuses with a quota object, so
+      // the caller can answer with the limit the customer has reached.
+      quotaRefusal: reason === "tiktok_daily_cap"
+        ? { reason, quota: result.quota ?? null }
+        : null,
     };
   }
   return {
@@ -208,6 +378,8 @@ export async function claimPostForActionProcessing(
     processingStartedAt: typeof result.processing_started_at === "string"
       ? result.processing_started_at
       : null,
+    snapshot: readClaimSnapshot(data),
+    quotaRefusal: null,
   };
 }
 

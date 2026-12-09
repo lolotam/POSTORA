@@ -1,4 +1,9 @@
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
+import {
+  parsePostQuotaError,
+  postQuotaRefusalCode,
+  usePostQuotaMessages,
+} from "@/features/post-quota";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -150,6 +155,7 @@ function CountdownTimer({ scheduledAt }: { scheduledAt: string }) {
 export default function ScheduledPosts() {
   const { t } = useTranslation("calendar");
   const { t: tInbox } = useTranslation("inbox");
+  const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
   const [search, setSearch] = useState("");
   const [editPost, setEditPost] = useState<Post | null>(null);
   const [cancelPost, setCancelPost] = useState<Post | null>(null);
@@ -329,7 +335,14 @@ export default function ScheduledPosts() {
         .update({ scheduled_at: scheduledAt.toISOString() })
         .in("id", Array.from(selectedPostIds));
 
-      if (error) throw error;
+      if (error) {
+        // The day the posts are moved to may be full. The refusal carries the
+        // quota of that day, so the customer reads how much room it has left
+        // instead of a raw database sentence.
+        const refusal = parsePostQuotaError(error);
+        if (refusal) throw new Error(formatQuotaMessage(refusal));
+        throw error;
+      }
 
       toast({
         title: t("toast.postsRescheduled", "Posts rescheduled"),
@@ -403,7 +416,13 @@ export default function ScheduledPosts() {
         })
         .eq("id", editPost.id);
 
-      if (error) throw error;
+      if (error) {
+        // The day the post is moved to may be full, or the post may be owned
+        // by a queued retry. The refusal says which.
+        const refusal = parsePostQuotaError(error);
+        if (refusal) throw new Error(formatQuotaMessage(refusal));
+        throw error;
+      }
 
       toast({
         title: t("toast.postUpdated", "Post updated"),
@@ -463,6 +482,17 @@ export default function ScheduledPosts() {
     try {
       const acceptance = await enqueuePostPublish({ postId: post.id, mode: "publish_now" });
       if (acceptance.accepted === false) {
+        // A refusal of the quota carries the quota of the day that is full,
+        // so the customer reads the limit they reached. Every other refusal
+        // keeps the "could not confirm" wording, because its outcome really
+        // is unknown.
+        if (acceptance.reason === "quota_exceeded" && acceptance.quota) {
+          throw new Error(formatQuotaMessage({
+            code: postQuotaRefusalCode(acceptance.quota),
+            message: null,
+            quota: acceptance.quota,
+          }));
+        }
         throw new Error(t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."));
       }
 

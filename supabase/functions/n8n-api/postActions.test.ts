@@ -2955,6 +2955,53 @@ Deno.test("a publish the publishing service declines publishes nothing and gives
   assertEquals((failure.details?.reason ?? "").includes("not published"), true);
 });
 
+Deno.test("a publish the publishing service declines with a quota refusal is answered 429 and gives the claim back", async () => {
+  // The publishing service refused the publish BEFORE it touched a provider,
+  // and it said which refusal it was (Appendix A r4805463545). A 429 with a
+  // typed refusal is not an uncertain outcome: nothing was published, so the
+  // claim is given back at once and the caller is told the limit it reached.
+  // Without the typed refusal the same 429 would be an uncertain gateway
+  // answer, and the claim would be kept to the end of its lease.
+  const db = new FakeSupabase();
+  claimQueued(db);
+  db.queue("platform_posts", {
+    data: [platformResult("row-target", "tiktok", ACCOUNT, "failed")],
+    error: null,
+  });
+  db.queueRpc(RELEASE_RPC, { data: true, error: null });
+  const { fetcher } = fakeFetcher([{
+    status: 429,
+    body: {
+      error: "The post was not published: the TikTok daily limit of one of the accounts is full for that day.",
+      code: "TIKTOK_DAILY_CAP_EXCEEDED",
+      quota: {
+        allowed: false,
+        scope: "tiktok_daily",
+        account_handle: "mybrand",
+        limit: 10,
+        used: 10,
+        day: "2026-12-04",
+        tiktok: [],
+      },
+    },
+  }]);
+  const result = await retryFailedPost(depsFor(db, fetcher), USER, { post_id: POST });
+
+  assertEquals(result.status, 429);
+  const failure = result.body.error as { code: string; message?: string; details?: { quota?: { account_handle?: string } } };
+  assertEquals(failure.code, "TIKTOK_DAILY_CAP_EXCEEDED");
+  // The quota travels with the refusal, so the caller can show the customer
+  // the limit that was reached.
+  assertEquals(failure.details?.quota?.account_handle, "mybrand");
+  // Nothing was published, so the claim is given back at once.
+  assertEquals(callsFor(db, "platform_posts", "delete").length, 0);
+  assertEquals(rpcCallFor(db, RELEASE_RPC)?.args, {
+    p_user_id: USER,
+    p_post_id: POST,
+    p_claim_id: CLAIM,
+  });
+});
+
 Deno.test("a publish that does not answer in time is answered 202 and keeps the claim", async () => {
   const db = new FakeSupabase();
   claimQueued(db);

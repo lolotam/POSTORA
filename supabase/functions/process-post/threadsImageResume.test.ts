@@ -10,6 +10,7 @@ const FACEBOOK_ACCOUNT = "22000000-0000-4000-8000-000000000002";
 const POST = "33000000-0000-4000-8000-000000000001";
 const IMAGE_ROW = "44000000-0000-4000-8000-000000000001";
 const IMAGE_ROW_2 = "44000000-0000-4000-8000-000000000002";
+const ACTION_CLAIM = "55000000-0000-4000-8000-000000000001";
 const SERVICE = "fixture-service";
 const CONTAINER = "fixture-image-container";
 const LEASE = "2027-01-01T00:03:00.000Z";
@@ -497,6 +498,84 @@ Deno.test("registered process-post durably completes single-image Threads contai
 
     assertEquals(url.origin, ORIGIN, "Only registered fake origins may be used");
     const table = url.pathname.replace("/rest/v1/", "");
+    if (table === "rpc/claim_post_processing") {
+      // The claim of the database: it moves the row to `processing` under the
+      // lock of the row and answers with the snapshot of the row. The
+      // expectations of the caller travel in the body, and the row must still
+      // carry them.
+      const payload = await request.json() as Record<string, unknown>;
+      if (payload.p_post_id !== POST) return Response.json({ status: "refused", reason: "not_found" });
+      const expectedRequest = payload.p_expected_publish_requested_at;
+      const expectedSchedule = payload.p_expected_scheduled_at;
+      if (typeof expectedRequest === "string") {
+        if (post.publish_requested_at !== expectedRequest) {
+          return Response.json({ status: "refused", reason: "request_mismatch" });
+        }
+      } else if (payload.p_expect_unscheduled === true) {
+        if (post.scheduled_at != null) {
+          return Response.json({ status: "refused", reason: "schedule_mismatch" });
+        }
+      } else if (typeof expectedSchedule === "string" && post.scheduled_at !== expectedSchedule) {
+        return Response.json({ status: "refused", reason: "schedule_mismatch" });
+      }
+      // A row that has settled, or that is being published, is gone from the
+      // set of claimable rows, whatever the caller expected.
+      if (!["pending", "scheduled"].includes(String(post.status))) {
+        return Response.json({ status: "refused", reason: "not_claimable" });
+      }
+      post.status = "processing";
+      post.processing_started_at = new Date().toISOString();
+      return Response.json({
+        status: "claimed",
+        user_id: post.user_id,
+        platforms: post.platforms,
+        metadata: post.metadata,
+        scheduled_at: post.scheduled_at ?? null,
+        publish_requested_at: post.publish_requested_at ?? null,
+        retry_request_at: post.retry_request_at ?? null,
+        processing_started_at: post.processing_started_at,
+        reservation_at: post.reservation_at ?? null,
+        tiktok_reserved_account_ids: post.tiktok_reserved_account_ids ?? null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
+    if (table === "rpc/claim_post_action_processing") {
+      // The claim of the agent route: it publishes a post that has finished,
+      // under a lease the route holds on the row, and only to the destinations
+      // that are still safe to publish to.
+      const payload = await request.json() as Record<string, unknown>;
+      if (post.action_claim_id !== payload.p_action_claim_id) {
+        return Response.json({ status: "refused", reason: "claim_not_live" });
+      }
+      if (!["failed", "completed"].includes(String(post.status))) {
+        return Response.json({ status: "refused", reason: "not_terminal", current_status: post.status });
+      }
+      const targets = (payload.p_target_account_ids as string[]) ?? [];
+      const own = targets.filter((id) => accounts.some((account) => account.id === id));
+      if (own.length === 0) return Response.json({ status: "refused", reason: "no_targets" });
+      const blocked = own
+        .map((id) => ({ account_id: id, reason: blockReasonOf(id) }))
+        .filter((entry) => entry.reason !== null);
+      if (blocked.length > 0) {
+        return Response.json({ status: "refused", reason: "targets_not_admissible", blocked });
+      }
+      post.status = "processing";
+      post.processing_started_at = new Date().toISOString();
+      return Response.json({
+        status: "claimed",
+        processing_started_at: post.processing_started_at,
+        account_ids: own,
+        user_id: post.user_id,
+        platforms: post.platforms,
+        metadata: post.metadata,
+        scheduled_at: post.scheduled_at ?? null,
+        publish_requested_at: post.publish_requested_at ?? null,
+        retry_request_at: post.retry_request_at ?? null,
+        reservation_at: post.reservation_at ?? null,
+        tiktok_reserved_account_ids: post.tiktok_reserved_account_ids ?? null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
     if (table === "posts") {
       if (request.method === "PATCH") {
         if (!matchesPostFilters(post, url)) return Response.json([]);
@@ -505,10 +584,9 @@ Deno.test("registered process-post durably completes single-image Threads contai
           (update.metadata as Record<string, unknown> | undefined)?.final_notified_at) {
           return Response.json({ message: "fixture legacy marker update unavailable" }, { status: 500 });
         }
-        if (update.status === "processing" && update.processing_started_at &&
-          update.processing_started_at !== post.processing_started_at && rows.some((row) =>
-            row.status === "pending" && row.platform === "threads" && deferred(row.response_data)?.media_type === "IMAGE")) {
-          return Response.json({ message: "Resume the existing Threads image checkpoint" }, { status: 409 });
+        if (update.status === "processing" && update.processing_started_at) {
+          // The claim of a post is the claim RPC of the database, not a patch.
+          return Response.json({ message: "the claim of a post is the claim RPC" }, { status: 409 });
         }
         Object.assign(post, update);
         if ((update.metadata as Record<string, unknown> | undefined)?.final_notified_at) {
@@ -1060,7 +1138,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
     throw new Error(unexpected.at(-1));
   };
 
-  async function invoke(options: { at?: number; resume?: string; platforms?: string[]; accountIds?: string[] } = {}) {
+  async function invoke(options: { at?: number; resume?: string; platforms?: string[]; accountIds?: string[]; actionClaimId?: string } = {}) {
     clock = options.at ?? 0;
     return await handler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
       method: "POST",
@@ -1070,6 +1148,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
         ...(options.resume ? { resume_platform_post_id: options.resume } : {}),
         ...(options.platforms ? { platforms: options.platforms } : {}),
         ...(options.accountIds ? { account_ids: options.accountIds } : {}),
+        ...(options.actionClaimId ? { action_claim_id: options.actionClaimId } : {}),
       }),
     }));
   }
@@ -1083,8 +1162,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
     }
   }
 
-  function addFailedRow(kind: "uncertain" | "facebook") {
-    rows.push({
+  function addFailedRow(kind: "uncertain" | "facebook") {    rows.push({
       id: kind === "uncertain" ? IMAGE_ROW : "facebook-failed-old",
       post_id: POST,
       social_account_id: kind === "uncertain" ? THREADS_ACCOUNT : FACEBOOK_ACCOUNT,
@@ -1095,6 +1173,22 @@ Deno.test("registered process-post durably completes single-image Threads contai
       error_message: kind === "uncertain" ? "Manual reconciliation required" : "fixture proven failure",
       response_data: kind === "uncertain" ? { deferred: { media_type: "IMAGE", publish_outcome: "uncertain" } } : {},
     });
+  }
+
+  // The durable reasons a destination of a post may not be published to
+  // again. The answer is per account: a marker on any of its rows protects
+  // the destination.
+  function blockReasonOf(accountId: string): string | null {
+    const row = rows.find((candidate) => candidate.post_id === POST && candidate.social_account_id === accountId);
+    if (!row) return null;
+    const outcome = (row.response_data as Record<string, unknown> | undefined)?.publish_outcome;
+    if (outcome === "uncertain" || outcome === "cancelled") return "publish_outcome_protected";
+    const info = deferred(row.response_data);
+    if (row.platform === "threads" && info?.media_type === "IMAGE" && info?.publish_outcome === "uncertain") {
+      return "threads_deferred_uncertain";
+    }
+    if (row.status === "pending") return "publish_in_flight";
+    return null;
   }
 
   function claimDeferredPublishes(limit = 10, leaseMs = 180_000): Row[] {
@@ -1460,7 +1554,10 @@ Deno.test("registered process-post durably completes single-image Threads contai
       await checkpointForResume();
       const firstClaim = post.processing_started_at;
       const response = await invoke({ at: 2_000, accountIds: [THREADS_ACCOUNT] });
-      assertEquals(response.status, 500);
+      // The row is being published, so the claim of the database refuses it:
+      // a row that is not open is gone from the set of claimable rows.
+      assertEquals(response.status, 409);
+      assert(logs.some((entry) => (entry.metadata as Record<string, unknown> | undefined)?.event === "claim_declined"));
       assertEquals(post.processing_started_at, firstClaim);
       assertEquals(creates, 1);
       assertEquals(rows[0].status, "pending");
@@ -1501,7 +1598,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
       assert(logs.some((entry) => (entry.metadata as Record<string, unknown> | undefined)?.event === "threads_image_execution_refused"));
     });
 
-    await test.step("a duplicate first request loses a stale checkpoint race without touching the winner", async () => {
+    await test.step("a duplicate first request is refused by the claim and the first keeps the post", async () => {
       reset();
       containerIdOverride = "dynamic";
       post.metadata = { selected_account_ids: [THREADS_ACCOUNT], webhook_url: "https://webhook-fixture.invalid/hook" };
@@ -1517,25 +1614,37 @@ Deno.test("registered process-post durably completes single-image Threads contai
           return firstCheckpointHeld;
         }
       };
-      const staleRequest = invoke({ at: 1_000 });
+      const firstRequest = invoke({ at: 1_000 });
       await firstAtCheckpoint;
-      const winner = await invoke({ at: 2_000 });
-      assertEquals(winner.status, 200, await winner.clone().text());
-      const winningExecution = deferred(rows[0].response_data).execution_id;
+      // The row is being published, so the duplicate finds no claimable row:
+      // it publishes nothing, and the request that holds the post keeps it.
+      const duplicate = await invoke({ at: 2_000 });
+      assertEquals(duplicate.status, 409);
+      assert(logs.some((entry) => (entry.metadata as Record<string, unknown> | undefined)?.event === "claim_declined"));
       releaseFirstCheckpoint();
-      const stale = await staleRequest;
-      console.log("DEBUG stale status:", stale.status, "text:", await stale.clone().text());
-      assertEquals(stale.status, 503);
-      assert((await stale.text()).includes("Threads container checkpoint could not be confirmed"));
-      assert(logs.some((entry) => (entry.metadata as Record<string, unknown> | undefined)?.event === "threads_checkpoint_refused"));
+      const first = await firstRequest;
+      assertEquals(first.status, 200, await first.clone().text());
       assertEquals(publishes, 1);
       assertEquals(rows.filter((row) => row.id === IMAGE_ROW).length, 1);
       assertEquals(rows[0].status, "success");
-      assertEquals(deferred(rows[0].response_data).execution_id, winningExecution);
-      assertEquals(outbox, 1);
       assertEquals(finalNotificationClaims, 1);
       assertEquals(deliveredNotifications.length, 1);
       assertEquals(deliveredNotifications[0].event, "post.completed");
+    });
+
+    await test.step("a checkpoint of an attempt that no longer holds the claim of the row is refused", async () => {
+      reset();
+      // The row was claimed again while the attempt was in flight: the
+      // checkpoint of the first attempt carries a stamp that is not the claim
+      // of the row any more, so the database refuses it.
+      beforeCheckpointHook = () => {
+        post.processing_started_at = new Date(BASE_CLOCK + 9_000).toISOString();
+      };
+      const response = await invoke({ at: 1_000 });
+      assertEquals(response.status, 503);
+      assert((await response.text()).includes("Threads container checkpoint could not be confirmed"));
+      assert(logs.some((entry) => (entry.metadata as Record<string, unknown> | undefined)?.event === "threads_checkpoint_refused"));
+      assertEquals(publishes, 0);
     });
 
     await test.step("waiting keeps the same image checkpoint and increments bounded attempts", async () => {
@@ -1770,6 +1879,9 @@ Deno.test("registered process-post durably completes single-image Threads contai
 
     await test.step("direct process-post overrides cannot replace an uncertain image or delete its evidence", async () => {
       reset();
+      // A settled row is gone from the set of claimable rows: the claim of the
+      // database refuses it before any provider is touched, so the override
+      // never reaches the uncertain image and never touches its evidence.
       post.status = "failed";
       addFailedRow("uncertain");
       const response = await invoke({ accountIds: [THREADS_ACCOUNT], platforms: ["threads"] });
@@ -1785,7 +1897,6 @@ Deno.test("registered process-post durably completes single-image Threads contai
       accounts = [facebookAccount(), threadsAccount()];
       post.platforms = ["facebook", "threads"];
       post.metadata = { selected_account_ids: [FACEBOOK_ACCOUNT, THREADS_ACCOUNT] };
-      post.status = "failed";
       addFailedRow("facebook");
       addFailedRow("uncertain");
       const response = await invoke({ accountIds: [FACEBOOK_ACCOUNT, THREADS_ACCOUNT], platforms: ["facebook", "threads"] });
@@ -2487,15 +2598,19 @@ Deno.test("registered process-post durably completes single-image Threads contai
         accounts = [{ ...facebookAccount(), platform: "instagram" }];
         post.platforms = ["instagram"];
         post.metadata = { ...post.metadata as Record<string, unknown>, selected_account_ids: [FACEBOOK_ACCOUNT] };
+        // A post that has failed is published again by the agent route, under
+        // the lease the route holds on the row.
+        post.status = "failed";
+        post.action_claim_id = ACTION_CLAIM;
+        post.action_claimed_at = new Date(BASE_CLOCK + clock).toISOString();
         if (retained) {
           addFailedRow("facebook");
           rows[0].platform = "instagram";
           rows[0].status = "success";
           rows[0].response_data = { ig_post_subtype: "feed" };
-          post.status = "failed";
         }
         missingMedia = true;
-        const response = await invoke({ accountIds: [FACEBOOK_ACCOUNT], platforms: ["instagram"] });
+        const response = await invoke({ accountIds: [FACEBOOK_ACCOUNT], platforms: ["instagram"], actionClaimId: ACTION_CLAIM });
         assertEquals(response.status, 422);
         assertEquals(post.status, retained ? "completed" : "failed");
         assertEquals(closedRetainedIds, retained ? ["facebook-failed-old"] : []);

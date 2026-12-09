@@ -25,11 +25,16 @@ import {
   RescheduleWhatsAppDialog,
   useWhatsAppScheduledItems,
 } from "@/features/scheduled";
+import {
+  parsePostQuotaError,
+  usePostQuotaMessages,
+} from "@/features/post-quota";
 import { AlertTriangle } from "lucide-react";
 
 export default function Calendar() {
   const { t } = useTranslation("calendar");
   const { t: tInbox } = useTranslation("inbox");
+  const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [dragged, setDragged] = useState<CalendarDrag | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
@@ -80,7 +85,23 @@ export default function Calendar() {
       if (dragged.kind === "post") {
         const newDate = movePostToDay(dragged.scheduled_at, targetDate);
         const { error } = await supabase.from("posts").update({ scheduled_at: newDate.toISOString() }).eq("id", dragged.id);
-        if (error) throw error;
+        if (error) {
+          // The day the post is dropped on may be full. The refusal carries
+          // the quota of that day, so the customer reads how much room it has
+          // left instead of a raw database sentence.
+          const refusal = parsePostQuotaError(error);
+          if (refusal) {
+            toast({
+              title: t("toast.rescheduleFailed", "Failed to reschedule"),
+              description: formatQuotaMessage(refusal),
+              variant: "destructive",
+            });
+            // The calendar is NOT refreshed, so the post stays where it was:
+            // a drag that was refused must not look like it worked.
+            return;
+          }
+          throw error;
+        }
         queryClient.invalidateQueries({ queryKey: ["posts"] });
         toast({
           title: t("toast.rescheduled", "Post rescheduled"),

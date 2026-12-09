@@ -4,103 +4,156 @@ import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
   claimPostForProcessing,
+  readClaimSnapshot,
 } from "./postProcessingClaim.ts";
 
-// The claim is a compare-and-set on scheduled_at. What matters is which
-// PREDICATE reaches the database, and what the caller is told when it
-// matched nothing -- so the stub records the filter chain and returns the
-// row count the test chooses.
+// The claim is a call to the database, not a PostgREST update. What matters
+// is which EXPECTATION reaches the database, what the snapshot it answers
+// with carries, and what the caller is told when the claim was refused.
 
-function stub(rowsMatched: number, fail = false) {
-  const filters: [string, string, unknown][] = [];
-  let payload: unknown = null;
-  const chain: any = {
-    update: (values: unknown) => (payload = values, chain),
-    eq: (col: string, val: unknown) => (filters.push(["eq", col, val]), chain),
-    is: (col: string, val: unknown) => (filters.push(["is", col, val]), chain),
-    in: (col: string, val: unknown) => (filters.push(["in", col, val]), chain),
-    select: () =>
-      Promise.resolve(
-        fail
-          ? { data: null, error: { message: "connection reset" } }
-          : { data: Array.from({ length: rowsMatched }, (_, i) => ({ id: `row-${i}`, processing_started_at: "2026-11-06T11:00:00.000Z" })), error: null },
-      ),
+function rpcStub(result: unknown, fail = false) {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const client = {
+    rpc: (name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      return Promise.resolve(
+        fail ? { data: null, error: { message: "connection reset" } } : { data: result, error: null },
+      );
+    },
   };
-  return { client: { from: () => chain }, filters, payload: () => payload };
+  return { client, calls };
 }
 
-for (const scheduledAt of [undefined, null, "2026-11-06T10:00:00Z"]) {
-  Deno.test(`a publish request claim takes precedence over scheduled_at=${scheduledAt}`, async () => {
-    const { client, filters } = stub(1);
-    const requestedAt = "2026-11-06T11:00:00+00:00";
-    const outcome = await claimPostForProcessing(client, "post-1", scheduledAt, requestedAt);
-    assertEquals(outcome, { claimed: true, error: null, processingStartedAt: "2026-11-06T11:00:00.000Z" });
-    assertEquals(filters, [
-      ["eq", "id", "post-1"],
-      ["eq", "publish_requested_at", requestedAt],
-      ["in", "status", ["pending", "scheduled"]],
-    ]);
-  });
-}
+const CLAIMED = {
+  status: "claimed",
+  user_id: "user-1",
+  platforms: ["instagram"],
+  metadata: { selected_account_ids: ["account-1"] },
+  scheduled_at: "2026-11-06T10:00:00+00:00",
+  publish_requested_at: null,
+  retry_request_at: null,
+  processing_started_at: "2026-11-06T11:00:00.123456+00:00",
+  reservation_at: "2026-11-06T10:00:00+00:00",
+  tiktok_reserved_account_ids: null,
+  tiktok_allowlist_enforced: false,
+};
 
-Deno.test("an already claimed publish request does not publish again", async () => {
-  const { client } = stub(0);
-  assertEquals(await claimPostForProcessing(client, "post-1", undefined, "2026-11-06T11:00:00Z"), {
-    claimed: false, error: null, processingStartedAt: null,
-  });
-});
-
-Deno.test("a scheduler-originated claim is conditioned on the scheduled_at it selected", async () => {
-  const { client, filters } = stub(1);
-  const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
-  assertEquals(outcome, { claimed: true, error: null, processingStartedAt: "2026-11-06T11:00:00.000Z" });
-  assertEquals(filters, [
-    ["eq", "id", "post-1"],
-    ["eq", "scheduled_at", "2026-09-03T14:00:00+00:00"],
-    ["in", "status", ["pending", "scheduled"]],
-  ]);
-});
-
-Deno.test("an overlapping scheduler run finds the post already processing and does NOT claim it again", async () => {
-  // Two cron ticks selected the same due row. The first claim moved it to
-  // `processing`; the status guard makes the second match zero rows, so the
-  // post is published once instead of twice.
-  const { client } = stub(0);
-  const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
-  assertEquals(outcome, { claimed: false, error: null, processingStartedAt: null });
-});
-
-Deno.test("a post unscheduled or rescheduled after selection matches no row and is NOT claimed", async () => {
-  // The database is the arbiter: zero rows came back, so the caller must not
-  // publish. This is the whole reason the claim exists.
-  const { client } = stub(0);
-  const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
-  assertEquals(outcome, { claimed: false, error: null, processingStartedAt: null });
-});
-
-Deno.test("a caller with no expectation keeps the unconditional transition (retries, immediate publishes)", async () => {
-  const { client, filters, payload } = stub(1);
-  const outcome = await claimPostForProcessing(client, "post-1");
+Deno.test("a publish request claim hands the request to the database", async () => {
+  const { client, calls } = rpcStub(CLAIMED);
+  const requestedAt = "2026-11-06T11:00:00+00:00";
+  const outcome = await claimPostForProcessing(client, "post-1", undefined, requestedAt);
   assertEquals(outcome.claimed, true);
-  assertEquals(filters, [["eq", "id", "post-1"]]);
-  const written = payload() as { status: string; processing_started_at: string };
-  assertEquals(written.status, "processing");
-  // The sweeper's clock starts at the claim.
-  assertEquals(Math.abs(Date.parse(written.processing_started_at) - Date.now()) < 5_000, true);
+  assertEquals(outcome.error, null);
+  assertEquals(outcome.reason, null);
+  assertEquals(calls, [{
+    name: "claim_post_processing",
+    args: {
+      p_post_id: "post-1",
+      p_expected_scheduled_at: null,
+      p_expect_unscheduled: false,
+      p_expected_publish_requested_at: requestedAt,
+    },
+  }]);
 });
 
-Deno.test("an explicit null expectation uses IS NULL, because eq.null matches nothing in PostgREST", async () => {
-  const { client, filters } = stub(1);
+Deno.test("a scheduler claim hands the instant it selected to the database", async () => {
+  const { client, calls } = rpcStub(CLAIMED);
+  const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
+  assertEquals(outcome.claimed, true);
+  assertEquals(calls[0].args.p_expected_scheduled_at, "2026-09-03T14:00:00+00:00");
+  assertEquals(calls[0].args.p_expect_unscheduled, false);
+  assertEquals(calls[0].args.p_expected_publish_requested_at, null);
+});
+
+Deno.test("an explicit null expectation tells the database the row has no schedule", async () => {
+  // The explicit null of the expectation is not the same as no expectation at
+  // all: the first says "the row has no schedule", the second says "the caller
+  // holds no expectation".
+  const { client, calls } = rpcStub(CLAIMED);
   await claimPostForProcessing(client, "post-1", null);
-  assertEquals(filters, [["eq", "id", "post-1"], ["is", "scheduled_at", null]]);
+  assertEquals(calls[0].args.p_expect_unscheduled, true);
+  assertEquals(calls[0].args.p_expected_scheduled_at, null);
+});
+
+Deno.test("a caller with no expectation hands no expectation to the database", async () => {
+  const { client, calls } = rpcStub(CLAIMED);
+  await claimPostForProcessing(client, "post-1");
+  assertEquals(calls[0].args.p_expect_unscheduled, false);
+  assertEquals(calls[0].args.p_expected_scheduled_at, null);
+  assertEquals(calls[0].args.p_expected_publish_requested_at, null);
+});
+
+Deno.test("the claim answers with the snapshot the publisher dispatches from", async () => {
+  const { client } = rpcStub(CLAIMED);
+  const outcome = await claimPostForProcessing(client, "post-1", "2026-11-06T10:00:00+00:00");
+  assertEquals(outcome.claimed, true);
+  assertEquals(outcome.processingStartedAt, "2026-11-06T11:00:00.123456+00:00");
+  assertEquals(outcome.snapshot, {
+    userId: "user-1",
+    platforms: ["instagram"],
+    metadata: { selected_account_ids: ["account-1"] },
+    scheduledAt: "2026-11-06T10:00:00+00:00",
+    publishRequestedAt: null,
+    retryRequestAt: null,
+    processingStartedAt: "2026-11-06T11:00:00.123456+00:00",
+    reservationAt: "2026-11-06T10:00:00+00:00",
+    tiktokReservedAccountIds: null,
+    tiktokAllowlistEnforced: false,
+  });
+});
+
+Deno.test("an empty allowlist stays an empty allowlist and a missing one stays missing", async () => {
+  const { client } = rpcStub({
+    ...CLAIMED,
+    tiktok_reserved_account_ids: [],
+    tiktok_allowlist_enforced: true,
+  });
+  const outcome = await claimPostForProcessing(client, "post-1");
+  assertEquals(outcome.snapshot?.tiktokReservedAccountIds, []);
+  assertEquals(outcome.snapshot?.tiktokAllowlistEnforced, true);
+
+  const missing = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1");
+  assertEquals(missing.snapshot?.tiktokReservedAccountIds, null);
+});
+
+Deno.test("a metadata that is not a document stays empty and is not coerced", async () => {
+  const { client } = rpcStub({ ...CLAIMED, metadata: "not an object" });
+  const outcome = await claimPostForProcessing(client, "post-1");
+  assertEquals(outcome.snapshot?.metadata, null);
+});
+
+Deno.test("an already claimed post is refused with the reason of the database", async () => {
+  const { client } = rpcStub({ status: "refused", reason: "not_claimable" });
+  const outcome = await claimPostForProcessing(client, "post-1", undefined, "2026-11-06T11:00:00Z");
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, null);
+  assertEquals(outcome.reason, "not_claimable");
+  assertEquals(outcome.snapshot, null);
+  assertEquals(outcome.processingStartedAt, null);
+});
+
+Deno.test("a refusal without a reason is still a refusal", async () => {
+  const { client } = rpcStub({ status: "refused" });
+  const outcome = await claimPostForProcessing(client, "post-1");
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.reason, "refused");
 });
 
 Deno.test("a database error is reported as an error, never as 'not claimed'", async () => {
   // Not-claimed means "someone changed the schedule; skip quietly". An error
   // is a different fact and the caller must be able to tell them apart.
-  const { client } = stub(0, true);
+  const { client } = rpcStub(null, true);
   const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
-  assertEquals(outcome, { claimed: false, error: "connection reset", processingStartedAt: null });
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, "connection reset");
+  assertEquals(outcome.reason, null);
+  assertEquals(outcome.snapshot, null);
+});
+
+Deno.test("the snapshot reader refuses an answer that is not a claim", async () => {
+  assertEquals(readClaimSnapshot({ status: "refused", reason: "not_claimable" }), null);
+  assertEquals(readClaimSnapshot(null), null);
+  assertEquals(readClaimSnapshot("claimed"), null);
 });
 
 // ── The claim of an agent action ─────────────────────────────────────────────
@@ -135,6 +188,11 @@ Deno.test("the agent claim hands the lease and the targets to the database", asy
     status: "claimed",
     processing_started_at: "2026-11-18T16:00:00.123456+00:00",
     account_ids: ["account-1"],
+    user_id: "user-1",
+    platforms: ["tiktok"],
+    metadata: {},
+    tiktok_reserved_account_ids: ["account-1"],
+    tiktok_allowlist_enforced: true,
   });
   const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
   assertEquals(outcome.claimed, true);
@@ -151,6 +209,8 @@ Deno.test("the agent claim hands the lease and the targets to the database", asy
   // rounded to milliseconds it would be a different instant than the row
   // carries, and the fences that compare the two would not match.
   assertEquals(outcome.processingStartedAt, "2026-11-18T16:00:00.123456+00:00");
+  assertEquals(outcome.snapshot?.tiktokReservedAccountIds, ["account-1"]);
+  assertEquals(outcome.snapshot?.tiktokAllowlistEnforced, true);
 });
 
 Deno.test("a destination that became unsafe refuses the agent claim", async () => {
@@ -176,6 +236,39 @@ Deno.test("a lease that is not live is refused, and the caller can say why", asy
   assertEquals(outcome.claimed, false);
   assertEquals(outcome.reason, "claim_not_live");
   assertEquals(actionProcessingRefusalMessage(outcome).includes("no longer holds the post"), true);
+});
+
+Deno.test("a refused TikTok cap carries the quota the caller answers with", async () => {
+  // The admission of a retry destination refuses with a quota object, so the
+  // publisher can answer 429 TIKTOK_DAILY_CAP_EXCEEDED instead of a generic
+  // 409 (Appendix A r4805463545).
+  const { client } = actionStub({
+    status: "refused",
+    reason: "tiktok_daily_cap",
+    quota: {
+      allowed: false,
+      scope: "tiktok_daily",
+      account_handle: "mybrand",
+      limit: 10,
+      used: 10,
+      day: "2026-12-04",
+      tiktok: [],
+    },
+  });
+  const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.reason, "tiktok_daily_cap");
+  assertEquals(outcome.quotaRefusal?.reason, "tiktok_daily_cap");
+  assertEquals(
+    (outcome.quotaRefusal?.quota as { account_handle?: string })?.account_handle,
+    "mybrand",
+  );
+});
+
+Deno.test("a refusal that is not a quota refusal carries no quota", async () => {
+  const { client } = actionStub({ status: "refused", reason: "claim_not_live" });
+  const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
+  assertEquals(outcome.quotaRefusal, null);
 });
 
 Deno.test("the refusal names what happened, and never whose", async () => {

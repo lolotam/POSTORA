@@ -236,7 +236,7 @@ interface StubOpts {
   socialAccounts?: Record<string, unknown>[];
   mediaFiles?: Record<string, unknown>[];
   platformPosts?: Record<string, unknown>[];
-  createPostRpcError?: { message: string } | null;
+  createPostRpcError?: { message: string; details?: string } | null;
   /** What claim_partner_idempotency answers; defaults to a fresh claim. */
   claim?: Record<string, unknown>;
 }
@@ -742,6 +742,92 @@ Deno.test("C11: POST_QUOTA_ RPC error answers quota_exceeded (429), while ordina
   );
   assertEquals(otherRes.status, 500);
   assertEquals(await code(otherRes), "internal_error");
+});
+
+Deno.test("C12: a quota refusal tells the partner NOTHING about the account behind the key", async () => {
+  // The quota belongs to the account owner, who need not be the key holder.
+  // So the message is generic and the quota object is not disclosed: no plan,
+  // no count, no zone, no handle.
+  const quotaClient = stub({
+    createPostRpcError: {
+      message: "POST_QUOTA_DAILY_EXCEEDED: your Pro plan allows 30 posts per day and 30 are reserved for 2026-12-04 (Asia/Kuwait).",
+      details: JSON.stringify({
+        allowed: false,
+        scope: "daily",
+        plan_name: "Pro",
+        plan_slug: "pro",
+        timezone: "Asia/Kuwait",
+        daily: { limit: 30, used: 30, day: "2026-12-04" },
+        monthly: { limit: 900, used: 412, month: "2026-12" },
+        tiktok: [],
+      }),
+    },
+  });
+  const res = await handleRequest(
+    createReq({ targets: [`acc_${ACCT_FB}`], caption: "hi" }),
+    () => quotaClient,
+  );
+  assertEquals(res.status, 429);
+  const text = await res.text();
+  const body = JSON.parse(text);
+  assertEquals(body.error.code, "quota_exceeded");
+  // No plan, no counts, no zone, no handle.
+  assertEquals(text.includes("Pro"), false);
+  assertEquals(text.includes("30"), false);
+  assertEquals(text.includes("900"), false);
+  assertEquals(text.includes("Asia/Kuwait"), false);
+  assertEquals(text.includes("2026-12-04"), false);
+  assertEquals(text.includes("quota"), true);
+});
+
+Deno.test("C13: the TikTok cap of a create is a quota refusal for the partner too", async () => {
+  const capClient = stub({
+    createPostRpcError: {
+      message: "TIKTOK_DAILY_CAP_EXCEEDED: TikTok daily limit reached: @mybrand can take 10 posts per day.",
+      details: JSON.stringify({
+        allowed: false,
+        scope: "tiktok_daily",
+        account_handle: "mybrand",
+        limit: 10,
+        used: 10,
+        day: "2026-12-04",
+        tiktok: [],
+      }),
+    },
+  });
+  const res = await handleRequest(
+    createReq({ targets: [`acc_${ACCT_FB}`], caption: "hi" }),
+    () => capClient,
+  );
+  assertEquals(res.status, 429);
+  const text = await res.text();
+  assertEquals(JSON.parse(text).error.code, "quota_exceeded");
+  assertEquals(text.includes("mybrand"), false);
+  assertEquals(text.includes("10"), false);
+});
+
+Deno.test("C14: a refusal that rolled back gives the idempotency claim back", async () => {
+  // The write never happened, so a retry with the same key is evaluated
+  // afresh instead of waiting out the lease.
+  const quotaClient = stub({
+    createPostRpcError: { message: "POST_QUOTA_DAILY_EXCEEDED: Daily limit reached" },
+  });
+  await handleRequest(
+    createReq({ targets: [`acc_${ACCT_FB}`], caption: "hi" }),
+    () => quotaClient,
+  );
+  const releaseCalls = quotaClient.queries.filter((q: { table: string; calls: Array<[string, ...unknown[]]> }) =>
+    q.table === "partner_api_idempotency" &&
+    q.calls.some((c) => c[0] === "update")
+  );
+  assertEquals(releaseCalls.length, 1);
+  const values = releaseCalls[0].calls.find((c: [string, ...unknown[]]) => c[0] === "update")?.[1] as
+    | { locked_until?: unknown; state?: string }
+    | undefined;
+  // The claim is RELEASED, never completed: the write never happened, so a
+  // retry with the same key is evaluated afresh.
+  assertEquals(values?.locked_until, null);
+  assertEquals(values?.state, undefined);
 });
 
 // ===========================================================================

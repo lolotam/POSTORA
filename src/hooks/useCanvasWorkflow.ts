@@ -7,6 +7,10 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
+import {
+  parsePostQuotaError,
+  usePostQuotaMessages,
+} from "@/features/post-quota";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
   parseValidViewport,
@@ -859,6 +863,7 @@ export function useCanvasWorkflow() {
   const { user } = useAuth();
   const { toast } = useToast();
   const { t } = useTranslation("common");
+  const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
   const queryClient = useQueryClient();
   const { canCreatePost } = useQuotas();
   const [isSaving, setIsSaving] = useState(false);
@@ -1325,7 +1330,14 @@ export function useCanvasWorkflow() {
         throwUnknownPostOutcome();
       }
       // A fresh attempt that the database confirmed as rejected has failed.
-      const rejectionMessage = insertOutcome.error.message || "Failed to create post.";
+      //
+      // A refusal of the quota carries the quota of the day that is full, so
+      // the owner reads the limit they reached instead of the raw sentence
+      // the database raised.
+      const quotaRefusal = parsePostQuotaError(insertOutcome.error);
+      const rejectionMessage = quotaRefusal
+        ? formatQuotaMessage(quotaRefusal)
+        : insertOutcome.error.message || "Failed to create post.";
       deleteAttempt(params.lease);
       settleAttempt(params.lease, {
         outcome: "failed_confirmed",
@@ -1408,7 +1420,7 @@ export function useCanvasWorkflow() {
       postId,
       lease: params.lease,
     });
-  }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome]);
+  }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome, formatQuotaMessage]);
 
   // Reconciles an attempt whose outcome is unknown: the very same post row is
   // read, and the very same client post id and media rows are reused when the
@@ -1446,6 +1458,12 @@ export function useCanvasWorkflow() {
     // The row is absent, so the same ids are reused: a late commit of the
     // original transaction cannot turn into a duplicate post, and the already
     // persisted media rows are not written a second time.
+    //
+    // The quota check below is NOT a quota verdict any more: the browser
+    // does not count posts, and the insert that follows is refused by the
+    // database with the reason of section 4.9. What the check still answers
+    // is whether the attempt may go on, and the timeout of that answer is
+    // what keeps an attempt reconcilable instead of losing it.
     const quotaOutcome = await raceWithStepTimeout(() => canCreatePost());
     if (quotaOutcome.timedOut === true) {
       // The quota lookup never answered, so the attempt stays reconcilable:
@@ -1725,6 +1743,11 @@ export function useCanvasWorkflow() {
       }
       claimedLease = { submission, runId: submission.runId, authGeneration };
 
+      // The quota check below is NOT a quota verdict any more: the browser
+      // does not count posts, and the insert that follows is refused by the
+      // database with the reason of section 4.9. What the check still answers
+      // is whether the attempt may go on, and the timeout of that answer is
+      // what releases a reservation instead of blocking the owner.
       const quotaOutcome = await raceWithStepTimeout(() => canCreatePost());
       if (quotaOutcome.timedOut === true) {
         // The quota lookup never answered, so the attempt is given up: its

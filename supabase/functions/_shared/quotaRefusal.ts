@@ -1,0 +1,127 @@
+/**
+ * How a route answers a refusal of the quota contract.
+ *
+ * The refusals of section 4.9 are the same facts everywhere, so they are
+ * answered the same way everywhere: the same status, the same code, and the
+ * same quota object. A route that answered a refusal with its own shape would
+ * make the caller read a different contract per route, and the caller is a
+ * program.
+ *
+ * The one thing a route may change is the AUDIENCE. The partner API answers a
+ * partner that holds an API key, and a partner key holder must not learn the
+ * plan of the customer behind it, the counts, the timezone or a handle. So
+ * the partner route uses the generic message and drops the quota object,
+ * while the routes the customer calls themselves carry the quota.
+ */
+
+import {
+  parsePostQuotaDbError,
+  POST_RETRY_PENDING,
+  POST_SCHEDULE_IN_PAST,
+  TIKTOK_DAILY_CAP_EXCEEDED,
+  type ParsedPostQuotaError,
+  type PostQuota,
+} from "./postQuotaContract.ts";
+
+/** The refusal, as a route answers it. */
+export interface QuotaRefusalAnswer {
+  status: number;
+  code: string;
+  message: string;
+  quota: PostQuota | null;
+}
+
+/**
+ * The route-level code of a refusal.
+ *
+ * The daily and the monthly refusal share one code, because they are one fact
+ * to the caller: the post may not be created. The TikTok cap, the past
+ * schedule and the queued retry are different facts and keep their own.
+ */
+export function quotaRefusalCode(code: ParsedPostQuotaError["code"]): string {
+  switch (code) {
+    case POST_SCHEDULE_IN_PAST:
+      return "SCHEDULED_AT_IN_PAST";
+    case POST_RETRY_PENDING:
+      return "POST_RETRY_PENDING";
+    case TIKTOK_DAILY_CAP_EXCEEDED:
+      return "TIKTOK_DAILY_CAP_EXCEEDED";
+    default:
+      return "POST_QUOTA_EXCEEDED";
+  }
+}
+
+/** The status of a refusal. */
+export function quotaRefusalStatus(code: ParsedPostQuotaError["code"]): number {
+  switch (code) {
+    case POST_SCHEDULE_IN_PAST:
+      return 400;
+    case POST_RETRY_PENDING:
+      return 409;
+    default:
+      return 429;
+  }
+}
+
+/**
+ * The answer of a refusal, for a route the customer calls.
+ *
+ * The message is the one the database wrote, and the quota object is the one
+ * the database sent. Neither is composed here: a route that invented a limit
+ * would be a route that lies about the customer's own plan.
+ */
+export function quotaRefusalAnswer(refusal: ParsedPostQuotaError): QuotaRefusalAnswer {
+  return {
+    status: quotaRefusalStatus(refusal.code),
+    code: quotaRefusalCode(refusal.code),
+    message: refusal.message ?? "The post was refused.",
+    quota: refusal.quota,
+  };
+}
+
+/**
+ * The answer of a refusal, for a route that holds an API key.
+ *
+ * The message is GENERIC and the quota object is DROPPED. A partner key
+ * holder learns that the post was refused and nothing else: not the plan, not
+ * the counts, not the timezone, not a handle. The plan of the customer behind
+ * the key is not the partner's business.
+ */
+export function genericQuotaRefusalAnswer(refusal: ParsedPostQuotaError): QuotaRefusalAnswer {
+  return {
+    status: quotaRefusalStatus(refusal.code),
+    code: quotaRefusalCode(refusal.code),
+    message: genericQuotaMessage(refusal.code),
+    quota: null,
+  };
+}
+
+/**
+ * The message a partner sees.
+ *
+ * It names the refusal and what to do about it, and it says nothing about the
+ * account behind it.
+ */
+export function genericQuotaMessage(code: ParsedPostQuotaError["code"]): string {
+  switch (code) {
+    case POST_SCHEDULE_IN_PAST:
+      return "The scheduled time must be in the future.";
+    case POST_RETRY_PENDING:
+      return "This post is already being retried. Wait for it to finish before changing it.";
+    case TIKTOK_DAILY_CAP_EXCEEDED:
+      return "The daily limit of one of the TikTok accounts was reached for that day.";
+    default:
+      return "The daily or monthly post limit was reached. The post was not created.";
+  }
+}
+
+/**
+ * Reads a refusal out of an error, for a route that answers refusals.
+ *
+ * A refusal the parser does not recognise is NOT a refusal: the caller keeps
+ * its own handling for a fault it does not recognise, which is what an
+ * unexpected database error is.
+ */
+export function readQuotaRefusal(error: unknown): ParsedPostQuotaError | null {
+  return parsePostQuotaDbError(error);
+}

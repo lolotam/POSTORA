@@ -140,6 +140,33 @@ Deno.test("shuffled media rows and reversed child completion preserve provider a
       preparationLogs.push(await request.json());
       return Response.json({});
     }
+    if (table === "rpc/claim_post_processing") {
+      // The claim of the database: it moves the row to `processing` under the
+      // lock of the row and answers with the snapshot of the row. The fixture
+      // answers without the stamp of the attempt: the notification recovery of
+      // a publish belongs to the notification suite of the publisher, and this
+      // fixture is about the media and the provider.
+      const payload = await request.json() as Record<string, unknown>;
+      if (payload.p_post_id !== POST) return Response.json({ status: "refused", reason: "not_found" });
+      const row = post as unknown as Record<string, unknown>;
+      if (!["pending", "scheduled"].includes(String(row.status))) {
+        return Response.json({ status: "refused", reason: "not_claimable" });
+      }
+      row.status = "processing";
+      return Response.json({
+        status: "claimed",
+        user_id: row.user_id,
+        platforms: row.platforms,
+        metadata: row.metadata,
+        scheduled_at: row.scheduled_at ?? null,
+        publish_requested_at: row.publish_requested_at ?? null,
+        retry_request_at: row.retry_request_at ?? null,
+        processing_started_at: null,
+        reservation_at: row.reservation_at ?? null,
+        tiktok_reserved_account_ids: row.tiktok_reserved_account_ids ?? null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
     if (table === "posts") {
       if (request.method === "PATCH") {
         postWrites++;

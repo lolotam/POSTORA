@@ -124,8 +124,19 @@ export const httpStatusCodes = [
   { code: "200", desc: "Success" },
   { code: "400", desc: "Bad request (missing or invalid parameters)" },
   { code: "401", desc: "Invalid or expired API key" },
+  { code: "409", desc: "Conflict (the post is busy, e.g. a retry is running)" },
   { code: "429", desc: "Rate limit exceeded" },
   { code: "500", desc: "Server error" },
+];
+
+// The error codes of a post that the server refuses. A refusal of the quota
+// carries the quota of the day that is full, so the caller can say which
+// limit was reached instead of guessing.
+export const postErrorCodes = [
+  { code: "POST_QUOTA_EXCEEDED", status: "429", desc: "The workspace owner's daily or monthly post limit was reached for that day" },
+  { code: "TIKTOK_DAILY_CAP_EXCEEDED", status: "429", desc: "The daily limit of one of the TikTok accounts was reached for that day" },
+  { code: "SCHEDULED_AT_IN_PAST", status: "400", desc: "The post was not moved: the requested schedule has already come" },
+  { code: "POST_RETRY_PENDING", status: "409", desc: "The post is being retried and cannot be changed until the retry finishes" },
 ];
 
 // FAQ items

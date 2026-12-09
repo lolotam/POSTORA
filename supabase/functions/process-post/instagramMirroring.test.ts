@@ -4,6 +4,7 @@ const ORIGIN = "https://publishing-fixture.invalid";
 const OWNER = "e1000000-0000-4000-8000-000000000001";
 const ACCOUNT = "e2000000-0000-4000-8000-000000000001";
 const POST = "e3000000-0000-4000-8000-000000000001";
+const ACTION_CLAIM = "e4000000-0000-4000-8000-000000000001";
 const SERVICE = "fixture-service";
 type Handler = (request: Request) => Response | Promise<Response>;
 type Row = { id: string; post_id: string; social_account_id: string; platform: string; status: string;
@@ -94,6 +95,60 @@ Deno.test("Instagram mirrors keep durable receipts and public collaborator warni
     }
     assertEquals(url.origin, ORIGIN, "Production and all unregistered network origins are refused");
     const table = url.pathname.replace("/rest/v1/", "");
+    if (table === "rpc/claim_post_processing") {
+      // The claim of the database: it moves the row to `processing` under the
+      // lock of the row and answers with the snapshot of the row. The fixture
+      // answers without the stamp of the attempt: the notification recovery of
+      // a publish belongs to the notification suite of the publisher, and this
+      // fixture is about the mirror of the Story and the receipt of the feed.
+      const payload = await request.json() as Record<string, unknown>;
+      if (payload.p_post_id !== POST) return Response.json({ status: "refused", reason: "not_found" });
+      const row = post as unknown as Record<string, unknown>;
+      if (!["pending", "scheduled"].includes(String(row.status))) {
+        return Response.json({ status: "refused", reason: "not_claimable" });
+      }
+      row.status = "processing";
+      return Response.json({
+        status: "claimed",
+        user_id: row.user_id,
+        platforms: row.platforms,
+        metadata: row.metadata,
+        scheduled_at: row.scheduled_at ?? null,
+        publish_requested_at: row.publish_requested_at ?? null,
+        retry_request_at: row.retry_request_at ?? null,
+        processing_started_at: null,
+        reservation_at: row.reservation_at ?? null,
+        tiktok_reserved_account_ids: row.tiktok_reserved_account_ids ?? null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
+    if (table === "rpc/claim_post_action_processing") {
+      // The claim of the agent route: it publishes a post that has finished,
+      // under the lease the route holds on the row.
+      const payload = await request.json() as Record<string, unknown>;
+      const row = post as unknown as Record<string, unknown>;
+      if (row.action_claim_id !== payload.p_action_claim_id) {
+        return Response.json({ status: "refused", reason: "claim_not_live" });
+      }
+      if (!["failed", "completed"].includes(String(row.status))) {
+        return Response.json({ status: "refused", reason: "not_terminal", current_status: row.status });
+      }
+      row.status = "processing";
+      return Response.json({
+        status: "claimed",
+        processing_started_at: null,
+        account_ids: payload.p_target_account_ids,
+        user_id: row.user_id,
+        platforms: row.platforms,
+        metadata: row.metadata,
+        scheduled_at: null,
+        publish_requested_at: null,
+        retry_request_at: null,
+        reservation_at: null,
+        tiktok_reserved_account_ids: null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
     if (table === "posts") {
       if (request.method === "PATCH") {
         Object.assign(post, await request.json());
@@ -158,13 +213,29 @@ Deno.test("Instagram mirrors keep durable receipts and public collaborator warni
       assertEquals(response.status, 200, await response.clone().text());
       return await response.json();
     };
+    // A post that has finished is published again by the agent route, under the
+    // lease the route holds on the row.
+    const retryPublish = async () => {
+      const row = post as unknown as Record<string, unknown>;
+      row.action_claim_id = ACTION_CLAIM;
+      row.action_claimed_at = new Date().toISOString();
+      const response = await handler!(new Request(`${ORIGIN}/functions/v1/process-post`, { method: "POST", headers: {
+        "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` }, body: JSON.stringify({
+          post_id: POST, account_ids: [ACCOUNT], action_claim_id: ACTION_CLAIM }) }));
+      assertEquals(response.status, 200, await response.clone().text());
+      return await response.json();
+    };
     for (const [variant, business] of [["image", false], ["reel", false], ["carousel", false], ["reel", true]] as const) await test.step(`${variant} (${business ? "direct" : "page"}) keeps receipts and never publishes twice`, async () => {
       reset(variant, business);
       await publish();
       assertEquals(rows.filter((row) => row.response_data.ig_post_subtype === "story").map((row) => row.platform_post_id), variant === "reel" ? [null] : ["story-1"]);
       if (variant === "reel") assertEquals(rows.find((row) => row.id === "queued-story")?.status, "pending");
       assertEquals(post.status, "completed");
-      await publish();
+      // The post is published: the claim of the database refuses a row that is
+      // not open, so the second publish never reaches a provider.
+      const second = await handler!(new Request(`${ORIGIN}/functions/v1/process-post`, { method: "POST", headers: {
+        "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` }, body: JSON.stringify({ post_id: POST }) }));
+      assertEquals(second.status, 409);
       assertEquals({ storyPublishes, feedPublishes }, { storyPublishes: variant === "reel" ? 0 : 1, feedPublishes: 1 });
     });
     await test.step("a successful standalone Story keeps its provider credential out of diagnostics", async () => {
@@ -180,7 +251,7 @@ Deno.test("Instagram mirrors keep durable receipts and public collaborator warni
     });
     await test.step("a recovered Page-login Reel still queues the requested Story without republishing", async () => {
       reset("reel"); post.status = "failed"; recoverLive = true;
-      await publish();
+      await retryPublish();
       assertEquals(feedPublishes, 0);
       assertEquals(storyPublishes, 0);
       assertEquals(rows.find((row) => row.platform_post_id === "recovered-reel")?.response_data.ig_post_subtype, "reel");
@@ -197,7 +268,7 @@ Deno.test("Instagram mirrors keep durable receipts and public collaborator warni
       await publish();
       assertEquals(feedPublishes, 1); assertEquals(storyPublishes, 0);
       failStory = false;
-      await publish();
+      await retryPublish();
       assertEquals({ storyPublishes, feedPublishes }, { storyPublishes: 1, feedPublishes: 1 });
       assertEquals(rows.some((row) => row.response_data.ig_post_subtype === "story"), true);
     });
@@ -210,7 +281,7 @@ Deno.test("Instagram mirrors keep durable receipts and public collaborator warni
       assertEquals(feed.response_data.warnings, ["The Instagram Story was published but could not be recorded."]);
       assert(logs.some((row) => JSON.stringify(row).includes("story-1")), "Unrecorded external success must leave an operational log");
       failReceipt = false;
-      await publish();
+      await retryPublish();
       assertEquals({ storyPublishes, feedPublishes }, { storyPublishes: 1, feedPublishes: 1 });
     });
     await test.step("Business Login collaborator refusal survives storage and the public get-post response", async () => {

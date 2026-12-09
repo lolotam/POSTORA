@@ -43,6 +43,9 @@ vi.mock("@/hooks/useFeatureFlags", () => ({ useFeatureFlags: () => ({ flags: {},
 vi.mock("@/hooks/useUserRole", () => ({ useUserRole: () => ({ isAdmin: false }) }));
 vi.mock("@/hooks/useQuotas", () => ({
   useQuotas: () => ({
+    // The browser asks for NO quota verdict any more: the hint is display
+    // only, and the database refuses the write that crosses a limit.
+    postQuota: null,
     canCreatePost: async () => {
       fixture.quotaCalls += 1;
       return { allowed: fixture.quotaAllowed };
@@ -213,8 +216,9 @@ describe("CreatePost lost acknowledgement recovery", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await submit(user, "Original intent");
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
-    // Quota and enqueue are new-intent work; neither runs for a completed post.
-    expect(fixture.quotaCalls).toBe(1);
+    // The browser asks for no quota verdict and enqueues nothing: a completed
+    // post is not new-intent work, and the quota of it is the server's.
+    expect(fixture.quotaCalls).toBe(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     second.unmount();
   });
@@ -259,7 +263,9 @@ describe("CreatePost lost acknowledgement recovery", () => {
     await submit(user, "Original intent");
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.enqueue).not.toHaveBeenCalled();
-    expect(fixture.quotaCalls).toBe(1);
+    // The browser asks for no quota verdict: the stamp of the server is the
+    // acceptance, and the quota of the day is the server's business.
+    expect(fixture.quotaCalls).toBe(0);
     second.unmount();
   });
 

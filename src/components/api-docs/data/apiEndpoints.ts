@@ -43,7 +43,10 @@ export const endpoints: Endpoint[] = [
       post: { id: "post-uuid", caption: "Hello from Postora API! 🚀", platforms: ["instagram", "facebook"], status: "pending", created_at: "2026-03-28T12:00:00Z" },
       account_ids_used: ["uuid-1", "uuid-2"],
     }, null, 2),
-    notes: "Supports media_urls (URLs), media_base64 (base64 data), or media_file_ids (pre-uploaded IDs). Platform-specific metadata available (youtube_*, tiktok_*, instagram_*, etc.).",
+    notes: "Supports media_urls (URLs), media_base64 (base64 data), or media_file_ids (pre-uploaded IDs). Platform-specific metadata available (youtube_*, tiktok_*, instagram_*, etc.). " +
+      "Omit scheduled_at and the post is due now: it is executed by the worker, which picks it up on its next pass. " +
+      "A scheduled_at in the future keeps the post scheduled, and a scheduled_at that has already come keeps its schedule too: the database reserves the admission day and the sweep publishes it. " +
+      "The daily and monthly limits are the workspace owner's, and a post that reaches them is refused with POST_QUOTA_EXCEEDED (429).",
   },
   {
     method: "GET",
@@ -138,6 +141,10 @@ export const errorCodes: ErrorCode[] = [
   { code: "RATE_LIMIT_EXCEEDED", status: 429, description: "Too many requests in the time window" },
   { code: "NOT_FOUND", status: 404, description: "Resource or endpoint not found" },
   { code: "VALIDATION_ERROR", status: 400, description: "Invalid request body or parameters" },
+  { code: "POST_QUOTA_EXCEEDED", status: 429, description: "The workspace owner's daily or monthly post limit was reached" },
+  { code: "TIKTOK_DAILY_CAP_EXCEEDED", status: 429, description: "The daily limit of one of the TikTok accounts was reached for that day" },
+  { code: "SCHEDULED_AT_IN_PAST", status: 400, description: "The post was not moved: the requested schedule has already come" },
+  { code: "POST_RETRY_PENDING", status: 409, description: "The post is being retried and cannot be changed until the retry finishes" },
   { code: "INTERNAL_ERROR", status: 500, description: "Unexpected server error" },
 ];
 

@@ -1,5 +1,6 @@
 import { z } from "npm:zod@3.23.8";
 import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
+import { quotaRefusalAnswer, readQuotaRefusal } from "../_shared/quotaRefusal.ts";
 
 const BodySchema = z.discriminatedUnion("mode", [
   z.object({ post_id: z.string().uuid(), mode: z.literal("retry_story"), result_id: z.string().uuid() }).strict(),
@@ -13,7 +14,17 @@ const BodySchema = z.discriminatedUnion("mode", [
 
 export type RetryResult =
   | { status: "accepted"; requested_at: string; account_ids: string[]; platforms: string[] }
-  | { status: "refused"; reason: "not_found" | "not_retryable" | "no_targets" | "invalid_media" };
+  | {
+    status: "refused";
+    reason:
+      | "not_found"
+      | "not_retryable"
+      | "no_targets"
+      | "invalid_media"
+      | "tiktok_daily_cap";
+    /** The quota of the refusal, when the database sent one. */
+    quota?: Record<string, unknown> | null;
+  };
 
 export interface KickPayload {
   post_id: string;
@@ -48,10 +59,16 @@ export function refusalRow(message: string, userId: string | null, metadata: Rec
   return { level: "warn", category: "post", source: "enqueue-post-publish", message, user_id: userId, metadata };
 }
 
-async function refuse(deps: EnqueueDependencies, callerId: string, postId: string, reason: string): Promise<EnqueueResponse> {
-  await deps.logRefusal(refusalRow(reason, callerId, { post_id: postId }));
+async function refuse(
+  deps: EnqueueDependencies,
+  callerId: string,
+  postId: string,
+  reason: string,
+  extra: Record<string, unknown> = {},
+): Promise<EnqueueResponse> {
+  await deps.logRefusal(refusalRow(reason, callerId, { post_id: postId, ...extra }));
   // Stable domain codes are the browser's contract; unexpected error text is sanitized below.
-  return { status: reason === "not_found" ? 404 : 409, body: { error: reason } };
+  return { status: reason === "not_found" ? 404 : 409, body: { error: reason, ...extra } };
 }
 
 async function accept(deps: EnqueueDependencies, postId: string, requestedAt: string): Promise<EnqueueResponse> {
@@ -71,6 +88,48 @@ async function accept(deps: EnqueueDependencies, postId: string, requestedAt: st
   return { status: 202, body: { accepted: true, post_id: postId, status: "processing" } };
 }
 
+/**
+ * The answer of the request for an immediate publish.
+ *
+ * A refusal of the quota contract is NOT an exception: the database refused on
+ * purpose and said why, so the refusal is an answer the caller can act on.
+ * Every other fault keeps throwing, so the route answers it as the 500 it is.
+ */
+type ImmediatePublishOutcome =
+  | { kind: "stamp"; stamp: string | null }
+  | {
+    kind: "refused";
+    code: "quota_exceeded" | "schedule_in_past" | "retry_pending";
+    errorCode: string;
+    quota: unknown;
+  };
+
+async function requestImmediatePublish(
+  deps: EnqueueDependencies,
+  callerId: string,
+  postId: string,
+): Promise<ImmediatePublishOutcome> {
+  try {
+    const stamp = await deps.requestImmediatePublish(postId, callerId);
+    return { kind: "stamp", stamp };
+  } catch (error) {
+    const refusal = readQuotaRefusal(error);
+    if (!refusal) throw error;
+    const answer = quotaRefusalAnswer(refusal);
+    const code = answer.code === "SCHEDULED_AT_IN_PAST"
+      ? "schedule_in_past"
+      : answer.code === "POST_RETRY_PENDING"
+      ? "retry_pending"
+      : "quota_exceeded";
+    return {
+      kind: "refused",
+      code,
+      errorCode: answer.code,
+      quota: answer.quota,
+    };
+  }
+}
+
 async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infer<typeof BodySchema>): Promise<EnqueueResponse> {
   if (body.mode === "retry_story") {
     if (!deps.requestStoryRetry || !await deps.requestStoryRetry(body.post_id, body.result_id, callerId)) {
@@ -81,9 +140,18 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
   }
   if (body.mode === "retry") {
     const retry = await deps.requestPostRetry(body.post_id, callerId, body.account_ids, body.replacement_media_ids);
-    return retry.status === "accepted"
-      ? await accept(deps, body.post_id, retry.requested_at)
-      : await refuse(deps, callerId, body.post_id, retry.reason);
+    if (retry.status === "accepted") {
+      return await accept(deps, body.post_id, retry.requested_at);
+    }
+    // The admission of a retry destination refused with the quota of the day
+    // that is full. The browser shows the customer the limit it reached, so
+    // the refusal travels with the quota object.
+    if (retry.reason === "tiktok_daily_cap") {
+      return await refuse(deps, callerId, body.post_id, "quota_exceeded", {
+        quota: retry.quota ?? null,
+      });
+    }
+    return await refuse(deps, callerId, body.post_id, retry.reason);
   }
   // An existing server stamp is the authoritative acceptance. Reusing it
   // makes concurrent or replayed "publish now" calls idempotent: every kick
@@ -102,8 +170,26 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
       existing.source !== "tiktok_review" && !existing.isRetry) {
     return await accept(deps, body.post_id, existing.stamp);
   }
-  const requestedAt = await deps.requestImmediatePublish(body.post_id, callerId);
-  if (requestedAt !== null) return await accept(deps, body.post_id, requestedAt);
+  const requestedAt = await requestImmediatePublish(deps, callerId, body.post_id);
+  if (requestedAt.kind === "refused") {
+    // The database refused the request, and it said why.
+    //
+    // A quota refusal is a refusal the customer can act on, and it carries
+    // the quota object with it. A past schedule is a DIFFERENT fact, so it
+    // gets its own reason: a caller that was told "quota exceeded" for a
+    // time that had merely passed would look at the wrong limit
+    // (Appendix A r4805463559).
+    if (requestedAt.code === "quota_exceeded") {
+      return await refuse(deps, callerId, body.post_id, "quota_exceeded", {
+        code: requestedAt.errorCode,
+        quota: requestedAt.quota,
+      });
+    }
+    return await refuse(deps, callerId, body.post_id, requestedAt.errorCode, {
+      code: requestedAt.errorCode,
+    });
+  }
+  if (requestedAt.stamp !== null) return await accept(deps, body.post_id, requestedAt.stamp);
   const postStatus = await deps.readPostStatus(body.post_id, callerId);
   if (postStatus === "processing") {
     await deps.logRefusal(refusalRow("already_processing", callerId, { post_id: body.post_id }));
