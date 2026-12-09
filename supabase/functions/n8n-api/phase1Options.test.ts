@@ -125,6 +125,31 @@ interface StoredPost {
   scheduled_at: string | null;
   status: string;
   metadata: Record<string, unknown>;
+  publish_requested_at?: string | null;
+}
+
+/**
+ * The claim of the database, as the fixture answers it.
+ *
+ * The publisher claims the row before it dispatches it: the claim moves the row
+ * to `processing` under the lock of the row and answers with the snapshot of
+ * the row. The fixture answers from the row it holds, so the publisher sees the
+ * post it just created.
+ */
+function claimedSnapshot(post: StoredPost): Record<string, unknown> {
+  return {
+    status: "claimed",
+    user_id: post.user_id,
+    platforms: post.platforms,
+    metadata: post.metadata,
+    scheduled_at: post.scheduled_at ?? null,
+    publish_requested_at: post.publish_requested_at ?? null,
+    retry_request_at: null,
+    processing_started_at: null,
+    reservation_at: null,
+    tiktok_reserved_account_ids: null,
+    tiktok_allowlist_enforced: false,
+  };
 }
 
 Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5, D7, list_posts, and webhook test", async (test) => {
@@ -444,8 +469,9 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       }
       return Response.json([]);
     }
-    if (table === "rpc/can_create_post") {
-      return Response.json(true);
+    if (table === "rpc/claim_post_processing") {
+      if (!currentPost) return Response.json({ status: "refused", reason: "not_found" });
+      return Response.json(claimedSnapshot(currentPost));
     }
     if (table === "rpc/partner_settle_platform_post") {
       const body = await request.json();

@@ -31,7 +31,8 @@
 // /v1-created row against that predicate verbatim — an endpoint that 200s
 // while writing an unmatchable row would "work" forever and publish nothing.
 
-import { claimIdempotency, completeIdempotency, hashRequest } from "../../_shared/partnerApiIdempotency.ts";
+import { claimIdempotency, completeIdempotency, hashRequest, releaseIdempotency } from "../../_shared/partnerApiIdempotency.ts";
+import { genericQuotaRefusalAnswer, readQuotaRefusal } from "../../_shared/quotaRefusal.ts";
 import { mediaSendability } from "../../_shared/partnerMediaStore.ts";
 import { decodeId, encodeId } from "./ids.ts";
 import { v1ErrorResponse } from "./errors.ts";
@@ -359,10 +360,25 @@ export async function createPost(
     // The quota trigger's refusal arrives as a raised exception whose message
     // is prefixed POST_QUOTA_. That is the OWNER's plan limit, not an API
     // limit — but to the partner it is the same verdict: quota_exceeded.
-    if (typeof createError.message === "string" && createError.message.includes("POST_QUOTA_")) {
-      return v1ErrorResponse("quota_exceeded", requestId, {
-        message: "The workspace owner's post quota is exhausted",
-      });
+    //
+    // The message stays GENERIC. The quota belongs to the account owner, who
+    // need not be the key holder, so no plan, count, zone or handle is
+    // disclosed to the partner.
+    const refusal = readQuotaRefusal(createError);
+    if (refusal) {
+      const answer = genericQuotaRefusalAnswer(refusal);
+      // The write rolled back, so the claim is given back: a retry with the
+      // same key is evaluated afresh instead of waiting out the lease.
+      await releaseIdempotency(admin, record.id, idempotencyKey, claim.attemptToken);
+      if (answer.code === "SCHEDULED_AT_IN_PAST") {
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
+      return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
     }
     console.error(`[partner-api] post create failed (request ${requestId}):`, createError);
     return v1ErrorResponse("internal_error", requestId);
@@ -476,6 +492,27 @@ export async function schedulePost(
     .select("id, caption, platforms, media_file_ids, status, scheduled_at, posted_at, created_at, metadata")
     .maybeSingle();
   if (error) {
+    // A refusal of the quota contract is a refusal the caller can act on, and
+    // it carries no plan, count, zone or handle: the quota belongs to the
+    // account owner, who need not be the key holder.
+    const refusal = readQuotaRefusal(error);
+    if (refusal) {
+      const answer = genericQuotaRefusalAnswer(refusal);
+      if (answer.code === "SCHEDULED_AT_IN_PAST") {
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
+      if (answer.code === "POST_RETRY_PENDING") {
+        return v1ErrorResponse("invalid_request", requestId, {
+          message: "The post is being retried; it cannot be rescheduled until the retry has finished",
+        });
+      }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
+      return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
+    }
     console.error(`[partner-api] post schedule failed (request ${requestId}):`, error);
     return v1ErrorResponse("internal_error", requestId);
   }
@@ -526,6 +563,23 @@ export async function unschedulePost(
     .select("id, caption, platforms, media_file_ids, status, scheduled_at, posted_at, created_at, metadata")
     .maybeSingle();
   if (error) {
+    // A queued retry owns the post until it finishes, so the route answers
+    // with the conflict it already has for a post it may not change.
+    const refusal = readQuotaRefusal(error);
+    if (refusal) {
+      const answer = genericQuotaRefusalAnswer(refusal);
+      if (answer.code === "POST_RETRY_PENDING") {
+        return v1ErrorResponse("invalid_request", requestId, {
+          message: "The post is being retried; it cannot be unscheduled until the retry has finished",
+        });
+      }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
+      return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
+    }
     console.error(`[partner-api] post unschedule failed (request ${requestId}):`, error);
     return v1ErrorResponse("internal_error", requestId);
   }

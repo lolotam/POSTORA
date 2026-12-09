@@ -31,7 +31,10 @@ Deno.test("registered MCP and create API preserve Story sharing and collaborator
       return await api(new Request(url, request));
     }
     if (url.pathname === "/functions/v1/process-post") {
-      assertEquals(await request.json(), { post_id: POST });
+      // The publisher is called with the post and with the expectation of the
+      // stamp the insert wrote: it publishes only if the row STILL carries it.
+      const body = await request.json() as { post_id?: string; expected_publish_requested_at?: string | null };
+      assertEquals(body.post_id, POST);
       assertEquals(inserted.at(-1)?.metadata.instagram_share_to_story, true);
       assertEquals(inserted.at(-1)?.metadata.instagram_collaborator, "doctor_one");
       published++;
@@ -43,7 +46,6 @@ Deno.test("registered MCP and create API preserve Story sharing and collaborator
       assertEquals(url.searchParams.get("user_id"), `eq.${OWNER}`);
       return Response.json([{ id: ACCOUNT, platform: "instagram", platform_user_id: "992001", platform_username: "publishing_fixture", auth_provider: "native" }]);
     }
-    if (url.pathname === "/rest/v1/rpc/can_create_post") return Response.json(true);
     if (url.pathname === "/rest/v1/api_logs" && request.method === "HEAD") return new Response(null, { headers: { "content-range": "*/0" } });
     if (["api_logs", "system_logs"].some((table) => url.pathname === `/rest/v1/${table}`) && request.method === "POST") return new Response(null, { status: 201 });
     if (url.pathname === "/rest/v1/posts" && request.method === "POST") {

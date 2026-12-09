@@ -27,6 +27,11 @@ import {
 } from "lucide-react";
 import { Platform } from "@/lib/types";
 import { TimezoneSelector } from "./TimezoneSelector";
+import {
+  parsePostQuotaError,
+  quotaDayKey,
+  usePostQuotaMessages,
+} from "@/features/post-quota";
 import { useQuotas } from "@/hooks/useQuotas";
 import { useTranslation } from "react-i18next";
 
@@ -39,8 +44,8 @@ interface ParsedPost {
 }
 
 export function BulkScheduler() {
-  const { canCreatePost } = useQuotas();
   const { t } = useTranslation("post");
+  const { formatMessage: formatQuotaMessage, formatBulk: formatQuotaBulk } = usePostQuotaMessages();
   const [open, setOpen] = useState(false);
   const [parsedPosts, setParsedPosts] = useState<ParsedPost[]>([]);
   const [isUploading, setIsUploading] = useState(false);
@@ -58,6 +63,30 @@ export function BulkScheduler() {
       setSelectedTimezone(profile.preferred_timezone);
     }
   }, [profile?.preferred_timezone]);
+
+  // The capacity of the day the first pending post lands on, as a HINT.
+  //
+  // The hint counts the posts of the file that land on THAT day, in the zone
+  // of the account, because a day is a day in that zone. It never refuses and
+  // never disables the schedule: the server refuses the rows that do not fit.
+  const pendingPosts = parsedPosts.filter((post) => post.status === "pending");
+  const firstPendingAt = pendingPosts[0]?.scheduled_at ?? null;
+  const { postQuota } = useQuotas(firstPendingAt);
+  const quotaZone = postQuota?.timezone ?? null;
+  const requestedOnDay = firstPendingAt && quotaZone
+    ? pendingPosts.filter((post) => quotaDayKey(post.scheduled_at, quotaZone) === quotaDayKey(firstPendingAt, quotaZone)).length
+    : 0;
+  // An unlimited plan has no limit to reach, and the server sends -1 for it.
+  // An admin on a finite plan is unlimited too, and the server sends the
+  // plan's limit beside `unlimited: true`. Neither day has a known room, so
+  // the banner below is skipped instead of claiming there is no room left.
+  const unlimitedDay = postQuota?.unlimited === true
+    || (typeof postQuota?.daily?.limit === "number" && postQuota.daily.limit < 0);
+  const roomOnDay = !unlimitedDay
+    && typeof postQuota?.daily?.limit === "number"
+    && typeof postQuota?.daily?.used === "number"
+    ? Math.max(0, postQuota.daily.limit - postQuota.daily.used)
+    : null;
 
   const downloadTemplate = () => {
     const csvContent = `caption,platforms,scheduled_at
@@ -195,16 +224,9 @@ export function BulkScheduler() {
       if (post.status !== "pending") continue;
 
       try {
-        const quotaCheck = await canCreatePost();
-        if (!quotaCheck.allowed) {
-          updatedPosts[i] = {
-            ...post,
-            status: "error",
-            error: quotaCheck.message || t("bulkScheduler.quotaExceeded", "Post quota exceeded"),
-          };
-          continue;
-        }
-
+        // There is NO quota preflight here: the browser does not count, and
+        // the server is the authority. A refusal comes back from the write
+        // below, with the quota of the day that is full.
         const { error } = await supabase.from("posts").insert({
           user_id: user.id,
           caption: post.caption,
@@ -214,18 +236,26 @@ export function BulkScheduler() {
           metadata: selectedTimezone ? { schedule_timezone: selectedTimezone } : null,
         });
 
-        if (error) throw error;
+        if (error) {
+          const refusal = parsePostQuotaError(error);
+          if (refusal) {
+            updatedPosts[i] = {
+              ...post,
+              status: "error",
+              error: formatQuotaMessage(refusal),
+            };
+            continue;
+          }
+          throw error;
+        }
 
         updatedPosts[i] = { ...post, status: "success" };
       } catch (err) {
         const raw = err instanceof Error ? err.message : "Unknown error";
-        const friendly = raw.includes("POST_QUOTA_")
-          ? raw.replace(/^.*POST_QUOTA_[A-Z_]+:\s*/i, "")
-          : raw;
         updatedPosts[i] = {
           ...post,
           status: "error",
-          error: friendly,
+          error: raw,
         };
       }
 
@@ -323,6 +353,16 @@ export function BulkScheduler() {
               )}
             </p>
           </div>
+
+          {!unlimitedDay && roomOnDay !== null && requestedOnDay > roomOnDay && (
+            <p
+              role="status"
+              data-testid="post-quota-bulk-hint"
+              className="rounded-md border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+            >
+              {formatQuotaBulk(postQuota, requestedOnDay)}
+            </p>
+          )}
 
           {/* File Upload */}
           <div className="space-y-2">

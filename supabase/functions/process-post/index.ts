@@ -127,9 +127,20 @@ import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
   claimPostForProcessing,
+  CLAIM_INVALID_EXPECTATION_MESSAGE,
+  CLAIM_INVALID_SCHEDULE_MESSAGE,
+  CLAIM_UNAVAILABLE_MESSAGE,
+  isValidExpectationInstant,
+  snapshotMatchesExpectation,
   type PostProcessingClaim,
+  type PostProcessingClaimSnapshot,
 } from "../_shared/postProcessingClaim.ts";
-import { activeRetryRequest } from "../_shared/publishRequest.ts";
+import { activeRetryRequest, snapshotRetryRequest } from "../_shared/publishRequest.ts";
+import { resolvePublishTargets } from "../_shared/publishTargets.ts";
+import {
+  parsePostQuotaPayload,
+  TIKTOK_DAILY_CAP_EXCEEDED,
+} from "../_shared/postQuotaContract.ts";
 import { mediaSendability } from "../_shared/partnerMediaStore.ts";
 import { prepareIndependentStory } from "./independentStory.ts";
 import { selectedLinkedInDestinationIds } from "../_shared/linkedinDestinations.ts";
@@ -3490,16 +3501,84 @@ export async function handleProcessPostRequest(
         postUserId: post.user_id,
         authenticatedUserId
       });
+      // The refusal is written to the log before the answer (AGENTS.md rule 4).
+      // It is filed under the CALLER: the caller is the one who was refused,
+      // and filing it under the owner of the post would blame them for it.
+      const logError = await writeLogRow(supabase, {
+        level: "warn",
+        category: "post",
+        source: "process-post",
+        user_id: authenticatedUserId,
+        message: "A publish of a post of another account was refused",
+        metadata: { event: "post_not_owned", post_id },
+      });
+      if (logError) console.error("Ownership refusal log failed:", logError);
       return createErrorResponse("Forbidden: you do not own this post", 403);
     }
 
     console.log("Post data:", { platforms: post.platforms, caption: post.caption?.substring(0, 50) });
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // The direct entry (§4.4 f).
+    //
+    // A caller that is not the service role may only do what
+    // enqueue-post-publish already does for it: start a publish that the
+    // database accepted as a request. So a direct caller:
+    //
+    //   * may NOT name platforms or accounts. Those are the destinations of a
+    //     publish, and a direct caller chooses them.
+    //   * MUST carry the publish request the database accepted. Without it
+    //     there is no accepted request to publish, and the publish would be
+    //     an unreserved one.
+    //
+    // The refusals are written to the log before the answer, because a refusal
+    // that nobody can explain is how hours of no publishing turn into an
+    // afternoon of blind debugging (AGENTS.md rule 4).
+    // ─────────────────────────────────────────────────────────────────────────
+    if (!isServiceRoleAuth) {
+      const refuseDirectEntry = async (reason: string, message: string, status: number) => {
+        const logError = await writeLogRow(supabase, {
+          level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+          message: "Direct publish entry refused",
+          metadata: { event: "direct_entry_refused", post_id, reason },
+        });
+        if (logError) console.error("Direct entry refusal log failed:", logError);
+        return createErrorResponse(message, status);
+      };
+
+      if (overridePlatforms?.length || overrideAccountIds?.length) {
+        return await refuseDirectEntry(
+          "destination_override",
+          "Forbidden: a direct publish may not name the platforms or the accounts it publishes to.",
+          403,
+        );
+      }
+      if (!expectedPublishRequestedAt) {
+        return await refuseDirectEntry(
+          "missing_expectation",
+          "Forbidden: a direct publish needs the publish request the database accepted.",
+          403,
+        );
+      }
+    }
+
     // Resume mode: finish one deferred Meta container. Only the reconciler calls it.
     let resume: ResumeContext | null = null;
     let resumeResponseData: Record<string, unknown> | null = null;
     if (resumePlatformPostId) {
-      if (!isServiceRoleAuth) return createErrorResponse("Forbidden: resume is internal", 403);
+      if (!isServiceRoleAuth) {
+        // The refusal is written to the log before the answer (AGENTS.md rule 4).
+        const logError = await writeLogRow(supabase, {
+          level: "warn",
+          category: "post",
+          source: "process-post",
+          user_id: authenticatedUserId,
+          message: "A resume of a deferred publish was refused",
+          metadata: { event: "resume_not_internal", post_id, platform_post_id: resumePlatformPostId },
+        });
+        if (logError) console.error("Resume refusal log failed:", logError);
+        return createErrorResponse("Forbidden: resume is internal", 403);
+      }
       const { data: row, error: rowError } = await supabase
         .from("platform_posts")
         .select("id, social_account_id, platform, status, platform_post_url, error_message, response_data")
@@ -3940,12 +4019,10 @@ export async function handleProcessPostRequest(
       console.log("Resuming deferred publish", { post_id, platform_post_id: row.id, kind: deferral.kind, attempts: deferral.attempts });
     }
     const timing: PublishTiming = { resume, deadlineMs: pollDeadline(requestStartedAt, !!resume), startedAtMs: requestStartedAt };
-    const retryRequest = resume ? null : activeRetryRequest(post);
-    if (retryRequest) {
-      overridePlatforms ??= retryRequest.platforms;
-      overrideAccountIds ??= retryRequest.accountIds;
-    }
-    const retryRun = isRetryRun(post.status, !!resume) || retryRequest !== null;
+    // The retry targets are resolved AFTER the claim, from the snapshot the
+    // claim answered with (§4.4 e): the marker beside the stamp of the attempt
+    // is the payload of that attempt, and a marker without the stamp belongs
+    // to another one.
 
     // The transition to `processing` is a CLAIM: when the scheduler says
     // which scheduled_at it selected, a row that no longer carries it -- the
@@ -3962,7 +4039,7 @@ export async function handleProcessPostRequest(
     // here, before any provider is touched and before any row is written.
     let claim: PostProcessingClaim;
     if (resume) {
-      claim = { claimed: true, error: null, processingStartedAt: null };
+      claim = { claimed: true, error: null, invalidExpectation: null, reason: null, processingStartedAt: null, snapshot: null };
     } else if (actionClaimId) {
       const actionClaim = await claimPostForActionProcessing(supabase, {
         postId: post_id,
@@ -3977,9 +4054,31 @@ export async function handleProcessPostRequest(
           metadata: { event: "action_processing_claim_unavailable", post_id },
         });
         if (logError) console.error("Agent processing claim log failed:", logError);
-        return createErrorResponse(`Could not claim post for processing: ${actionClaim.error}`, 500);
+        return createErrorResponse(CLAIM_UNAVAILABLE_MESSAGE, 500);
       }
       if (!actionClaim.claimed) {
+        // A refusal of the ADMISSION of a retry destination is a quota
+        // refusal: the TikTok day of one of the accounts is full. It is
+        // answered as a typed refusal, so the caller does not have to read a
+        // generic 409 and guess (Appendix A r4805463545).
+        if (actionClaim.quotaRefusal) {
+          const quota = parsePostQuotaPayload(actionClaim.quotaRefusal.quota);
+          const logError = await writeLogRow(supabase, {
+            level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+            message: "Agent publish declined: a destination of the retry is over its daily limit; no provider call was made",
+            metadata: {
+              event: "action_processing_claim_quota_refused",
+              post_id,
+              reason: actionClaim.quotaRefusal.reason,
+            },
+          });
+          if (logError) console.error("Agent publish quota refusal log failed:", logError);
+          return createJsonResponse({
+            error: "The post was not published: the TikTok daily limit of one of the accounts is full for that day.",
+            code: TIKTOK_DAILY_CAP_EXCEEDED,
+            ...(quota ? { quota } : {}),
+          }, 429);
+        }
         const logError = await writeLogRow(supabase, {
           level: "warn", category: "post", source: "process-post", user_id: post.user_id,
           message: "Agent publish declined: the action lease or a destination refused it; no provider call was made",
@@ -3993,9 +4092,46 @@ export async function handleProcessPostRequest(
         if (logError) console.error("Agent publish refusal log failed:", logError);
         return createErrorResponse(actionProcessingRefusalMessage(actionClaim), 409);
       }
-      claim = { claimed: true, error: null, processingStartedAt: actionClaim.processingStartedAt };
+      claim = {
+        claimed: true,
+        error: null,
+        invalidExpectation: null,
+        reason: null,
+        processingStartedAt: actionClaim.processingStartedAt,
+        snapshot: actionClaim.snapshot,
+      };
     } else {
-      claim = await claimPostForProcessing(supabase, post_id, expectedScheduledAt, expectedPublishRequestedAt);
+      const hasInvalidExpectation =
+        (expectedPublishRequestedAt !== undefined && !isValidExpectationInstant(expectedPublishRequestedAt)) ||
+        (typeof expectedScheduledAt === "string" && !isValidExpectationInstant(expectedScheduledAt));
+      const preClaimMatch = hasInvalidExpectation
+        ? { ok: true as const }
+        : snapshotMatchesExpectation(
+          {
+            scheduledAt: post.scheduled_at ?? null,
+            publishRequestedAt: post.publish_requested_at ?? null,
+          },
+          expectedScheduledAt,
+          expectedPublishRequestedAt,
+        );
+      if (!preClaimMatch.ok) {
+        claim = {
+          claimed: false,
+          error: null,
+          invalidExpectation: null,
+          reason: preClaimMatch.reason,
+          processingStartedAt: null,
+          snapshot: null,
+        };
+      } else {
+        claim = await claimPostForProcessing(
+          supabase,
+          post_id,
+          expectedScheduledAt,
+          expectedPublishRequestedAt,
+          { previousStatus: post.status, previousScheduledAt: post.scheduled_at ?? null },
+        );
+      }
     }
     if (claim.error) {
       const logError = await writeLogRow(supabase, {
@@ -4004,13 +4140,24 @@ export async function handleProcessPostRequest(
         metadata: { event: "post_processing_claim_refused", post_id },
       });
       if (logError) console.error("Post processing claim refusal log failed:", logError);
-      return createErrorResponse(`Could not claim post for processing: ${claim.error}`, 500);
+      // The reason of the failure is in the server-side log. The body of the
+      // answer is a fixed sentence, so the text of the database never reaches
+      // the caller.
+      return createErrorResponse(
+        claim.invalidExpectation === "scheduled_at"
+          ? CLAIM_INVALID_SCHEDULE_MESSAGE
+          : claim.invalidExpectation === "publish_requested_at"
+          ? CLAIM_INVALID_EXPECTATION_MESSAGE
+          : CLAIM_UNAVAILABLE_MESSAGE,
+        claim.invalidExpectation ? 400 : 500,
+      );
     }
     if (!claim.claimed) {
       console.log("Declining publish: the post was rescheduled, or another scheduler run already claimed it", {
         post_id,
         expected_scheduled_at: expectedScheduledAt,
         expected_publish_requested_at: expectedPublishRequestedAt,
+        reason: claim.reason,
       });
       // Best effort: a failed log write must never replace the 409 the scheduler skips on.
       try {
@@ -4018,13 +4165,18 @@ export async function handleProcessPostRequest(
           level: "info",
           category: "post",
           source: "process-post",
-          message: "Publish declined: post was rescheduled or already claimed by another scheduler run",
+          message: "Publish declined: the claim of the post was refused",
           user_id: post.user_id,
           metadata: {
             event: "claim_declined",
             post_id,
             expected_scheduled_at: expectedScheduledAt ?? null,
             expected_publish_requested_at: expectedPublishRequestedAt ?? null,
+            // The reason the database gave. A review post whose consent no
+            // longer matches is refused here, and without the reason that
+            // refusal is indistinguishable from a row another run claimed
+            // (Appendix A r4805463424).
+            reason: claim.reason,
           },
         });
         if (logError) console.error("claim_declined log insert failed:", logError.message);
@@ -4034,13 +4186,77 @@ export async function handleProcessPostRequest(
       return createErrorResponse("Post was rescheduled or is already being processed; not published", 409);
     }
 
+    // The claim is taken; the publish may still be refused before any provider
+    // is touched. The refusal has to put the row back where it was, or the
+    // post would sit in `processing` forever with nothing published.
+    const restoreUnpublishedClaim = async (): Promise<boolean> => {
+      if (!claim.processingStartedAt) return true;
+      const { data: restored, error: restoreError } = await supabase.from("posts")
+        .update({ status: post.status }).eq("id", post_id).eq("status", "processing")
+        .eq("processing_started_at", claim.processingStartedAt).select("id");
+      if (!restoreError && (restored ?? []).length === 1) return true;
+      await writeLogRow(supabase, {
+        level: "error", category: "post", source: "process-post", user_id: post.user_id,
+        message: "Unpublished processing claim could not be restored; current state retained",
+        metadata: { event: "unpublished_claim_restore_failed", post_id, processing_started_at: claim.processingStartedAt },
+      });
+      return false;
+    };
+
     // ─────────────────────────────────────────────────────────────────────
     // Step 2: Get social accounts for selected platforms
-    // Use override values if provided (for single-platform retry), else use post data
+    // Use override values if provided (for single-platform retry), else use
+    // the SNAPSHOT the claim answered with.
+    //
+    // The snapshot is the row as the database saw it under the lock of the
+    // post, so it is the same row the admission reserved. Reading the
+    // platforms and the selection from the earlier read instead would
+    // dispatch from a state the database never admitted (§4.4 e).
+    const snapshot = claim.snapshot;
+
+    // A resumed run makes no claim: it continues the run that already holds
+    // the post, and the row it continues is the one it read. It has no
+    // snapshot of its own, so it keeps the row it has.
+    const effectivePlatforms = snapshot ? snapshot.platforms : post.platforms;
+    const effectiveMetadata = snapshot ? snapshot.metadata : (post.metadata ?? null);
+
+    // The retry targets come from the snapshot alone (§4.4 e): the marker
+    // beside the stamp of the attempt is the payload of that attempt.
+    const retryOutcome = snapshot
+      ? snapshotRetryRequest({
+        retry_request_at: snapshot.retryRequestAt,
+        publish_requested_at: snapshot.publishRequestedAt,
+        metadata: snapshot.metadata,
+      })
+      : { kind: "not_a_retry" as const };
+    if (retryOutcome.kind === "corrupt") {
+      // A queued retry that lost its targets has no destinations to publish
+      // to, and the publisher may not widen the publish to "every account of
+      // the platform": that is more than the customer asked for and more than
+      // the database admitted (Appendix A r4805463416).
+      const logError = await writeLogRow(supabase, {
+        level: "error", category: "post", source: "process-post", user_id: post.user_id,
+        message: "Queued retry lost its targets; the publish was refused before any provider call",
+        metadata: { event: "retry_targets_unusable", post_id, reason: retryOutcome.reason },
+      });
+      if (logError) console.error("Retry targets refusal log failed:", logError);
+      await restoreUnpublishedClaim();
+      return createErrorResponse(
+        "The retry could not be published because its destinations are no longer readable. Retry it again.",
+        409,
+      );
+    }
+    const retryRequest = retryOutcome.kind === "targets" ? retryOutcome.request : null;
+    if (retryRequest) {
+      overridePlatforms ??= retryRequest.platforms;
+      overrideAccountIds ??= retryRequest.accountIds;
+    }
+    const retryRun = isRetryRun(post.status, !!resume) || retryRequest !== null;
+
     // Determine which platforms to post to
     const platformsToPost: string[] = (overridePlatforms && Array.isArray(overridePlatforms) && overridePlatforms.length > 0)
       ? overridePlatforms
-      : post.platforms;
+      : effectivePlatforms;
 
     console.log("Platforms to post:", platformsToPost);
 
@@ -4062,9 +4278,10 @@ export async function handleProcessPostRequest(
         (id: unknown): id is string => typeof id === "string" && id.length > 0
       );
       console.log("Using override account IDs:", selectedAccountIds);
-    } else if (Array.isArray(post.metadata?.selected_account_ids)) {
-      // Use post metadata account IDs
-      selectedAccountIds = post.metadata!.selected_account_ids.filter(
+    } else if (Array.isArray(effectiveMetadata?.selected_account_ids)) {
+      // Use the selection of the snapshot, which is the selection the
+      // admission saw.
+      selectedAccountIds = effectiveMetadata!.selected_account_ids.filter(
         (id: unknown): id is string => typeof id === "string" && id.length > 0
       );
       console.log("Using post metadata account IDs:", selectedAccountIds);
@@ -4082,16 +4299,118 @@ export async function handleProcessPostRequest(
       accountsQuery = accountsQuery.in("id", selectedAccountIds);
     }
 
-    const { data: accounts, error: accountsError } = await accountsQuery;
+    const { data: accountsData, error: accountsError } = await accountsQuery;
 
     if (accountsError) {
       throw accountsError;
     }
 
+    let accounts = accountsData;
     console.log("Found accounts:", accounts?.length || 0);
 
-    // Guard: if no accounts found, fail fast (prevents blank Profile/Account/Link in History)
+    // ─────────────────────────────────────────────────────────────────────
+    // The TikTok allowlist (§4.8).
+    //
+    // When the cap is in force, the accounts the admission reserved are the
+    // ONLY TikTok accounts this post may reach. A TikTok account the customer
+    // connects after the post was admitted must not receive it, and a row
+    // whose allowlist is empty has no TikTok target at all.
+    //
+    // The same rule applies to every dispatch: the scheduler sweeps, the
+    // TikTok review dispatch, the web and agent retries, the platform and
+    // account overrides, and the resume of an interrupted publish.
+    // ─────────────────────────────────────────────────────────────────────
+    let droppedTikTokTargets: Array<{ accountId: string; platform: string }> = [];
+    let resolvedAccounts = accounts ?? [];
+    // The message the customer reads for a TikTok destination the allowlist
+    // dropped. It says what happened and what to do, and it names no limit and
+    // no handle: the limit lives in the database and the handle belongs to
+    // the account, not to the report.
+    const droppedTikTokAllowlistMessage =
+      "This post was not published to TikTok because that account was not part of the destinations this post reserved. Edit the post to publish to it.";
+    if (snapshot && snapshot.tiktokAllowlistEnforced) {
+      const resolved = resolvePublishTargets(
+        {
+          platforms: platformsToPost,
+          metadata: effectiveMetadata,
+          // The EFFECTIVE selection is the one the accounts above were read
+          // with. A platform override or a retry names its own accounts, and
+          // the metadata of the row still carries the selection the owner
+          // made when the post was written: filtering the accounts against
+          // THAT one would drop every account the override had just named.
+          selectedAccountIds,
+          tiktok_reserved_account_ids: snapshot.tiktokReservedAccountIds,
+          tiktok_allowlist_enforced: true,
+        },
+        (accounts ?? []).map((account) => ({
+          id: account.id,
+          platform: account.platform,
+          is_active: account.is_active,
+        })),
+      );
+      const allowed = new Set(resolved.targets.map((target) => target.accountId));
+      droppedTikTokTargets = resolved.droppedTikTokTargets;
+      resolvedAccounts = (accounts ?? []).filter((account) => allowed.has(account.id));
+      if (droppedTikTokTargets.length > 0) {
+        const logError = await writeLogRow(supabase, {
+          level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+          message: "TikTok destinations outside the reserved set were not published to",
+          metadata: {
+            event: "tiktok_allowlist_narrowed",
+            post_id,
+            dropped_count: droppedTikTokTargets.length,
+            empty_allowlist: resolved.tiktokAllowlistEmpty,
+          },
+        });
+        if (logError) console.error("TikTok allowlist log failed:", logError);
+      }
+    }
+    accounts = resolvedAccounts;
+
+    const settleDroppedTikTokDestinations = async () => {
+      const settledIds: string[] = [];
+      let firstError: string | null = null;
+      let allIdentified = true;
+      for (const dropped of droppedTikTokTargets) {
+        const settled = await settlePlatformPost(supabase, {
+          platformPostId: null,
+          postId: post_id,
+          socialAccountId: dropped.accountId,
+          platform: dropped.platform,
+          status: "failed",
+          errorMessage: droppedTikTokAllowlistMessage,
+        });
+        if (settled.error) {
+          firstError ??= settled.error;
+          console.error("Could not record the dropped TikTok destination:", settled.error);
+        }
+        if (settled.id) {
+          settledIds.push(settled.id);
+        } else {
+          allIdentified = false;
+          if (!settled.error) {
+            console.error("Could not record the dropped TikTok destination: missing result id");
+          }
+          firstError ??= "Failed dropped TikTok result identity unavailable";
+        }
+      }
+      return { settledIds, firstError, allIdentified };
+    };
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Guard: if no active accounts remain, settle any allowlist-dropped TikTok
+    // destinations and finalize immediately (prevents blank History entries).
+    // When other destinations WILL publish, defer settling droppedTikTokTargets
+    // until after fan-out enrollment and provider dispatch so
+    // partner_settle_platform_post_legacy cannot finalize `posts` prematurely.
+    // ─────────────────────────────────────────────────────────────────────
     if (!accounts || accounts.length === 0) {
+      if (droppedTikTokTargets.length > 0) {
+        await settleDroppedTikTokDestinations();
+        await supabase.from("posts").update({ status: "failed" }).eq("id", post_id);
+        await scrubSettledPostCaptionForPost(supabase, post_id);
+        return createErrorResponse(droppedTikTokAllowlistMessage, 400);
+      }
       const msg = selectedAccountIds.length > 0
         ? "No active social accounts found for the selected account IDs"
         : "No active social accounts found for the selected platforms";
@@ -4109,20 +4428,6 @@ export async function handleProcessPostRequest(
       await scrubSettledPostCaptionForPost(supabase, post_id);
       return createErrorResponse(msg, 400);
     }
-
-    const restoreUnpublishedClaim = async (): Promise<boolean> => {
-      if (!claim.processingStartedAt) return true;
-      const { data: restored, error: restoreError } = await supabase.from("posts")
-        .update({ status: post.status }).eq("id", post_id).eq("status", "processing")
-        .eq("processing_started_at", claim.processingStartedAt).select("id");
-      if (!restoreError && (restored ?? []).length === 1) return true;
-      await writeLogRow(supabase, {
-        level: "error", category: "post", source: "process-post", user_id: post.user_id,
-        message: "Unpublished processing claim could not be restored; current state retained",
-        metadata: { event: "unpublished_claim_restore_failed", post_id, processing_started_at: claim.processingStartedAt },
-      });
-      return false;
-    };
 
     // A direct override must not bypass the uncertain-image retry exclusion used
     // by SQL and n8n/MCP. Proven failures on other accounts remain eligible.
@@ -4168,6 +4473,12 @@ export async function handleProcessPostRequest(
       }
     }
 
+    const fanoutTargetAccountIds: string[] = Array.from(new Set([
+      ...accounts.map((a) => a.id),
+      ...(!resume ? droppedTikTokTargets.map((d) => d.accountId) : []),
+    ]));
+    const fanoutTargetAccountIdSet = new Set(fanoutTargetAccountIds);
+
     let retainedPlatformPostIds: string[] = [];
     if (!resume) {
       const { data: priorSuccesses, error: priorSuccessesError } = await supabase
@@ -4190,7 +4501,7 @@ export async function handleProcessPostRequest(
         .filter((r: { id?: string | null; social_account_id?: string | null; platform?: string | null }) =>
           typeof r.id === "string" &&
           typeof r.social_account_id === "string" &&
-          (!accounts.some((a) => a.id === r.social_account_id) || (retryRun && r.platform === "instagram"))
+          (!fanoutTargetAccountIdSet.has(r.social_account_id) || (retryRun && r.platform === "instagram"))
         )
         .map((r: { id: string }) => r.id);
     }
@@ -4203,7 +4514,7 @@ export async function handleProcessPostRequest(
           p_post_id: post_id,
           p_expected_processing_started_at: claim.processingStartedAt,
           p_expected_content: threadsImageContentFence(post),
-          p_target_account_ids: accounts.map((a) => a.id),
+          p_target_account_ids: fanoutTargetAccountIds,
           p_retained_platform_post_ids: retainedPlatformPostIds,
         });
         if (enrollError) {
@@ -4243,6 +4554,13 @@ export async function handleProcessPostRequest(
           }
           if (settled.id) failedRowIds.push(settled.id);
           else resultWriteError = resultWriteError ?? "Failed result identity unavailable";
+        }
+        if (droppedTikTokTargets.length > 0) {
+          const droppedOutcome = await settleDroppedTikTokDestinations();
+          if (droppedOutcome.firstError || !droppedOutcome.allIdentified) {
+            resultWriteError ??= droppedOutcome.firstError ?? "Failed dropped TikTok result identity unavailable";
+          }
+          failedRowIds.push(...droppedOutcome.settledIds);
         }
         if (!resultWriteError && enrolledCandidateId && claim.processingStartedAt) {
           const { data: closed, error: closeError } = await supabase.rpc("close_post_fanout", {
@@ -4610,7 +4928,7 @@ export async function handleProcessPostRequest(
                 p_response_data: responseData,
                 p_expected_processing_started_at: claim.processingStartedAt,
                 p_expected_content: expectedContent,
-                p_target_account_ids: accounts.map((a) => a.id),
+                p_target_account_ids: fanoutTargetAccountIds,
                 p_retained_platform_post_ids: retainedPlatformPostIds,
               });
               if (error || typeof data !== "string" || !data) {
@@ -5269,6 +5587,25 @@ export async function handleProcessPostRequest(
       }
     }
 
+    // Now that fan-out is enrolled and allowed destinations have run, record
+    // allowlist-dropped TikTok destinations as failed inside this attempt's
+    // exact result scope (never prematurely rolling up `posts` before dispatch).
+    if (!resume && droppedTikTokTargets.length > 0) {
+      const droppedOutcome = await settleDroppedTikTokDestinations();
+      if (droppedOutcome.firstError || !droppedOutcome.allIdentified) {
+        fanoutWriteFailed = true;
+      }
+      exactPlatformPostIds.push(...droppedOutcome.settledIds);
+      for (const dropped of droppedTikTokTargets) {
+        platformResults.push({
+          platform: dropped.platform,
+          status: "failed",
+          error_message: droppedTikTokAllowlistMessage,
+        });
+      }
+      hasFailed = true;
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // Step 5: Update post status and quotas
     // ─────────────────────────────────────────────────────────────────────
@@ -5350,7 +5687,7 @@ export async function handleProcessPostRequest(
         p_post_id: post_id,
         p_expected_processing_started_at: imageHandoff.processingStartedAt,
         p_expected_content: imageHandoff.content,
-        p_expected_account_ids: accounts.map((a) => a.id),
+        p_expected_account_ids: fanoutTargetAccountIds,
       });
       const finalization = finalized as {
         status?: unknown;

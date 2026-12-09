@@ -135,6 +135,7 @@ function createCarouselHarness(
     delete deferred.carousel_children;
   }
 
+  let postStatus = "processing";
   let row: CarouselRow = {
     id: ROW_ID,
     post_id: POST,
@@ -215,13 +216,36 @@ function createCarouselHarness(
       }
       return Response.json([row]);
     }
+    if (table === "rpc/claim_post_processing") {
+      // The claim of the database: it moves the row to `processing` under the
+      // lock of the row and answers with the snapshot of the row.
+      const payload = await req.json() as Record<string, unknown>;
+      if (payload.p_post_id !== POST) return Response.json({ status: "refused", reason: "not_found" });
+      if (!["pending", "scheduled"].includes(postStatus)) {
+        return Response.json({ status: "refused", reason: "not_claimable" });
+      }
+      postStatus = "processing";
+      return Response.json({
+        status: "claimed",
+        user_id: OWNER,
+        platforms: ["threads"],
+        metadata: { selected_account_ids: [ACCOUNT], ...hooks.extraPostMetadata },
+        scheduled_at: null,
+        publish_requested_at: null,
+        retry_request_at: null,
+        processing_started_at: new Date(nowMs).toISOString(),
+        reservation_at: null,
+        tiktok_reserved_account_ids: null,
+        tiktok_allowlist_enforced: false,
+      });
+    }
     if (table === "posts") {
       if (req.method === "PATCH") return Response.json([{ id: POST }]);
       return Response.json({
         id: POST,
         user_id: OWNER,
         caption: "Threads carousel",
-        status: "processing",
+        status: postStatus,
         platforms: ["threads"],
         created_at: new Date(nowMs).toISOString(),
         media_file_ids: [M1, M2],
@@ -270,6 +294,7 @@ function createCarouselHarness(
   return {
     getRow: () => row,
     setRow: (next: CarouselRow) => { row = next; },
+    setPostStatus: (next: string) => { postStatus = next; },
     getStats: () => ({ parentCreates, parentPolls, childPolls, patchAttempts, settleCalls, publishedCreationIds, patchedDeferreds, systemLogs }),
   };
 }
@@ -858,6 +883,9 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
       assertEquals((harness.getRow().response_data.deferred as Record<string, unknown>).publish_outcome, "uncertain");
 
       // Subsequent direct blind retry on the post must be refused with 409 without calling Meta.
+      // The row is open, so the claim takes it and the publisher refuses the
+      // retry of a post whose publish outcome is uncertain.
+      harness.setPostStatus("pending");
       const res4 = await handleProcessPostRequest(
         new Request(`${ORIGIN}/functions/v1/process-post`, {
           method: "POST",

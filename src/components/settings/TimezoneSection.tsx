@@ -107,6 +107,9 @@ export function TimezoneSection({
         <p className="text-xs text-muted-foreground">
           {t("timezone.hint", "This timezone will be automatically selected when scheduling new posts.")}
         </p>
+        <p className="text-xs text-muted-foreground">
+          {t("timezone.dailyLimits", "Your daily post limit is counted in this timezone.")}
+        </p>
       </div>
     </div>
   );

@@ -34,4 +34,89 @@ describe("enqueuePostPublish", () => {
     else invoke.mockRejectedValue(error);
     expect(await enqueuePostPublish({ postId: "post-1", mode: "publish_now" })).toEqual({ accepted: false, reason: "error" });
   });
+
+  it("keeps the refusal of the quota with the quota that names it", async () => {
+    // A refusal of the quota is a decision the caller can act on, so the
+    // refusal travels with the answer instead of being dropped.
+    const quota = {
+      allowed: false,
+      scope: "daily",
+      plan_name: "Pro",
+      daily: { limit: 30, used: 30, day: "2026-12-04" },
+      monthly: { limit: 900, used: 412, month: "2026-12" },
+      tiktok: [],
+    };
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json(
+        { error: "quota_exceeded", code: "POST_QUOTA_DAILY_EXCEEDED", quota },
+        { status: 409 },
+      )),
+    });
+    const acceptance = await enqueuePostPublish({ postId: "post-1", mode: "publish_now" });
+    expect(acceptance).toMatchObject({
+      accepted: false,
+      reason: "quota_exceeded",
+      refusal: { code: "POST_QUOTA_DAILY_EXCEEDED", quota: { daily: { day: "2026-12-04" } } },
+    });
+  });
+
+  it("reads the generic quota code with the window the quota names", async () => {
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json(
+        {
+          error: "quota_exceeded",
+          code: "POST_QUOTA_EXCEEDED",
+          quota: {
+            allowed: false,
+            scope: "monthly",
+            plan_name: "Pro",
+            daily: { limit: 30, used: 12, day: "2026-12-04" },
+            monthly: { limit: 900, used: 900, month: "2026-12" },
+            tiktok: [],
+          },
+        },
+        { status: 409 },
+      )),
+    });
+    const acceptance = await enqueuePostPublish({ postId: "post-1", mode: "publish_now" });
+    expect(acceptance).toMatchObject({
+      accepted: false,
+      reason: "quota_exceeded",
+      refusal: { code: "POST_QUOTA_MONTHLY_EXCEEDED" },
+    });
+  });
+
+  it("keeps a queued retry as the refusal it is", async () => {
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json(
+        { error: "POST_RETRY_PENDING", code: "POST_RETRY_PENDING" },
+        { status: 409 },
+      )),
+    });
+    const acceptance = await enqueuePostPublish({ postId: "post-1", mode: "retry" });
+    expect(acceptance).toMatchObject({
+      accepted: false,
+      refusal: { code: "POST_RETRY_PENDING" },
+    });
+  });
+
+  it("keeps a post that may no longer change as the refusal it is", async () => {
+    // A post that may no longer change state is a decision, not a lost
+    // acknowledgement: the owner is told the post is closed.
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json(
+        { error: "POST_TRANSITION_NOT_ALLOWED", code: "POST_TRANSITION_NOT_ALLOWED" },
+        { status: 409 },
+      )),
+    });
+    const acceptance = await enqueuePostPublish({ postId: "post-1", mode: "publish_now" });
+    expect(acceptance).toMatchObject({
+      accepted: false,
+      refusal: { code: "POST_TRANSITION_NOT_ALLOWED" },
+    });
+  });
 });

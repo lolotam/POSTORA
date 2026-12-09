@@ -803,3 +803,156 @@ and the item that forced the change. Nothing else of this plan changed.
 | Section 4.4 b, the past-move check | Rebuttal with evidence: `request_immediate_publish` and `posts_compute_reservation` both read the **transaction** timestamp `now()`, never the wall clock. The stamp of a request and the check of the compute trigger are taken in the same transaction and therefore agree exactly, so a wait on a row lock can never make a request look like a past move and can never raise `POST_SCHEDULE_IN_PAST`. The item reads the two as if they used the wall clock. | The lock wait cannot move the transaction timestamp. | r4805463559 |
 | Section 4.4 a, the guard | The guard pins `reservation_at` and `reservation_rule_version` as well (NULL on insert, the old value on update), so a browser never names the day of a row and never marks a row as a row the backfill has not reached. The compute trigger still overwrites both for every role, so the pin changes nothing that the compute trigger decides. | The day of a row and the version of the rule that gave it are server-owned, and the guard is the only place that can tell a browser write from a server write. | -- |
 | Section 4.4 b, the refusals | A browser may not name the instant of a review request: a review row may not be created with a `publish_requested_at`, and the `publish_requested_at` of a review row may not be changed. Both are refused with `POST_TRANSITION_NOT_ALLOWED` (42501), like the other browser refusals. | A forged review request is a request the publisher never consented to. | -- |
+## Amendment log of PR 2
+
+PR 2 is the layer that publishes through the claim of section 4.5, that shows the
+capacity of a day in the browser, and that answers every refusal with a typed
+code. It carries **no SQL**: `supabase/migrations/` is untouched, because the
+schema of the reservation is the schema of PR 1 and the rollout of section 7
+keeps the mode at `creation_date` with the guard off.
+
+### What PR 2 changed against the plan
+
+| The plan says | PR 2 does | Why |
+| --- | --- | --- |
+| `claim_post_processing(p_post_id, p_expected_scheduled_at, p_expected_immediate, p_expected_publish_requested_at)` (section 4.4 d, §4.5) | The call is `claim_post_processing(p_post_id, p_expected_scheduled_at, p_expect_unscheduled, p_expected_publish_requested_at)` | The third parameter of the RPC of PR 1 is the boolean `p_expect_unscheduled`. The migration is the contract, and the plan text named the parameter after the idea rather than after the signature. The name is the one the database answers to. |
+| The claim returns the row of the post | The claim returns the whole snapshot: `user_id`, `platforms`, `metadata`, `scheduled_at`, `publish_requested_at`, `retry_request_at`, `processing_started_at`, `reservation_at`, `tiktok_reserved_account_ids`, `tiktok_allowlist_enforced` | The publisher must decide its destinations from the claim and not from a second read of the row, or a row that changed between the claim and the read would publish to destinations the claim never reserved. |
+| A call with no expectation is refused, and a settled row goes through `claim_post_action_processing` only (section 4.4 d) | The claim of PR 1 refuses a row that is not open: a row that is being published and a row that has settled are `not_claimable`, in every mode. The publisher therefore refuses a second concurrent publish of the same post at the claim, with a typed 409 and a `claim_declined` log row, and a post that has failed is published again only through the action claim of the agent route | The RPC of PR 1 is the contract, and it is stricter than the PostgREST claim of `origin/main`, which had no status guard for the callers that hold no expectation. The behaviour was measured in the harness database: an open row with no expectation is claimed, a row in `processing` and a row in `failed` are refused with `not_claimable`. | -- |
+| The browser asks `can_create_post` before it writes (section 4.13) | The browser asks `post_quota_status` and shows the answer as a **notice**. `canCreatePost` never refuses any more (only "not signed in"), and no caller may return on its verdict | The browser counted the creation date; the limit is counted on the publish day in the zone of the account. A browser that counts answers a different question from the one the server answers. The insert is the only authority. |
+| The preflight of the canvas and the bulk scheduler | The same: the insert is the authority, and the refusal of the insert is parsed and shown | The same reason. The canvas keeps the call of `canCreatePost` as the LIVENESS gate of the attempt (its timeout is what keeps an attempt reconcilable, see the tests of #705), and not as a quota verdict. |
+| The quota message of the refusal is one key per bucket (section 4.14) | The keys are `postQuotaDaily`, `postQuotaDailyOverride`, `postQuotaDailyBulk`, `postQuotaMonthly`, `postQuotaMonthlyOverride`, `tiktokDailyCap`, `postQuotaNoTimezone`, `postScheduleInPast`, `postTransitionNotAllowed`, `postRetryPending`, `postQuotaHintFull`, and `toast.postQuotaReached` stays the fallback | The list of section 4.14 is the list of PR 2. The keys carry their namespace (`post:key`), because the quota is talked about from pages whose own namespace is something else, and a qualified key resolves in the bundle that owns the copy wherever it is read from. The English copy lives in `src/features/post-quota/ui/postQuotaCopy.ts`, so the key has one English default and one Arabic bundle entry. |
+| The message of the partner API is generic | It stays generic: no plan name, no count, no zone and no `@handle` reach a holder of an API key. The typed code and the quota object are for the surfaces that own the account (the web, the MCP, the edge) | A key of the partner API belongs to the owner of the account, and the owner knows the plan. The holder of the key does not. |
+| "Due now, executed by the worker" is documented (test 55) | It is documented in `src/pages/Documentation.tsx` and in the API docs, and the rule that decides it lives in `supabase/functions/_shared/publishSchedule.ts` | A create with a time keeps its schedule, even when the time has come: the database reserves the admission day and the sweep publishes it. Only a create with no time is due now, and only a create that is due now starts a publish from the create call. The module is pure, so the rule of midnight is a test and not a hope. |
+| The stricter MCP rule stays a tested, documented exception (test 56) | It stays: `mcp_reschedule_post` answers `in_past` with `SCHEDULED_AT_IN_PAST` (400) for an instant that has come, and the tolerant routes accept an instant that is only five minutes late. The tolerance is `MCP_PAST_TOLERANCE_MS` of the shared publish schedule, and the edge boundary is tested in `postActions.test.ts` | The exception is a rule of a surface, not of the database: the database reserves now inside the five minutes, and the MCP route refuses it. |
+| The web shows the capacity next to the date picker (section 4.13) | `useQuotas(publishAt, excludePostId)` reads `post_quota_status` and the composer shows the notice next to the date picker; the bulk scheduler shows the notice of the day it would fill | The notice is a notice: the submit is never disabled by it, and the wording says so ("You can still submit; the server decides"). |
+
+### The requirements carried into PR 2 (section 6)
+
+- Test 55 (a past-dated create across midnight) is closed by
+  `supabase/functions/_shared/publishSchedule.ts` and its suite, and by the
+  documentation of "due now, executed by the worker". The admission day is the
+  day of the database, and PR 2 does not touch it.
+- Test 56 (the stricter MCP rule) is closed by the refusal of
+  `mcp_reschedule_post` in `postActions.ts` and by the tolerance of the shared
+  publish schedule.
+- Test 58 (the UTC display apart from the reservation membership) is closed by
+  `src/features/post-quota/ui/postQuotaMessage.ts`: a zone the runtime rejects
+  falls back to UTC **and says so**, and the day is shown as the database
+  returned it.
+- The E2E of the notice is `e2e/post-quota-hint.spec.ts` (section 33 of
+  ARCHITECTURE.md): a full day leaves the submit enabled, and a refusal of the
+  write is shown with the numbers of the server.
+
+### The finding of PR 2: the reservation mode over-admits under concurrency
+
+The races suite of test 33 is `supabase/tests/post_quota_reservation_races.sql`,
+and it is registered in `scripts/db-harness.sh`. It runs the race over two
+sessions of `dblink`: one writer takes the lock of the quota row of the user and
+holds it, and the second writer of the same day waits for it.
+
+- Under the **creation-date rule** (the mode the deployment runs in) the waiter
+  is always refused with `POST_QUOTA_DAILY_EXCEEDED`. The case is asserted.
+- Under the **reservation rule** (the rule of the plan) the waiter is admitted in
+  a part of the runs: measured over fifteen runs of the race, the day held two
+  posts of a limit of one in a part of them. The case therefore **measures and
+  reports** instead of asserting, because a part is not a promise.
+
+The cause is in the SQL of PR 1, not in PR 2: the admission counts the day
+through `public.post_quota_usage()`, and that function is `STABLE`. A `STABLE`
+function reads the snapshot of its calling query, and the calling query of a
+waiter is the write that started before the competing transaction committed. The
+waiter therefore counts the day as it was before the lock was granted.
+
+**The TikTok daily cap of §4.8 has the same defect, on the same cause.** The cap
+counts the day of one connected account through
+`public.post_tiktok_daily_usage()`, and that function is `STABLE` as well, so a
+waiter that blocked for the quota lock counts the day of the account as it was
+before the competing transaction committed. The races suite therefore carries a
+case of its own for the cap, with the cap enabled and its limit at one, and the
+plan scopes of its user unlimited so that the cap of the account is the only
+limit that can refuse. It measures and reports, like the case of the plan
+scope, because the same part-of-the-runs behaviour cannot be asserted.
+
+**PR 1.1 carries the fix, and it carries all of it.** The decision is not to
+change the count of the admission but to change the volatility of the two
+functions it reads through, and to re-read the inputs of the rule after the
+lock is held:
+
+- `public.post_quota_usage` becomes `VOLATILE`, so a waiter counts the day
+  with a fresh snapshot instead of the snapshot of its calling query.
+- `public.post_tiktok_daily_usage` becomes `VOLATILE` as well (NF-001), so the
+  cap of §4.8 counts the day of the account the same fresh way.
+- `public.post_quota_mode()`, `public.post_tiktok_daily_cap_setting()`,
+  `public.post_quota_timezone()`, `public.effective_user_quotas()` and the
+  check `public.has_role(..., 'admin')` are re-read **after** the quota lock
+  is acquired (NF-003), so the rule that refuses the post is the rule that is
+  in force at the moment the post is admitted, and not the one that was in
+  force when the statement began.
+- The reservation case and the TikTok-cap case of
+  `supabase/tests/post_quota_reservation_races.sql` are then upgraded from the
+  diagnostic measurement to strict `ASSERT`s, and PR 1.1 is merged **before**
+  `PR 3a` and `PR 3b`, which are the pieces that turn the reservation mode on.
+
+**The consequence for the rollout:** the reservation mode must stay OFF until
+the admission counts the day with a fresh snapshot. The fix is a change of the
+schema of PR 1 (the count of the admission, or the volatility of
+`post_quota_usage`), and PR 2 carries no SQL by contract, so the fix is NOT in
+this PR. Until it is, the creation-date rule of PR 0 is the rule that runs, and
+it is proven by the suite. PR 2 publishes under the rule that runs, and it never
+counts a limit of its own.
+
+### The claim of the database is the claim of the publisher
+
+PR 2 replaces the PostgREST claim of `origin/main` with the RPC of PR 1, and
+the RPC is stricter than the update it replaces. The status gate of
+`claim_post_processing` holds in every mode: a row that is `processing` or
+that has settled is refused with `not_claimable`, and only a row that is
+`pending` or `scheduled` is claimable. The claim of `origin/main` had no such
+guard for the callers that hold no expectation, so a second run of the same
+post used to be able to take the row over.
+
+The behaviour was measured, not read: in the harness database an open row with
+no expectation is claimed, and the same row in `processing` and in `failed` are
+refused with `not_claimable`, even with an accepted publish request.
+
+Two consequences follow, and both are inside the plan:
+
+1. **A second concurrent publish of the same post is refused at the claim**
+   (409, with a `claim_declined` log row), instead of racing the first run for
+   the image checkpoint. The publisher therefore never publishes the same post
+   twice, and the refusal is typed instead of the 500 the old claim answered
+   with. The checkpoint fence of the database stays, and it keeps its own
+   coverage: a checkpoint of an attempt that no longer holds the claim of the
+   row is still refused, and the suite proves it.
+2. **A post that has failed is published again only through the agent route**,
+   which holds the lease of the post and asks the database through
+   `claim_post_action_processing`. That is the route the plan names for a
+   terminal row, and the fixture of the publisher now drives it, with the lease
+   and the durable admissibility of every destination.
+
+The callers of the publisher in production are unaffected: the sweep, the
+immediate request, the n8n-api create and the TikTok review dispatch all claim
+a row that is open, and they all pass the expectation of their branch.
+
+The fixtures of the publisher follow the database. The suite that owns the
+notification path answers the claim with the stamp of the attempt and covers
+the enrollment and the fan-out with it. The suites that own a media or a
+provider answer the claim without that stamp, because the notification
+recovery of a publish is not what they are about; the claim they assert is the
+one the database has: a row that is open is claimed, a row that is not is
+refused.
+
+### The rest of the amendments
+
+- The `can_create_post` preflight is gone from the n8n-api create route, and
+  the "Free plans" text with it. The insert is the single authority, and the
+  immediate create is stamped with `publish_requested_at` so that the sweep can
+  pick the post up if the asynchronous invocation is dropped.
+- The refusal of a quota is one code per cause: `POST_QUOTA_DAILY_EXCEEDED`,
+  `POST_QUOTA_MONTHLY_EXCEEDED`, `TIKTOK_DAILY_CAP_EXCEEDED`,
+  `POST_SCHEDULE_IN_PAST`, `POST_RETRY_PENDING` and
+  `POST_TRANSITION_NOT_ALLOWED`. The shared parsers read the code out of the
+  sentence of the database, and they read a sentence that IS the code as well.
+- The web writes `user_quotas` no more: the browser does not count posts, so it
+  does not reset the counters of the day and does not increment them. The
+  reset of the media quota is untouched.

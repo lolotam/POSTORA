@@ -63,6 +63,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
 import { useAdminQuotas, UserQuota } from "@/hooks/useQuotas";
+import { fetchAdminPostQuotaUsage } from "@/features/post-quota";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { validateQuotaFieldInput } from "@/lib/quotaValidation";
 import {
@@ -104,6 +105,13 @@ interface UserWithRole {
   plan_slug?: PlanSlug;
   stripe_subscription_id?: string | null;
   ai_calls?: number;
+  /**
+   * The live quota usage of the account, as the database counts it.
+   *
+   * `null` means the live read could not be made: the screen says the usage
+   * is unavailable instead of showing a zero that nobody read.
+   */
+  quota_usage: { dailyUsed: number | null; monthlyUsed: number | null } | null;
 }
 
 const PLATFORMS = ["facebook", "instagram", "tiktok", "youtube", "pinterest", "twitter"] as const;
@@ -512,6 +520,28 @@ export default function AdminUsers() {
 
       if (quotasError) throw quotasError;
 
+      // The live quota usage of the listed accounts, read from the DATABASE.
+      //
+      // The counters of the `user_quotas` row are the ones the browser used
+      // to keep, and they counted the day of the CREATION in the zone of the
+      // BROWSER. The limit is checked against the day of the PUBLISH in the
+      // zone of the ACCOUNT, so the row's counters were a different number
+      // from the one the limit is measured against. The admin screen shows
+      // what the server counts, so the number on the screen is the number
+      // that decides a refusal.
+      const quotaUsage = await fetchAdminPostQuotaUsage(
+        (profiles ?? []).map((profile) => profile.id),
+      );
+      // A FAILED read is not an empty one: the map stays empty and every
+      // account is marked unavailable, so the screen says the usage is unknown
+      // instead of showing a zero that nobody read.
+      const quotaUsageMap: Record<string, { dailyUsed: number | null; monthlyUsed: number | null }> = {};
+      if (quotaUsage.ok) {
+        for (const row of quotaUsage.rows) {
+          quotaUsageMap[row.userId] = { dailyUsed: row.dailyUsed, monthlyUsed: row.monthlyUsed };
+        }
+      }
+
       // Fetch user subscriptions with plan info
       const { data: subscriptions, error: subscriptionsError } = await supabase
         .from("user_subscriptions")
@@ -616,6 +646,15 @@ export default function AdminUsers() {
           role: (userRole?.role as AppRole) || "user",
           social_accounts: userSocialAccounts,
           quota: userQuota as UserQuota | null,
+          // The live usage of the account, as the database counts it.
+          //
+          // `null` marks the account as unavailable: the read of the live
+          // usage failed, so the screen says the usage is unknown instead of
+          // showing a zero that nobody read. An account that the successful
+          // read did not mention has posted nothing, and shows a zero.
+          quota_usage: quotaUsage.ok
+            ? quotaUsageMap[profile.id] ?? { dailyUsed: null, monthlyUsed: null }
+            : null,
           
           post_count: postCountMap[profile.id] || 0,
           plan_slug: planSlug,
@@ -1233,11 +1272,11 @@ export default function AdminUsers() {
                             </div>
                             <div className="flex items-center gap-1">
                               <FileText className="w-3 h-3 text-muted-foreground" />
-                              <span>{user.quota?.posts_this_month ?? 0}/{formatQuotaValue(user.quota?.max_posts_per_month)} posts/mo</span>
+                              <span>{user.quota_usage ? (user.quota_usage.monthlyUsed ?? 0) : "—"}/{formatQuotaValue(user.quota?.max_posts_per_month)} posts/mo</span>
                             </div>
                             <div className="flex items-center gap-1">
                               <Calendar className="w-3 h-3 text-muted-foreground" />
-                              <span>{user.quota?.posts_today ?? 0}/{formatQuotaValue(user.quota?.max_posts_per_day)} posts/day</span>
+                              <span>{user.quota_usage ? (user.quota_usage.dailyUsed ?? 0) : "—"}/{formatQuotaValue(user.quota?.max_posts_per_day)} posts/day</span>
                             </div>
                             <div className="flex items-center gap-1">
                               <ImagePlus className="w-3 h-3 text-muted-foreground" />

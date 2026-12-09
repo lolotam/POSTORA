@@ -13,6 +13,7 @@ import { validateRequestBody } from "../_shared/validate.ts";
 import { containsSensitiveInfo } from "../_shared/errorSanitizer.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { fetchWithTimeout } from "../_shared/request-timeout.ts";
+import { quotaRefusalAnswer, readQuotaRefusal } from "../_shared/quotaRefusal.ts";
 import { isValidUuid } from "./requestGuards.ts";
 import { recordApiRefusal } from "./refusalLog.ts";
 import {
@@ -889,6 +890,17 @@ async function rescheduleRow(
         result: error(409, "POST_LOCKED", tiktokLockMessage(rescheduleError)),
       };
     }
+    // A refusal of the quota of section 4.9 is a refusal the caller can act
+    // on, and it carries the quota object with it. It is not a fault, so it
+    // must not be answered as one.
+    const refusal = readQuotaRefusal(rescheduleError);
+    if (refusal) {
+      const answer = quotaRefusalAnswer(refusal);
+      return {
+        kind: "refused",
+        result: error(answer.status, answer.code, answer.message, answer.quota ?? undefined),
+      };
+    }
     console.error(
       `[n8n-api] ${route}: updating post ${request.postId} failed: ${rescheduleError.message}`,
     );
@@ -966,6 +978,13 @@ async function rescheduleRowOnAppClock(
         "POST_LOCKED",
         tiktokLockMessage(updateError),
       );
+    }
+    // The app-clock fallback has the same refusals as the RPC path: a quota
+    // refusal is a refusal the caller can act on, not a fault.
+    const refusal = readQuotaRefusal(updateError);
+    if (refusal) {
+      const answer = quotaRefusalAnswer(refusal);
+      return error(answer.status, answer.code, answer.message, answer.quota ?? undefined);
     }
     console.error(
       `[n8n-api] ${route}: updating post ${request.postId} failed: ${updateError.message}`,
@@ -1915,7 +1934,13 @@ async function releasePostActionClaim(
 type RetryDispatch =
   | { kind: "published" }
   | { kind: "pending" }
-  | { kind: "failed"; message: string; details?: Record<string, unknown> };
+  | { kind: "failed"; message: string; details?: Record<string, unknown> }
+  | {
+    kind: "quota_refused";
+    code: string;
+    message: string;
+    quota: Record<string, unknown> | null;
+  };
 
 // A publish the publishing service refused for good.
 //
@@ -2007,6 +2032,29 @@ async function dispatchRetry(
     console.error(
       `[n8n-api] ${route}: the publishing service answered ${response.status} for post ${request.postId}`,
     );
+    // The body is read ONCE. It answers two questions: whether the publishing
+    // service refused on purpose, and what reason it gave. Reading it twice
+    // would answer the second question with nothing.
+    const read = await readJsonWithin(response, Math.max(0, timeoutMs - (deps.now().getTime() - startedAt)));
+    const body = read.kind === "ok" ? read.value : null;
+
+    // A typed pre-dispatch refusal of the quota contract (Appendix A
+    // r4805463545).
+    //
+    // The publishing service refused the publish BEFORE it touched any
+    // provider, and it said which refusal it was. That is a refusal, not an
+    // uncertain outcome: the claim is given back and the caller is told the
+    // reason, instead of the caller being told "pending" for a publish that
+    // will never happen.
+    const typedRefusal = readTypedQuotaRefusal(body);
+    if (typedRefusal) {
+      return {
+        kind: "quota_refused",
+        code: typedRefusal.code,
+        message: typedRefusal.message,
+        quota: typedRefusal.quota,
+      };
+    }
     // Everything that is not a refusal keeps the claim. A 5xx, a 408 and a
     // 429 can all come from a gateway that lost the answer while the publish
     // was still going on behind it, so the publish may still be running: the
@@ -2028,11 +2076,7 @@ async function dispatchRetry(
         message: "The publishing service refused the retry. Try again later.",
       };
     }
-    const remainingMs = Math.max(
-      0,
-      timeoutMs - (deps.now().getTime() - startedAt),
-    );
-    const reason = await readUpstreamReason(response, remainingMs);
+    const reason = upstreamReasonOf(body);
     return {
       kind: "failed",
       message: "Retrying the post failed. Try again later.",
@@ -2050,6 +2094,38 @@ async function dispatchRetry(
 const BEARER_RE = /bearer\s+[A-Za-z0-9._-]+/i;
 const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
 
+// The typed refusal of the quota contract, read out of the answer of the
+// publishing service.
+//
+// The publishing service answers a pre-dispatch refusal with the code of the
+// refusal and, when the refusal carries one, the quota object. A body that
+// names no refusal is not a refusal: the caller keeps its own handling for an
+// answer it does not recognise.
+const QUOTA_REFUSAL_CODES = new Set([
+  "POST_QUOTA_EXCEEDED",
+  "TIKTOK_DAILY_CAP_EXCEEDED",
+  "SCHEDULED_AT_IN_PAST",
+  "POST_RETRY_PENDING",
+]);
+
+function readTypedQuotaRefusal(
+  value: unknown,
+): { code: string; message: string; quota: Record<string, unknown> | null } | null {
+  if (value === null || typeof value !== "object") return null;
+  const envelope = value as { code?: unknown; error?: unknown; message?: unknown; quota?: unknown };
+  const code = typeof envelope.code === "string" ? envelope.code : null;
+  if (!code || !QUOTA_REFUSAL_CODES.has(code)) return null;
+  const message = typeof envelope.error === "string"
+    ? envelope.error
+    : typeof envelope.message === "string"
+    ? envelope.message
+    : "The publish was refused.";
+  const quota = envelope.quota !== null && typeof envelope.quota === "object"
+    ? envelope.quota as Record<string, unknown>
+    : null;
+  return { code, message, quota };
+}
+
 // The reason the publishing service gave, read inside the deadline of the
 // dispatch.
 //
@@ -2063,25 +2139,33 @@ async function readUpstreamReason(
 ): Promise<string | null> {
   const read = await readJsonWithin(response, deadlineMs);
   if (read.kind !== "ok") return null;
+  return upstreamReasonOf(read.value);
+}
 
+// The reason out of an already-read body.
+//
+// The body is read ONCE: a body that was read twice would answer empty the
+// second time, and the caller would lose the reason the publishing service
+// gave.
+function upstreamReasonOf(value: unknown): string | null {
   // The body of a failure is usually an envelope with a message in it: the
   // message is what the caller can act on, and the envelope around it is not.
   let reason: string;
-  if (typeof read.value === "string") {
-    reason = read.value;
-  } else if (read.value === null || read.value === undefined) {
+  if (typeof value === "string") {
+    reason = value;
+  } else if (value === null || value === undefined) {
     // The body said nothing: there is no reason to show.
     return null;
-  } else if (typeof read.value === "object") {
-    const envelope = read.value as { error?: unknown; message?: unknown };
+  } else if (typeof value === "object") {
+    const envelope = value as { error?: unknown; message?: unknown };
     const candidate = typeof envelope.error === "string"
       ? envelope.error
       : typeof envelope.message === "string"
       ? envelope.message
       : null;
-    reason = candidate ?? JSON.stringify(read.value);
+    reason = candidate ?? JSON.stringify(value);
   } else {
-    reason = String(read.value);
+    reason = String(value);
   }
 
   const safe = reason.trim();
@@ -2306,6 +2390,20 @@ export async function retryFailedPost(
     // while the first publish may still be running. The claim is a lease, so
     // it runs out on its own and the post is free again after it.
     return ok({ post_id: postId, status: "results_pending", retried, ...(skipped.length ? { skipped } : {}) }, 202);
+  }
+  if (dispatch.kind === "quota_refused") {
+    // The publishing service refused the publish before it touched a provider,
+    // and it named the refusal. Nothing was published, so the post is free
+    // again right away, and the caller is told which limit was reached
+    // instead of being told the publish is still running (Appendix A
+    // r4805463545).
+    await releasePostActionClaim(deps, route, { userId, postId, claimId });
+    return await refuse(
+      deps,
+      route,
+      { userId, postId },
+      error(429, dispatch.code, dispatch.message, { quota: dispatch.quota }),
+    );
   }
   if (dispatch.kind === "failed") {
     // Nothing was published, so the post is free again right away.

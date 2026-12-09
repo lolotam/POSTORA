@@ -6,11 +6,11 @@
  * verify owner and immutable intent, and enqueue exactly once. A changed draft
  * must be refused instead of silently reusing the original submission.
  */
-import { Suspense, type ReactNode } from "react";
+import { Suspense, useEffect, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -27,6 +27,7 @@ const fixture = vi.hoisted(() => ({
   captureInsert: null as null | ((payload: Record<string, unknown>) => void),
   forceDuplicate: false,
   acknowledgeInsert: false,
+  location: { pathname: "", search: "" },
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
@@ -43,6 +44,9 @@ vi.mock("@/hooks/useFeatureFlags", () => ({ useFeatureFlags: () => ({ flags: {},
 vi.mock("@/hooks/useUserRole", () => ({ useUserRole: () => ({ isAdmin: false }) }));
 vi.mock("@/hooks/useQuotas", () => ({
   useQuotas: () => ({
+    // The browser asks for NO quota verdict any more: the hint is display
+    // only, and the database refuses the write that crosses a limit.
+    postQuota: null,
     canCreatePost: async () => {
       fixture.quotaCalls += 1;
       return { allowed: fixture.quotaAllowed };
@@ -85,9 +89,17 @@ vi.mock("@/integrations/supabase/client", () => ({
             const selection = (filters: Record<string, string> = {}): {
               eq: (column: string, value: string) => ReturnType<typeof selection>;
               maybeSingle: () => Promise<{ data: Record<string, unknown> | null; error: null }>;
+              single: () => Promise<{ data: Record<string, unknown> | null; error: null }>;
             } => ({
               eq: (column: string, value: string) => selection({ ...filters, [column]: value }),
               maybeSingle: async () => {
+                const row = fixture.stored;
+                const matches = row && Object.entries(filters).every(([column, value]) => row[column] === value);
+                return { data: matches ? row : null, error: null };
+              },
+              // The composer that opens a persisted row in edit mode reads it
+              // with `single`, so the row the submit just wrote comes back.
+              single: async () => {
                 const row = fixture.stored;
                 const matches = row && Object.entries(filters).every(([column, value]) => row[column] === value);
                 return { data: matches ? row : null, error: null };
@@ -139,12 +151,22 @@ Object.defineProperty(window, "navigator", {
 const i18n = createInstance();
 await i18n.init({ lng: "en", resources: { en: { post: {}, postmedia: {} } }, defaultNS: "post" });
 
+/** Records where the router is, so a move of the composer can be seen. */
+function LocationProbe() {
+  const location = useLocation();
+  useEffect(() => {
+    fixture.location = { pathname: location.pathname, search: location.search };
+  }, [location.pathname, location.search]);
+  return null;
+}
+
 function wrapper() {
   return ({ children }: { children: ReactNode }) => (
     <I18nextProvider i18n={i18n}>
       <TooltipProvider>
         <ProcessingJobsProvider>
           <MemoryRouter initialEntries={["/post"]}>
+            <LocationProbe />
             <Suspense fallback={null}>{children}</Suspense>
           </MemoryRouter>
         </ProcessingJobsProvider>
@@ -172,6 +194,7 @@ beforeEach(() => {
   fixture.captureInsert = null;
   fixture.forceDuplicate = false;
   fixture.acknowledgeInsert = false;
+  fixture.location = { pathname: "/post", search: "" };
 });
 
 describe("CreatePost lost acknowledgement recovery", () => {
@@ -213,8 +236,9 @@ describe("CreatePost lost acknowledgement recovery", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await submit(user, "Original intent");
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
-    // Quota and enqueue are new-intent work; neither runs for a completed post.
-    expect(fixture.quotaCalls).toBe(1);
+    // The browser asks for no quota verdict and enqueues nothing: a completed
+    // post is not new-intent work, and the quota of it is the server's.
+    expect(fixture.quotaCalls).toBe(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     second.unmount();
   });
@@ -259,7 +283,9 @@ describe("CreatePost lost acknowledgement recovery", () => {
     await submit(user, "Original intent");
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.enqueue).not.toHaveBeenCalled();
-    expect(fixture.quotaCalls).toBe(1);
+    // The browser asks for no quota verdict: the stamp of the server is the
+    // acceptance, and the quota of the day is the server's business.
+    expect(fixture.quotaCalls).toBe(0);
     second.unmount();
   });
 
@@ -302,5 +328,51 @@ describe("CreatePost lost acknowledgement recovery", () => {
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/failed|conflict|Post error/i));
     expect(fixture.enqueue).not.toHaveBeenCalled();
     second.unmount();
+  });
+});
+
+describe("CreatePost refusal of the quota keeps the draft", () => {
+  it("opens the persisted row in edit mode instead of the unconfirmed screen", async () => {
+    // A refusal of the quota is a DECISION: the post will never publish on its
+    // own. The owner is put on the row that was written, so the next submit
+    // updates it and can move it to a day that still has capacity.
+    const QUOTA = {
+      allowed: false,
+      scope: "daily",
+      plan_name: "Pro",
+      daily: { limit: 30, used: 30, day: "2026-12-09" },
+      monthly: { limit: 900, used: 412, month: "2026-12" },
+      tiktok: [],
+    };
+    fixture.enqueue.mockResolvedValue({
+      accepted: false,
+      reason: "quota_exceeded",
+      quota: QUOTA,
+      refusal: { code: "POST_QUOTA_DAILY_EXCEEDED", message: null, quota: QUOTA },
+    });
+    // The insert is acknowledged, so the submit reaches the publish request
+    // and the refusal of the server is what the composer has to answer.
+    fixture.acknowledgeInsert = true;
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+    await submit(user, "A post for today");
+
+    // The owner reads the limit they reached.
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Daily limit reached/i));
+
+    // The composer moves onto the row it wrote, in edit mode.
+    await waitFor(() => expect(fixture.inserted).toHaveLength(1));
+    const postId = String(fixture.inserted[0].id);
+    await waitFor(() => expect(fixture.location.search).toBe(`?edit=${postId}`));
+    expect(fixture.location.pathname).toBe("/post");
+
+    // The draft is NOT cleared: the caption of the owner is still there.
+    expect(sessionStorage.getItem("postora_post_draft")).toBeTruthy();
+
+    // The owner is NOT sent to the "could not be confirmed" screen, and NOT
+    // sent to History for a post that will never publish.
+    expect(fixture.toasts.join(" ")).not.toMatch(/Could not confirm/i);
+    expect(screen.queryByText(/could not be confirmed/i)).toBeNull();
+    expect(screen.queryByText("Post saved")).toBeNull();
   });
 });

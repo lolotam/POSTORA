@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
+import { usePostQuotaMessages } from "@/features/post-quota";
 import { useState, useRef } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { buildPostoraFileName } from "@/lib/postoraFileName";
@@ -50,6 +51,7 @@ const removeUploadedObjects = async (paths: string[]): Promise<boolean> => {
 export function usePostRetry() {
   const { toast } = useToast();
   const { t } = useTranslation("history");
+  const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
   const submitRetry = async (postId: string, accountIds?: string[], replacementMediaIds?: string[]) => {
     const acceptance = await enqueuePostPublish({ postId, mode: "retry", accountIds, replacementMediaIds });
     if (acceptance.accepted === false) {
@@ -58,6 +60,12 @@ export function usePostRetry() {
       }
       if (acceptance.reason === "no_targets") {
         throw new Error("No destinations are currently eligible to retry. Refresh History to see the latest results.");
+      }
+      // A refusal of the quota is a decision, not an unknown: the retry will
+      // never run, so the owner is told the limit they reached instead of a
+      // sentence about a request that could not be confirmed.
+      if (acceptance.refusal) {
+        throw new Error(formatQuotaMessage(acceptance.refusal));
       }
       throw new Error(t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."));
     }

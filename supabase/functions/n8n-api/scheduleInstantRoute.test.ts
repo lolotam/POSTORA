@@ -175,7 +175,6 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
         },
       ]);
     }
-    if (url.pathname === "/rest/v1/rpc/can_create_post") return Response.json(true);
     if (url.pathname === "/rest/v1/api_logs" && request.method === "HEAD") {
       return new Response(null, { headers: { "content-range": "*/0" } });
     }

@@ -257,6 +257,16 @@ Two suites belong to PR 1 of the post-quota plan
   that every object of PR 1 is gone and that the functions PR 1 changed are
   back to their previous bodies and ACLs, and then rolls back. The harness
   database therefore keeps PR 1 for the suites that follow.
+- `post_quota_reservation_races.sql` belongs to PR 2 of the same plan and
+  proves the races of the admission (test 33): two writers of the last slot,
+  over two sessions of `dblink`, with the quota row of the user as the
+  serialisation point. The case of the creation-date rule (the mode the
+  deployment runs in) is asserted: the waiter is refused with the daily code.
+  The case of the reservation rule is **measured and reported, not asserted**:
+  the waiter is admitted in a part of the runs, so the reservation mode must
+  stay off until the admission counts the day with a fresh snapshot (the
+  finding is in the amendment log of PR 2 of the plan). The suite needs the
+  `dblink` extension of the image.
 
 PR 1 has three production steps that are operator scripts rather than
 migrations: the backfill, the concurrent index build and the constraint

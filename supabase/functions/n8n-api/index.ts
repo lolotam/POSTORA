@@ -95,6 +95,18 @@ import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { sha256Hex } from "../_shared/crypto.ts";
 import { toScheduleInstant } from "../_shared/scheduleInstant.ts";
 import {
+  parsePostQuotaDbError,
+  postQuotaResponseFields,
+} from "../_shared/postQuotaContract.ts";
+import {
+  quotaRefusalCode,
+  quotaRefusalStatus,
+} from "../_shared/quotaRefusal.ts";
+import {
+  publishTiming,
+  startsPublishInCreateCall,
+} from "../_shared/publishSchedule.ts";
+import {
   type AccountQueryClient,
   createFunctionInvoker,
   handleGenerateCaption,
@@ -1948,28 +1960,31 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     console.log(`Converted scheduled_at from ${effectiveTimezone} to UTC: ${finalScheduledAt}`);
   }
 
-  // Enforce plan post quotas before insert (DB trigger is the hard backstop)
-  try {
-    const { data: quotaAllowed, error: quotaError } = await supabase.rpc('can_create_post', {
-      p_user_id: userId,
-    });
-    if (quotaError) {
-      console.error('Quota check error (continuing to insert; trigger will enforce):', quotaError);
-    } else if (quotaAllowed === false) {
-      console.log('Post quota exceeded for user:', userId);
-      return createPostError(
-        corsHeaders,
-        429,
-        'POST_QUOTA_EXCEEDED',
-        'Post quota exceeded. Free plans are limited to 2 posts per day and 30 posts per month. Upgrade to continue.',
-        { code: 'POST_QUOTA_EXCEEDED' },
-      );
-    }
-  } catch (quotaCheckErr) {
-    console.error('Quota preflight failed (trigger will enforce):', quotaCheckErr);
-  }
+  // The quota is NOT checked here.
+  //
+  // The insert is the single authority: the database decides whether the post
+  // may exist, and it refuses with the reason of section 4.9. A preflight
+  // answer is a second opinion taken a moment earlier, and two opinions can
+  // disagree -- which is how a customer is told "quota exceeded" for a post
+  // that would have been accepted, or how a post is accepted whose quota the
+  // preflight said was full. The old preflight also answered with hard-coded
+  // plan text ("Free plans are limited to 2 posts per day"), which was wrong
+  // for every plan but that one and wrong again once the limits are read from
+  // the database.
 
-  // Create the post with metadata
+  // Create the post with metadata.
+  //
+  // An immediate post is stamped with the instant the request was accepted.
+  // The stamp is the identity of the attempt: process-post publishes only if
+  // the row STILL carries it, and the scheduler sweep picks the post up if
+  // the asynchronous invocation below is dropped.
+  //
+  // The timing is decided by the shared rule of `_shared/publishSchedule.ts`:
+  // only a post that is DUE NOW is published from this call. A create with a
+  // time keeps its schedule, even when the time has already come: the
+  // database reserves the admission day and the sweep publishes it (test 55).
+  const timing = publishTiming(finalScheduledAt, new Date());
+  const publishRequestedAt = timing.kind === "due_now" ? timing.requestedAt : null;
   const { data: post, error: postError } = await supabase
     .from('posts')
     .insert({
@@ -1978,7 +1993,8 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       platforms,
       media_file_ids: finalMediaFileIds,
       scheduled_at: finalScheduledAt,
-      status: finalScheduledAt ? 'scheduled' : 'pending',
+      publish_requested_at: publishRequestedAt,
+      status: timing.kind === "due_now" ? 'pending' : 'scheduled',
       metadata,
       source: 'api'
     })
@@ -1987,14 +2003,30 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
 
   if (postError) {
     console.error('Error creating post:', postError);
-    const msg = postError.message || '';
-    if (msg.includes('POST_QUOTA_DAILY_EXCEEDED') || msg.includes('POST_QUOTA_MONTHLY_EXCEEDED') || msg.includes('POST_QUOTA_DENIED')) {
-      return createPostError(
+    const refusal = parsePostQuotaDbError(postError);
+    if (refusal) {
+      // The database refused the post and said why. The answer carries the
+      // same quota object every other route answers a refusal with, and the
+      // route-level code that names the refusal to the caller. The code and
+      // the status come from the one shared mapping, so this route cannot
+      // drift from the routes that answer the same refusal.
+      const status = quotaRefusalStatus(refusal.code);
+      const errorCode = quotaRefusalCode(refusal.code);
+      const fields = postQuotaResponseFields(refusal.quota, {
+        code: refusal.code,
+        message: refusal.message,
+      });
+      // A refusal is a decision, not a fault, and the transaction that raised
+      // it rolled back: without one row of its own, this refusal would leave
+      // no trace at all.
+      return await refusePost(
+        supabase,
+        userId,
         corsHeaders,
-        429,
-        'POST_QUOTA_EXCEEDED',
-        msg.replace(/^.*POST_QUOTA_[A-Z_]+:\s*/i, '') || 'Post quota exceeded.',
-        { code: 'POST_QUOTA_EXCEEDED' },
+        status,
+        errorCode,
+        refusal.message ?? 'The post was refused.',
+        fields,
       );
     }
     return new Response(
@@ -2012,8 +2044,9 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   // after the publish attempt rather than assumed.
   let platformResults: ReturnType<typeof toPlatformResult>[] | undefined;
 
-  // Only invoke process-post for immediate (non-scheduled) posts
-  if (!finalScheduledAt) {
+  // Only invoke process-post for a post that is due now. A post with a time
+  // is published by the worker, and the sweep is its safety net.
+  if (startsPublishInCreateCall(timing)) {
     try {
       const processResponse = await fetch(
         `${Deno.env.get('SUPABASE_URL')}/functions/v1/process-post`,
@@ -2023,7 +2056,17 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`
           },
-          body: JSON.stringify({ post_id: post.id })
+          // The expectation is the stamp the insert wrote. process-post
+          // publishes only if the row STILL carries it, so a post that was
+          // changed between the insert and this call is not published under a
+          // decision the customer never made. The stamp is read back from the
+          // row rather than reused from memory: the database may have written
+          // its own value, and a stamp that differs from the row's would
+          // refuse a publish the customer asked for.
+          body: JSON.stringify({
+            post_id: post.id,
+            expected_publish_requested_at: post.publish_requested_at ?? publishRequestedAt,
+          })
         }
       );
 

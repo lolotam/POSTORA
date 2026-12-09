@@ -1,4 +1,5 @@
 import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
+import { readQuotaRefusal } from "../_shared/quotaRefusal.ts";
 
 /** Expected refusal. `message` is safe to return to the client. */
 export class ReviewError extends Error {
@@ -86,8 +87,25 @@ export function mapDatabaseError(error: unknown): ReviewError {
     }
     return new ReviewError(500, "INTERNAL", sanitizeErrorMessage(error));
   }
+  // The refusals of the quota contract of section 4.9: the daily and the
+  // monthly limit of the caller, and the TikTok daily cap of the account.
+  //
+  // `tiktok-review` keeps its OWN code namespace: the review contract names
+  // this refusal "QUOTA_EXCEEDED", and the shared "POST_QUOTA_*" code of the
+  // database is not put in the answer. The quota OBJECT is the shared one,
+  // so the client can show which limit was reached, exactly like the cap
+  // below.
   if (texts.some((text) => text.startsWith("POST_QUOTA_"))) {
-    return new ReviewError(429, "QUOTA_EXCEEDED", "You've reached your posting limit.");
+    const refusal = readQuotaRefusal(error);
+    return new ReviewError(429, "QUOTA_EXCEEDED", "You've reached your posting limit.", {
+      quota: refusal?.quota ?? null,
+    });
+  }
+  if (texts.some((text) => text.startsWith("TIKTOK_DAILY_CAP_EXCEEDED"))) {
+    const refusal = readQuotaRefusal(error);
+    return new ReviewError(429, "TIKTOK_DAILY_CAP_EXCEEDED", "You've reached the daily limit of this TikTok account.", {
+      quota: refusal?.quota ?? null,
+    });
   }
   for (const text of texts) {
     const match = text.match(/TIKTOK_REVIEW_[A-Z0-9_]+/);

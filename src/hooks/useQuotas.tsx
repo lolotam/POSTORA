@@ -7,6 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useSubscription } from "@/hooks/useSubscription";
 import { whatsappBrowserDeleteFailure } from "@/lib/whatsappAccountDelete";
+import { fetchPostQuotaStatus, type PostQuota } from "@/features/post-quota";
 
 // Round-2 fix (final review I2): the five max_* columns are NULL-means-inherit
 // (see resolvePlanLimits below and supabase/migrations/20260823140100). This
@@ -117,7 +118,20 @@ function planEntitlementsQueryOptions(planSlug: string) {
   };
 }
 
-export function useQuotas() {
+/**
+ * The quotas of the account, and the HINT of the capacity of a day.
+ *
+ * The hint is display only: it never refuses anything and never disables a
+ * submit. The server decides whether a post may be created, and the refusal
+ * it raises is what the customer reads.
+ *
+ * @param publishAt The moment the post would publish at. It is the day its
+ * quota is counted against, so it is the day the hint is about.
+ * @param excludePostId A post to leave out of the count: the post being
+ * edited, whose own reservation must not count against the day it is moved
+ * to.
+ */
+export function useQuotas(publishAt?: string | null, excludePostId?: string | null) {
   const { user } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -246,6 +260,19 @@ export function useQuotas() {
     return resolvePlanLimits(plan ?? null, db ?? null);
   };
 
+  // The counters of the POST quota are NOT reset here.
+  //
+  // The days and the months of the post quota are counted by the DATABASE,
+  // in the timezone of the account, against the day the post PUBLISHES on --
+  // not against the day the row was created. A browser that reset the
+  // counters would reset them on the browser's clock and in the browser's
+  // timezone, so a post created at 23:30 in Kuwait would be counted on a
+  // different day than the one the server counts it on, and the two would
+  // disagree in a way nobody could explain.
+  //
+  // The media counters ARE still reset here: they belong to the media
+  // upload limit, which the media_files trigger charges and which the plan
+  // does not move.
   const {
     data: quota,
     isLoading,
@@ -272,34 +299,10 @@ export function useQuotas() {
       // Normalize stale counters: if reset dates have expired, zero the counters
       const now = new Date();
       const updates: {
-        posts_today?: number;
-        daily_reset_date?: string;
-        posts_this_month?: number;
-        quota_reset_date?: string;
         media_uploads_today?: number;
         media_daily_reset_date?: string;
       } = {};
       const normalized = { ...data } as UserQuota;
-
-      // Daily reset check
-      const dailyReset = new Date(data.daily_reset_date || now);
-      if (now >= dailyReset) {
-        const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-        normalized.posts_today = 0;
-        updates.posts_today = 0;
-        updates.daily_reset_date = nextMidnight.toISOString();
-        normalized.daily_reset_date = nextMidnight.toISOString();
-      }
-
-      // Monthly reset check
-      const monthlyReset = new Date(data.quota_reset_date || now);
-      if (now >= monthlyReset) {
-        const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-        normalized.posts_this_month = 0;
-        updates.posts_this_month = 0;
-        updates.quota_reset_date = nextMonth.toISOString();
-        normalized.quota_reset_date = nextMonth.toISOString();
-      }
 
       // Media daily reset check
       const mediaReset = new Date(data.media_daily_reset_date || now);
@@ -328,35 +331,24 @@ export function useQuotas() {
     retry: false,
   });
 
-  // Fetch REAL usage by counting actual rows in the posts table
-  const { data: realUsage, isLoading: isLoadingRealUsage } = useQuery({
-    queryKey: ["real-usage", user?.id],
-    queryFn: async () => {
-      if (!user?.id) return { postsToday: 0, postsThisMonth: 0 };
-
-      const now = new Date();
-      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-      const [dailyResult, monthlyResult] = await Promise.all([
-        supabase
-          .from("posts")
-          .select("*", { count: "exact", head: true })
-          .eq("user_id", user.id)
-          .gte("created_at", startOfDay),
-        supabase
-          .from("posts")
-          .select("*", { count: "exact", head: true })
-          .eq("user_id", user.id)
-          .gte("created_at", startOfMonth),
-      ]);
-
-      return {
-        postsToday: dailyResult.count || 0,
-        postsThisMonth: monthlyResult.count || 0,
-      };
-    },
+  // The capacity of the day the post would publish on, as a HINT.
+  //
+  // The hint is DISPLAY ONLY. It never disables or blocks a submit: the
+  // limits and the counting live in the database, and the database refuses
+  // the write that crosses a limit. A hint that said "you may not post" would
+  // be a second, worse copy of the rule -- and it would be wrong whenever the
+  // browser and the server saw a different day.
+  //
+  // The target time is the moment the post would publish at, because that is
+  // the day its quota is counted against. A failed read shows nothing.
+  const {
+    data: postQuota,
+    isLoading: isPostQuotaLoading,
+  } = useQuery<PostQuota | null>({
+    queryKey: ["post-quota-status", user?.id, publishAt ?? null, excludePostId ?? null],
+    queryFn: () => fetchPostQuotaStatus(publishAt ?? null, excludePostId ?? null),
     enabled: !!user?.id,
+    retry: false,
   });
 
   // Helper to check if unlimited (-1 means unlimited)
@@ -422,85 +414,33 @@ export function useQuotas() {
     return { allowed: true };
   };
 
-  // Check if user can create a new post (checks both daily and monthly limits)
-  // Prefer DB RPC (same rules as INSERT trigger); fall back to real post counts.
+  // The preflight of a post is GONE.
+  //
+  // The browser used to answer "may this post be created?" by counting the
+  // rows of the posts table and comparing them with a limit it read from the
+  // plan. That count was the count of the CREATION day in the zone of the
+  // BROWSER, and the limit the server enforces is the count of the PUBLISH
+  // day in the zone of the ACCOUNT. So the browser's answer was a different
+  // question from the server's, and it answered it wrong at the edges of a
+  // day.
+  //
+  // The server is the authority now: the write is refused by the database
+  // with the reason of section 4.9, and the browser formats that reason. The
+  // hint above (`postQuota`) is what the customer sees BEFORE they commit to
+  // an upload, and it never refuses anything.
+  //
+  // The function stays, because the callers still call it and it still
+  // answers the same question -- but it never refuses. A caller that used to
+  // return on a refusal now never returns, and the refusal it used to show
+  // comes from the write instead.
   const canCreatePost = async (): Promise<{ allowed: boolean; message?: string; remaining?: number }> => {
     if (!user?.id) return { allowed: false, message: "Not authenticated" };
-    
+
     // Admins have no limits
     if (isAdmin) return { allowed: true, remaining: 999999 };
 
-    // F6: await real entitlement data rather than deciding off `planLimits`,
-    // which may still be the FREE_TIER_FALLBACK placeholder this early.
-    const readyLimits = await getReadyPlanLimits();
-    const maxPostsPerDay = readyLimits.max_posts_per_day;
-    const maxPostsPerMonth = readyLimits.max_posts_per_month;
-
-    if (isUnlimited(maxPostsPerDay) && isUnlimited(maxPostsPerMonth)) {
-      return { allowed: true, remaining: 999999 };
-    }
-
-    // Server-side check (authoritative when migration is applied)
-    const { data: rpcAllowed, error: rpcError } = await supabase.rpc("can_create_post", {
-      p_user_id: user.id,
-    });
-
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-    const [dailyResult, monthlyResult] = await Promise.all([
-      supabase
-        .from("posts")
-        .select("*", { count: "exact", head: true })
-        .eq("user_id", user.id)
-        .gte("created_at", startOfDay),
-      supabase
-        .from("posts")
-        .select("*", { count: "exact", head: true })
-        .eq("user_id", user.id)
-        .gte("created_at", startOfMonth),
-    ]);
-
-    const postsToday = dailyResult.count ?? 0;
-    const postsThisMonth = monthlyResult.count ?? 0;
-
-    if (!rpcError && rpcAllowed === false) {
-      if (!isUnlimited(maxPostsPerDay) && postsToday >= maxPostsPerDay) {
-        return {
-          allowed: false,
-          message: `You've used all ${maxPostsPerDay} post(s) for today. Your daily limit resets at midnight.`,
-          remaining: 0,
-        };
-      }
-      return {
-        allowed: false,
-        message: `You've used all ${maxPostsPerMonth} posts this month. Posts renew on the 1st of next month.`,
-        remaining: 0,
-      };
-    }
-
-    // Client-side fallback / remaining calculation using real post counts
-    if (!isUnlimited(maxPostsPerDay) && postsToday >= maxPostsPerDay) {
-      return {
-        allowed: false,
-        message: `You've used all ${maxPostsPerDay} post(s) for today. Your daily limit resets at midnight.`,
-        remaining: 0,
-      };
-    }
-
-    if (!isUnlimited(maxPostsPerMonth) && postsThisMonth >= maxPostsPerMonth) {
-      return {
-        allowed: false,
-        message: `You've used all ${maxPostsPerMonth} posts this month. Posts renew on the 1st of next month.`,
-        remaining: 0,
-      };
-    }
-
-    const remainingDaily = isUnlimited(maxPostsPerDay) ? 999999 : maxPostsPerDay - postsToday;
-    const remainingMonthly = isUnlimited(maxPostsPerMonth) ? 999999 : maxPostsPerMonth - postsThisMonth;
-
-    return { allowed: true, remaining: Math.min(remainingDaily, remainingMonthly) };
+    // The browser does not decide. The server does, and it says why.
+    return { allowed: true };
   };
 
   // Check if user can upload media
@@ -538,27 +478,17 @@ export function useQuotas() {
     return { allowed: true };
   };
 
-  // Increment post count after successful post (both daily and monthly)
+  // The post counters of the browser are NOT incremented.
+  //
+  // The database counts the posts of a day when the day is closed, against
+  // the publish day of every row it admitted. A browser that incremented a
+  // counter on its own would count a post that the server later refuses, and
+  // it would count a post of yesterday on a day that is not over.
   const incrementPostCount = async () => {
+    // Nothing to do: the server counts. The cache of the hint is refreshed
+    // instead, so the customer sees the day they just used.
     if (!user?.id) return;
-
-    const { data: quotaData } = await supabase
-      .from("user_quotas")
-      .select("posts_this_month, posts_today")
-      .eq("user_id", user.id)
-      .single();
-
-    if (quotaData) {
-      await supabase
-        .from("user_quotas")
-        .update({
-          posts_this_month: (quotaData.posts_this_month || 0) + 1,
-          posts_today: (quotaData.posts_today || 0) + 1,
-        })
-        .eq("user_id", user.id);
-
-      queryClient.invalidateQueries({ queryKey: ["user-quota", user.id] });
-    }
+    queryClient.invalidateQueries({ queryKey: ["post-quota-status", user.id] });
   };
 
   // Get current usage counts
@@ -573,13 +503,18 @@ export function useQuotas() {
     return {
       profiles: profilesResult.count || 0,
       socialAccounts: accountsResult.count || 0,
-      postsUsed: quota?.posts_this_month || 0,
+      // The count of the month comes from the DATABASE, through the hint: the
+      // days of the post quota are counted on the publish day in the zone of
+      // the account, and `user_quotas.posts_this_month` counted the day of
+      // the CREATION in the zone of the BROWSER. The column is the fallback
+      // for a hint that could not be read.
+      postsUsed: postQuota?.monthly?.used ?? quota?.posts_this_month ?? 0,
     };
   };
 
   return {
     quota,
-    isLoading: isLoading || isLoadingRealUsage,
+    isLoading: isLoading || isPostQuotaLoading,
     isQuotaError,
     quotaError: quotaError ?? null,
     // F6: whether planLimits above is still resolving (still possibly the
@@ -588,8 +523,17 @@ export function useQuotas() {
     // a display consumer can use it to show a loading state instead of a
     // number that may not reflect the user's real plan yet.
     isEntitlementsLoading,
+    // The capacity of the target day, as a HINT. It is display only: it
+    // never refuses a submit, and it is empty when the read failed.
+    postQuota: postQuota ?? null,
+    isPostQuotaLoading,
     realUsage: {
-      ...(realUsage || { postsToday: 0, postsThisMonth: 0 }),
+      // The counts of the posts come from the DATABASE, through the hint,
+      // because the days of the post quota are counted on the publish day in
+      // the zone of the account. A count the browser made itself from
+      // `created_at` would be a different count.
+      postsToday: postQuota?.daily?.used ?? 0,
+      postsThisMonth: postQuota?.monthly?.used ?? 0,
       // The server's media_files trigger owns this counter and keeps it charged after a
       // delete; counting surviving rows showed a freed slot the server still refuses.
       mediaUploadsToday: quota?.media_uploads_today ?? 0,

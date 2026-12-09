@@ -32,6 +32,11 @@ import { TikTokSettingsState } from "@/components/post/settings/TikTokSettings";
 import { YouTubeSettingsState } from "@/components/post/settings/YouTubeSettings";
 import { missingYoutubeDeclarations, youtubeDeclarationProofOf } from "@/lib/youtubePublishSafety";
 import { useSavedFieldSuggestions } from "@/hooks/useSavedFieldSuggestions";
+import {
+  parsePostQuotaError,
+  quotaDayLooksFull,
+  usePostQuotaMessages,
+} from "@/features/post-quota";
 import { useQuotas } from "@/hooks/useQuotas";
 import { useTranslation } from "react-i18next";
 
@@ -127,9 +132,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const { t } = useTranslation("post");
   const { toast } = useToast();
   const location = useLocation();
+  // The composer moves ITSELF onto the persisted row when the server refuses
+  // a publish: the owner stays on the post they wrote instead of being sent
+  // to History for a post that will never publish.
+  const navigate = useNavigate();
   const { flags, isLoading: isFlagsLoading } = useFeatureFlags();
   const { isAdmin } = useUserRole();
-  const { canCreatePost } = useQuotas();
+  // The quota of a post is NOT decided here: the server decides, and the hint
+  // is shown next to the date picker.
+  const { formatMessage: formatQuotaMessage, formatHint: formatQuotaHint } = usePostQuotaMessages();
 
   // Compute hidden platforms based on feature flags (admin sees all)
   const hiddenPlatforms = useMemo(() => {
@@ -201,6 +212,18 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     editLoadError,
     retryEditPost,
   } = postForm;
+
+  // The capacity of the day the post would publish on, as a HINT.
+  //
+  // The moment the post publishes at is the day its quota is counted
+  // against, so it is the day the hint is about. A post that is not
+  // scheduled publishes now, and "now" is the day the hint asks about.
+  //
+  // The hint NEVER refuses and never disables the submit: the limits and the
+  // counting live in the database, and the database refuses the write that
+  // crosses a limit.
+  const quotaPublishAt = scheduleEnabled && scheduledAt ? scheduledAt.toISOString() : null;
+  const { postQuota } = useQuotas(quotaPublishAt, editPostId);
 
   // The media the worker will publish, in order: the local files first, then the
   // URL media. The first item decides whether the post is a Reel.
@@ -1002,18 +1025,17 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           return;
         }
 
-        // Enforce quotas on new posts only. A recovered submission has already
-        // consumed its quota at insert time.
-        if (!editPostId) {
-          const quotaCheck = await canCreatePost();
-          if (!quotaCheck.allowed) {
-            showErrorToast(
-              t("toast.postLimitReached", "Post limit reached"),
-              quotaCheck.message || t("toast.postQuotaReached", "You've reached your post quota.")
-            );
-            return;
-          }
-        }
+        // There is NO quota preflight here.
+        //
+        // The browser used to count its own posts and refuse the submit
+        // before the server was asked. That count was the count of the
+        // CREATION day in the zone of the BROWSER, while the server counts
+        // the PUBLISH day in the zone of the ACCOUNT: the two disagree at
+        // the edges of a day, and the browser was the one that refused.
+        //
+        // The server is the authority now. It refuses the write with the
+        // reason of section 4.9, and the refusal is shown with the limit the
+        // customer reached.
 
         if (selectedPlatforms.includes("tiktok")) {
           const tiktokError = platformSettings.validateTiktokSettings(hasVideo);
@@ -1111,7 +1133,20 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           .eq("id", editPostId)
           .select()
           .single();
-        if (error) throw error;
+        if (error) {
+          // An edit can also be refused: the post is moved to a day that is
+          // full, or a queued retry owns it. The refusal carries the quota of
+          // the day, so the customer reads the limit they reached.
+          const refusal = parsePostQuotaError(error);
+          if (refusal) {
+            showErrorToast(
+              t("toast.postLimitReached", "Post limit reached"),
+              formatQuotaMessage(refusal),
+            );
+            return;
+          }
+          throw error;
+        }
         post = data;
       } else if (recoveredPost) {
         // The row is already ours with the same source intent. No second
@@ -1130,11 +1165,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           .select()
           .single();
         if (error) {
-          const msg = error.message || "";
-          if (msg.includes("POST_QUOTA_DAILY_EXCEEDED") || msg.includes("POST_QUOTA_MONTHLY_EXCEEDED")) {
+          // The database refused the post and said why. The refusal carries
+          // the quota of the day that is full, so the customer reads the
+          // limit they reached instead of a sentence about "post limit".
+          const refusal = parsePostQuotaError(error);
+          if (refusal) {
             showErrorToast(
               t("toast.postLimitReached", "Post limit reached"),
-              msg.replace(/^.*POST_QUOTA_[A-Z_]+:\s*/i, "") || t("toast.postQuotaReached", "You've reached your post quota.")
+              formatQuotaMessage(refusal),
             );
             return;
           }
@@ -1223,11 +1261,38 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         if (acceptance.accepted === false) {
           completionStatus = "unconfirmed";
           if (acceptance.reason !== "error") clearPublishingPost(post.id);
+          // A refusal of the quota is a decision, not an unknown: the post will
+          // never publish, so the owner is told the limit they reached instead
+          // of a sentence about a request that could not be confirmed. The
+          // draft is NOT cleared here: the post row is already written, so
+          // the caption and the media of the composer stay available for the
+          // owner who wants to move the post to another day.
+          const quotaRefusal = acceptance.refusal ?? null;
           toast({
             title: t("toast.publishingIssueTitle", "Publishing issue"),
-            description: t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
+            description: quotaRefusal
+              ? formatQuotaMessage(quotaRefusal)
+              : t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
             variant: "destructive",
           });
+          if (quotaRefusal) {
+            // A DETERMINISTIC refusal is a decision, not an unknown: the post
+            // will never publish on its own, so the owner is put ON the
+            // persisted row instead of being sent to History for a post that
+            // never ran. The composer opens that row in edit mode, so the
+            // next submit UPDATES it — and can move it to a day that still
+            // has capacity — instead of inserting a second post.
+            //
+            // The submit identity is released here: the next submission is a
+            // new intent on a row that already exists, and the old identity
+            // would make the database reject the update as a duplicate.
+            clearSubmitId(submitId);
+            navigate(`/post?edit=${post.id}`, { replace: true });
+            // The draft stays in the composer and the row stays in the
+            // database: returning early keeps both, and keeps the composer
+            // out of the "unconfirmed" completion screen.
+            return;
+          }
         } else {
           toast({
             title: t("common:publishing.submitted", "Submitted, publishing"),
@@ -1520,6 +1585,16 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 setScheduleTimezone={setScheduleTimezone}
                 selectedPlatforms={selectedPlatforms}
               />
+
+              {quotaDayLooksFull(postQuota) && (
+                <p
+                  role="status"
+                  data-testid="post-quota-hint"
+                  className="mt-3 rounded-md border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  {formatQuotaHint()}
+                </p>
+              )}
             </div>
 
             {/* Card Footer with Post Actions */}

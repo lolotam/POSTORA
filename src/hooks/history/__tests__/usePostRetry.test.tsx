@@ -173,6 +173,37 @@ describe("post retry submission", () => {
     }));
   });
 
+  it("names the limit the owner reached when the quota refuses the retry", async () => {
+    // A refusal of the quota is a decision: the retry will never run, so the
+    // owner is told the limit they reached instead of a sentence about a
+    // request that could not be confirmed.
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json({
+        error: "quota_exceeded",
+        code: "POST_QUOTA_DAILY_EXCEEDED",
+        quota: {
+          allowed: false,
+          scope: "daily",
+          plan_name: "Pro",
+          daily: { limit: 30, used: 30, day: "2026-12-04" },
+          monthly: { limit: 900, used: 412, month: "2026-12" },
+          tiktok: [],
+        },
+      }, { status: 409 })),
+    });
+    const { result } = renderRetry();
+    await act(async () => { await result.current.handleRetryFailed(post); });
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Retry failed",
+      description: expect.stringContaining("Daily limit reached"),
+      variant: "destructive",
+    }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining("Could not confirm"),
+    }));
+  });
+
   it("passes only the picker selection to the retry request", async () => {
     const { result } = renderRetry();
     await act(async () => { await result.current.handleRetryFailed({ ...post, platformResults: [{ ...post.platformResults[0], platform: "tiktok" }] }); });

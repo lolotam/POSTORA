@@ -200,6 +200,131 @@ Deno.test("an unreadable owner status is a sanitized failure, never a missing po
   assertEquals(f.logs.length, 1);
 });
 
+Deno.test("a quota refusal of publish_now is a typed refusal with the quota", async () => {
+  // The database refused the request and said why. The refusal is an answer
+  // the browser can show, so it travels with the quota object.
+  const quota = {
+    allowed: false,
+    scope: "daily",
+    plan_name: "Pro",
+    daily: { limit: 30, used: 30, day: "2026-12-04" },
+    monthly: { limit: 900, used: 412, month: "2026-12" },
+    tiktok: [],
+  };
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_QUOTA_DAILY_EXCEEDED: Daily post limit reached.",
+      details: JSON.stringify(quota),
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "quota_exceeded");
+  // The code names the window the database refused on, so a caller that only
+  // reads the code can tell a daily limit from a monthly one.
+  assertEquals(response.body.code, "POST_QUOTA_DAILY_EXCEEDED");
+  assertEquals((response.body.quota as { daily?: { day?: string } })?.daily?.day, "2026-12-04");
+  // Nothing was kicked: the request never reached a publisher.
+  assertEquals(f.kicks, []);
+  assertEquals(f.logs.length, 1);
+});
+
+Deno.test("a monthly quota refusal of publish_now keeps the monthly code", async () => {
+  const quota = {
+    allowed: false,
+    scope: "monthly",
+    plan_name: "Pro",
+    daily: { limit: 30, used: 12, day: "2026-12-04" },
+    monthly: { limit: 900, used: 900, month: "2026-12" },
+    tiktok: [],
+  };
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_QUOTA_MONTHLY_EXCEEDED: Monthly post limit reached.",
+      details: JSON.stringify(quota),
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "quota_exceeded");
+  assertEquals(response.body.code, "POST_QUOTA_MONTHLY_EXCEEDED");
+  assertEquals(f.kicks, []);
+});
+
+Deno.test("a past schedule is not a quota refusal", async () => {
+  // A time that has passed is a DIFFERENT fact from a full day, so it gets
+  // its own reason: a caller told "quota exceeded" for a past time would
+  // look at the wrong limit (Appendix A r4805463559).
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_SCHEDULE_IN_PAST: scheduled_at must be in the future.",
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "SCHEDULED_AT_IN_PAST");
+  assertEquals(f.kicks, []);
+});
+
+Deno.test("a closed post is refused with its own code, not as a quota refusal", async () => {
+  // A post that may no longer change state is NOT a limit that was reached,
+  // so it keeps its own code: a caller that reads the code can tell "try
+  // again later" from "this post is closed".
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_TRANSITION_NOT_ALLOWED: this post can no longer change state.",
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "POST_TRANSITION_NOT_ALLOWED");
+  assertEquals(response.body.code, "POST_TRANSITION_NOT_ALLOWED");
+  // No quota is invented for a refusal that is not a limit.
+  assertEquals(response.body.quota, undefined);
+  assertEquals(f.kicks, []);
+  assertEquals(f.logs.length, 1);
+});
+
+Deno.test("a retry refused by the TikTok cap is a typed refusal with the quota", async () => {
+  const quota = {
+    allowed: false,
+    scope: "tiktok_daily",
+    account_handle: "mybrand",
+    limit: 10,
+    used: 10,
+    day: "2026-12-04",
+    tiktok: [],
+  };
+  const f = fixture({
+    requestPostRetry: () => Promise.resolve({
+      status: "refused",
+      reason: "tiktok_daily_cap",
+      quota,
+    }),
+  });
+  const response = await run(f.deps, {
+    callerId: OWNER,
+    body: { post_id: POST, mode: "retry", account_ids: [ACCOUNT] },
+  });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "quota_exceeded");
+  // The TikTok cap is a limit of its own, so it keeps its own code: a caller
+  // that only reads the code can tell it from a daily or a monthly limit.
+  assertEquals(response.body.code, "TIKTOK_DAILY_CAP_EXCEEDED");
+  assertEquals((response.body.quota as { account_handle?: string })?.account_handle, "mybrand");
+  assertEquals(f.kicks, []);
+  assertEquals(f.logs.length, 1);
+});
+
+Deno.test("a fault that is not a refusal stays a 500", async () => {
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject(new Error("connection reset by peer")),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 500);
+  assertEquals(f.kicks, []);
+});
+
 Deno.test("HTTP refusals are logged once and use restricted CORS without reaching an RPC", async () => {
   for (const [method, body, authFails, status] of [
     ["GET", undefined, false, 405],
