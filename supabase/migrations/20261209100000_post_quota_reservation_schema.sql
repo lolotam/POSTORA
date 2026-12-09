@@ -1566,6 +1566,19 @@ BEGIN
       v_res := COALESCE(OLD.scheduled_at, v_legacy.out_created_at);
       v_retry := NEW.retry_request_at;
       v_targets := v_legacy.out_tiktok_account_ids;
+    ELSIF OLD.status IN ('pending', 'scheduled')
+          AND NEW.status = 'processing'
+          AND NEW.publish_requested_at IS NOT DISTINCT FROM OLD.publish_requested_at THEN
+      -- An unclassified open post claimed directly into `processing` (before
+      -- the backfill completes) has not written any platform_posts rows yet.
+      -- Classify OLD so post_legacy_reservation reads its open status and
+      -- recovers its TikTok targets via post_tiktok_targets() alongside its
+      -- original reservation instant.
+      SELECT * INTO v_legacy
+        FROM public.post_legacy_reservation(OLD);
+      v_res := v_legacy.out_reservation_at;
+      v_retry := v_legacy.out_retry_request_at;
+      v_targets := v_legacy.out_tiktok_account_ids;
     ELSE
       SELECT * INTO v_legacy
         FROM public.post_legacy_reservation(NEW);
@@ -2595,13 +2608,28 @@ DECLARE
   v_post public.posts%ROWTYPE;
   v_res  timestamptz;
   v_targets uuid[];
+  v_skip_reason text;
 BEGIN
   SELECT * INTO v_post
     FROM public.posts
    WHERE id = p_post_id
    FOR UPDATE;
 
+  -- EVERY REFUSAL OR SKIPPED REPAIR IS WRITTEN DOWN (AGENTS.md rule 4): an
+  -- operator auditing why an anomaly was left untouched needs a durable log row.
   IF NOT FOUND THEN
+    INSERT INTO public.system_logs (source, category, level, message, metadata)
+    VALUES (
+      'post_repair_reservation',
+      'post',
+      'warn',
+      'Reservation repair refused: not_found',
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_found'
+      ))
+    );
+
     RETURN NULL;
   END IF;
 
@@ -2610,6 +2638,27 @@ BEGIN
   -- r4805463538).
   IF v_post.status IN ('processing', 'completed', 'failed')
      OR public.publish_request_is_retry(v_post) THEN
+    v_skip_reason := CASE
+                       WHEN v_post.status IN ('processing', 'completed', 'failed')
+                       THEN 'non_open_status'
+                       ELSE 'queued_retry'
+                     END;
+
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'post_repair_reservation',
+      'post',
+      'warn',
+      'Reservation repair skipped: ' || v_skip_reason,
+      v_post.user_id,
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', v_skip_reason,
+        'post_status', v_post.status,
+        'reservation_at', v_post.reservation_at
+      ))
+    );
+
     RETURN v_post.reservation_at;
   END IF;
 
@@ -3147,6 +3196,7 @@ AS $$
 DECLARE
   v_post public.posts%ROWTYPE;
   v_requested_at timestamptz := now();
+  v_refusal_reason text;
 BEGIN
   -- Row lock first, as request_post_retry does, so a retry committing in
   -- between cannot be overwritten by a decision made on the older row.
@@ -3156,9 +3206,48 @@ BEGIN
      AND user_id = p_user_id
    FOR UPDATE;
 
-  IF NOT FOUND
-     OR v_post.status NOT IN ('pending', 'scheduled')
+  -- EVERY REFUSAL IS WRITTEN DOWN (AGENTS.md rule 4): an immediate publish
+  -- request refused silently hides why publishing never started.
+  IF NOT FOUND THEN
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'request_immediate_publish',
+      'post',
+      'warn',
+      'Immediate publish request refused: not_found',
+      p_user_id,
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', 'not_found'
+      ))
+    );
+
+    RETURN NULL;
+  END IF;
+
+  IF v_post.status NOT IN ('pending', 'scheduled')
      OR v_post.source IS NOT DISTINCT FROM 'tiktok_review' THEN
+    v_refusal_reason := CASE
+                          WHEN v_post.source IS NOT DISTINCT FROM 'tiktok_review'
+                          THEN 'review_post'
+                          ELSE 'non_open_status'
+                        END;
+
+    INSERT INTO public.system_logs (source, category, level, message, user_id, metadata)
+    VALUES (
+      'request_immediate_publish',
+      'post',
+      'warn',
+      'Immediate publish request refused: ' || v_refusal_reason,
+      COALESCE(v_post.user_id, p_user_id),
+      jsonb_strip_nulls(jsonb_build_object(
+        'post_id', p_post_id,
+        'reason', v_refusal_reason,
+        'post_status', v_post.status,
+        'post_source', v_post.source
+      ))
+    );
+
     RETURN NULL;
   END IF;
 

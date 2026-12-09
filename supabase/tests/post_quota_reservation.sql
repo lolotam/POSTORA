@@ -27,8 +27,9 @@
 --     failed post (N40-N44)
 --   O the claim, the review consent, the allowlist and the log of every
 --     refusal (O15-O19)
---   P the legacy classification and the repair path
---   Q the publish request and the partner outbox
+--   P the legacy classification, the repair path and its refusal logs (P6b,
+--     P7b, P10-P11b)
+--   Q the publish request (including refusal logs Q3b-Q3c) and the partner outbox
 --
 -- The sections A to K are the server-side cases of one block; M to Q are
 -- blocks of their own, and L is the browser block at the end of the file.
@@ -2004,6 +2005,14 @@ BEGIN
   INSERT INTO public.platform_posts (post_id, social_account_id, platform, status)
   VALUES ('d3000000-0000-4000-8000-000000000082', 'd2000000-0000-4000-8000-000000000003', 'tiktok', 'success');
 
+  -- An unclassified scheduled post with a TikTok selection and no result rows
+  -- yet: claiming it directly into processing must classify its open state so
+  -- both its reservation day and its TikTok targets survive.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at, created_at, metadata)
+  VALUES ('d3000000-0000-4000-8000-000000000093', u_c, ARRAY['tiktok'], 'scheduled',
+          now() + interval '1 day', now() - interval '3 days',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_own)));
+
   -- The legacy rows above are the state the migration left behind. The rows
   -- below are written with the triggers on, so they carry a reservation the
   -- repair path has to keep.
@@ -2079,12 +2088,26 @@ BEGIN
   PERFORM public.post_repair_reservation('d3000000-0000-4000-8000-000000000090');
   ASSERT (SELECT reservation_at = v_before FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000090'),
     'P6 a row that is being published keeps its reservation';
+  ASSERT (SELECT count(*) FROM public.system_logs
+            WHERE source = 'post_repair_reservation'
+              AND category = 'post'
+              AND level = 'warn'
+              AND metadata ->> 'post_id' = 'd3000000-0000-4000-8000-000000000090'
+              AND metadata ->> 'reason' = 'non_open_status') = 1,
+    'P6b skipping a repair on a processing row writes a system_logs row';
 
   SELECT reservation_at INTO v_before
     FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000092';
   PERFORM public.post_repair_reservation('d3000000-0000-4000-8000-000000000092');
   ASSERT (SELECT reservation_at = v_before FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000092'),
     'P7 a queued retry keeps the day it was reserved for';
+  ASSERT (SELECT count(*) FROM public.system_logs
+            WHERE source = 'post_repair_reservation'
+              AND category = 'post'
+              AND level = 'warn'
+              AND metadata ->> 'post_id' = 'd3000000-0000-4000-8000-000000000092'
+              AND metadata ->> 'reason' = 'queued_retry') = 1,
+    'P7b skipping a repair on a queued retry writes a system_logs row';
 
   PERFORM public.post_repair_reservation('d3000000-0000-4000-8000-000000000091');
   ASSERT (SELECT reservation_at = created_at FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000091'),
@@ -2092,6 +2115,24 @@ BEGIN
   ASSERT (SELECT tiktok_reserved_account_ids = ARRAY[acct_own]::uuid[]
             FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000091'),
     'P9 a repaired open row reserves the accounts it targets';
+
+  ASSERT public.post_repair_reservation('d3000000-0000-4000-8000-0000000000ff') IS NULL,
+    'P10 repairing a missing post returns NULL';
+  ASSERT (SELECT count(*) FROM public.system_logs
+            WHERE source = 'post_repair_reservation'
+              AND category = 'post'
+              AND level = 'warn'
+              AND metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000ff'
+              AND metadata ->> 'reason' = 'not_found') = 1,
+    'P10b repairing a missing post writes a system_logs row';
+
+  UPDATE public.posts SET status = 'processing'
+   WHERE id = 'd3000000-0000-4000-8000-000000000093';
+  ASSERT (SELECT reservation_at = scheduled_at FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000093'),
+    'P11 claiming an unclassified scheduled post into processing keeps its scheduled reservation';
+  ASSERT (SELECT tiktok_reserved_account_ids = ARRAY[acct_own]::uuid[]
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000093'),
+    'P11b claiming an unclassified scheduled post into processing recovers its TikTok targets';
 END
 $legacy$;
 
@@ -2129,6 +2170,16 @@ BEGIN
     'Q2 a refused request leaves no trace';
   ASSERT (SELECT scheduled_at > now() FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000070'),
     'Q3 a refused request leaves the schedule where it was';
+
+  ASSERT public.request_immediate_publish('d3000000-0000-4000-8000-0000000000ff', u_lim) IS NULL,
+    'Q3b an immediate publish request on a missing post returns NULL';
+  ASSERT (SELECT count(*) FROM public.system_logs
+            WHERE source = 'request_immediate_publish'
+              AND category = 'post'
+              AND level = 'warn'
+              AND metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000ff'
+              AND metadata ->> 'reason' = 'not_found') = 1,
+    'Q3c an immediate publish refusal writes a system_logs row';
 
   -- The partner create with a schedule writes the outbox row of the schedule.
   -- The deliveries are written per active subscription, so the workspace needs
