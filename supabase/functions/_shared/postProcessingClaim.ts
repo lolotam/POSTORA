@@ -120,6 +120,15 @@ export const CLAIM_INVALID_EXPECTATION_MESSAGE =
 export const CLAIM_INVALID_SCHEDULE_MESSAGE =
   "The scheduled timestamp is not a valid instant.";
 
+function parseInstantMicros(value: string): readonly [number, number] | null {
+  const match = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/);
+  if (!match) return null;
+  const wholeSecondMs = Date.parse(`${match[1]}${match[3]}`);
+  if (Number.isNaN(wholeSecondMs)) return null;
+  const micros = Number((match[2] ?? "").padEnd(6, "0"));
+  return [Math.trunc(wholeSecondMs / 1000), micros] as const;
+}
+
 /**
  * Whether a value is an instant the database can compare with.
  *
@@ -129,9 +138,48 @@ export const CLAIM_INVALID_SCHEDULE_MESSAGE =
  * expectation is refused as what it is: a malformed request.
  */
 export function isValidExpectationInstant(value: string): boolean {
-  const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
-  if (!ISO_INSTANT.test(value)) return false;
-  return !Number.isNaN(Date.parse(value));
+  return parseInstantMicros(value) !== null;
+}
+
+function sameExpectationInstant(actual: string | null | undefined, expected: string): boolean {
+  if (typeof actual !== "string" || actual.length === 0) return false;
+  const parsedActual = parseInstantMicros(actual);
+  const parsedExpected = parseInstantMicros(expected);
+  return parsedActual !== null &&
+    parsedExpected !== null &&
+    parsedActual[0] === parsedExpected[0] &&
+    parsedActual[1] === parsedExpected[1];
+}
+
+/**
+ * Whether the claimed or read row still matches the expectation the caller passed.
+ *
+ * When `public_guard` is off, `claim_post_processing` keeps today's non-strict
+ * fallthrough for open rows. Checking the expectation on both sides preserves
+ * the caller's compare-and-set contract in every rollout mode so a moved or
+ * unscheduled post cannot publish on a stale selection or request.
+ */
+export function snapshotMatchesExpectation(
+  row: { scheduledAt: string | null; publishRequestedAt: string | null },
+  expectedScheduledAt?: string | null,
+  expectedPublishRequestedAt?: string,
+): { ok: true } | { ok: false; reason: "request_mismatch" | "schedule_mismatch" } {
+  if (typeof expectedPublishRequestedAt === "string") {
+    return sameExpectationInstant(row.publishRequestedAt, expectedPublishRequestedAt)
+      ? { ok: true }
+      : { ok: false, reason: "request_mismatch" };
+  }
+  if (expectedScheduledAt === null) {
+    return row.scheduledAt === null
+      ? { ok: true }
+      : { ok: false, reason: "schedule_mismatch" };
+  }
+  if (typeof expectedScheduledAt === "string") {
+    return sameExpectationInstant(row.scheduledAt, expectedScheduledAt)
+      ? { ok: true }
+      : { ok: false, reason: "schedule_mismatch" };
+  }
+  return { ok: true };
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -201,11 +249,22 @@ export function readClaimSnapshot(result: unknown): PostProcessingClaimSnapshot 
  * It is narrowed to the call the claim makes, so the claim can be handed a
  * plain stub in a test and the real client in production.
  */
+interface PostRestoreQuery {
+  eq(column: string, value: unknown): PostRestoreQuery;
+  select(columns: string): PromiseLike<{ error: { message: string } | null }>;
+}
+
+interface PostRestoreTable {
+  update(values: { status: string }): PostRestoreQuery;
+}
+
 interface ClaimRpc {
   rpc(
     name: string,
     args: Record<string, unknown>,
   ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+  // Optional post-table handle for fenced restore if a guard-off claim raced an edit.
+  from?: (table: string) => PostRestoreTable;
 }
 
 /**
@@ -228,6 +287,7 @@ export async function claimPostForProcessing(
   postId: string,
   expectedScheduledAt?: string | null,
   expectedPublishRequestedAt?: string,
+  options?: { previousStatus?: string | null; previousScheduledAt?: string | null },
 ): Promise<PostProcessingClaim> {
   // A malformed expectation is refused before the database is asked. The
   // expectation reaches the database as a `timestamptz`, so a value that is
@@ -289,6 +349,56 @@ export async function claimPostForProcessing(
       error: null,
       invalidExpectation: null,
       reason: typeof payload?.reason === "string" ? payload.reason : "refused",
+      processingStartedAt: null,
+      snapshot: null,
+    };
+  }
+
+  // While `public_guard` is false, SQL can fall through on an open row after
+  // a concurrent unschedule/reschedule. Enforce expectations against the locked
+  // snapshot too, and fence-restore the post before refusing so it never stays
+  // stranded in `processing`.
+  const expectationCheck = snapshotMatchesExpectation(
+    snapshot,
+    expectedScheduledAt,
+    expectedPublishRequestedAt,
+  );
+  if (!expectationCheck.ok) {
+    if (typeof supabase.from === "function" && snapshot.processingStartedAt) {
+      const restoreStatus = snapshot.scheduledAt === null
+        ? "pending"
+        : options?.previousStatus === "pending" &&
+            options?.previousScheduledAt !== null &&
+            options?.previousScheduledAt !== undefined
+        ? "pending"
+        : "scheduled";
+      const { error: restoreError } = await supabase
+        .from("posts")
+        .update({ status: restoreStatus })
+        .eq("id", postId)
+        .eq("status", "processing")
+        .eq("processing_started_at", snapshot.processingStartedAt)
+        .select("id");
+      if (restoreError) {
+        console.error(
+          "[post-processing-claim] could not restore mismatched claim:",
+          restoreError.message ?? String(restoreError),
+        );
+        return {
+          claimed: false,
+          error: CLAIM_UNAVAILABLE_MESSAGE,
+          invalidExpectation: null,
+          reason: null,
+          processingStartedAt: null,
+          snapshot: null,
+        };
+      }
+    }
+    return {
+      claimed: false,
+      error: null,
+      invalidExpectation: null,
+      reason: expectationCheck.reason,
       processingStartedAt: null,
       snapshot: null,
     };

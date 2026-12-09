@@ -42,8 +42,8 @@ const CLAIMED = {
 };
 
 Deno.test("a publish request claim hands the request to the database", async () => {
-  const { client, calls } = rpcStub(CLAIMED);
   const requestedAt = "2026-11-06T11:00:00+00:00";
+  const { client, calls } = rpcStub({ ...CLAIMED, publish_requested_at: requestedAt });
   const outcome = await claimPostForProcessing(client, "post-1", undefined, requestedAt);
   assertEquals(outcome.claimed, true);
   assertEquals(outcome.error, null);
@@ -60,10 +60,11 @@ Deno.test("a publish request claim hands the request to the database", async () 
 });
 
 Deno.test("a scheduler claim hands the instant it selected to the database", async () => {
-  const { client, calls } = rpcStub(CLAIMED);
-  const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
+  const scheduledAt = "2026-09-03T14:00:00+00:00";
+  const { client, calls } = rpcStub({ ...CLAIMED, scheduled_at: scheduledAt });
+  const outcome = await claimPostForProcessing(client, "post-1", scheduledAt);
   assertEquals(outcome.claimed, true);
-  assertEquals(calls[0].args.p_expected_scheduled_at, "2026-09-03T14:00:00+00:00");
+  assertEquals(calls[0].args.p_expected_scheduled_at, scheduledAt);
   assertEquals(calls[0].args.p_expect_unscheduled, false);
   assertEquals(calls[0].args.p_expected_publish_requested_at, null);
 });
@@ -72,8 +73,9 @@ Deno.test("an explicit null expectation tells the database the row has no schedu
   // The explicit null of the expectation is not the same as no expectation at
   // all: the first says "the row has no schedule", the second says "the caller
   // holds no expectation".
-  const { client, calls } = rpcStub(CLAIMED);
-  await claimPostForProcessing(client, "post-1", null);
+  const { client, calls } = rpcStub({ ...CLAIMED, scheduled_at: null });
+  const outcome = await claimPostForProcessing(client, "post-1", null);
+  assertEquals(outcome.claimed, true);
   assertEquals(calls[0].args.p_expect_unscheduled, true);
   assertEquals(calls[0].args.p_expected_scheduled_at, null);
 });
@@ -186,13 +188,113 @@ Deno.test("a malformed scheduled instant is refused before the database is asked
 Deno.test("an instant with an offset is accepted and an instant without one is not", async () => {
   // The database compares the expectation with its own clock, so the value
   // has to name the offset it is in.
-  const accepted = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00Z");
+  const accepted = await claimPostForProcessing(
+    rpcStub({ ...CLAIMED, publish_requested_at: "2026-11-06T11:00:00+00:00" }).client,
+    "post-1",
+    undefined,
+    "2026-11-06T11:00:00Z",
+  );
   assertEquals(accepted.claimed, true);
-  const offset = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00+02:00");
+  const offset = await claimPostForProcessing(
+    rpcStub({ ...CLAIMED, publish_requested_at: "2026-11-06T09:00:00.000000Z" }).client,
+    "post-1",
+    undefined,
+    "2026-11-06T11:00:00+02:00",
+  );
   assertEquals(offset.claimed, true);
   const noOffset = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00");
   assertEquals(noOffset.claimed, false);
   assertEquals(noOffset.invalidExpectation, "publish_requested_at");
+});
+
+Deno.test("mismatched claim expectation under guard-off fallthrough restores status and refuses", async () => {
+  const restoreOps: Array<{ table: string; update: Record<string, unknown>; eqs: Array<[string, unknown]> }> = [];
+  function stubWithRestore(result: Record<string, unknown>, restoreFails = false) {
+    return {
+      rpc: () => Promise.resolve({ data: result, error: null }),
+      from: (table: string) => ({
+        update: (update: Record<string, unknown>) => {
+          const eqs: Array<[string, unknown]> = [];
+          restoreOps.push({ table, update, eqs });
+          const chain = {
+            eq: (col: string, val: unknown) => {
+              eqs.push([col, val]);
+              return chain;
+            },
+            select: () =>
+              Promise.resolve(
+                restoreFails ? { data: null, error: { message: "db error" } } : { data: [{ id: "post-1" }], error: null },
+              ),
+          };
+          return chain;
+        },
+      }),
+    };
+  }
+
+  // Concurrent move to next week while public_guard was false.
+  const moved = await claimPostForProcessing(
+    stubWithRestore({ ...CLAIMED, scheduled_at: "2026-11-13T10:00:00+00:00" }),
+    "post-1",
+    "2026-11-06T10:00:00+00:00",
+    undefined,
+    { previousStatus: "scheduled" },
+  );
+  assertEquals(moved.claimed, false);
+  assertEquals(moved.reason, "schedule_mismatch");
+  assertEquals(moved.snapshot, null);
+  assertEquals(restoreOps[0], {
+    table: "posts",
+    update: { status: "scheduled" },
+    eqs: [
+      ["id", "post-1"],
+      ["status", "processing"],
+      ["processing_started_at", CLAIMED.processing_started_at],
+    ],
+  });
+
+  // Concurrent unschedule restores status to 'pending' (matching snapshot.scheduledAt === null).
+  const unscheduled = await claimPostForProcessing(
+    stubWithRestore({ ...CLAIMED, scheduled_at: null }),
+    "post-1",
+    "2026-11-06T10:00:00+00:00",
+    undefined,
+    { previousStatus: "scheduled", previousScheduledAt: "2026-11-06T10:00:00+00:00" },
+  );
+  assertEquals(unscheduled.claimed, false);
+  assertEquals(unscheduled.reason, "schedule_mismatch");
+  assertEquals(restoreOps[1].update, { status: "pending" });
+
+  // Concurrent schedule on an initially unscheduled pending row restores to 'scheduled'.
+  const newlyScheduled = await claimPostForProcessing(
+    stubWithRestore({ ...CLAIMED, scheduled_at: "2026-11-13T10:00:00.000000+00:00" }),
+    "post-1",
+    null,
+    undefined,
+    { previousStatus: "pending", previousScheduledAt: null },
+  );
+  assertEquals(newlyScheduled.claimed, false);
+  assertEquals(newlyScheduled.reason, "schedule_mismatch");
+  assertEquals(restoreOps[2].update, { status: "scheduled" });
+
+  // Publish request stamp mismatch refuses with request_mismatch.
+  const wrongStamp = await claimPostForProcessing(
+    stubWithRestore({ ...CLAIMED, publish_requested_at: "2026-11-06T11:00:00.123456+00:00" }),
+    "post-1",
+    undefined,
+    "2026-11-06T11:00:00.000000+00:00",
+  );
+  assertEquals(wrongStamp.claimed, false);
+  assertEquals(wrongStamp.reason, "request_mismatch");
+
+  // Failed fenced restore returns sanitized CLAIM_UNAVAILABLE_MESSAGE.
+  const failedRestore = await claimPostForProcessing(
+    stubWithRestore({ ...CLAIMED, scheduled_at: "2026-11-13T10:00:00+00:00" }, true),
+    "post-1",
+    "2026-11-06T10:00:00+00:00",
+  );
+  assertEquals(failedRestore.claimed, false);
+  assertEquals(failedRestore.error, CLAIM_UNAVAILABLE_MESSAGE);
 });
 
 Deno.test("the snapshot reader refuses an answer that is not a claim", async () => {

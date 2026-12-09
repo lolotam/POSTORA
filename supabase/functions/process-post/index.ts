@@ -130,6 +130,8 @@ import {
   CLAIM_INVALID_EXPECTATION_MESSAGE,
   CLAIM_INVALID_SCHEDULE_MESSAGE,
   CLAIM_UNAVAILABLE_MESSAGE,
+  isValidExpectationInstant,
+  snapshotMatchesExpectation,
   type PostProcessingClaim,
   type PostProcessingClaimSnapshot,
 } from "../_shared/postProcessingClaim.ts";
@@ -4099,7 +4101,37 @@ export async function handleProcessPostRequest(
         snapshot: actionClaim.snapshot,
       };
     } else {
-      claim = await claimPostForProcessing(supabase, post_id, expectedScheduledAt, expectedPublishRequestedAt);
+      const hasInvalidExpectation =
+        (expectedPublishRequestedAt !== undefined && !isValidExpectationInstant(expectedPublishRequestedAt)) ||
+        (typeof expectedScheduledAt === "string" && !isValidExpectationInstant(expectedScheduledAt));
+      const preClaimMatch = hasInvalidExpectation
+        ? { ok: true as const }
+        : snapshotMatchesExpectation(
+          {
+            scheduledAt: post.scheduled_at ?? null,
+            publishRequestedAt: post.publish_requested_at ?? null,
+          },
+          expectedScheduledAt,
+          expectedPublishRequestedAt,
+        );
+      if (!preClaimMatch.ok) {
+        claim = {
+          claimed: false,
+          error: null,
+          invalidExpectation: null,
+          reason: preClaimMatch.reason,
+          processingStartedAt: null,
+          snapshot: null,
+        };
+      } else {
+        claim = await claimPostForProcessing(
+          supabase,
+          post_id,
+          expectedScheduledAt,
+          expectedPublishRequestedAt,
+          { previousStatus: post.status, previousScheduledAt: post.scheduled_at ?? null },
+        );
+      }
     }
     if (claim.error) {
       const logError = await writeLogRow(supabase, {
@@ -4335,17 +4367,10 @@ export async function handleProcessPostRequest(
     }
     accounts = resolvedAccounts;
 
-    // ─────────────────────────────────────────────────────────────────────
-    // The TikTok destinations the allowlist dropped are REPORTED, not
-    // published to.
-    //
-    // A row whose allowlist is empty has no TikTok target, so the TikTok part
-    // of the post has to say so in its own words -- the same way a platform
-    // with no active account says so -- while the other platforms publish
-    // normally. The customer therefore sees WHY the TikTok half did not go
-    // out, instead of a post that looks published but is not.
-    // ─────────────────────────────────────────────────────────────────────
-    if (droppedTikTokTargets.length > 0) {
+    const settleDroppedTikTokDestinations = async () => {
+      const settledIds: string[] = [];
+      let firstError: string | null = null;
+      let allIdentified = true;
       for (const dropped of droppedTikTokTargets) {
         const settled = await settlePlatformPost(supabase, {
           platformPostId: null,
@@ -4356,16 +4381,32 @@ export async function handleProcessPostRequest(
           errorMessage: droppedTikTokAllowlistMessage,
         });
         if (settled.error) {
+          firstError ??= settled.error;
           console.error("Could not record the dropped TikTok destination:", settled.error);
         }
+        if (settled.id) {
+          settledIds.push(settled.id);
+        } else {
+          allIdentified = false;
+          if (!settled.error) {
+            console.error("Could not record the dropped TikTok destination: missing result id");
+          }
+          firstError ??= "Failed dropped TikTok result identity unavailable";
+        }
       }
-    }
+      return { settledIds, firstError, allIdentified };
+    };
 
-    // Guard: if no accounts found, fail fast (prevents blank Profile/Account/Link in History)
+    // ─────────────────────────────────────────────────────────────────────
+    // Guard: if no active accounts remain, settle any allowlist-dropped TikTok
+    // destinations and finalize immediately (prevents blank History entries).
+    // When other destinations WILL publish, defer settling droppedTikTokTargets
+    // until after fan-out enrollment and provider dispatch so
+    // partner_settle_platform_post_legacy cannot finalize `posts` prematurely.
+    // ─────────────────────────────────────────────────────────────────────
     if (!accounts || accounts.length === 0) {
-      // The allowlist emptied the destinations on purpose: the post still has
-      // a report to make (above), so it is not a blank post.
       if (droppedTikTokTargets.length > 0) {
+        await settleDroppedTikTokDestinations();
         await supabase.from("posts").update({ status: "failed" }).eq("id", post_id);
         await scrubSettledPostCaptionForPost(supabase, post_id);
         return createErrorResponse(droppedTikTokAllowlistMessage, 400);
@@ -4432,6 +4473,12 @@ export async function handleProcessPostRequest(
       }
     }
 
+    const fanoutTargetAccountIds: string[] = Array.from(new Set([
+      ...accounts.map((a) => a.id),
+      ...(!resume ? droppedTikTokTargets.map((d) => d.accountId) : []),
+    ]));
+    const fanoutTargetAccountIdSet = new Set(fanoutTargetAccountIds);
+
     let retainedPlatformPostIds: string[] = [];
     if (!resume) {
       const { data: priorSuccesses, error: priorSuccessesError } = await supabase
@@ -4454,7 +4501,7 @@ export async function handleProcessPostRequest(
         .filter((r: { id?: string | null; social_account_id?: string | null; platform?: string | null }) =>
           typeof r.id === "string" &&
           typeof r.social_account_id === "string" &&
-          (!accounts.some((a) => a.id === r.social_account_id) || (retryRun && r.platform === "instagram"))
+          (!fanoutTargetAccountIdSet.has(r.social_account_id) || (retryRun && r.platform === "instagram"))
         )
         .map((r: { id: string }) => r.id);
     }
@@ -4467,7 +4514,7 @@ export async function handleProcessPostRequest(
           p_post_id: post_id,
           p_expected_processing_started_at: claim.processingStartedAt,
           p_expected_content: threadsImageContentFence(post),
-          p_target_account_ids: accounts.map((a) => a.id),
+          p_target_account_ids: fanoutTargetAccountIds,
           p_retained_platform_post_ids: retainedPlatformPostIds,
         });
         if (enrollError) {
@@ -4507,6 +4554,13 @@ export async function handleProcessPostRequest(
           }
           if (settled.id) failedRowIds.push(settled.id);
           else resultWriteError = resultWriteError ?? "Failed result identity unavailable";
+        }
+        if (droppedTikTokTargets.length > 0) {
+          const droppedOutcome = await settleDroppedTikTokDestinations();
+          if (droppedOutcome.firstError || !droppedOutcome.allIdentified) {
+            resultWriteError ??= droppedOutcome.firstError ?? "Failed dropped TikTok result identity unavailable";
+          }
+          failedRowIds.push(...droppedOutcome.settledIds);
         }
         if (!resultWriteError && enrolledCandidateId && claim.processingStartedAt) {
           const { data: closed, error: closeError } = await supabase.rpc("close_post_fanout", {
@@ -4874,7 +4928,7 @@ export async function handleProcessPostRequest(
                 p_response_data: responseData,
                 p_expected_processing_started_at: claim.processingStartedAt,
                 p_expected_content: expectedContent,
-                p_target_account_ids: accounts.map((a) => a.id),
+                p_target_account_ids: fanoutTargetAccountIds,
                 p_retained_platform_post_ids: retainedPlatformPostIds,
               });
               if (error || typeof data !== "string" || !data) {
@@ -5533,6 +5587,25 @@ export async function handleProcessPostRequest(
       }
     }
 
+    // Now that fan-out is enrolled and allowed destinations have run, record
+    // allowlist-dropped TikTok destinations as failed inside this attempt's
+    // exact result scope (never prematurely rolling up `posts` before dispatch).
+    if (!resume && droppedTikTokTargets.length > 0) {
+      const droppedOutcome = await settleDroppedTikTokDestinations();
+      if (droppedOutcome.firstError || !droppedOutcome.allIdentified) {
+        fanoutWriteFailed = true;
+      }
+      exactPlatformPostIds.push(...droppedOutcome.settledIds);
+      for (const dropped of droppedTikTokTargets) {
+        platformResults.push({
+          platform: dropped.platform,
+          status: "failed",
+          error_message: droppedTikTokAllowlistMessage,
+        });
+      }
+      hasFailed = true;
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // Step 5: Update post status and quotas
     // ─────────────────────────────────────────────────────────────────────
@@ -5614,7 +5687,7 @@ export async function handleProcessPostRequest(
         p_post_id: post_id,
         p_expected_processing_started_at: imageHandoff.processingStartedAt,
         p_expected_content: imageHandoff.content,
-        p_expected_account_ids: accounts.map((a) => a.id),
+        p_expected_account_ids: fanoutTargetAccountIds,
       });
       const finalization = finalized as {
         status?: unknown;
