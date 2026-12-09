@@ -27,9 +27,13 @@
 #      in a schema-filtered dump, but migrations ALTER this one)
 #   4. restore supabase/tests/baseline_schema.sql
 #   5. apply ONLY migrations strictly newer than the baseline marker
-#   6. seed one auth.users row (partner_api_test.sql takes
-#      `(select id from auth.users limit 1)` as an owner)
-#   7. run the SQL suites:
+#   5a. seed one auth.users row (partner_api_test.sql takes
+#      `(select id from auth.users limit 1)` as an owner). It runs before 5b:
+#      the disposable legacy rows the backfill has to classify are owned by it.
+#   5b. the deployment steps of the post-quota rollout, over three disposable
+#      legacy rows of public.posts, and the check that the backfill
+#      classified them
+#   6. run the SQL suites:
 #        partner_api_test.sql             rolls itself back
 #        partner_api_tenancy_negative.sql self-cleaning; MUST run as
 #                                          superuser — it SET ROLEs away from
@@ -2106,6 +2110,16 @@ if [ "${#NEW_MIGRATIONS[@]}" -eq 0 ]; then
   echo "db-harness: nothing newer than the baseline — running suites against the baseline as-is"
 fi
 
+# --- 5a. seed the one auth user the partner suite needs ----------------------
+#
+# It runs BEFORE the deployment steps of 5b on purpose: the disposable legacy
+# rows the backfill has to classify are owned by this user, and a row cannot be
+# written before its owner exists.
+STEP="seed auth user"
+assert_harness_locks_alive
+run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -c \
+  "insert into auth.users (id, email) values ('$SEED_USER_ID', '$SEED_USER_EMAIL') on conflict do nothing"
+
 # --- 5b. the deployment steps of the post-quota rollout ------------------------
 #
 # PR 1 of the post-quota plan (docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md)
@@ -2130,6 +2144,91 @@ DEPLOYMENT_STEPS=(
   20261209124000_post_quota_verify.sql
 )
 MANUAL_SQL_DIR="$REPO_ROOT/supabase/manual-sql"
+
+# The three disposable legacy rows the backfill has to classify.
+#
+# The backfill of PR 1 walks every row of public.posts whose rule version is
+# still NULL. Without a row of that shape the run proves nothing: the
+# procedure would have nothing to classify, the keyset would never advance
+# and the validation of the creation date would have nothing to validate.
+#
+# They are written with the triggers OFF (session_replication_role = replica),
+# so they are exactly the rows the migration left behind: a rule version of
+# NULL, no reservation and no targets. The first one has no creation date at
+# all: that is the row the backfill has to date.
+#
+# The creation-date check of PR 1 is installed NOT VALID, and a NOT VALID
+# check is enforced on every new row, so the check is taken off for the seed
+# and put back, with the definition of the migration, in the same
+# transaction. The catalog the validation step of 5b finds is therefore the
+# one the migration created.
+STEP="seed the legacy rows of the backfill rehearsal"
+assert_harness_locks_alive
+if ! run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -A -t -v ON_ERROR_STOP=1 \
+     -v "seed_user_id=$SEED_USER_ID" <<'LEGACY_SEED' >"$OUT" 2>"$ERR"
+BEGIN;
+
+-- The definition of the check is CHECKED first: if the migration ever
+-- changes it, the harness fails loudly instead of restoring an older
+-- definition behind its back.
+DO $check_def$
+BEGIN
+  IF NOT EXISTS (
+       SELECT 1
+         FROM pg_constraint
+        WHERE conrelid = 'public.posts'::regclass
+          AND conname = 'posts_created_at_not_null'
+          AND contype = 'c'
+          AND NOT convalidated
+          AND pg_get_expr(conbin, conrelid) = '(created_at IS NOT NULL)') THEN
+    RAISE EXCEPTION 'db-harness: the creation-date check of PR 1 is not the one this harness knows';
+  END IF;
+END
+$check_def$;
+
+ALTER TABLE public.posts DROP CONSTRAINT posts_created_at_not_null;
+
+SET LOCAL session_replication_role = replica;
+
+INSERT INTO public.posts (id, user_id, platforms, status, created_at, posted_at)
+VALUES ('00000000-0000-4000-8000-00000000b001', :'seed_user_id', ARRAY['facebook'],
+        'completed', NULL, '2026-11-01 12:00:00+00'),
+       ('00000000-0000-4000-8000-00000000b002', :'seed_user_id', ARRAY['facebook'],
+        'scheduled', '2026-11-02 12:00:00+00', NULL),
+       ('00000000-0000-4000-8000-00000000b003', :'seed_user_id', ARRAY['facebook'],
+        'failed', '2026-11-03 12:00:00+00', NULL);
+
+-- The scheduled row has a schedule in the future: a row that has one keeps
+-- the day of its schedule.
+UPDATE public.posts SET scheduled_at = now() + interval '2 days'
+ WHERE id = '00000000-0000-4000-8000-00000000b002';
+
+SET LOCAL session_replication_role = origin;
+
+ALTER TABLE public.posts
+  ADD CONSTRAINT posts_created_at_not_null CHECK (created_at IS NOT NULL) NOT VALID;
+
+COMMIT;
+
+SELECT count(*) FROM public.posts
+ WHERE id IN ('00000000-0000-4000-8000-00000000b001',
+              '00000000-0000-4000-8000-00000000b002',
+              '00000000-0000-4000-8000-00000000b003');
+LEGACY_SEED
+then
+  echo "db-harness: FAIL: the disposable legacy rows were not seeded." >&2
+  cat "$OUT" >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+LEGACY_SEEDED="$(tr -d '[:space:]' < "$OUT")"
+if [ "$LEGACY_SEEDED" != "3" ]; then
+  echo "db-harness: FAIL: expected 3 seeded legacy rows, found '$LEGACY_SEEDED'." >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+echo "db-harness: seeded $LEGACY_SEEDED disposable legacy rows for the backfill rehearsal"
+
 for s in "${DEPLOYMENT_STEPS[@]}"; do
   STEP="deployment step $s"
   assert_harness_locks_alive
@@ -2147,13 +2246,75 @@ for s in "${DEPLOYMENT_STEPS[@]}"; do
   echo "db-harness: deployment step passed: $s"
 done
 
-# --- 6. seed the one auth user the partner suite needs -----------------------
-STEP="seed auth user"
+# The check of the backfill: the three disposable rows are classified and
+# dated. A row that is still unclassified means the backfill did not run, or
+# did not run to the end, and the run must not go on with a green light.
+#
+# The count is printed as well, so the report of the run carries the number of
+# rows the backfill actually classified.
+STEP="check the backfill of the seeded legacy rows"
+assert_harness_locks_alive
+if ! run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -A -t -v ON_ERROR_STOP=1 \
+     >"$OUT" 2>"$ERR" <<'BACKFILL_CHECK'
+DO $check$
+DECLARE
+  v_total integer;
+  v_classified integer;
+BEGIN
+  SELECT count(*) INTO v_total
+    FROM public.posts
+   WHERE id IN ('00000000-0000-4000-8000-00000000b001',
+                '00000000-0000-4000-8000-00000000b002',
+                '00000000-0000-4000-8000-00000000b003');
+
+  IF v_total <> 3 THEN
+    RAISE EXCEPTION 'db-harness: % of the 3 seeded legacy rows are missing', 3 - v_total;
+  END IF;
+
+  SELECT count(*) INTO v_classified
+    FROM public.posts
+   WHERE id IN ('00000000-0000-4000-8000-00000000b001',
+                '00000000-0000-4000-8000-00000000b002',
+                '00000000-0000-4000-8000-00000000b003')
+     AND reservation_rule_version = 2
+     AND created_at IS NOT NULL;
+
+  IF v_classified <> 3 THEN
+    RAISE EXCEPTION 'db-harness: only % of the 3 seeded legacy rows were classified by the backfill', v_classified;
+  END IF;
+END
+$check$;
+SELECT count(*)
+  FROM public.posts
+ WHERE id IN ('00000000-0000-4000-8000-00000000b001',
+              '00000000-0000-4000-8000-00000000b002',
+              '00000000-0000-4000-8000-00000000b003')
+   AND reservation_rule_version = 2
+   AND created_at IS NOT NULL;
+BACKFILL_CHECK
+then
+  echo "db-harness: DEPLOYMENT STEP FAILED (sql error): the backfill did not classify the seeded legacy rows" >&2
+  cat "$OUT" >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+BACKFILL_CLASSIFIED="$(tr -d '[:space:]' < "$OUT")"
+if [ "$BACKFILL_CLASSIFIED" != "3" ]; then
+  echo "db-harness: FAIL: the backfill classified $BACKFILL_CLASSIFIED of the 3 seeded legacy rows." >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+echo "db-harness: the backfill classified $BACKFILL_CLASSIFIED seeded legacy rows"
+
+# The disposable rows go away, so the suites of step 6 start from the exact
+# clean public.posts they expect.
+STEP="remove the disposable legacy rows"
 assert_harness_locks_alive
 run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -c \
-  "insert into auth.users (id, email) values ('$SEED_USER_ID', '$SEED_USER_EMAIL') on conflict do nothing"
+  "delete from public.posts where id in ('00000000-0000-4000-8000-00000000b001', '00000000-0000-4000-8000-00000000b002', '00000000-0000-4000-8000-00000000b003')"
+echo "db-harness: removed the disposable legacy rows"
 
-# --- 7. suites ----------------------------------------------------------------
+# --- 6. suites ----------------------------------------------------------------
 #
 # TWO SEPARATE FAILURE SIGNALS, and psql only reports one of them.
 #

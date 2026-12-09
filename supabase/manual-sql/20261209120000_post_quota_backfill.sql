@@ -74,7 +74,9 @@ BEGIN
     -- The keyset: the rows after the last one of the previous batch, so a
     -- batch is never read twice, without waiting for a row another run is
     -- holding.
-    SELECT array_agg(s.id) INTO v_batch
+    -- The batch is aggregated in id order, so the array is the deterministic
+    -- keyset of the batch and not the order the rows happened to come back in.
+    SELECT array_agg(s.id ORDER BY s.id) INTO v_batch
       FROM (
         SELECT p.id
           FROM public.posts p
@@ -87,7 +89,9 @@ BEGIN
 
     EXIT WHEN v_batch IS NULL;
 
-    v_last_id := (SELECT max(t.id) FROM unnest(v_batch) AS t(id));
+    -- The last id of the batch. PostgreSQL has no max(uuid) aggregate, so the
+    -- greatest id of the batch is the first row of the descending order.
+    v_last_id := (SELECT t.id FROM unnest(v_batch) AS t(id) ORDER BY t.id DESC LIMIT 1);
 
     -- The touch. The trigger does the work.
     UPDATE public.posts p

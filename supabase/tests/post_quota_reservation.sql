@@ -19,9 +19,11 @@
 --   J the partner create (test 23)
 --   K the repair path and the admission (Appendix A r4805463538, r4805463435)
 --   L the browser writes and the refusals (tests 18, 38, 39; Appendix A
---     r4805463405, r4805463416, r4805463447)
+--     r4805463405, r4805463416, r4805463447), and the refusals with the guard
+--     off (L26b)
 --   M the finite limits (Plan section 5)
---   N the TikTok daily cap and the retry admission
+--   N the TikTok daily cap and the retry admission, and the trusted stamps of
+--     an unclassified legacy row (N33-N39)
 --   O the claim, the review consent and the allowlist
 --   P the legacy classification and the repair path
 --   Q the publish request and the partner outbox
@@ -902,11 +904,15 @@ BEGIN
   ASSERT public.post_quota_next_local_midnight('America/Havana', '2026-03-08')
          = '2026-03-09 04:00:00+00'::timestamptz,
     'M51 the reset after a skipped midnight is the local midnight';
+  -- Cairo skips its midnight of 2026-04-24: the last Friday of April, the
+  -- clock jumps from 23:59 to 01:00. The day 2026-04-24 therefore begins at
+  -- 01:00 +03, which is 2026-04-23 22:00 UTC, and the day after it begins at
+  -- the ordinary 00:00 +03 of 2026-04-25, which is 2026-04-24 21:00 UTC.
+  ASSERT public.post_quota_next_local_midnight('Africa/Cairo', '2026-04-23')
+         = '2026-04-23 22:00:00+00'::timestamptz,
+    'M52 the reset before a skipped midnight is the instant the day begins';
   ASSERT public.post_quota_next_local_midnight('Africa/Cairo', '2026-04-24')
          = '2026-04-24 21:00:00+00'::timestamptz,
-    'M52 the reset before a skipped midnight is the instant the day begins';
-  ASSERT public.post_quota_next_local_midnight('Africa/Cairo', '2026-04-25')
-         = '2026-04-25 21:00:00+00'::timestamptz,
     'M53 the reset after a skipped midnight is the local midnight';
 
   UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
@@ -1252,6 +1258,140 @@ BEGIN
    WHERE key = 'post_quota_rollout';
 END
 $cap$;
+
+-- ===========================================================================
+-- N (continued). The trusted stamps of an unclassified legacy row
+--
+-- Between the schema deployment and the end of the backfill, a row the
+-- backfill has not reached yet (reservation_rule_version IS NULL) carries no
+-- frozen TikTok targets, and the evidence that would prove them -- the failed
+-- platform_posts rows -- is still on the table.
+--
+-- A trusted retry of such a row DELETES that evidence before it stamps the
+-- row. If the row were classified after the deletion, the attempt identity
+-- would be wiped, the original day would be lost and the recovered TikTok
+-- accounts would be gone: the row would be charged to the day of the retry
+-- for a publication that belongs to an earlier one.
+--
+-- The three cases below are the three ways a trusted retry reaches such a
+-- row: the retry RPC, the claim of an action lease, and a direct server
+-- UPDATE.
+-- ===========================================================================
+DO $legacy_retry$
+DECLARE
+  u_a      uuid := 'd1000000-0000-4000-8000-000000000002';
+  acct_tt  uuid := 'd2000000-0000-4000-8000-000000000001';
+  p_retry  uuid := 'd3000000-0000-4000-8000-0000000000d1';
+  p_claim  uuid := 'd3000000-0000-4000-8000-0000000000d2';
+  p_direct uuid := 'd3000000-0000-4000-8000-0000000000d3';
+  claim_legacy uuid := 'da000000-0000-4000-8000-0000000000d1';
+  v_result jsonb;
+  v_created timestamptz;
+  v_ts timestamptz := now();
+  v_is_retry boolean;
+BEGIN
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+  UPDATE public.app_settings SET value = '{"enabled":false,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  -- The three rows are the state the migration left behind: they have never
+  -- been computed, so the triggers are off while they are written and the
+  -- rule version stays NULL.
+  v_created := now() - interval '4 days';
+
+  PERFORM set_config('session_replication_role', 'replica', true);
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at)
+  VALUES (p_retry, u_a, ARRAY['tiktok'], 'failed', v_created);
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at,
+                            action_claim_id, action_claimed_at)
+  VALUES (p_claim, u_a, ARRAY['tiktok'], 'failed', v_created,
+          claim_legacy, now());
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at)
+  VALUES (p_direct, u_a, ARRAY['tiktok'], 'failed', v_created);
+  PERFORM set_config('session_replication_role', 'origin', true);
+
+  -- The evidence of each row: a failed TikTok publish and NOTHING else. No
+  -- row of the retry additions: the row has never been retried.
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status)
+  VALUES (p_retry, acct_tt, 'tiktok', 'failed'),
+         (p_claim, acct_tt, 'tiktok', 'failed'),
+         (p_direct, acct_tt, 'tiktok', 'failed');
+
+  ASSERT (SELECT count(*) FROM public.post_tiktok_retry_additions
+            WHERE post_id IN (p_retry, p_claim, p_direct)) = 0,
+    'N32b no row of the fixtures carries an addition of a retry';
+
+  -- -----------------------------------------------------------------------
+  -- The retry RPC
+  -- -----------------------------------------------------------------------
+  v_result := public.request_post_retry(p_retry, u_a);
+
+  ASSERT v_result ->> 'status' = 'accepted',
+    'N33 the retry of an unclassified row is accepted: ' || v_result::text;
+  ASSERT (SELECT retry_request_at IS NOT NULL
+             AND retry_request_at = publish_requested_at
+            FROM public.posts WHERE id = p_retry),
+    'N33b the retry of an unclassified row carries its attempt identity';
+  SELECT public.publish_request_is_retry(p) INTO v_is_retry
+    FROM public.posts p WHERE id = p_retry;
+  ASSERT v_is_retry = true,
+    'N33c the retry of an unclassified row is a queued retry';
+
+  ASSERT (SELECT reservation_at = v_created
+            FROM public.posts WHERE id = p_retry),
+    'N34 the retry of an unclassified row keeps the day the row was created on';
+
+  ASSERT (SELECT tiktok_reserved_account_ids = ARRAY[acct_tt]::uuid[]
+            FROM public.posts WHERE id = p_retry),
+    'N35 the retry of an unclassified row recovers the TikTok account of the deleted evidence';
+
+  ASSERT (SELECT count(*) FROM public.post_tiktok_retry_additions
+            WHERE post_id = p_retry AND account_id = acct_tt) = 0,
+    'N36 the retry of an unclassified row charges no account: the recovered one is an original destination';
+
+  -- The control: the evidence really is gone, so the recovery above could not
+  -- have read it after the deletion.
+  ASSERT NOT EXISTS (SELECT 1 FROM public.platform_posts WHERE post_id = p_retry),
+    'N36b the failed result row is deleted by the retry';
+
+  -- -----------------------------------------------------------------------
+  -- The claim of an action lease
+  -- -----------------------------------------------------------------------
+  v_result := public.claim_post_action_processing(p_claim, u_a, claim_legacy, ARRAY[acct_tt]);
+
+  ASSERT v_result ->> 'status' = 'claimed',
+    'N37 the claim of an unclassified row is accepted: ' || v_result::text;
+  ASSERT (v_result ->> 'reservation_at')::timestamptz = v_created,
+    'N37b the claim of an unclassified row keeps the day the row was created on';
+
+  ASSERT (v_result -> 'tiktok_reserved_account_ids') @> to_jsonb(ARRAY[acct_tt]),
+    'N38 the claim of an unclassified row recovers the TikTok account of the row';
+
+  -- -----------------------------------------------------------------------
+  -- The direct server write
+  --
+  -- The single statement a server would write when it queues a retry
+  -- itself. The browser cannot reach it: the guard pins the attempt identity
+  -- of a public write.
+  -- -----------------------------------------------------------------------
+  UPDATE public.posts
+     SET status = 'pending',
+         publish_requested_at = v_ts,
+         retry_request_at = v_ts
+   WHERE id = p_direct;
+
+  ASSERT (SELECT retry_request_at = v_ts
+            FROM public.posts WHERE id = p_direct),
+    'N39 the direct write of an unclassified row keeps the attempt identity it named';
+  ASSERT (SELECT reservation_at = v_created
+            FROM public.posts WHERE id = p_direct),
+    'N39b the direct write of an unclassified row keeps the day the row was created on';
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+END
+$legacy_retry$;
 
 -- ===========================================================================
 -- O. The claim, the review consent and the allowlist
@@ -1735,6 +1875,30 @@ BEGIN
   VALUES ('d4000000-0000-4000-8000-000000000004', u_lim, 'instagram', 'partner-ig-full',
           'partner_full', 'fixture-token', true, 'd4000000-0000-4000-8000-000000000003');
 
+  -- The workspace needs a key and a webhook of its own, or the outbox probe
+  -- below is vacuous: with no webhook that subscribes to the event, even a
+  -- create that DID succeed would write no delivery row, so the probe could
+  -- not tell a refused create from a workspace nobody listens to.
+  INSERT INTO public.partner_api_keys
+    (id, workspace_id, social_account_id, name, key_prefix, key_hash, scopes)
+  VALUES
+    ('d9000000-0000-4000-8000-000000000002', 'd4000000-0000-4000-8000-000000000003',
+     'd4000000-0000-4000-8000-000000000004', 'post-quota-full-key', 'pk_test_quota_full',
+     'post-quota-full-key-hash-fixture',
+     ARRAY['posts:write', 'posts:schedule', 'webhooks:manage']);
+  INSERT INTO public.partner_webhooks
+    (id, workspace_id, created_by_key_id, url, events, secret, secret_version)
+  VALUES
+    ('da000000-0000-4000-8000-000000000002', 'd4000000-0000-4000-8000-000000000003',
+     'd9000000-0000-4000-8000-000000000002', 'https://hooks.example.invalid/post-quota-full',
+     ARRAY['post.scheduled'], 'post-quota-full-secret-fixture', 1);
+
+  ASSERT (SELECT count(*) FROM public.partner_webhooks
+            WHERE workspace_id = 'd4000000-0000-4000-8000-000000000003'
+              AND is_active
+              AND 'post.scheduled' = ANY (events)) = 1,
+    'Q10a the workspace of the refused create subscribes to the schedule event';
+
   SELECT count(*) INTO v_before_posts FROM public.posts WHERE caption = 'a partner post of a full day';
   SELECT count(*) INTO v_before_bindings FROM public.partner_api_posts
    WHERE workspace_id = 'd4000000-0000-4000-8000-000000000003';
@@ -2072,13 +2236,21 @@ BEGIN
             FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000027'),
     'L24 a browser cannot clear the reservation of an overdue row';
 
-  SELECT reservation_rule_version INTO v_rule_version
+  -- The reservation of an unscheduled row is the server's own as well: a
+  -- browser may not name the day and may not name the rule version, so BOTH
+  -- keep the values of the row. The one write clears both at once, so the
+  -- assertions are about the pair and not about one column at a time.
+  SELECT reservation_at, reservation_rule_version
+    INTO v_reservation, v_rule_version
     FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000028';
-  UPDATE public.posts SET reservation_rule_version = NULL
+  UPDATE public.posts SET reservation_at = NULL, reservation_rule_version = NULL
    WHERE id = 'd3000000-0000-4000-8000-000000000028';
+  ASSERT (SELECT reservation_at = v_reservation
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000028'),
+    'L25 a browser cannot clear the reservation of an unscheduled row';
   ASSERT (SELECT reservation_rule_version = v_rule_version
             FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000028'),
-    'L25 a browser cannot clear the rule version of an unscheduled row';
+    'L25b a browser cannot clear the rule version of an unscheduled row';
 
   -- The request of a review row belongs to the review flow: the browser may
   -- neither move it nor name it on a row it creates.
@@ -2090,6 +2262,36 @@ BEGIN
     ASSERT SQLERRM LIKE 'POST_TRANSITION_NOT_ALLOWED%',
       'L26 the refusal of a browser request carries its prefix';
   END;
+
+  -- The same write with the guard OFF. The refusals of §4.4 b are the refusals
+  -- of the guard, and the guard is the switch of §4.10, so an UPDATE matches
+  -- an INSERT: with the guard off the write is accepted.
+  --
+  -- The review lock of the TikTok lifecycle (20261003120000) does not refuse
+  -- it either: it guards the source, the submission, the time, the caption,
+  -- the platforms, the media and the selection, and the request of the row is
+  -- not one of them. So the write goes through and the row carries a request.
+  --
+  -- The setting is written as the owner: the browser may not write the
+  -- settings of the rollout (the policy of app_settings refuses the write of
+  -- a client), and a refused write is a silent no-op, which would leave the
+  -- guard on and make this test prove nothing.
+  RESET ROLE;
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+  SET LOCAL ROLE authenticated;
+
+  UPDATE public.posts SET publish_requested_at = now()
+   WHERE id = 'd3000000-0000-4000-8000-000000000029';
+
+  ASSERT (SELECT publish_requested_at IS NOT NULL
+            FROM public.posts WHERE id = 'd3000000-0000-4000-8000-000000000029'),
+    'L26b with the guard off the browser may name the request of a review row';
+
+  RESET ROLE;
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+  SET LOCAL ROLE authenticated;
 
   BEGIN
     INSERT INTO public.posts (user_id, platforms, status, source, publish_requested_at)

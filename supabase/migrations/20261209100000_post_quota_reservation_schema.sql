@@ -1411,7 +1411,14 @@ BEGIN
     -- The request of a review row belongs to the review flow: the browser may
     -- neither name it nor move it. A forged request is a request that the
     -- publisher never consented to.
-    IF OLD.source IS NOT DISTINCT FROM 'tiktok_review'
+    --
+    -- WHY the guard is part of the condition: the refusals of §4.4 b are the
+    -- refusals of the guard, and the guard is the switch of §4.10. The INSERT
+    -- branch above refuses the same write under the same switch, so an UPDATE
+    -- now matches an INSERT: with the guard off the write is accepted, exactly
+    -- like every other refusal of the section.
+    IF v_guard
+       AND OLD.source IS NOT DISTINCT FROM 'tiktok_review'
        AND NEW.publish_requested_at IS DISTINCT FROM OLD.publish_requested_at THEN
       RAISE EXCEPTION 'POST_TRANSITION_NOT_ALLOWED: The publish request of a review post cannot be changed.'
         USING ERRCODE = '42501', DETAIL = 'POST_TRANSITION_NOT_ALLOWED';
@@ -1540,11 +1547,32 @@ BEGIN
   -- -----------------------------------------------------------------------
   IF v_legacy_row THEN
     -- A row that has never been computed: the backfill classification.
-    SELECT * INTO v_legacy
-      FROM public.post_legacy_reservation(NEW);
-    v_res := v_legacy.out_reservation_at;
-    v_retry := v_legacy.out_retry_request_at;
-    v_targets := v_legacy.out_tiktok_account_ids;
+    --
+    -- WHY the OLD row is classified in one case and the NEW row in the other:
+    -- a trusted server retry stamps the attempt identity on a row the backfill
+    -- has not reached yet. The evidence of such a row (the failed
+    -- platform_posts rows) is deleted by request_post_retry BEFORE it stamps
+    -- the row, so classifying the NEW row would read a row without its
+    -- evidence: the attempt identity would be wiped, the original day would be
+    -- lost and the recovered TikTok accounts would be gone. The OLD row still
+    -- carries the evidence, so it is the OLD row that is classified.
+    --
+    -- The condition is v_queued_retry AND a changed attempt identity. The
+    -- browser cannot reach it: posts_guard_public_write pins the attempt
+    -- identity of a public write, so a browser may never change it.
+    IF v_queued_retry AND NEW.retry_request_at IS DISTINCT FROM OLD.retry_request_at THEN
+      SELECT * INTO v_legacy
+        FROM public.post_legacy_reservation(OLD);
+      v_res := COALESCE(OLD.scheduled_at, v_legacy.out_created_at);
+      v_retry := NEW.retry_request_at;
+      v_targets := v_legacy.out_tiktok_account_ids;
+    ELSE
+      SELECT * INTO v_legacy
+        FROM public.post_legacy_reservation(NEW);
+      v_res := v_legacy.out_reservation_at;
+      v_retry := v_legacy.out_retry_request_at;
+      v_targets := v_legacy.out_tiktok_account_ids;
+    END IF;
     -- A row that predates the creation-date check gets its date here, before
     -- the check is evaluated: the check runs after the BEFORE row triggers.
     IF NEW.created_at IS NULL THEN
@@ -2312,6 +2340,31 @@ BEGIN
     RETURN jsonb_build_object('status', 'accepted');
   END IF;
 
+  -- ---------------------------------------------------------------------------
+  -- THE PRE-CLASSIFICATION OF AN UNCLASSIFIED ROW
+  --
+  -- A row the backfill has not reached yet (reservation_rule_version IS NULL)
+  -- has no frozen TikTok targets: the column is NULL, and the evidence that
+  -- would prove them (the failed platform_posts rows) is still on the table.
+  --
+  -- WHY it happens here: the admission below reads the stored targets to tell
+  -- an ORIGINAL destination from a NEW one, and request_post_retry deletes the
+  -- failed platform_posts rows right after this call. An unclassified row
+  -- would therefore be read as "no original destination" and charged as an
+  -- addition, and its evidence would be gone before anything could recover it.
+  --
+  -- The touch is the one of the backfill: the compute trigger classifies the
+  -- row from the evidence that is still there, and the row is classified
+  -- BEFORE anything is read from it and BEFORE anything is deleted.
+  -- ---------------------------------------------------------------------------
+  IF v_post.reservation_rule_version IS NULL THEN
+    UPDATE public.posts
+       SET reservation_rule_version = NULL
+     WHERE id = p_post_id
+       AND user_id = p_user_id
+    RETURNING * INTO v_post;
+  END IF;
+
   v_tz := public.post_quota_timezone(p_user_id);
   v_day := (now() AT TIME ZONE v_tz)::date;
   v_stored := COALESCE(v_post.tiktok_reserved_account_ids, ARRAY[]::uuid[]);
@@ -2759,6 +2812,7 @@ REVOKE INSERT, UPDATE ON TABLE public.platform_posts FROM anon, authenticated;
 --              trg_posts_a_guard_public_write
 --              trg_posts_drop_request_on_reschedule (existing)
 --              trg_posts_pin_publish_requested_at  (existing)
+--              trg_tiktok_review_guard_post_update  (existing, UPDATE)
 --              trg_zzz_posts_compute_reservation
 --   AFTER ROW:   trg_partner_post_scheduled         (existing)
 --   AFTER STATEMENT: trg_posts_admit_insert, trg_posts_admit_update
@@ -2769,6 +2823,12 @@ REVOKE INSERT, UPDATE ON TABLE public.platform_posts FROM anon, authenticated;
 -- (trg_enforce_post_quota_on_insert) sorts before both, which is exactly
 -- what PR 1 needs: the creation-date rule of today keeps counting the
 -- creation date it was given, before the guard fills created_at.
+--
+-- The review guard of the TikTok lifecycle (20261003120000) sorts between the
+-- request pin and the compute trigger: its name starts with "trg_t", and
+-- "trg_zzz..." is the last of them. The compute trigger therefore sees the
+-- result of every other BEFORE ROW trigger on the row, which is what the
+-- verification of 20261209110000 asserts.
 
 DROP TRIGGER IF EXISTS trg_posts_a_guard_public_write ON public.posts;
 CREATE TRIGGER trg_posts_a_guard_public_write
@@ -3178,6 +3238,21 @@ BEGIN
   -- The admission of the NEW TikTok destinations, before anything is written:
   -- a refusal returns before the failed rows are deleted and before the post
   -- is stamped.
+  --
+  -- WHY the pre-classification comes first: a row the backfill has not reached
+  -- yet (reservation_rule_version IS NULL) carries no frozen TikTok targets,
+  -- and the evidence that would prove them -- the failed platform_posts rows --
+  -- is deleted by this very call, right below. The touch classifies the row
+  -- while the evidence is still on the table, so the admission below reads the
+  -- ORIGINAL destinations of the row and the row keeps its original day and
+  -- its recovered accounts.
+  IF v_post.reservation_rule_version IS NULL THEN
+    UPDATE public.posts
+       SET reservation_rule_version = NULL
+     WHERE id = p_post_id
+    RETURNING * INTO v_post;
+  END IF;
+
   v_admission := public.post_admit_retry_targets(p_post_id, p_user_id, v_targets);
   IF v_admission ->> 'status' = 'refused' THEN
     RETURN v_admission;
@@ -3337,6 +3412,20 @@ BEGIN
   END IF;
 
   -- The admission of the NEW TikTok destinations, before the UPDATE.
+  --
+  -- WHY the pre-classification comes first: a row the backfill has not reached
+  -- yet (reservation_rule_version IS NULL) carries no frozen TikTok targets,
+  -- so the admission below would charge its own original destinations as new
+  -- ones, and the allowlist below would be empty. The touch classifies the
+  -- row while its evidence is still on the table.
+  IF v_post.reservation_rule_version IS NULL THEN
+    UPDATE public.posts
+       SET reservation_rule_version = NULL
+     WHERE id = p_post_id
+       AND user_id = p_user_id
+    RETURNING * INTO v_post;
+  END IF;
+
   v_admission := public.post_admit_retry_targets(p_post_id, p_user_id, v_targets);
   IF v_admission ->> 'status' = 'refused' THEN
     RETURN v_admission;
