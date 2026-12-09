@@ -133,9 +133,13 @@ BEGIN
 
   -- R7b: "Publish now" on a queued retry keeps the retry's stamp and marker.
   -- The fixture ages the stamp, which the pin trigger would reset to now().
+  -- PR 1 (Appendix A r4805463447): the attempt identity lives in the column
+  -- retry_request_at, so the fixture ages the column with the stamp. The
+  -- marker alone no longer decides: see R7d.
   PERFORM set_config('session_replication_role', 'replica', true);
   UPDATE public.posts
      SET publish_requested_at = now() - interval '1 minute',
+         retry_request_at = now() - interval '1 minute',
          metadata = jsonb_set(metadata, '{retry_request,requested_at}', to_jsonb(now() - interval '1 minute'))
    WHERE id = p_failed;
   PERFORM set_config('session_replication_role', 'origin', true);
@@ -143,6 +147,22 @@ BEGIN
     'R7b publish-now returns the queued retry''s stamp instead of orphaning its marker';
   ASSERT (SELECT publish_requested_at FROM public.posts WHERE id = p_failed) = now() - interval '1 minute',
     'R7c the queued retry''s stamp is unchanged';
+
+  -- R7d (PR 1, Appendix A r4805463447): the column is the authority. A
+  -- marker that the owner wrote on a row that is already classified does not
+  -- make the row a queued retry, so it cannot keep an earlier-day request
+  -- alive.
+  DECLARE
+    p_forged uuid := gen_random_uuid();
+  BEGIN
+    INSERT INTO public.posts (id, user_id, platforms, status, source, publish_requested_at, metadata)
+    VALUES (p_forged, u_a, ARRAY['facebook'], 'pending', 'manual', now() - interval '1 day',
+            jsonb_build_object('retry_request', jsonb_build_object('requested_at', now() - interval '1 day')));
+    ASSERT NOT public.publish_request_is_retry((SELECT p FROM public.posts p WHERE p.id = p_forged)),
+      'R7d a marker alone does not make a classified row a queued retry';
+    ASSERT (SELECT retry_request_at IS NULL FROM public.posts WHERE id = p_forged),
+      'R7e the attempt identity is the column, and it is empty for an ordinary request';
+  END;
 
   -- R8/R9: a partly published post retries only the account that failed.
   v_result := public.request_post_retry(p_partial, u_a);

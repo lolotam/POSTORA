@@ -7513,6 +7513,31 @@ export type Database = {
         }
         Relationships: []
       }
+      post_tiktok_retry_additions: {
+        Row: {
+          account_id: string
+          post_id: string
+          reserved_at: string
+        }
+        Insert: {
+          account_id: string
+          post_id: string
+          reserved_at?: string
+        }
+        Update: {
+          account_id?: string
+          post_id?: string
+          reserved_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "post_tiktok_retry_additions_post_id_fkey"
+            columns: ["post_id"]
+            referencedRelation: "posts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       posts: {
         Row: {
           caption: string | null
@@ -7523,9 +7548,13 @@ export type Database = {
           platforms: string[]
           publish_requested_at: string | null
           posted_at: string | null
+          reservation_at: string | null
+          reservation_rule_version: number | null
+          retry_request_at: string | null
           scheduled_at: string | null
           source: string | null
           status: string | null
+          tiktok_reserved_account_ids: string[] | null
           user_id: string
         }
         Insert: {
@@ -7537,9 +7566,13 @@ export type Database = {
           platforms: string[]
           publish_requested_at?: string | null
           posted_at?: string | null
+          reservation_at?: string | null
+          reservation_rule_version?: number | null
+          retry_request_at?: string | null
           scheduled_at?: string | null
           source?: string | null
           status?: string | null
+          tiktok_reserved_account_ids?: string[] | null
           user_id: string
         }
         Update: {
@@ -7551,9 +7584,13 @@ export type Database = {
           platforms?: string[]
           publish_requested_at?: string | null
           posted_at?: string | null
+          reservation_at?: string | null
+          reservation_rule_version?: number | null
+          retry_request_at?: string | null
           scheduled_at?: string | null
           source?: string | null
           status?: string | null
+          tiktok_reserved_account_ids?: string[] | null
           user_id?: string
         }
         Relationships: []
@@ -14785,6 +14822,115 @@ export type Database = {
           p_now?: string
         }
         Returns: number
+      }
+      admin_post_quota_usage: {
+        Args: { p_user_ids: string[] }
+        Returns: Json
+      }
+      claim_post_processing: {
+        Args: {
+          p_post_id: string
+          p_expected_scheduled_at: string | null
+          p_expect_unscheduled: boolean
+          p_expected_publish_requested_at: string | null
+        }
+        Returns: Json
+      }
+      post_admit_retry_targets: {
+        Args: {
+          p_post_id: string
+          p_user_id: string
+          p_account_ids: string[]
+        }
+        Returns: Json
+      }
+      post_legacy_reservation: {
+        Args: { p_post: Database["public"]["Tables"]["posts"]["Row"] }
+        Returns: {
+          out_reservation_at: string | null
+          out_retry_request_at: string | null
+          out_tiktok_account_ids: string[] | null
+          out_tiktok_proven: boolean
+          out_created_at: string | null
+        }[]
+      }
+      post_plan_name: {
+        Args: { p_user_id: string }
+        Returns: string | null
+      }
+      post_public_guard_enabled: { Args: Record<PropertyKey, never>; Returns: boolean }
+      post_quota_check_self: {
+        Args: {
+          p_at: string | null
+          p_exclude_post_id: string | null
+        }
+        Returns: Json
+      }
+      post_quota_check_service: {
+        Args: {
+          p_user_id: string
+          p_at: string | null
+          p_exclude_post_id: string | null
+        }
+        Returns: Json
+      }
+      post_quota_mode: { Args: Record<PropertyKey, never>; Returns: string }
+      post_quota_next_local_midnight: {
+        Args: { p_tz: string; p_day: string }
+        Returns: string
+      }
+      post_quota_status: {
+        Args: {
+          p_publish_at?: string | null
+          p_exclude_post_id?: string | null
+        }
+        Returns: Json
+      }
+      post_quota_timezone: {
+        Args: { p_user_id: string }
+        Returns: string
+      }
+      post_quota_usage: {
+        Args: {
+          p_user_id: string
+          p_day: string
+          p_scope: string
+          p_exclude_post_id?: string
+        }
+        Returns: number
+      }
+      post_quota_usage_creation_date: {
+        Args: { p_user_id: string; p_scope: string }
+        Returns: number
+      }
+      post_repair_reservation: {
+        Args: { p_post_id: string }
+        Returns: string | null
+      }
+      post_tiktok_daily_cap_setting: {
+        Args: Record<PropertyKey, never>
+        Returns: Json
+      }
+      post_tiktok_daily_usage: {
+        Args: {
+          p_user_id: string
+          p_account_id: string
+          p_day: string
+          p_exclude_post_id?: string
+        }
+        Returns: number
+      }
+      post_tiktok_targets: {
+        Args: {
+          p_user_id: string
+          p_platforms: string[]
+          p_metadata: Json
+        }
+        Returns: string[]
+      }
+      publish_request_is_retry: {
+        Args: { p_post: Database["public"]["Tables"]["posts"]["Row"] }
+        Returns: boolean
       }
     }
     Enums: {
