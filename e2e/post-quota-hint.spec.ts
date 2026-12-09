@@ -84,19 +84,38 @@ async function stubRefusedInsert(page: Page) {
 
 /** Fills the composer and posts it. */
 async function submitPost(page: Page) {
+  await advanceToReview(page);
+  await page.getByRole("button", { name: /post now/i }).first().click();
+}
+
+/**
+ * Walks the composer to its LAST step, where the quota hint and the submit
+ * control live.
+ *
+ * The hint is rendered by the step that publishes, so a test that stops at the
+ * first step asserts against elements that are not on the page.
+ */
+async function advanceToReview(page: Page) {
   await page.getByPlaceholder(/enter title for your post/i).fill("A post of a full day");
   await page.getByRole("button", { name: /next: select platforms/i }).click();
   await page.getByText(ACCOUNT.platform_username).first().click();
   await page.getByRole("button", { name: /next: review & schedule/i }).click();
-  await page.getByRole("button", { name: /post now/i }).first().click();
 }
 
 test.describe("The post quota in the browser", () => {
   test("a full day never disables the submit", async ({ authenticatedPage }) => {
     await stubFullDayQuota(authenticatedPage);
+    await stubAccounts(authenticatedPage);
 
     await authenticatedPage.goto("/post");
     await authenticatedPage.waitForLoadState("networkidle");
+
+    // The hint and the submit control are on the LAST step of the composer,
+    // so the wizard is walked to it before either of them is asserted.
+    await advanceToReview(authenticatedPage);
+
+    // The day is full, and the browser says so as a NOTICE.
+    await expect(authenticatedPage.getByTestId("post-quota-hint")).toBeVisible();
 
     // The submit control stays usable: the browser shows a NOTICE about the
     // day, and only the server may refuse the write.

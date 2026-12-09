@@ -195,3 +195,76 @@ test("a selection that is not a list of names narrows nothing", () => {
 
   assert.deepEqual(result.targets.map((t) => t.accountId), [INSTA_A]);
 });
+
+test("the selection of the caller wins over the selection of the metadata", () => {
+  // A retry or a platform override names the accounts it admitted, and it
+  // read its accounts with THAT selection. The metadata of the row still
+  // carries the selection the owner made when the post was written, so
+  // filtering against the metadata would drop the account the caller just
+  // named.
+  const result = resolvePublishTargets(
+    {
+      platforms: ["tiktok"],
+      metadata: { selected_account_ids: [TIKTOK_A] },
+      selectedAccountIds: [TIKTOK_B],
+      tiktok_reserved_account_ids: [TIKTOK_B],
+      tiktok_allowlist_enforced: true,
+    },
+    ACCOUNTS,
+  );
+
+  assert.deepEqual(result.targets.map((t) => t.accountId), [TIKTOK_B]);
+  assert.deepEqual(result.droppedTikTokTargets, []);
+});
+
+test("the selection of the caller wins over the selection of the metadata on the other platforms too", () => {
+  // The allowlist of the TikTok cap narrows TikTok only. A Facebook account
+  // named by the caller is a target even when the metadata names another one.
+  const result = resolvePublishTargets(
+    {
+      platforms: ["facebook", "tiktok"],
+      metadata: { selected_account_ids: [TIKTOK_A] },
+      selectedAccountIds: [FACE_A],
+      tiktok_reserved_account_ids: [FACE_A],
+      tiktok_allowlist_enforced: true,
+    },
+    ACCOUNTS,
+  );
+
+  assert.deepEqual(result.targets.map((t) => t.accountId), [FACE_A]);
+  assert.deepEqual(result.droppedTikTokTargets, []);
+});
+
+test("an account of the caller that the allowlist does not admit is reported as dropped", () => {
+  // The caller's selection wins, so the account is a candidate. The allowlist
+  // is the second rule: a TikTok account it does not name is dropped and
+  // REPORTED, so the day's missing-account report can say which account was
+  // skipped and why.
+  const result = resolvePublishTargets(
+    {
+      platforms: ["tiktok", "instagram"],
+      metadata: { selected_account_ids: [TIKTOK_A] },
+      selectedAccountIds: [TIKTOK_B, INSTA_A],
+      tiktok_reserved_account_ids: [TIKTOK_A],
+      tiktok_allowlist_enforced: true,
+    },
+    ACCOUNTS,
+  );
+
+  assert.deepEqual(result.targets.map((t) => t.accountId), [INSTA_A]);
+  assert.deepEqual(result.droppedTikTokTargets.map((t) => t.accountId), [TIKTOK_B]);
+  assert.equal(result.tiktokAllowlistEmpty, false);
+});
+
+test("a caller without a selection of its own keeps the selection of the metadata", () => {
+  const result = resolvePublishTargets(
+    {
+      platforms: ["instagram"],
+      metadata: { selected_account_ids: [INSTA_A] },
+      selectedAccountIds: null,
+    },
+    ACCOUNTS,
+  );
+
+  assert.deepEqual(result.targets.map((t) => t.accountId), [INSTA_A]);
+});

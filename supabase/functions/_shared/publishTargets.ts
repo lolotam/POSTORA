@@ -40,6 +40,20 @@ export interface PublishClaimSnapshot {
   tiktok_reserved_account_ids?: unknown;
   /** Whether the TikTok cap is in force for this row. */
   tiktok_allowlist_enforced?: unknown;
+  /**
+   * The EFFECTIVE account selection of the caller, when the caller has one.
+   *
+   * The metadata of the row carries the selection the OWNER made when the post
+   * was written. A retry or a platform override carries a DIFFERENT selection,
+   * and that selection is the one the caller already narrowed its accounts
+   * read with. Without this field the resolver would filter the narrowed
+   * accounts against the stale selection of the metadata and drop every
+   * account the override had just named.
+   *
+   * It is not a database column: it is the caller's own decision, passed in
+   * explicitly. A caller that omits it keeps the metadata of the row.
+   */
+  selectedAccountIds?: readonly string[] | null;
 }
 
 /** One account to publish to, and why. */
@@ -94,6 +108,34 @@ function selectedAccountIds(metadata: unknown): string[] {
 }
 
 /**
+ * The selection that decides which accounts may be used.
+ *
+ * The caller's own selection wins when it has one: a retry or a platform
+ * override names the accounts it admitted, and the accounts it read were
+ * narrowed with THAT selection. Falling back to the selection of the metadata
+ * in that case would drop every account the override had just named.
+ *
+ * The metadata of the row stays the fallback for a caller that has no
+ * selection of its own, so the callers that never pass one keep the
+ * behaviour they had.
+ */
+function effectiveSelection(snapshot: PublishClaimSnapshot): string[] {
+  const explicit = snapshot.selectedAccountIds;
+  if (Array.isArray(explicit)) {
+    const out: string[] = [];
+    for (const entry of explicit) {
+      if (typeof entry === "string" && entry.length > 0 && !out.includes(entry)) out.push(entry);
+    }
+    // A selection that names no account narrows nothing, so the selection of
+    // the metadata is the one that narrows. The fallback is therefore also
+    // the safe answer for a caller whose own selection turned out to be
+    // empty: a row that selected one account is never widened to all of them.
+    if (out.length > 0) return out;
+  }
+  return selectedAccountIds(snapshot.metadata);
+}
+
+/**
  * The allowlist of the row.
  *
  * `null` means "not proven": the row reserved no TikTok account and no retry
@@ -137,7 +179,7 @@ export function resolvePublishTargets(
   accounts: PublishAccount[],
 ): PublishTargetsResult {
   const platforms = claimPlatforms(snapshot);
-  const selection = selectedAccountIds(snapshot.metadata);
+  const selection = effectiveSelection(snapshot);
   const allowlist = tiktokAllowlist(snapshot);
   const enforced = snapshot.tiktok_allowlist_enforced === true;
 

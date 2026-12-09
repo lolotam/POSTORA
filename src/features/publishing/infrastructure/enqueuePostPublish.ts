@@ -1,6 +1,14 @@
 import { FunctionsHttpError } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
-import { parsePostQuotaResponse, type PostQuota } from "@/features/post-quota/domain/postQuota";
+import {
+  parsePostQuotaResponse,
+  POST_QUOTA_DAILY_EXCEEDED,
+  POST_RETRY_PENDING,
+  POST_SCHEDULE_IN_PAST,
+  POST_TRANSITION_NOT_ALLOWED,
+  type PostQuota,
+  type PostQuotaError,
+} from "@/features/post-quota/domain/postQuota";
 
 interface PublishRequest {
   postId: string;
@@ -19,7 +27,8 @@ type RefusalReason =
   | "quota_exceeded"
   | "schedule_in_past"
   | "POST_RETRY_PENDING"
-  | "SCHEDULED_AT_IN_PAST";
+  | "SCHEDULED_AT_IN_PAST"
+  | "POST_TRANSITION_NOT_ALLOWED";
 
 export type PublishAcceptance =
   | { accepted: true; alreadyRunning: boolean }
@@ -34,6 +43,15 @@ export type PublishAcceptance =
      * sentence about "could not confirm the publish request".
      */
     quota?: PostQuota | null;
+    /**
+     * The refusal, read as the code of the contract.
+     *
+     * A deterministic refusal carries the code that names it, so the caller
+     * can tell a daily limit from a monthly one and from the TikTok cap of
+     * one account without guessing. It is absent on a fault whose outcome is
+     * genuinely unknown.
+     */
+    refusal?: PostQuotaError;
   };
 
 function isRecord(payload: unknown): payload is Record<string, unknown> {
@@ -45,7 +63,31 @@ function isRefusal(reason: unknown): reason is RefusalReason {
     reason === "not_retryable" || reason === "no_targets" ||
     reason === "invalid_media" || reason === "quota_exceeded" ||
     reason === "schedule_in_past" || reason === "POST_RETRY_PENDING" ||
-    reason === "SCHEDULED_AT_IN_PAST";
+    reason === "SCHEDULED_AT_IN_PAST" || reason === "POST_TRANSITION_NOT_ALLOWED";
+}
+
+/**
+ * The refusal of a reason that names no code of the contract.
+ *
+ * The server sends the code beside the reason, so this is the shape of a
+ * refusal that predates it or of one that names a state of the post rather
+ * than a limit. The reasons that name a LIMIT get a refusal the customer can
+ * read; the others keep the handling of a fault the browser does not know.
+ */
+function fallbackRefusal(reason: RefusalReason): PostQuotaError | null {
+  if (reason === "quota_exceeded") {
+    return { code: POST_QUOTA_DAILY_EXCEEDED, message: null, quota: null };
+  }
+  if (reason === "POST_RETRY_PENDING") {
+    return { code: POST_RETRY_PENDING, message: null, quota: null };
+  }
+  if (reason === "SCHEDULED_AT_IN_PAST" || reason === "schedule_in_past") {
+    return { code: POST_SCHEDULE_IN_PAST, message: null, quota: null };
+  }
+  if (reason === "POST_TRANSITION_NOT_ALLOWED") {
+    return { code: POST_TRANSITION_NOT_ALLOWED, message: null, quota: null };
+  }
+  return null;
 }
 
 export async function enqueuePostPublish({ postId, mode, accountIds, resultId, replacementMediaIds }: PublishRequest): Promise<PublishAcceptance> {
@@ -61,13 +103,22 @@ export async function enqueuePostPublish({ postId, mode, accountIds, resultId, r
     if (error instanceof FunctionsHttpError) {
       const refusal: unknown = await error.context.json();
       if (isRecord(refusal) && isRefusal(refusal.error)) {
-        // The quota is carried only when the server sent one: a refusal that
-        // is not about the quota has no quota to carry.
-        const quota = parsePostQuotaResponse(refusal)?.quota ?? null;
+        // The typed refusal carries the code of the contract and the quota
+        // beside it, when the server sent them. Both are kept, so the caller
+        // can show the customer the limit they reached instead of a sentence
+        // about "could not confirm the publish request".
+        const parsed = parsePostQuotaResponse(refusal);
+        const quota = parsed?.quota ?? null;
+        // The server names the refusal beside the reason. A refusal that
+        // carries no name is still a refusal the browser knows: the reason
+        // says which one it is, so the customer reads a sentence they can act
+        // on instead of "could not confirm the publish request".
+        const typed = parsed ?? fallbackRefusal(refusal.error);
         return {
           accepted: false,
           reason: refusal.error,
           ...(quota ? { quota } : {}),
+          ...(typed ? { refusal: typed } : {}),
         };
       }
     }

@@ -4,6 +4,9 @@ import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
   claimPostForProcessing,
+  CLAIM_INVALID_EXPECTATION_MESSAGE,
+  CLAIM_INVALID_SCHEDULE_MESSAGE,
+  CLAIM_UNAVAILABLE_MESSAGE,
   readClaimSnapshot,
 } from "./postProcessingClaim.ts";
 
@@ -145,9 +148,51 @@ Deno.test("a database error is reported as an error, never as 'not claimed'", as
   const { client } = rpcStub(null, true);
   const outcome = await claimPostForProcessing(client, "post-1", "2026-09-03T14:00:00+00:00");
   assertEquals(outcome.claimed, false);
-  assertEquals(outcome.error, "connection reset");
+  assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE);
   assertEquals(outcome.reason, null);
   assertEquals(outcome.snapshot, null);
+});
+
+Deno.test("the answer of a failed claim never carries the text of the database", async () => {
+  // The text of the database names tables, columns and types. It belongs to
+  // the server-side log, never to the body of an answer.
+  const { client } = rpcStub(null, true);
+  const outcome = await claimPostForProcessing(client, "post-1");
+  assertEquals(outcome.error?.includes("connection reset"), false);
+  assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE);
+});
+
+Deno.test("a malformed publish request instant is refused before the database is asked", async () => {
+  // The expectation reaches the database as a `timestamptz`. A value that is
+  // not an instant would come back as a cast error carrying the text of the
+  // type the database refused, so it is refused here instead.
+  const { client, calls } = rpcStub(CLAIMED);
+  const outcome = await claimPostForProcessing(client, "post-1", undefined, "abc");
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, CLAIM_INVALID_EXPECTATION_MESSAGE);
+  assertEquals(outcome.invalidExpectation, "publish_requested_at");
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("a malformed scheduled instant is refused before the database is asked", async () => {
+  const { client, calls } = rpcStub(CLAIMED);
+  const outcome = await claimPostForProcessing(client, "post-1", "not-an-instant");
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, CLAIM_INVALID_SCHEDULE_MESSAGE);
+  assertEquals(outcome.invalidExpectation, "scheduled_at");
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("an instant with an offset is accepted and an instant without one is not", async () => {
+  // The database compares the expectation with its own clock, so the value
+  // has to name the offset it is in.
+  const accepted = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00Z");
+  assertEquals(accepted.claimed, true);
+  const offset = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00+02:00");
+  assertEquals(offset.claimed, true);
+  const noOffset = await claimPostForProcessing(rpcStub(CLAIMED).client, "post-1", undefined, "2026-11-06T11:00:00");
+  assertEquals(noOffset.claimed, false);
+  assertEquals(noOffset.invalidExpectation, "publish_requested_at");
 });
 
 Deno.test("the snapshot reader refuses an answer that is not a claim", async () => {
@@ -291,7 +336,7 @@ Deno.test("a database error is an error, never a refusal", async () => {
   const { client } = actionStub(null, true);
   const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
   assertEquals(outcome.claimed, false);
-  assertEquals(outcome.error, "connection reset");
+  assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE);
   assertEquals(outcome.reason, null);
   assertEquals(outcome.blocked, []);
 });

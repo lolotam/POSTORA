@@ -323,10 +323,18 @@ export function parsePostQuotaResponse(body: unknown): PostQuotaError | null {
   // The route-level codes are the route's vocabulary; they name the same
   // refusals as the database codes and are read as such.
   const mapped: Record<string, PostQuotaCode> = {
-    POST_QUOTA_EXCEEDED: POST_QUOTA_DAILY_EXCEEDED,
     SCHEDULED_AT_IN_PAST: POST_SCHEDULE_IN_PAST,
   };
-  const resolved = known.includes(code as PostQuotaCode)
+  const quota = parsePostQuotaPayload(payload.quota);
+  // The generic quota code names the day, the month or the TikTok cap of one
+  // account without saying which. The quota object beside it names the
+  // window, so the refusal is read as the limit the customer actually
+  // reached and not as the limit of another one.
+  const resolved = code === "POST_QUOTA_EXCEEDED"
+    ? quota
+      ? postQuotaRefusalCode(quota)
+      : POST_QUOTA_DAILY_EXCEEDED
+    : known.includes(code as PostQuotaCode)
     ? code as PostQuotaCode
     : mapped[code];
   if (!resolved) return null;
@@ -338,6 +346,6 @@ export function parsePostQuotaResponse(body: unknown): PostQuotaError | null {
   return {
     code: resolved,
     message,
-    quota: parsePostQuotaPayload(payload.quota),
+    quota,
   };
 }

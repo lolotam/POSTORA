@@ -220,10 +220,35 @@ Deno.test("a quota refusal of publish_now is a typed refusal with the quota", as
   const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
   assertEquals(response.status, 409);
   assertEquals(response.body.error, "quota_exceeded");
+  // The code names the window the database refused on, so a caller that only
+  // reads the code can tell a daily limit from a monthly one.
+  assertEquals(response.body.code, "POST_QUOTA_DAILY_EXCEEDED");
   assertEquals((response.body.quota as { daily?: { day?: string } })?.daily?.day, "2026-12-04");
   // Nothing was kicked: the request never reached a publisher.
   assertEquals(f.kicks, []);
   assertEquals(f.logs.length, 1);
+});
+
+Deno.test("a monthly quota refusal of publish_now keeps the monthly code", async () => {
+  const quota = {
+    allowed: false,
+    scope: "monthly",
+    plan_name: "Pro",
+    daily: { limit: 30, used: 12, day: "2026-12-04" },
+    monthly: { limit: 900, used: 900, month: "2026-12" },
+    tiktok: [],
+  };
+  const f = fixture({
+    requestImmediatePublish: () => Promise.reject({
+      message: "POST_QUOTA_MONTHLY_EXCEEDED: Monthly post limit reached.",
+      details: JSON.stringify(quota),
+    }),
+  });
+  const response = await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+  assertEquals(response.status, 409);
+  assertEquals(response.body.error, "quota_exceeded");
+  assertEquals(response.body.code, "POST_QUOTA_MONTHLY_EXCEEDED");
+  assertEquals(f.kicks, []);
 });
 
 Deno.test("a past schedule is not a quota refusal", async () => {
@@ -264,6 +289,9 @@ Deno.test("a retry refused by the TikTok cap is a typed refusal with the quota",
   });
   assertEquals(response.status, 409);
   assertEquals(response.body.error, "quota_exceeded");
+  // The TikTok cap is a limit of its own, so it keeps its own code: a caller
+  // that only reads the code can tell it from a daily or a monthly limit.
+  assertEquals(response.body.code, "TIKTOK_DAILY_CAP_EXCEEDED");
   assertEquals((response.body.quota as { account_handle?: string })?.account_handle, "mybrand");
   assertEquals(f.kicks, []);
   assertEquals(f.logs.length, 1);

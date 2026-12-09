@@ -13,6 +13,10 @@ import { allPlatforms } from "@/lib/platformConstants";
 import { isTokenExpired, formatTokenExpiry } from "@/lib/tokenUtils";
 import { TokenLifetimeInfo, ReconnectionFrequencyBadge } from "@/components/profiles/TokenLifetimeInfo";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  adminPostUsage,
+  fetchAdminPostQuotaUsage,
+} from "@/features/post-quota";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { format } from "date-fns";
 import { toast } from "sonner";
@@ -249,6 +253,21 @@ export default function AdminUserDetail() {
     },
     enabled: !!userId,
   });
+
+  // The live post usage of the account, as the DATABASE counts it.
+  //
+  // `user_quotas.posts_this_month` and `posts_today` are not written in
+  // reservation mode (plan section 4.11), so they stay at their old value and
+  // are no longer the number the limit is measured against. The RPC answers
+  // the count of the day and of the month of the account, in the zone of the
+  // account. A failed read is logged by the gateway and falls back to the
+  // legacy counters.
+  const { data: postQuotaUsage } = useQuery({
+    queryKey: ["admin-user-post-quota-usage", userId],
+    queryFn: () => fetchAdminPostQuotaUsage([userId!]),
+    enabled: !!userId,
+  });
+  const { postsToday, postsThisMonth } = adminPostUsage(postQuotaUsage?.[0], quotas);
 
   // Fetch system logs for this user
   const { data: userLogs = [], isLoading: logsLoading } = useQuery({
@@ -742,11 +761,11 @@ export default function AdminUserDetail() {
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><FileText className="w-3 h-3" /> Posts/Month</p>
-                      <p className="font-medium">{(quotas as any).posts_this_month ?? 0} / {formatQuotaValue((quotas as any).max_posts_per_month)}</p>
+                      <p className="font-medium">{postsThisMonth} / {formatQuotaValue((quotas as any).max_posts_per_month)}</p>
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><Calendar className="w-3 h-3" /> Posts/Day</p>
-                      <p className="font-medium">{(quotas as any).posts_today ?? 0} / {formatQuotaValue((quotas as any).max_posts_per_day)}</p>
+                      <p className="font-medium">{postsToday} / {formatQuotaValue((quotas as any).max_posts_per_day)}</p>
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground flex items-center gap-1"><ImagePlus className="w-3 h-3" /> Uploads/Day</p>

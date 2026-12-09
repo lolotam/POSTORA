@@ -1,5 +1,6 @@
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import {
+  bulkRescheduleRefusalMessage,
   parsePostQuotaError,
   postQuotaRefusalCode,
   usePostQuotaMessages,
@@ -155,7 +156,8 @@ function CountdownTimer({ scheduledAt }: { scheduledAt: string }) {
 export default function ScheduledPosts() {
   const { t } = useTranslation("calendar");
   const { t: tInbox } = useTranslation("inbox");
-  const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
+  const quotaMessages = usePostQuotaMessages();
+  const { formatMessage: formatQuotaMessage } = quotaMessages;
   const [search, setSearch] = useState("");
   const [editPost, setEditPost] = useState<Post | null>(null);
   const [cancelPost, setCancelPost] = useState<Post | null>(null);
@@ -338,9 +340,16 @@ export default function ScheduledPosts() {
       if (error) {
         // The day the posts are moved to may be full. The refusal carries the
         // quota of that day, so the customer reads how much room it has left
-        // instead of a raw database sentence.
+        // instead of a raw database sentence. A refusal of a bulk move is
+        // worded as a bulk: the customer moved many posts, not one.
         const refusal = parsePostQuotaError(error);
-        if (refusal) throw new Error(formatQuotaMessage(refusal));
+        if (refusal) {
+          throw new Error(bulkRescheduleRefusalMessage(
+            refusal,
+            quotaMessages,
+            selectedPostIds.size,
+          ));
+        }
         throw error;
       }
 

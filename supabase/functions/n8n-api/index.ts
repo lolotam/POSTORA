@@ -97,10 +97,11 @@ import { toScheduleInstant } from "../_shared/scheduleInstant.ts";
 import {
   parsePostQuotaDbError,
   postQuotaResponseFields,
-  POST_RETRY_PENDING,
-  POST_SCHEDULE_IN_PAST,
-  TIKTOK_DAILY_CAP_EXCEEDED,
 } from "../_shared/postQuotaContract.ts";
+import {
+  quotaRefusalCode,
+  quotaRefusalStatus,
+} from "../_shared/quotaRefusal.ts";
 import {
   publishTiming,
   startsPublishInCreateCall,
@@ -2006,19 +2007,21 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     if (refusal) {
       // The database refused the post and said why. The answer carries the
       // same quota object every other route answers a refusal with, and the
-      // route-level code that names the refusal to the caller.
-      const status = refusal.code === POST_SCHEDULE_IN_PAST ? 400
-        : refusal.code === POST_RETRY_PENDING ? 409
-        : 429;
-      const errorCode = refusal.code === POST_SCHEDULE_IN_PAST ? 'SCHEDULED_AT_IN_PAST'
-        : refusal.code === POST_RETRY_PENDING ? 'POST_RETRY_PENDING'
-        : refusal.code === TIKTOK_DAILY_CAP_EXCEEDED ? 'TIKTOK_DAILY_CAP_EXCEEDED'
-        : 'POST_QUOTA_EXCEEDED';
+      // route-level code that names the refusal to the caller. The code and
+      // the status come from the one shared mapping, so this route cannot
+      // drift from the routes that answer the same refusal.
+      const status = quotaRefusalStatus(refusal.code);
+      const errorCode = quotaRefusalCode(refusal.code);
       const fields = postQuotaResponseFields(refusal.quota, {
         code: refusal.code,
         message: refusal.message,
       });
-      return createPostError(
+      // A refusal is a decision, not a fault, and the transaction that raised
+      // it rolled back: without one row of its own, this refusal would leave
+      // no trace at all.
+      return await refusePost(
+        supabase,
+        userId,
         corsHeaders,
         status,
         errorCode,

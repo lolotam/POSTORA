@@ -1,6 +1,7 @@
 import { z } from "npm:zod@3.23.8";
 import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
 import { quotaRefusalAnswer, readQuotaRefusal } from "../_shared/quotaRefusal.ts";
+import { TIKTOK_DAILY_CAP_EXCEEDED } from "../_shared/postQuotaContract.ts";
 
 const BodySchema = z.discriminatedUnion("mode", [
   z.object({ post_id: z.string().uuid(), mode: z.literal("retry_story"), result_id: z.string().uuid() }).strict(),
@@ -100,7 +101,15 @@ type ImmediatePublishOutcome =
   | {
     kind: "refused";
     code: "quota_exceeded" | "schedule_in_past" | "retry_pending";
+    /** The route-level code of the refusal. */
     errorCode: string;
+    /**
+     * The code of the contract, which names the window the database refused
+     * on. It is what the browser reads: a caller that only reads the code can
+     * tell a daily limit from a monthly one and from the TikTok cap of one
+     * account.
+     */
+    contractCode: string;
     quota: unknown;
   };
 
@@ -125,6 +134,7 @@ async function requestImmediatePublish(
       kind: "refused",
       code,
       errorCode: answer.code,
+      contractCode: refusal.code,
       quota: answer.quota,
     };
   }
@@ -145,12 +155,18 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
     }
     // The admission of a retry destination refused with the quota of the day
     // that is full. The browser shows the customer the limit it reached, so
-    // the refusal travels with the quota object.
+    // the refusal travels with the quota object AND with the code that names
+    // the window it refused on: a caller that only reads the code can tell a
+    // TikTok cap from a daily or a monthly limit.
     if (retry.reason === "tiktok_daily_cap") {
       return await refuse(deps, callerId, body.post_id, "quota_exceeded", {
+        code: TIKTOK_DAILY_CAP_EXCEEDED,
         quota: retry.quota ?? null,
       });
     }
+    // The other reasons are not quota refusals: they name a state of the post
+    // the caller can look at. They carry no code, so a caller that reads a
+    // code keeps the handling it has for a fault it does not recognise.
     return await refuse(deps, callerId, body.post_id, retry.reason);
   }
   // An existing server stamp is the authoritative acceptance. Reusing it
@@ -181,7 +197,7 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
     // (Appendix A r4805463559).
     if (requestedAt.code === "quota_exceeded") {
       return await refuse(deps, callerId, body.post_id, "quota_exceeded", {
-        code: requestedAt.errorCode,
+        code: requestedAt.contractCode,
         quota: requestedAt.quota,
       });
     }

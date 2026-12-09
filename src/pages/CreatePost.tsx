@@ -1257,9 +1257,18 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         if (acceptance.accepted === false) {
           completionStatus = "unconfirmed";
           if (acceptance.reason !== "error") clearPublishingPost(post.id);
+          // A refusal of the quota is a decision, not an unknown: the post will
+          // never publish, so the owner is told the limit they reached instead
+          // of a sentence about a request that could not be confirmed. The
+          // draft is NOT cleared here: the post row is already written, so
+          // the caption and the media of the composer stay available for the
+          // owner who wants to move the post to another day.
+          const quotaRefusal = acceptance.refusal ?? null;
           toast({
             title: t("toast.publishingIssueTitle", "Publishing issue"),
-            description: t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
+            description: quotaRefusal
+              ? formatQuotaMessage(quotaRefusal)
+              : t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
             variant: "destructive",
           });
         } else {

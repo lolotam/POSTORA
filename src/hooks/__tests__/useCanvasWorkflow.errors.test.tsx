@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { FunctionsHttpError } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 import {
   useCanvasWorkflow,
@@ -2104,6 +2105,40 @@ describe("Canvas pending publish reconciliation across remounts and branches", (
       });
     });
 
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("names the limit the owner reached when the quota refuses the publish handoff", async () => {
+    const store = mockPendingPostStore();
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json({
+        error: "quota_exceeded",
+        code: "POST_QUOTA_DAILY_EXCEEDED",
+        quota: {
+          allowed: false,
+          scope: "daily",
+          plan_name: "Pro",
+          daily: { limit: 30, used: 30, day: "2026-12-04" },
+          monthly: { limit: 900, used: 412, month: "2026-12" },
+          tiktok: [],
+        },
+      }, { status: 409 })),
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      const outcome = await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+      // A refusal of the quota is a decision, not a lost acknowledgement: the
+      // owner is told the limit they reached.
+      expect(outcome.status).toBe("failed");
+      expect(outcome.errors?.[0]).toContain("Daily limit reached");
+      expect(outcome.errors?.[0]).not.toContain("Could not confirm");
+    });
+
+    // The post row stays, so a later retry reconciles the same post instead of
+    // creating a second one.
     expect(store.postInserts).toHaveLength(1);
     expect(store.mediaInserts).toHaveLength(1);
   });

@@ -863,6 +863,36 @@ function reads the snapshot of its calling query, and the calling query of a
 waiter is the write that started before the competing transaction committed. The
 waiter therefore counts the day as it was before the lock was granted.
 
+**The TikTok daily cap of §4.8 has the same defect, on the same cause.** The cap
+counts the day of one connected account through
+`public.post_tiktok_daily_usage()`, and that function is `STABLE` as well, so a
+waiter that blocked for the quota lock counts the day of the account as it was
+before the competing transaction committed. The races suite therefore carries a
+case of its own for the cap, with the cap enabled and its limit at one, and the
+plan scopes of its user unlimited so that the cap of the account is the only
+limit that can refuse. It measures and reports, like the case of the plan
+scope, because the same part-of-the-runs behaviour cannot be asserted.
+
+**PR 1.1 carries the fix, and it carries all of it.** The decision is not to
+change the count of the admission but to change the volatility of the two
+functions it reads through, and to re-read the inputs of the rule after the
+lock is held:
+
+- `public.post_quota_usage` becomes `VOLATILE`, so a waiter counts the day
+  with a fresh snapshot instead of the snapshot of its calling query.
+- `public.post_tiktok_daily_usage` becomes `VOLATILE` as well (NF-001), so the
+  cap of §4.8 counts the day of the account the same fresh way.
+- `public.post_quota_mode()`, `public.post_tiktok_daily_cap_setting()`,
+  `public.post_quota_timezone()`, `public.effective_user_quotas()` and the
+  check `public.has_role(..., 'admin')` are re-read **after** the quota lock
+  is acquired (NF-003), so the rule that refuses the post is the rule that is
+  in force at the moment the post is admitted, and not the one that was in
+  force when the statement began.
+- The reservation case and the TikTok-cap case of
+  `supabase/tests/post_quota_reservation_races.sql` are then upgraded from the
+  diagnostic measurement to strict `ASSERT`s, and PR 1.1 is merged **before**
+  `PR 3a` and `PR 3b`, which are the pieces that turn the reservation mode on.
+
 **The consequence for the rollout:** the reservation mode must stay OFF until
 the admission counts the day with a fresh snapshot. The fix is a change of the
 schema of PR 1 (the count of the admission, or the volatility of

@@ -12,12 +12,20 @@
  * plan of the customer behind it, the counts, the timezone or a handle. So
  * the partner route uses the generic message and drops the quota object,
  * while the routes the customer calls themselves carry the quota.
+ *
+ * The STATUS is the one thing a route may change for the same refusal. The
+ * create and reschedule routes answer a limit that was reached with 429
+ * ("too many, come back later"), while `enqueue-post-publish` answers the
+ * same refusal with 409, because the request it was given was in conflict
+ * with the state of the account at that moment and not a request that may be
+ * repeated unchanged. The codes and the quota object are the same in both.
  */
 
 import {
   parsePostQuotaDbError,
   POST_RETRY_PENDING,
   POST_SCHEDULE_IN_PAST,
+  POST_TRANSITION_NOT_ALLOWED,
   TIKTOK_DAILY_CAP_EXCEEDED,
   type ParsedPostQuotaError,
   type PostQuota,
@@ -46,6 +54,11 @@ export function quotaRefusalCode(code: ParsedPostQuotaError["code"]): string {
       return "POST_RETRY_PENDING";
     case TIKTOK_DAILY_CAP_EXCEEDED:
       return "TIKTOK_DAILY_CAP_EXCEEDED";
+    case POST_TRANSITION_NOT_ALLOWED:
+      // A post that may no longer change state is NOT a limit that was
+      // reached: it keeps its own code, so a caller can tell "try again
+      // later" from "this post is closed".
+      return "POST_TRANSITION_NOT_ALLOWED";
     default:
       return "POST_QUOTA_EXCEEDED";
   }
@@ -57,6 +70,10 @@ export function quotaRefusalStatus(code: ParsedPostQuotaError["code"]): number {
     case POST_SCHEDULE_IN_PAST:
       return 400;
     case POST_RETRY_PENDING:
+      return 409;
+    case POST_TRANSITION_NOT_ALLOWED:
+      // 409 and not 429: the limit was not reached, the request conflicts
+      // with the state of the post, and repeating it will not help.
       return 409;
     default:
       return 429;
@@ -110,6 +127,8 @@ export function genericQuotaMessage(code: ParsedPostQuotaError["code"]): string 
       return "This post is already being retried. Wait for it to finish before changing it.";
     case TIKTOK_DAILY_CAP_EXCEEDED:
       return "The daily limit of one of the TikTok accounts was reached for that day.";
+    case POST_TRANSITION_NOT_ALLOWED:
+      return "This post can no longer be changed.";
     default:
       return "The daily or monthly post limit was reached. The post was not created.";
   }

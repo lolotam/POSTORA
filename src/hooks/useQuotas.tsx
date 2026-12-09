@@ -504,7 +504,12 @@ export function useQuotas(publishAt?: string | null, excludePostId?: string | nu
     return {
       profiles: profilesResult.count || 0,
       socialAccounts: accountsResult.count || 0,
-      postsUsed: quota?.posts_this_month || 0,
+      // The count of the month comes from the DATABASE, through the hint: the
+      // days of the post quota are counted on the publish day in the zone of
+      // the account, and `user_quotas.posts_this_month` counted the day of
+      // the CREATION in the zone of the BROWSER. The column is the fallback
+      // for a hint that could not be read.
+      postsUsed: postQuota?.monthly?.used ?? quota?.posts_this_month ?? 0,
     };
   };
 

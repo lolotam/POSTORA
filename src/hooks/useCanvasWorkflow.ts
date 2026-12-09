@@ -1238,9 +1238,28 @@ export function useCanvasWorkflow() {
       // A handoff that timed out is not a refusal: the durable request may
       // still run, so it is treated like a lost acknowledgement.
       const reconciledAcceptance = reconciledHandoff.timedOut === true
-        ? { accepted: false as const, reason: "error" as const }
+        ? { accepted: false as const, reason: "error" as const, refusal: undefined }
         : reconciledHandoff.value;
       if (reconciledAcceptance.accepted === false) {
+        // A deterministic refusal of the quota is a decision, not an unknown:
+        // the publish will never happen, so the owner is told the limit they
+        // reached. The attempt is still kept reconcilable, so a later retry
+        // picks the same post up instead of creating a second one.
+        const refusal = reconciledAcceptance.refusal ?? null;
+        if (refusal) {
+          const quotaMessage = formatQuotaMessage(refusal);
+          markAttemptUnknown(params.lease, {
+            postId: params.existingPost.id,
+            mediaFileIds: params.lease.submission.mediaFileIds,
+            identity: params.identity,
+          });
+          settleAttempt(params.lease, {
+            outcome: "failed_confirmed",
+            errorMessage: quotaMessage,
+            result: { status: "failed", errors: [quotaMessage] },
+          });
+          throw new Error(quotaMessage);
+        }
         // The publish request was not confirmed, so the retry identity is kept
         // and the next retry reconciles the same post.
         const unconfirmedMessage = t(
@@ -1395,9 +1414,28 @@ export function useCanvasWorkflow() {
     // A handoff that timed out is not a refusal: the durable request may still
     // run, so it is treated like a lost acknowledgement.
     const acceptance = handoff.timedOut === true
-      ? { accepted: false as const, reason: "error" as const }
+      ? { accepted: false as const, reason: "error" as const, refusal: undefined }
       : handoff.value;
     if (acceptance.accepted === false) {
+      // A deterministic refusal of the quota is a decision, not an unknown:
+      // the publish will never happen, so the owner is told the limit they
+      // reached. The attempt is still kept reconcilable, so a later retry
+      // picks the same post up instead of creating a second one.
+      const refusal = acceptance.refusal ?? null;
+      if (refusal) {
+        const quotaMessage = formatQuotaMessage(refusal);
+        markAttemptUnknown(params.lease, {
+          postId,
+          mediaFileIds: params.mediaFileIds,
+          identity: params.identity,
+        });
+        settleAttempt(params.lease, {
+          outcome: "failed_confirmed",
+          errorMessage: quotaMessage,
+          result: { status: "failed", errors: [quotaMessage] },
+        });
+        throw new Error(quotaMessage);
+      }
       // The publish request was not confirmed, so the pending submission is
       // kept and the next retry reconciles the same post.
       const unconfirmedMessage = t(

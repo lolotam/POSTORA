@@ -14,6 +14,7 @@ import {
   POST_QUOTA_MONTHLY_EXCEEDED,
   POST_RETRY_PENDING,
   POST_SCHEDULE_IN_PAST,
+  POST_TRANSITION_NOT_ALLOWED,
   TIKTOK_DAILY_CAP_EXCEEDED,
 } from "./postQuotaContract.ts";
 
@@ -91,6 +92,35 @@ test("the generic message of the TikTok cap names no handle", () => {
 test("the generic message of a past schedule and of a queued retry says what to do", () => {
   assert.ok(genericQuotaMessage(POST_SCHEDULE_IN_PAST).includes("future"));
   assert.ok(genericQuotaMessage(POST_RETRY_PENDING).includes("retried"));
+});
+
+test("a post that may no longer change state is not answered as a limit that was reached", () => {
+  assert.equal(quotaRefusalCode(POST_TRANSITION_NOT_ALLOWED), "POST_TRANSITION_NOT_ALLOWED");
+  assert.equal(quotaRefusalStatus(POST_TRANSITION_NOT_ALLOWED), 409);
+  assert.equal(genericQuotaMessage(POST_TRANSITION_NOT_ALLOWED), "This post can no longer be changed.");
+});
+
+test("the route the customer calls answers a transition refusal with 409 and its own code", () => {
+  const parsed = readQuotaRefusal(
+    refusal("POST_TRANSITION_NOT_ALLOWED: the post may not change state."),
+  );
+  assert.ok(parsed);
+  const answer = quotaRefusalAnswer(parsed);
+  assert.equal(answer.status, 409);
+  assert.equal(answer.code, "POST_TRANSITION_NOT_ALLOWED");
+  assert.ok(answer.message.includes("may not change state"));
+});
+
+test("the partner is told the post is closed, and nothing about the account behind it", () => {
+  const parsed = readQuotaRefusal(
+    refusal("POST_TRANSITION_NOT_ALLOWED: the post may not change state."),
+  );
+  assert.ok(parsed);
+  const answer = genericQuotaRefusalAnswer(parsed);
+  assert.equal(answer.status, 409);
+  assert.equal(answer.code, "POST_TRANSITION_NOT_ALLOWED");
+  assert.equal(answer.quota, null);
+  assert.equal(answer.message, "This post can no longer be changed.");
 });
 
 test("an error that names no refusal is not a refusal", () => {

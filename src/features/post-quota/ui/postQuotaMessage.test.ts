@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import {
+  bulkRescheduleRefusalMessage,
   formatPostQuotaBulkMessage,
   formatPostQuotaHint,
   formatPostQuotaMessage,
@@ -19,6 +20,7 @@ import {
   POST_TRANSITION_NOT_ALLOWED,
   TIKTOK_DAILY_CAP_EXCEEDED,
   type PostQuota,
+  type PostQuotaError,
 } from '../domain/postQuota';
 
 /**
@@ -110,6 +112,27 @@ describe('formatPostQuotaMessage', () => {
     expect(message).toContain('December');
   });
 
+  it('says the days are counted in UTC when the account has no zone of its own', () => {
+    // The database falls back to UTC for an account without a zone, and says
+    // so in `timezone_source`. UTC is a zone the runtime knows, so the note
+    // has to come from the source and not from the zone.
+    const message = formatPostQuotaMessage(t, {
+      code: POST_QUOTA_DAILY_EXCEEDED,
+      message: null,
+      quota: quota({ timezone: 'UTC', timezone_source: 'default' }),
+    });
+    expect(message).toContain('Days are counted in UTC');
+  });
+
+  it('says nothing about the zone when the account has one of its own', () => {
+    const message = formatPostQuotaMessage(t, {
+      code: POST_QUOTA_DAILY_EXCEEDED,
+      message: null,
+      quota: quota({ timezone: 'UTC', timezone_source: 'profile' }),
+    });
+    expect(message).not.toContain('Days are counted in UTC');
+  });
+
   it('names the handle of the TikTok account', () => {
     const message = formatPostQuotaMessage(t, {
       code: TIKTOK_DAILY_CAP_EXCEEDED,
@@ -197,11 +220,130 @@ describe('the hint of a day', () => {
   });
 });
 
+describe('a day of an unlimited plan', () => {
+  it('is never full, not even when the server sends the limit -1', () => {
+    // The Business plan is unlimited: the server sends limit -1 for it.
+    expect(quotaDayLooksFull(quota({ unlimited: true, daily: { limit: -1, used: 0, day: '2026-12-04' } }))).toBe(false);
+    expect(quotaDayLooksFull(quota({ unlimited: true, daily: { limit: -1, used: 30, day: '2026-12-04' } }))).toBe(false);
+  });
+
+  it('is never full for an admin on a finite plan either', () => {
+    // The admin override is unlimited, and the server sends the limit of the
+    // plan beside `unlimited: true`.
+    expect(quotaDayLooksFull(quota({ unlimited: true, daily: { limit: 5, used: 5, day: '2026-12-04' } }))).toBe(false);
+  });
+
+  it('is never full on a raw negative limit, even without the unlimited flag', () => {
+    expect(quotaDayLooksFull(quota({ unlimited: false, daily: { limit: -1, used: 10, day: '2026-12-04' } }))).toBe(false);
+  });
+
+  it('is still full when the plan is finite and the day is used up', () => {
+    expect(quotaDayLooksFull(quota({ unlimited: false, daily: { limit: 5, used: 5, day: '2026-12-04' } }))).toBe(true);
+    expect(quotaDayLooksFull(quota({ unlimited: false, daily: { limit: 5, used: 4, day: '2026-12-04' } }))).toBe(false);
+  });
+});
+
+describe('bulkRescheduleRefusalMessage', () => {
+  // A bulk move of many posts is refused as a whole, so the customer reads a
+  // sentence about the BULK: how many posts were selected and how much room
+  // the day has left.
+  const messages = {
+    formatMessage: vi.fn(() => 'single sentence'),
+    formatBulk: vi.fn(() => 'bulk sentence'),
+  };
+
+  beforeEach(() => {
+    messages.formatMessage.mockClear();
+    messages.formatBulk.mockClear();
+  });
+
+  it('words a refusal of the day as a bulk, with the count of the server', () => {
+    const refusal: PostQuotaError = {
+      code: POST_QUOTA_DAILY_EXCEEDED,
+      message: null,
+      quota: quota({ requested: 12 }),
+    };
+
+    const message = bulkRescheduleRefusalMessage(refusal, messages, 12);
+
+    expect(message).toBe('bulk sentence');
+    expect(messages.formatBulk).toHaveBeenCalledWith(refusal.quota, 12);
+    expect(messages.formatMessage).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the selection when the refusal carries no count', () => {
+    const refusal: PostQuotaError = {
+      code: POST_QUOTA_DAILY_EXCEEDED,
+      message: null,
+      quota: quota({ requested: null }),
+    };
+
+    bulkRescheduleRefusalMessage(refusal, messages, 12);
+
+    expect(messages.formatBulk).toHaveBeenCalledWith(refusal.quota, 12);
+  });
+
+  it('asks for one post when a single post was selected', () => {
+    const refusal: PostQuotaError = {
+      code: POST_QUOTA_DAILY_EXCEEDED,
+      message: null,
+      quota: quota({ requested: null }),
+    };
+
+    bulkRescheduleRefusalMessage(refusal, messages, 1);
+
+    expect(messages.formatBulk).toHaveBeenCalledWith(refusal.quota, 1);
+  });
+
+  it('keeps the sentence of a single post for every other refusal', () => {
+    const monthly: PostQuotaError = { code: POST_QUOTA_MONTHLY_EXCEEDED, message: null, quota: quota({ scope: 'monthly' }) };
+    const tiktok: PostQuotaError = { code: TIKTOK_DAILY_CAP_EXCEEDED, message: null, quota: quota({ scope: 'tiktok_daily' }) };
+    const withoutQuota: PostQuotaError = { code: POST_QUOTA_DAILY_EXCEEDED, message: null, quota: null };
+    const withoutDay: PostQuotaError = { code: POST_QUOTA_DAILY_EXCEEDED, message: null, quota: quota({ daily: null }) };
+
+    for (const refusal of [monthly, tiktok, withoutQuota, withoutDay]) {
+      expect(bulkRescheduleRefusalMessage(refusal, messages, 12)).toBe('single sentence');
+    }
+
+    expect(messages.formatMessage).toHaveBeenCalledTimes(4);
+    expect(messages.formatBulk).not.toHaveBeenCalled();
+  });
+});
+
 describe('formatPostQuotaBulkMessage', () => {
   it('names the requested count, the room and the limit', () => {
     const message = formatPostQuotaBulkMessage(t, quota({ daily: { limit: 30, used: 25, day: '2026-12-04' } }), 10);
     expect(message).toContain('10');
     expect(message).toContain('5');
     expect(message).toContain('30');
+  });
+
+  it('never claims there is no room on an unlimited plan', () => {
+    const business = formatPostQuotaBulkMessage(
+      t,
+      quota({ unlimited: true, daily: { limit: -1, used: 0, day: '2026-12-04' } }),
+      12,
+    );
+    expect(business).not.toContain('room for 0 more');
+    // The limit is the one the server sent, not a number of its own.
+    expect(business).toContain('limit -1');
+  });
+
+  it('never claims there is no room on a raw negative limit', () => {
+    const message = formatPostQuotaBulkMessage(
+      t,
+      quota({ unlimited: false, daily: { limit: -1, used: 10, day: '2026-12-04' } }),
+      12,
+    );
+    expect(message).not.toContain('room for 0 more');
+  });
+
+  it('never claims there is no room for an admin on a finite plan', () => {
+    const message = formatPostQuotaBulkMessage(
+      t,
+      quota({ unlimited: true, daily: { limit: 5, used: 5, day: '2026-12-04' } }),
+      12,
+    );
+    expect(message).not.toContain('room for 0 more');
   });
 });

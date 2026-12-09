@@ -195,6 +195,11 @@ export function formatPostQuotaMessage(
         used: String(daily.used ?? ""),
         day: formatQuotaDate(daily.day, timezone, locale),
       };
+      // The days are counted in the zone of the account. An account with no
+      // zone of its own is counted in UTC, and the database says so in
+      // `timezone_source`; a zone the runtime rejects is UTC as well. Either
+      // way the customer is told that the days are counted in UTC.
+      const showUtcNote = quota?.timezone_source === "default" || !isKnownTimezone(timezone);
       // A limit that came from the account rather than from the plan says
       // "your account", not "your plan": the customer of an account on a
       // shared plan does not have a plan. A limit with no plan named at all
@@ -202,7 +207,7 @@ export function formatPostQuotaMessage(
       const base = quota?.limit_source === "override" || !plan
         ? fill(t("post:postQuotaDailyOverride", POST_QUOTA_COPY.postQuotaDailyOverride), values)
         : fill(t("post:postQuotaDaily", POST_QUOTA_COPY.postQuotaDaily), { ...values, plan });
-      return withTimezoneNote(t, base, isKnownTimezone(timezone));
+      return withTimezoneNote(t, base, !showUtcNote);
     }
     case POST_QUOTA_MONTHLY_EXCEEDED: {
       const monthly = quota?.monthly;
@@ -215,10 +220,14 @@ export function formatPostQuotaMessage(
         month: formatQuotaMonth(monthly.month, locale),
         resetsAt: formatQuotaDate(monthly.resets_at, timezone, locale),
       };
+      // The months are counted in the zone of the account: an account with no
+      // zone of its own is counted in UTC, and a zone the runtime rejects is
+      // UTC as well.
+      const showUtcNote = quota?.timezone_source === "default" || !isKnownTimezone(timezone);
       const base = quota?.limit_source === "override" || !plan
         ? fill(t("post:postQuotaMonthlyOverride", POST_QUOTA_COPY.postQuotaMonthlyOverride), values)
         : fill(t("post:postQuotaMonthly", POST_QUOTA_COPY.postQuotaMonthly), { ...values, plan });
-      return withTimezoneNote(t, base, isKnownTimezone(timezone));
+      return withTimezoneNote(t, base, !showUtcNote);
     }
     case TIKTOK_DAILY_CAP_EXCEEDED: {
       const timezone = quotaTimezone(quota);
@@ -296,7 +305,14 @@ export function formatPostQuotaBulkMessage(
   const daily = quota?.daily;
   const limit = daily?.limit;
   const used = daily?.used;
-  const room = typeof limit === "number" && typeof used === "number" ? Math.max(0, limit - used) : null;
+  // An unlimited plan has no limit to reach, and the database sends -1 for
+  // it. An admin on a finite plan is unlimited too, and the database sends
+  // the plan's limit beside `unlimited: true`. Neither has a finite room, so
+  // the room is unknown and the limit is shown as the server sent it.
+  const unlimited = quota?.unlimited === true || (typeof limit === "number" && limit < 0);
+  const room = !unlimited && typeof limit === "number" && typeof used === "number"
+    ? Math.max(0, limit - used)
+    : null;
   return fill(t("post:postQuotaDailyBulk", POST_QUOTA_COPY.postQuotaDailyBulk), {
     requested: String(requested),
     room: String(room ?? ""),
@@ -315,7 +331,12 @@ export function formatPostQuotaBulkMessage(
 export function quotaDayLooksFull(quota: PostQuota | null): boolean {
   const daily = quota?.daily;
   if (!daily) return false;
-  if (typeof daily.limit !== "number" || typeof daily.used !== "number") return false;
+  // An unlimited plan has no limit to reach: the database sends -1 for it.
+  // An admin on a finite plan is unlimited too, and the database sends the
+  // plan's limit beside `unlimited: true`. Neither day is ever full.
+  if (quota?.unlimited === true) return false;
+  if (typeof daily.limit !== "number" || daily.limit < 0) return false;
+  if (typeof daily.used !== "number") return false;
   return daily.used >= daily.limit;
 }
 
@@ -330,6 +351,29 @@ export interface PostQuotaMessages {
   formatMessage: (error: PostQuotaError) => string;
   formatHint: () => string;
   formatBulk: (quota: PostQuota | null, requested: number) => string;
+}
+
+/**
+ * The sentence of a refused BULK move of posts.
+ *
+ * A bulk move of many posts is refused as a whole, so the customer reads a
+ * sentence about the bulk: how many posts were selected and how much room
+ * the day has left. Every other refusal (a single post, the month, the TikTok
+ * cap) keeps the sentence of a single post.
+ */
+export function bulkRescheduleRefusalMessage(
+  refusal: PostQuotaError,
+  messages: Pick<PostQuotaMessages, "formatMessage" | "formatBulk">,
+  selectedCount: number,
+): string {
+  if (refusal.code === POST_QUOTA_DAILY_EXCEEDED && refusal.quota?.daily) {
+    // The server counts the posts the request tried to move; the selection is
+    // the fallback when the refusal carries no count of its own.
+    const requested = refusal.quota.requested
+      ?? (selectedCount > 1 ? selectedCount : 1);
+    return messages.formatBulk(refusal.quota, requested);
+  }
+  return messages.formatMessage(refusal);
 }
 
 export function usePostQuotaMessages(): PostQuotaMessages {

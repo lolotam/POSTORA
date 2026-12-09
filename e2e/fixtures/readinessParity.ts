@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import type { OwnerAnalyticsReadiness } from "../../supabase/functions/_shared/ownerAnalyticsReadiness";
+import type { OwnerAnalyticsReadiness } from "../../supabase/functions/_shared/ownerAnalyticsReadiness.ts";
 
 /** Readiness is observed and audited per request; saved evidence must still match. */
 export function readinessParity<T extends Partial<OwnerAnalyticsReadiness> & { generatedAt: string }>(report: T): T {

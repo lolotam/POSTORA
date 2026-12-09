@@ -8,6 +8,7 @@ import {
   POST_QUOTA_MONTHLY_EXCEEDED,
   POST_RETRY_PENDING,
   POST_SCHEDULE_IN_PAST,
+  POST_TRANSITION_NOT_ALLOWED,
   TIKTOK_DAILY_CAP_EXCEEDED,
 } from '../domain/postQuota';
 
@@ -140,6 +141,46 @@ describe('parsePostQuotaResponse', () => {
       quota: DETAIL,
     });
     expect(parsed?.quota?.daily?.day).toBe('2026-12-04');
+  });
+
+  it('reads the generic code with the window the quota names', () => {
+    // One code names the day, the month or the TikTok cap of one account
+    // without saying which. The quota beside it says which, and the refusal
+    // is read as the limit the customer actually reached.
+    const monthly = parsePostQuotaResponse({
+      code: 'POST_QUOTA_EXCEEDED',
+      error: 'full',
+      quota: { ...DETAIL, scope: 'monthly' },
+    });
+    expect(monthly?.code).toBe(POST_QUOTA_MONTHLY_EXCEEDED);
+
+    const cap = parsePostQuotaResponse({
+      code: 'POST_QUOTA_EXCEEDED',
+      error: 'full',
+      quota: { ...DETAIL, scope: 'tiktok_daily' },
+    });
+    expect(cap?.code).toBe(TIKTOK_DAILY_CAP_EXCEEDED);
+
+    const daily = parsePostQuotaResponse({
+      code: 'POST_QUOTA_EXCEEDED',
+      error: 'full',
+      quota: { ...DETAIL, scope: 'daily' },
+    });
+    expect(daily?.code).toBe(POST_QUOTA_DAILY_EXCEEDED);
+  });
+
+  it('reads the exact code of the contract without asking the quota', () => {
+    expect(parsePostQuotaResponse({ code: 'POST_QUOTA_DAILY_EXCEEDED', error: 'full' })?.code)
+      .toBe(POST_QUOTA_DAILY_EXCEEDED);
+    expect(parsePostQuotaResponse({ code: 'POST_QUOTA_MONTHLY_EXCEEDED', error: 'full' })?.code)
+      .toBe(POST_QUOTA_MONTHLY_EXCEEDED);
+    expect(parsePostQuotaResponse({ code: 'TIKTOK_DAILY_CAP_EXCEEDED', error: 'cap' })?.code)
+      .toBe(TIKTOK_DAILY_CAP_EXCEEDED);
+  });
+
+  it('reads a post that may no longer change state', () => {
+    expect(parsePostQuotaResponse({ code: 'POST_TRANSITION_NOT_ALLOWED', error: 'closed' })?.code)
+      .toBe(POST_TRANSITION_NOT_ALLOWED);
   });
 
   it('answers nothing for a body with no code', () => {

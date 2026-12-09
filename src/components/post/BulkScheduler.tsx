@@ -76,7 +76,15 @@ export function BulkScheduler() {
   const requestedOnDay = firstPendingAt && quotaZone
     ? pendingPosts.filter((post) => quotaDayKey(post.scheduled_at, quotaZone) === quotaDayKey(firstPendingAt, quotaZone)).length
     : 0;
-  const roomOnDay = typeof postQuota?.daily?.limit === "number" && typeof postQuota?.daily?.used === "number"
+  // An unlimited plan has no limit to reach, and the server sends -1 for it.
+  // An admin on a finite plan is unlimited too, and the server sends the
+  // plan's limit beside `unlimited: true`. Neither day has a known room, so
+  // the banner below is skipped instead of claiming there is no room left.
+  const unlimitedDay = postQuota?.unlimited === true
+    || (typeof postQuota?.daily?.limit === "number" && postQuota.daily.limit < 0);
+  const roomOnDay = !unlimitedDay
+    && typeof postQuota?.daily?.limit === "number"
+    && typeof postQuota?.daily?.used === "number"
     ? Math.max(0, postQuota.daily.limit - postQuota.daily.used)
     : null;
 
@@ -346,7 +354,7 @@ export function BulkScheduler() {
             </p>
           </div>
 
-          {roomOnDay !== null && requestedOnDay > roomOnDay && (
+          {!unlimitedDay && roomOnDay !== null && requestedOnDay > roomOnDay && (
             <p
               role="status"
               data-testid="post-quota-bulk-hint"

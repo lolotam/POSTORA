@@ -1221,6 +1221,123 @@ Deno.test("a reschedule of a post that is being published to TikTok is a 409, no
   );
 });
 
+// The quota object the database sends with a refusal of section 4.9. The
+// details of the error carry it as jsonb, exactly as PostgREST hands it over.
+function quotaRefusalDetails(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    allowed: false,
+    mode: "reservation",
+    scope: "daily",
+    unlimited: false,
+    plan_slug: "pro",
+    plan_name: "Pro",
+    limit_source: "plan",
+    timezone: "Asia/Kuwait",
+    timezone_source: "profile",
+    requested: 1,
+    daily: { limit: 30, used: 30, day: "2026-12-04", resets_at: "2026-12-04T21:00:00Z" },
+    monthly: { limit: 900, used: 412, month: "2026-12", resets_at: "2026-12-31T21:00:00Z" },
+    tiktok: [],
+    ...overrides,
+  });
+}
+
+// A reschedule the database refuses on purpose: the row is read first, and
+// the RPC that would move it raises the refusal.
+function queueRefusedReschedule(
+  db: FakeSupabase,
+  refusal: { code: string; message: string; details: string },
+): void {
+  db.queue("posts", {
+    data: {
+      id: POST,
+      status: "scheduled",
+      scheduled_at: "2026-10-22T12:00:00.000Z",
+      metadata: null,
+    },
+    error: null,
+  });
+  db.queueRpc(RESCHEDULE_RPC, {
+    data: null,
+    error: {
+      message: `${refusal.code}: ${refusal.message}`,
+      code: "P0001",
+      details: refusal.details,
+    },
+  });
+}
+
+Deno.test("a reschedule the daily quota refuses is a 429 that carries the quota", async () => {
+  const db = new FakeSupabase();
+  queueRefusedReschedule(db, {
+    code: "POST_QUOTA_DAILY_EXCEEDED",
+    message: "Daily post limit reached for 2026-12-04.",
+    details: quotaRefusalDetails(),
+  });
+  const result = await reschedulePost(depsFor(db, noNetwork()), USER, {
+    post_id: POST,
+    scheduled_at: "2026-12-01T10:00:00Z",
+  });
+  // A refusal is a decision, not a fault: it is answered with the status of
+  // the refusal and never with a 500.
+  assertEquals(result.status, 429);
+  assertEquals(errorCode(result), "POST_QUOTA_EXCEEDED");
+  const failure = result.body.error as { message?: string; details?: { daily?: { limit?: number; used?: number } } };
+  assertEquals(failure.details?.daily?.limit, 30);
+  assertEquals(failure.details?.daily?.used, 30);
+  // The refusal leaves a durable row behind: a refusal nobody watched still
+  // has to leave a trace.
+  const rows = callsFor(db, "system_logs", "insert");
+  assertEquals(rows.length, 1);
+  assertEquals((rows[0].payload as { metadata: { code: string } }).metadata.code, "POST_QUOTA_EXCEEDED");
+});
+
+Deno.test("a reschedule the TikTok daily cap refuses keeps its own code", async () => {
+  const db = new FakeSupabase();
+  queueRefusedReschedule(db, {
+    code: "TIKTOK_DAILY_CAP_EXCEEDED",
+    message: "The TikTok daily limit of one of the accounts is full for that day.",
+    details: quotaRefusalDetails({
+      scope: "tiktok_daily",
+      account_handle: "mybrand",
+      limit: 10,
+      used: 10,
+      day: "2026-12-04",
+    }),
+  });
+  const result = await reschedulePost(depsFor(db, noNetwork()), USER, {
+    post_id: POST,
+    scheduled_at: "2026-12-01T10:00:00Z",
+  });
+  assertEquals(result.status, 429);
+  assertEquals(errorCode(result), "TIKTOK_DAILY_CAP_EXCEEDED");
+  const failure = result.body.error as { details?: { account_handle?: string } };
+  assertEquals(failure.details?.account_handle, "mybrand");
+  const rows = callsFor(db, "system_logs", "insert");
+  assertEquals(rows.length, 1);
+  assertEquals((rows[0].payload as { metadata: { code: string } }).metadata.code, "TIKTOK_DAILY_CAP_EXCEEDED");
+});
+
+Deno.test("a reschedule of a post that may no longer change state is a 409, not a quota refusal", async () => {
+  const db = new FakeSupabase();
+  queueRefusedReschedule(db, {
+    code: "POST_TRANSITION_NOT_ALLOWED",
+    message: "The post may not change state.",
+    details: quotaRefusalDetails({ scope: null }),
+  });
+  const result = await reschedulePost(depsFor(db, noNetwork()), USER, {
+    post_id: POST,
+    scheduled_at: "2026-12-01T10:00:00Z",
+  });
+  // A post that may no longer change is not a limit that was reached: it is a
+  // conflict with the state of the post.
+  assertEquals(result.status, 409);
+  assertEquals(errorCode(result), "POST_TRANSITION_NOT_ALLOWED");
+  const rows = callsFor(db, "system_logs", "insert");
+  assertEquals(rows.length, 1);
+  assertEquals((rows[0].payload as { metadata: { code: string } }).metadata.code, "POST_TRANSITION_NOT_ALLOWED");
+});
+
 Deno.test("a reschedule with a padded post id queries the trimmed id", async () => {
   const db = new FakeSupabase();
   db.queue("posts", {

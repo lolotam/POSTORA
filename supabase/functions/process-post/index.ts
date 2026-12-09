@@ -127,6 +127,9 @@ import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
   claimPostForProcessing,
+  CLAIM_INVALID_EXPECTATION_MESSAGE,
+  CLAIM_INVALID_SCHEDULE_MESSAGE,
+  CLAIM_UNAVAILABLE_MESSAGE,
   type PostProcessingClaim,
   type PostProcessingClaimSnapshot,
 } from "../_shared/postProcessingClaim.ts";
@@ -4034,7 +4037,7 @@ export async function handleProcessPostRequest(
     // here, before any provider is touched and before any row is written.
     let claim: PostProcessingClaim;
     if (resume) {
-      claim = { claimed: true, error: null, reason: null, processingStartedAt: null, snapshot: null };
+      claim = { claimed: true, error: null, invalidExpectation: null, reason: null, processingStartedAt: null, snapshot: null };
     } else if (actionClaimId) {
       const actionClaim = await claimPostForActionProcessing(supabase, {
         postId: post_id,
@@ -4049,7 +4052,7 @@ export async function handleProcessPostRequest(
           metadata: { event: "action_processing_claim_unavailable", post_id },
         });
         if (logError) console.error("Agent processing claim log failed:", logError);
-        return createErrorResponse(`Could not claim post for processing: ${actionClaim.error}`, 500);
+        return createErrorResponse(CLAIM_UNAVAILABLE_MESSAGE, 500);
       }
       if (!actionClaim.claimed) {
         // A refusal of the ADMISSION of a retry destination is a quota
@@ -4090,6 +4093,7 @@ export async function handleProcessPostRequest(
       claim = {
         claimed: true,
         error: null,
+        invalidExpectation: null,
         reason: null,
         processingStartedAt: actionClaim.processingStartedAt,
         snapshot: actionClaim.snapshot,
@@ -4104,7 +4108,17 @@ export async function handleProcessPostRequest(
         metadata: { event: "post_processing_claim_refused", post_id },
       });
       if (logError) console.error("Post processing claim refusal log failed:", logError);
-      return createErrorResponse(`Could not claim post for processing: ${claim.error}`, 500);
+      // The reason of the failure is in the server-side log. The body of the
+      // answer is a fixed sentence, so the text of the database never reaches
+      // the caller.
+      return createErrorResponse(
+        claim.invalidExpectation === "scheduled_at"
+          ? CLAIM_INVALID_SCHEDULE_MESSAGE
+          : claim.invalidExpectation === "publish_requested_at"
+          ? CLAIM_INVALID_EXPECTATION_MESSAGE
+          : CLAIM_UNAVAILABLE_MESSAGE,
+        claim.invalidExpectation ? 400 : 500,
+      );
     }
     if (!claim.claimed) {
       console.log("Declining publish: the post was rescheduled, or another scheduler run already claimed it", {
@@ -4287,6 +4301,12 @@ export async function handleProcessPostRequest(
         {
           platforms: platformsToPost,
           metadata: effectiveMetadata,
+          // The EFFECTIVE selection is the one the accounts above were read
+          // with. A platform override or a retry names its own accounts, and
+          // the metadata of the row still carries the selection the owner
+          // made when the post was written: filtering the accounts against
+          // THAT one would drop every account the override had just named.
+          selectedAccountIds,
           tiktok_reserved_account_ids: snapshot.tiktokReservedAccountIds,
           tiktok_allowlist_enforced: true,
         },

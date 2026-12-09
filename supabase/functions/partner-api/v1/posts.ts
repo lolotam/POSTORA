@@ -373,6 +373,11 @@ export async function createPost(
       if (answer.code === "SCHEDULED_AT_IN_PAST") {
         return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
       }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
       return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
     }
     console.error(`[partner-api] post create failed (request ${requestId}):`, createError);
@@ -501,6 +506,11 @@ export async function schedulePost(
           message: "The post is being retried; it cannot be rescheduled until the retry has finished",
         });
       }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
+      }
       return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
     }
     console.error(`[partner-api] post schedule failed (request ${requestId}):`, error);
@@ -562,6 +572,11 @@ export async function unschedulePost(
         return v1ErrorResponse("invalid_request", requestId, {
           message: "The post is being retried; it cannot be unscheduled until the retry has finished",
         });
+      }
+      if (answer.code === "POST_TRANSITION_NOT_ALLOWED") {
+        // The post may no longer change state. That is not a limit that was
+        // reached, so it is not answered as a quota.
+        return v1ErrorResponse("invalid_request", requestId, { message: answer.message });
       }
       return v1ErrorResponse("quota_exceeded", requestId, { message: answer.message });
     }

@@ -288,7 +288,7 @@ print(response.json())`} />
               </div>
               <div className="mt-3">
                 <Callout tone="warning" title="Post limits">
-                  The daily and monthly limits belong to the workspace owner, and they are counted on the day the post <strong>publishes</strong>, in the timezone of the account. A post that reaches them is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">POST_QUOTA_EXCEEDED</code> (429), and the answer carries the quota of the day that is full.
+                  The daily and monthly limits belong to the workspace owner, and they are counted on the day the post <strong>publishes</strong>, in the timezone of the account. A post that reaches them is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">POST_QUOTA_EXCEEDED</code> (429), and the answer carries the quota of the day that is full. A TikTok account has a daily limit of its own, and a post that reaches it is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">TIKTOK_DAILY_CAP_EXCEEDED</code> (429).
                 </Callout>
               </div>
             </section>
@@ -494,7 +494,7 @@ print(response.json())`} />
               </div>
               <div className="mt-3">
                 <Callout tone="warning" title="A time in the past">
-                  A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come is <strong>not</strong> an immediate publish: the post keeps that schedule and the sweep publishes it. Moving a post that is already scheduled to a time in the past is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">SCHEDULED_AT_IN_PAST</code> (400).
+                  A <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">scheduled_at</code> that has already come is <strong>not</strong> an immediate publish: the post keeps that schedule and the sweep publishes it. Moving a post that is already scheduled to a time in the past is refused with <code className="text-xs bg-secondary px-1.5 py-0.5 rounded">SCHEDULED_AT_IN_PAST</code> (400), and the rule is per channel: this API and the MCP tool refuse <strong>any</strong> target that has already come, however close it is, while the routes that write the schedule directly accept a target that is less than <strong>five minutes</strong> in the past, and the post publishes on its next sweep.
                 </Callout>
               </div>
             </section>

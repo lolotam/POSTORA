@@ -76,6 +76,14 @@ export interface PostProcessingClaim {
   claimed: boolean;
   error: string | null;
   /**
+   * Which expectation was malformed, when one was.
+   *
+   * A malformed expectation is the caller's mistake, not a fault of the
+   * service, so it is answered with the 400 the caller can act on and not
+   * with the 500 of an unavailable database.
+   */
+  invalidExpectation: "publish_requested_at" | "scheduled_at" | null;
+  /**
    * Why the claim was refused, in the vocabulary of the database.
    *
    * The database writes the refusal row itself, in the same transaction as
@@ -87,6 +95,43 @@ export interface PostProcessingClaim {
   processingStartedAt: string | null;
   /** The row as the claim saw it. Empty when the claim was refused. */
   snapshot: PostProcessingClaimSnapshot | null;
+}
+
+/**
+ * The message a caller receives when the claim could not be made.
+ *
+ * The text of the database names tables, columns and types, so it never
+ * reaches a response body. The detail stays in the server-side log, where
+ * an operator reads it.
+ */
+export const CLAIM_UNAVAILABLE_MESSAGE = "The post could not be claimed for processing.";
+
+/**
+ * The message a caller receives when the expectation it sent is not an
+ * instant the database can compare with.
+ */
+export const CLAIM_INVALID_EXPECTATION_MESSAGE =
+  "The publish request timestamp is not a valid instant.";
+
+/**
+ * The message a caller receives when the schedule it sent is not an instant
+ * the database can compare with.
+ */
+export const CLAIM_INVALID_SCHEDULE_MESSAGE =
+  "The scheduled timestamp is not a valid instant.";
+
+/**
+ * Whether a value is an instant the database can compare with.
+ *
+ * The expectation reaches the database as a `timestamptz`, so a value that is
+ * not an instant is a cast error the database answers with the text of the
+ * type it refused. The check happens before the call, so a malformed
+ * expectation is refused as what it is: a malformed request.
+ */
+export function isValidExpectationInstant(value: string): boolean {
+  const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
+  if (!ISO_INSTANT.test(value)) return false;
+  return !Number.isNaN(Date.parse(value));
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -184,6 +229,33 @@ export async function claimPostForProcessing(
   expectedScheduledAt?: string | null,
   expectedPublishRequestedAt?: string,
 ): Promise<PostProcessingClaim> {
+  // A malformed expectation is refused before the database is asked. The
+  // expectation reaches the database as a `timestamptz`, so a value that is
+  // not an instant would come back as a cast error carrying the text of the
+  // type the database refused.
+  if (expectedPublishRequestedAt !== undefined && !isValidExpectationInstant(expectedPublishRequestedAt)) {
+    return {
+      claimed: false,
+      error: CLAIM_INVALID_EXPECTATION_MESSAGE,
+      invalidExpectation: "publish_requested_at",
+      reason: null,
+      processingStartedAt: null,
+      snapshot: null,
+    };
+  }
+  // The scheduled instant is the same cast, so it is checked the same way. A
+  // null schedule is not a malformed one: it is the expectation of a row that
+  // has no schedule.
+  if (typeof expectedScheduledAt === "string" && !isValidExpectationInstant(expectedScheduledAt)) {
+    return {
+      claimed: false,
+      error: CLAIM_INVALID_SCHEDULE_MESSAGE,
+      invalidExpectation: "scheduled_at",
+      reason: null,
+      processingStartedAt: null,
+      snapshot: null,
+    };
+  }
   const { data, error } = await supabase.rpc("claim_post_processing", {
     p_post_id: postId,
     p_expected_scheduled_at: expectedScheduledAt ?? null,
@@ -195,9 +267,14 @@ export async function claimPostForProcessing(
   });
 
   if (error) {
+    // The detail of the failure belongs to the operator, not to the caller:
+    // it is written to the server-side log and the caller is told a fixed
+    // sentence.
+    console.error("[post-processing-claim] the processing claim failed:", error.message ?? String(error));
     return {
       claimed: false,
-      error: error.message ?? String(error),
+      error: CLAIM_UNAVAILABLE_MESSAGE,
+      invalidExpectation: null,
       reason: null,
       processingStartedAt: null,
       snapshot: null,
@@ -210,6 +287,7 @@ export async function claimPostForProcessing(
     return {
       claimed: false,
       error: null,
+      invalidExpectation: null,
       reason: typeof payload?.reason === "string" ? payload.reason : "refused",
       processingStartedAt: null,
       snapshot: null,
@@ -219,6 +297,7 @@ export async function claimPostForProcessing(
   return {
     claimed: true,
     error: null,
+    invalidExpectation: null,
     reason: null,
     processingStartedAt: snapshot.processingStartedAt,
     snapshot,
@@ -334,9 +413,13 @@ export async function claimPostForActionProcessing(
     p_target_account_ids: request.accountIds,
   });
   if (error) {
+    // The detail of the failure belongs to the operator, not to the caller:
+    // it is written to the server-side log and the caller is told a fixed
+    // sentence.
+    console.error("[post-processing-claim] the action claim failed:", error.message ?? String(error));
     return {
       claimed: false,
-      error: error.message ?? String(error),
+      error: CLAIM_UNAVAILABLE_MESSAGE,
       reason: null,
       blocked: [],
       processingStartedAt: null,

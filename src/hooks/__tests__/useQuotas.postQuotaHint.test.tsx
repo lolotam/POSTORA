@@ -115,6 +115,26 @@ describe("useQuotas() the post quota hint", () => {
     });
   });
 
+  it("keeps the unlimited plan of the server as it is", async () => {
+    // The Business plan is unlimited: the server sends limit -1 for it. The
+    // browser does not turn that -1 into a limit of its own, so the notice of
+    // a full day stays quiet.
+    (supabase.rpc as unknown as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      data: { ...FULL_DAY, unlimited: true, daily: { ...FULL_DAY.daily, limit: -1 } },
+      error: null,
+    }));
+
+    const { result } = renderHook(() => useQuotas("2026-12-04T10:00:00.000Z"), {
+      wrapper: createWrapper(),
+    });
+
+    await waitFor(() => {
+      expect(result.current.postQuota?.unlimited).toBe(true);
+    });
+
+    expect(result.current.postQuota?.daily?.limit).toBe(-1);
+  });
+
   it("shows nothing when the read fails, and refuses nothing either", async () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     (supabase.rpc as unknown as ReturnType<typeof vi.fn>).mockImplementation(async () => ({

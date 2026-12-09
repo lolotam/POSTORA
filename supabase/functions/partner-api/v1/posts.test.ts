@@ -771,12 +771,15 @@ Deno.test("C12: a quota refusal tells the partner NOTHING about the account behi
   const text = await res.text();
   const body = JSON.parse(text);
   assertEquals(body.error.code, "quota_exceeded");
-  // No plan, no counts, no zone, no handle.
-  assertEquals(text.includes("Pro"), false);
-  assertEquals(text.includes("30"), false);
-  assertEquals(text.includes("900"), false);
-  assertEquals(text.includes("Asia/Kuwait"), false);
-  assertEquals(text.includes("2026-12-04"), false);
+  // No plan, no counts, no zone, no handle. The MESSAGE is what carries them,
+  // so the message is what is read: the request id of the answer is random and
+  // says nothing about the account.
+  const message = body.error.message as string;
+  assertEquals(message.includes("Pro"), false);
+  assertEquals(message.includes("30"), false);
+  assertEquals(message.includes("900"), false);
+  assertEquals(message.includes("Asia/Kuwait"), false);
+  assertEquals(message.includes("2026-12-04"), false);
   assertEquals(text.includes("quota"), true);
 });
 
@@ -802,8 +805,12 @@ Deno.test("C13: the TikTok cap of a create is a quota refusal for the partner to
   assertEquals(res.status, 429);
   const text = await res.text();
   assertEquals(JSON.parse(text).error.code, "quota_exceeded");
-  assertEquals(text.includes("mybrand"), false);
-  assertEquals(text.includes("10"), false);
+  // The handle of the account and the limit of the day stay with the account
+  // owner. The message is what carries them, so the message is what is read:
+  // the request id of the answer is random and says nothing about the account.
+  const message = (JSON.parse(text).error.message as string);
+  assertEquals(message.includes("mybrand"), false);
+  assertEquals(message.includes("10"), false);
 });
 
 Deno.test("C14: a refusal that rolled back gives the idempotency claim back", async () => {

@@ -61,7 +61,7 @@ function comparable(report: OwnerReport, days: number, started: number, finished
 
 test.beforeAll(async ({ request }) => {
   const health = await request.get(`${INSTAGRAM_RELEASE.apiUrl}/__instagram-release/health`);
-  manifest = await requireInstagramReleaseHealth(new Response(await health.body(), { status: health.status() }));
+  manifest = await requireInstagramReleaseHealth(new Response(await health.text(), { status: health.status() }));
   const receipt = await (await request.get(`${INSTAGRAM_RELEASE.apiUrl}/__instagram-release/health`)).json();
   candidate = receipt.candidate;
   serviceKey = await syntheticOwnerReleaseKey("service_role");
