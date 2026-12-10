@@ -5,7 +5,7 @@
 - **Legal entity:** WALEED PROLIFE LLC (Hawaii, USA) — `200 N Vineyard Blvd, Ste A325 334, Honolulu, HI 96817 USA`
 - **Owner:** Waleed
 - **Status:** Approved design (2026-12-10), implemented as a local draft on `feat/privacy-terms-youtube-compliance`.
-- **Release dependency:** Verify that YouTube API access and automated comment handling match the final Privacy and Terms wording before merging or sending links to Google. The current backend includes YouTube API and comment automation routes. The owner deferred the choice of enforcement path. This branch changes only Privacy and Terms and their supporting files.
+- **Release scope:** Verify that these disclosures match current YouTube API access and automated comment handling. Resubmission to Google is a separate decision. The current backend includes YouTube API and comment automation routes. The owner deferred the choice of enforcement path. This branch changes only Privacy and Terms and their supporting files.
 
 ---
 
@@ -92,80 +92,69 @@ only — no Supabase, no provider SDKs, no domain logic.
 
 ## 3. Section maps
 
-### 3.1 `/privacy` — 16 numbered sections
+### 3.1 `/privacy` — 17 numbered sections
 
 | # | Anchor | Section |
 |---|---|---|
-| 1 | `who-this-policy-covers` | Who This Policy Covers — WALEED PROLIFE LLC; controller for account data, processor for creator/audience content |
-| 2 | `data-we-collect` | Data We Collect (2.1 Account & Google OAuth sign-in, 2.2 Billing, 2.3 Usage/Device/Media, 2.4 Meta, 2.5 Google & YouTube, 2.6 TikTok, 2.7 LinkedIn, 2.8 Other platforms, 2.9 BYO AI keys & developer clients) |
-| 3 | `why-we-use-your-information` | Why We Use Your Information (+ 3.1 YouTube usage, 3.2 Prohibited uses of Google user data) |
-| 4 | `who-we-share-data-with` | Who We Share Data With & Sub-processors (HTML table) |
-| 5 | `meta-platform-data` | Meta Platform Data: Additional Rules |
-| 6 | `google` | Google User Data, Limited Use & YouTube Explicit Approval Boundary |
+| 1 | `who-this-policy-covers` | Who This Policy Covers |
+| 2 | `data-we-collect` | Data We Collect |
+| 3 | `why-we-use-your-information` | Why We Use Your Information |
+| 4 | `who-we-share-data-with` | Who We Share Data With & Sub-processors |
+| 5 | `meta-additional-rules` | Meta Platform Data: Additional Rules |
+| 6 | `google` | Google User Data, Limited Use & YouTube Controls |
 | 7 | `artificial-intelligence` | Artificial Intelligence (Platform Credits, BYO Providers & Non-Training) |
 | 8 | `mcp-rest-api` | MCP Server, REST API & Workflow Connectors |
-| 9 | `data-retention` | Data Retention & Deletion (HTML table) |
+| 9 | `data-retention` | Data Retention & Deletion |
 | 10 | `data-security` | Data Security |
 | 11 | `international-transfers` | International Data Transfers |
 | 12 | `your-rights` | Your Rights |
 | 13 | `cookies-and-links` | Cookies & Third-Party Links |
 | 14 | `children` | Children |
-| 15 | `changes` | Changes to This Privacy Policy |
-| 16 | `contact` | Contact Us (`.contact-card`) |
+| 15 | `security-incidents` | Security Incidents |
+| 16 | `changes` | Changes to This Privacy Policy |
+| 17 | `contact` | Contact Us |
 
 ### 3.2 `/terms` — 17 numbered sections
 
 | # | Anchor | Section |
 |---|---|---|
 | 1 | `who-we-are` | Who We Are & Acceptance of Terms |
-| 2 | `the-service` | Description of the Service |
-| 3 | `accounts` | Eligibility, Accounts & Security (18+) |
+| 2 | `the-service` | The Service |
+| 3 | `accounts` | Eligibility, Accounts & Security |
 | 4 | `customer-data` | Customer & Audience Data Responsibility |
 | 5 | `acceptable-use` | Acceptable Use & Prohibited Conduct |
 | 6 | `connected-platforms` | Connected Platforms & Creator Control |
-| 7 | `youtube-terms` | YouTube Terms of Service & YouTube API Services Compliance |
-| 8 | `ai-and-connectors` | Artificial Intelligence (Platform Credits & BYO Providers) & Developer API / MCP Connectors |
-| 9 | `billing` | Subscriptions, Billing & Cancellation |
-| 10 | `availability` | Service Availability & Third-Party Changes |
-| 11 | `intellectual-property` | Intellectual Property |
-| 12 | `liability` | Limitation of Liability |
-| 13 | `indemnification` | Indemnification |
-| 14 | `termination` | Termination |
-| 15 | `governing-law` | Governing Law & Disputes (State of Hawaii, USA) |
-| 16 | `changes` | Changes to Terms |
-| 17 | `contact` | Contact Information (`.contact-card`) |
+| 7 | `ai-and-connectors` | AI & Developer Connectors |
+| 8 | `billing` | Fees, Billing & Renewal |
+| 9 | `termination` | Cancellation, Termination & Your Data |
+| 10 | `intellectual-property` | Intellectual Property & Your Content |
+| 11 | `confidentiality` | Confidentiality |
+| 12 | `availability` | Service Availability & Disclaimers |
+| 13 | `liability` | Limitation of Liability |
+| 14 | `indemnification` | Indemnification |
+| 15 | `changes` | Changes to Terms |
+| 16 | `governing-law` | Governing Law & Disputes |
+| 17 | `contact` | Contact Information |
 
 ---
 
 ## 4. Google policy alignment
 
-The YouTube API Services Developer Policies sections cited in the Trust & Safety rejection are
-answered as follows.
+The disclosures distinguish the policies' requirements from current product behavior. Google OAuth verification remains a separate release decision.
 
-| Citation | Requirement | Where it is answered |
+| Citation | Requirement | Where it is addressed |
 |---|---|---|
-| **III.A.1** | Users must agree to the YouTube Terms of Service | Privacy §6 and Terms §7 link `https://www.youtube.com/t/terms` and bind the user to it |
-| **III.A.2.a–i** | Disclose API access, use, sharing, retention, revocation | Privacy §2.5, §3.1, §4, §6, §9; Terms §7 |
-| **III.A.2.h** | Provide a revocation path, including Google's own permissions screen | Privacy §6 "Revoking Access" links **both** `https://security.google.com/settings/security/permissions` and `https://myaccount.google.com/permissions` |
-| **III.C.3** | Prior specific, express consent for each action; final user control | Privacy §6 and Terms §7: "prior specific, express consent and final control inside Postora" |
-| **III.E.3.d** | No automated/background YouTube writes without explicit approval | Privacy §6 and Terms §7: no automated or background YouTube uploads, posts, or comment auto-replies without the owner's explicit prior approval per action |
-| **III.G.1** | No resale, sub-licensing or redistribution of API services | Privacy §6 and Terms §7: Postora does not sell, lease, sublicense or redistribute YouTube API Services |
-| **III.I.2** | Owner retains final control over the channel and its actions | Privacy §6 and Terms §7 (with III.C.3 / III.E.3.d) |
-| **III.I.15** | No third-party API redistribution or unapproved external connector execution on YouTube | Privacy §6.1, §8 and Terms §7.4, §8.4: no YouTube API data redistribution, and no external MCP/REST/workflow connector can execute a YouTube action without the signed-in owner's prior specific, express approval inside `postora.cloud` |
+| **III.A.1** | Users must agree to the YouTube Terms of Service | Privacy §6 and Terms §6.6 link the YouTube Terms of Service. |
+| **III.A.2.a–i** | Disclose API access, use, sharing, retention and revocation | Privacy §2.5, §3.1, §4, §6 and §9, plus Terms §6.5–6.9. |
+| **III.A.2.h** | Provide a revocation path | Privacy §6.2 and Terms §6.9 link Google's permissions screens and describe in-app disconnection separately. |
+| **III.C.3, III.E.3.d, III.I.2** | Require specific, express consent and final control for applicable YouTube actions | Privacy §6.1 and Terms §6.7 state the requirement and disclose that eligible enabled comment automation can send replies without a separate dashboard prompt for each reply. |
+| **III.G.1, III.I.15** | Restrict resale, redistribution and external access | Privacy §6.1 and §8 and Terms §6.8 and §7 describe these limits and disclose current access through supported clients. |
 
-### 4.1 Explicit removals
+### 4.1 YouTube comments and AI drafts
 
-The old `Privacy.tsx` said YouTube comments were handled by "auto-reply rules or the AI agent" and
-were read "by a scheduled check". Both are **removed**:
+Privacy §2.5 separates YouTube data from LinkedIn data in §2.7. Postora reads comments and replies when users open comment tools and may check for comments on a schedule for eligible channels with automation enabled.
 
-- YouTube comments are accessed **only** when the signed-in owner manually creates, replies to,
-  edits, deletes or moderates a comment inside Postora.
-- Clicking *Suggest AI reply* sends that comment's text and the video title to the configured AI
-  provider **solely to draft a reply in the composer**; nothing is sent without the owner.
-- The automated Comment Manager rules / AI Agent auto-replies that exist elsewhere in Postora apply
-  **only to supported non-YouTube platforms**. Privacy §3 states this explicitly.
-- The old structural bug (a "Data We Collect from YouTube" heading nested inside the LinkedIn
-  section) is fixed: YouTube is §2.5, LinkedIn is §2.7.
+*Suggest AI reply* creates a draft in the composer for the user to review and send. Separately enabled automation can post replies for supported YouTube accounts, as described in Privacy §6.1 and §7 and Terms §6.7.
 
 ---
 

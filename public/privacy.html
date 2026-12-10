@@ -136,11 +136,11 @@ footer nav a:hover { color: #1c1d20; }
 </ul>
 <p>We rely on real-time API fetching rather than long-term database storage for these metrics.</p>
 <p><strong>Prohibited data uses:</strong> WALEED PROLIFE LLC explicitly states that it does not and will never sell, rent or transfer LinkedIn data to third-party data brokers, ad networks or CRMs; does not use LinkedIn data for lead generation, surveillance or any external tracking; and does not allow the exporting of user activity data (for example, exporting a list of commenters) outside the Postora platform.</p>
-<p><strong>Revocation:</strong> you can revoke Postora's access to your LinkedIn account at any time through your LinkedIn settings, and by disconnecting the account inside Postora. Upon account deletion on Postora, all associated API tokens and cached data are immediately and permanently destroyed.</p>
+<p><strong>Revocation:</strong> You can disconnect your LinkedIn account in Postora and revoke any remaining access in your LinkedIn settings. Upon account deletion on Postora, all associated API tokens and cached data are immediately and permanently destroyed.</p>
 
 <h3 id="other-platforms">2.8 Other Connected Social Platforms (X/Twitter, Pinterest, Bluesky, Reddit)</h3>
 <p>When you connect X/Twitter, Pinterest, Bluesky or Reddit, we collect only what the integration needs in order to publish on your behalf: your platform user ID and display name, your profile image, the OAuth access and refresh tokens for that connection (encrypted at rest), and — where the platform provides it — the engagement counts of the content you publish. We read those counts to show you your own performance inside Postora; we do not use them to build a profile of any other person, and we do not sell them.</p>
-<p>You can disconnect any connected social account at any time, and doing so revokes the provider token and clears the stored credentials for that connection. See <a href="#data-retention">section 9</a>.</p>
+<p>You can disconnect any connected social account at any time. Disconnecting ends Postora's access through that connection and removes its locally stored credentials. Depending on the platform, the provider authorization may remain active until you remove Postora in that platform's connected-app settings. See <a href="#data-retention">section 9</a>.</p>
 
 <h3 id="developer-connectors">2.9 Bring-Your-Own AI Keys &amp; Connected Developer / MCP Clients</h3>
 <p>If you add your own AI provider key, we store that key encrypted and use it only for the AI steps you configure. If you connect a developer client through the Postora REST API or an MCP server, we store scoped OAuth tokens or hashed API keys, together with an audit record of the calls that client makes. These credentials and records are described in detail in <a href="#mcp-rest-api">section 8</a> and <a href="#artificial-intelligence">section 7</a>.</p>
@@ -219,7 +219,7 @@ footer nav a:hover { color: #1c1d20; }
 <p>YouTube API use remains subject to the restrictions on external access, redistribution and commercial use in Sections III.G.1 and III.I.15 of the YouTube API Services Developer Policies. An API key, connection, or workflow setting does not replace any consent those policies require.</p>
 
 <h3 id="revoking-access">6.2 Revoking Access</h3>
-<p>You can revoke Postora's access to your Google and YouTube account at any time:</p>
+<p>You can disconnect a YouTube account in Postora or revoke its authorization directly in Google:</p>
 <ul>
 <li><strong>In Postora:</strong> go to Profiles → Connected Accounts → Disconnect. When you disconnect a native YouTube account through Profiles → Connected Accounts → Disconnect, Postora clears its stored OAuth credentials immediately and revokes the Google grant when no other active connection of yours shares it.</li>
 <li><strong>In Google:</strong> visit <a href="https://security.google.com/settings/security/permissions" target="_blank" rel="noopener noreferrer">your Google security permissions page</a> or <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">your Google Account permissions page</a>, find "Postora" in the list of connected apps and remove the access.</li>
