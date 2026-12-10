@@ -270,8 +270,8 @@ describe("YouTube legal disclosures", () => {
     expect(text).toContain("the text of an .srt or .vtt caption file you choose when you upload a new caption track");
     expect(text).toContain("List the caption tracks of a video you already uploaded and add a new caption track from an .srt or .vtt file you choose");
     expect(text).toContain("Postora never modifies, replaces, or deletes existing caption tracks");
-    expect(text).toContain("Read, create, reply to, edit, delete, and moderate comments");
-    expect(text).toContain("send that comment's text and the video title to the configured AI provider solely to draft a reply");
+    expect(text).toContain("Read and manage comments on connected channels through supported comment tools and configured workflows");
+    expect(text).toContain("sends the comment text and video title to the configured AI provider to draft a reply");
     expect(text).toContain("Analytics Purpose Clause, Version 2, dated November 26, 2026");
     expect(text).toContain("viewer country, device type, traffic sources, and audience retention");
     expect(text).toContain("Postora clears its stored OAuth credentials immediately");
@@ -294,15 +294,12 @@ describe("YouTube legal disclosures", () => {
 });
 
 describe("YouTube owner-approval boundary", () => {
-  it.each([
-    ["Postora Privacy Policy", <Privacy />],
-    ["Postora Terms of Service", <Terms />],
-  ])("does not claim automatic or scheduled YouTube comment handling on %s", (_heading, page) => {
-    const { container } = renderPage(page);
+  it("discloses scheduled comment reads and n8n routing in Privacy", () => {
+    const { container } = renderPage(<Privacy />);
     const text = pageText(container);
 
-    expect(text).not.toContain("auto-reply rules or the AI agent");
-    expect(text).not.toContain("by a scheduled check");
+    expect(text).toContain("check for new comments on a schedule");
+    expect(text).toContain("An enabled n8n comment workflow can receive comment information");
   });
 
   it("keeps the YouTube disclosures outside the LinkedIn section of the Privacy Policy", () => {
@@ -322,26 +319,17 @@ describe("YouTube owner-approval boundary", () => {
   it.each([
     ["Postora Privacy Policy", <Privacy />],
     ["Postora Terms of Service", <Terms />],
-  ])("requires prior owner approval and excludes YouTube from external connectors on %s", (_heading, page) => {
+  ])("discloses connector access and automation alongside YouTube policy requirements on %s", (_heading, page) => {
     const { container } = renderPage(page);
     const text = pageText(container);
 
-    // Sections III.C.3, III.E.3.d and III.I.2: the owner approves each action and keeps control.
-    expect(text).toContain("prior specific, express consent and final control");
     expect(text).toContain("Sections III.C.3, III.E.3.d and III.I.2");
-    expect(text).toContain("does not perform automated or background YouTube uploads, posts, or comment auto-replies");
-    expect(text).toContain("explicit prior approval for each action");
-
-    // Sections III.G.1 and III.I.15: no resale, no external MCP / REST execution without owner approval.
-    expect(text).toContain("does not sell, lease, sublicense, or redistribute YouTube API Services");
     expect(text).toContain("Sections III.G.1 and III.I.15");
-    expect(text).toContain("external MCP server");
-    expect(text).toContain("public REST API");
-
-    // Owner-scheduled videos are supported under explicit owner control; AI credits and BYO keys are both disclosed.
-    expect(text).toContain("compose and schedule in advance inside Postora");
-    expect(text).toContain("edit or cancel before publication");
-    expect(text).not.toContain("no scheduled YouTube publishing");
+    expect(text).toContain("Postora REST API");
+    expect(text).toContain("MCP");
+    expect(text).toMatch(/without a separate dashboard prompt (for each reply|for every reply)/);
+    expect(text).not.toMatch(/YouTube is excluded from automated replies|no scheduled or background YouTube comment handling/);
+    expect(text).toMatch(/schedul(e|ing) a video/);
     expect(text).toContain("platform-configured AI provider");
     expect(text).toContain("Postora AI credits");
     expect(text).toMatch(/API key/i);
