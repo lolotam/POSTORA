@@ -367,6 +367,26 @@ describe("YouTube owner-approval boundary", () => {
   });
 });
 
+describe("Privacy and Terms structure", () => {
+  it("places incident notice before policy changes", () => {
+    const { container } = renderPage(<Privacy />);
+    const headings = Array.from(container.querySelectorAll("article h2")).map((heading) => heading.id);
+    expect(headings.slice(-4)).toEqual(["children", "security-incidents", "changes", "contact"]);
+    expect(container.querySelector("#security-incidents + p")).toHaveTextContent(/affected customers.*within 72 hours/i);
+  });
+
+  it("keeps subscription, termination and legal sections in order", () => {
+    const { container } = renderPage(<Terms />);
+    const headings = Array.from(container.querySelectorAll("article h2")).map((heading) => heading.id);
+    expect(headings.slice(7)).toEqual([
+      "billing", "termination", "intellectual-property", "confidentiality", "availability",
+      "liability", "indemnification", "changes", "governing-law", "contact",
+    ]);
+    expect(container.querySelector("#confidentiality + p")).toHaveTextContent(/for three years after they end/i);
+    expect(container.querySelector("#governing-law + p")).toHaveTextContent("State of Hawaii, USA");
+  });
+});
+
 describe("Privacy Policy platform duties", () => {
   it("renders the sub-processor and retention duties as real HTML tables", () => {
     const { container } = renderPage(<Privacy />);
