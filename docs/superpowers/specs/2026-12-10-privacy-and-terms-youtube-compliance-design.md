@@ -4,7 +4,8 @@
 - **Tier:** MEDIUM (no exception)
 - **Legal entity:** WALEED PROLIFE LLC (Hawaii, USA) — `200 N Vineyard Blvd, Ste A325 334, Honolulu, HI 96817 USA`
 - **Owner:** Waleed
-- **Status:** Approved design (2026-12-10). Implemented on `feat/privacy-terms-youtube-compliance`.
+- **Status:** Approved design (2026-12-10), implemented as a local draft on `feat/privacy-terms-youtube-compliance`.
+- **Release dependency:** Verify that YouTube API access and automated comment handling match the final Privacy and Terms wording before merging or sending links to Google. The current backend includes YouTube API and comment automation routes. The owner deferred the choice of enforcement path. This branch changes only Privacy and Terms and their supporting files.
 
 ---
 
@@ -66,12 +67,16 @@ Props: { html: string; siblingHref: string; siblingLabel: string }
 
 - Renders a `"Back to Home"` `<Link to="/">`.
 - Renders `<article className="legal-document" dangerouslySetInnerHTML={{ __html: html }} />`.
-- Styles are scoped under `.legal-document` in `src/legal/legalDocument.css` and derive every
-  colour from the app's theme variables (`hsl(var(--foreground))`, `hsl(var(--muted-foreground))`,
-  `hsl(var(--border))`), so the document is correct in **both** light and dark mode.
-- **Anchor interception:** a delegated click handler on `<article>` intercepts internal
-  `<a href="/...">` links and routes them through `useNavigate()`. Links whose path ends in
-  `.html` are excluded, because those point at the static documents, not at SPA routes.
+- Styles are scoped under `.legal-document` in `src/legal/legalDocument.css` and derive most
+  colours from the app's theme variables (`hsl(var(--foreground))`, `hsl(var(--muted-foreground))`,
+  `hsl(var(--border))`), while body links use dedicated high-contrast WCAG AA colours (`#0b74de` light /
+  `#6ea8fe` `.dark`), so the document is readable and accessible in **both** light and dark mode.
+- **Landmark:** content renders inside `<main className="container ...">` (`<main class="container">` in
+  `public/privacy.html` and `public/terms.html`).
+- **Anchor interception:** a delegated click handler on `<article>` intercepts primary-button internal
+  `<a href="/...">` links and routes them through `useNavigate()`. Protocol-relative URLs (`//...`),
+  new-tab (`target="_blank"`), download links, and static documents whose path ends in `.html` (with optional
+  query/hash) are excluded, because those point at standalone documents, not SPA routes.
 - **Hash scrolling:** on mount, if `location.hash` is present, the element with that id is scrolled
   into view, so `/privacy#google` deep links land on the right section.
 - **Related Policies:** buttons for the sibling document (`/terms` or `/privacy`), `/cookies`, and
@@ -97,7 +102,7 @@ only — no Supabase, no provider SDKs, no domain logic.
 | 4 | `who-we-share-data-with` | Who We Share Data With & Sub-processors (HTML table) |
 | 5 | `meta-platform-data` | Meta Platform Data: Additional Rules |
 | 6 | `google` | Google User Data, Limited Use & YouTube Explicit Approval Boundary |
-| 7 | `artificial-intelligence` | Artificial Intelligence (BYO Providers & Non-Training) |
+| 7 | `artificial-intelligence` | Artificial Intelligence (Platform Credits, BYO Providers & Non-Training) |
 | 8 | `mcp-rest-api` | MCP Server, REST API & Workflow Connectors |
 | 9 | `data-retention` | Data Retention & Deletion (HTML table) |
 | 10 | `data-security` | Data Security |
@@ -119,7 +124,7 @@ only — no Supabase, no provider SDKs, no domain logic.
 | 5 | `acceptable-use` | Acceptable Use & Prohibited Conduct |
 | 6 | `connected-platforms` | Connected Platforms & Creator Control |
 | 7 | `youtube-terms` | YouTube Terms of Service & YouTube API Services Compliance |
-| 8 | `ai-and-connectors` | Artificial Intelligence (BYO Providers) & Developer API / MCP Connectors |
+| 8 | `ai-and-connectors` | Artificial Intelligence (Platform Credits & BYO Providers) & Developer API / MCP Connectors |
 | 9 | `billing` | Subscriptions, Billing & Cancellation |
 | 10 | `availability` | Service Availability & Third-Party Changes |
 | 11 | `intellectual-property` | Intellectual Property |
@@ -141,12 +146,12 @@ answered as follows.
 |---|---|---|
 | **III.A.1** | Users must agree to the YouTube Terms of Service | Privacy §6 and Terms §7 link `https://www.youtube.com/t/terms` and bind the user to it |
 | **III.A.2.a–i** | Disclose API access, use, sharing, retention, revocation | Privacy §2.5, §3.1, §4, §6, §9; Terms §7 |
-| **III.A.2.h** | Provide a revocation path, including Google's own permissions screen | Privacy §6 "Revoking Access" links **both** `https://security.google.com/settings/security/permissions` and `https://myaccount.google.com/permissions`; the same link pair is added to `GoogleApiDisclosure.tsx` Option 2 |
+| **III.A.2.h** | Provide a revocation path, including Google's own permissions screen | Privacy §6 "Revoking Access" links **both** `https://security.google.com/settings/security/permissions` and `https://myaccount.google.com/permissions` |
 | **III.C.3** | Prior specific, express consent for each action; final user control | Privacy §6 and Terms §7: "prior specific, express consent and final control inside Postora" |
 | **III.E.3.d** | No automated/background YouTube writes without explicit approval | Privacy §6 and Terms §7: no automated or background YouTube uploads, posts, or comment auto-replies without the owner's explicit prior approval per action |
 | **III.G.1** | No resale, sub-licensing or redistribution of API services | Privacy §6 and Terms §7: Postora does not sell, lease, sublicense or redistribute YouTube API Services |
 | **III.I.2** | Owner retains final control over the channel and its actions | Privacy §6 and Terms §7 (with III.C.3 / III.E.3.d) |
-| **III.I.15** | No exposure of YouTube write/action functionality through external MCP servers, public REST APIs or AI agent connectors | Privacy §6 and Terms §7, and restated in Privacy §8 |
+| **III.I.15** | No third-party API redistribution or unapproved external connector execution on YouTube | Privacy §6.1, §8 and Terms §7.4, §8.4: no YouTube API data redistribution, and no external MCP/REST/workflow connector can execute a YouTube action without the signed-in owner's prior specific, express approval inside `postora.cloud` |
 
 ### 4.1 Explicit removals
 

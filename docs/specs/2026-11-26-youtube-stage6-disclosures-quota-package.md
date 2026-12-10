@@ -2,8 +2,6 @@
 
 26 November 2026 · tier **Medium** · documentation and public legal copy plus offline component tests · implementation baseline `1985f724a52abf53fd72584664441ef22db44c14` · [implementation plan](../plans/2026-11-26-youtube-stage6-disclosures-quota-package.md)
 
-> **Superseded in part (2026-12-10).** The pinned page date moved from `Last updated: November 26, 2026` to `Last updated: December 10, 2026` when `/privacy` and `/terms` were rewritten and `/google-api-disclosure` was re-dated. The scope descriptions below still describe the shipped Stage 1–5 behavior and remain accurate. See [the 2026-12-10 privacy and terms rewrite](../superpowers/specs/2026-12-10-privacy-and-terms-youtube-compliance-design.md).
-
 ## 1. Outcome
 
 Postora's public Google/YouTube legal pages, OAuth verification guide, and approval/demo package will describe the behavior that actually shipped in Stages 1–5 at the baseline. A Google reviewer and Mr Saad will be able to trace every requested scope to a user-facing feature, an API operation, exact code, quota controls, and a masked demonstration journey. Automated tests will prevent the three legal pages from drifting back to incomplete scope descriptions or nondeterministic dates.

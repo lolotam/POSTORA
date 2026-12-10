@@ -60,7 +60,7 @@ footer nav a:hover { color: #1c1d20; }
 </head>
 <body>
 <header><div class="inner"><a href="/">Postora</a><span>Legal Center</span></div></header>
-<div class="container">
+<main class="container">
 <!-- LEGAL_BODY_START -->
 <h1>Postora Privacy Policy</h1>
 <p class="subtitle">How Postora collects, uses, shares, and protects your personal data across all connected platforms.</p>
@@ -156,7 +156,7 @@ footer nav a:hover { color: #1c1d20; }
 <li>Publishing content to your connected social media accounts on your behalf, exactly as you instructed</li>
 <li>Displaying your connected account information within the Postora dashboard</li>
 </ul>
-<p><strong>Automated comment and inbox workflows are limited to non-YouTube platforms.</strong> Where a platform supports them, Postora's Comment Manager rules and AI Agent auto-replies can read, reply to, hide and delete comments and inbox messages on your behalf. These automated workflows apply only to the supported non-YouTube platforms. YouTube is excluded from every automated and scheduled workflow: all YouTube interactions strictly follow <a href="#google">section 6</a> and require your prior specific, express consent for each action.</p>
+<p><strong>Automated comment and inbox workflows are limited to non-YouTube platforms.</strong> Where a platform supports them, Postora's Comment Manager rules and AI Agent auto-replies can read, reply to, hide and delete comments and inbox messages on your behalf. These automated comment and inbox workflows apply only to supported non-YouTube platforms and never to YouTube. Every YouTube upload, scheduled video publish, metadata edit, or comment action strictly follows <a href="#google">section 6</a> and requires your prior specific, express consent and final control inside Postora.</p>
 
 <h3 id="youtube-data-usage">3.1 YouTube Data Usage</h3>
 <p>Specifically for YouTube and Google user data, we use this information solely to:</p>
@@ -203,7 +203,7 @@ footer nav a:hover { color: #1c1d20; }
 <p>We update this list before we start using a new sub-processor, and the "Last updated" date above changes when that happens.</p>
 <p><strong>(b) Sign-in providers</strong> you choose: Google receives what is needed to sign you in when you use "Sign in with Google".</p>
 <p><strong>(c) The connected social platforms</strong> you connect, which receive what the integration needs — for example the media and caption of a post published to YouTube, or a comment posted to Instagram. Connecting an account means you have authorised that platform to work with you on that basis.</p>
-<p><strong>(d) Your own AI providers</strong>: when you connect an AI provider key or an AI client of your own, the relevant content is sent to that provider under your key and your own terms with it. That provider is your own processor, not a Postora sub-processor. See <a href="#artificial-intelligence">section 7</a>.</p>
+<p><strong>(d) Configured AI providers (creator-initiated drafting only)</strong>: when you explicitly request an AI drafting step inside Postora (such as caption drafting or clicking <em>Suggest AI reply</em> on a comment), the prompt and relevant text are sent either to Postora's platform-configured AI provider (when you use Postora AI credits, under API terms that prohibit training on your data) or to an AI provider key or OAuth connection you added in your own settings (governed by your own terms with that provider as your processor). No AI provider posts to YouTube on its own. See <a href="#artificial-intelligence">section 7</a>.</p>
 <p><strong>(e) Authorities</strong>, when the law requires it, and a successor in a merger or sale of the business, with notice to you.</p>
 
 <h2 id="meta-additional-rules">5. Meta Platform Data: Additional Rules</h2>
@@ -214,9 +214,9 @@ footer nav a:hover { color: #1c1d20; }
 <p><strong>Postora's use and transfer of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.</strong> We never use Google data for advertising, we never sell it or provide it to data brokers or resellers, we never use it to determine credit-worthiness, and we never use it for training artificial intelligence or machine learning models. Staff can read Google user data only when you explicitly ask us for support, for security purposes, or where the law requires it. The <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Google Privacy Policy</a> applies to your use of these features, and by connecting a YouTube account you also agree to the <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener noreferrer">YouTube Terms of Service</a>.</p>
 
 <h3 id="youtube-owner-approval">6.1 Your Approval Is Required for Every YouTube Action</h3>
-<p>Every YouTube video upload, Short publish, metadata update, thumbnail replacement, playlist creation or playlist addition, caption upload, comment, reply, or moderation action requires the signed-in channel owner's <strong>prior specific, express consent and final control inside Postora</strong> (YouTube API Services Developer Policies Sections III.C.3, III.E.3.d and III.I.2). You approve each action yourself in the Postora web application at <code>postora.cloud</code>, and you can stop it at any time before it is sent.</p>
-<p>Postora does not perform automated or background YouTube uploads, posts, or comment auto-replies without the owner's explicit prior approval for each action. There is no scheduled YouTube comment handling and no unattended publishing path for YouTube. If you ask for an AI reply suggestion, the draft stays in your composer until you review and send it.</p>
-<p>Postora does not sell, lease, sublicense, or redistribute YouTube API Services, and does not expose YouTube API data or YouTube write/action functionality through an external MCP server, a public REST API, or an AI agent connector outside Postora (YouTube API Services Developer Policies Sections III.G.1 and III.I.15). Every YouTube capability described in this policy is used only inside the Postora web application, on your explicit instruction.</p>
+<p>Every YouTube video upload, Short publish (including a video you compose and schedule in advance inside Postora for a specific publish date and time you choose, which you can edit or cancel before publication), metadata update, thumbnail replacement, playlist creation or playlist addition, caption upload, comment, reply, or moderation action requires the signed-in channel owner's <strong>prior specific, express consent and final control inside Postora</strong> (YouTube API Services Developer Policies Sections III.C.3, III.E.3.d and III.I.2). You approve each action yourself in the Postora web application at <code>postora.cloud</code>, and you can stop it at any time before it is sent.</p>
+<p>Postora does not perform automated or background YouTube uploads, posts, or comment auto-replies without the owner's explicit prior approval for each action. There is no scheduled or background YouTube comment handling, and if you ask for an AI reply suggestion, the draft stays in your composer until you review and send it yourself.</p>
+<p>Postora does not sell, lease, sublicense, or redistribute YouTube API Services, does not provide third-party API access to YouTube API data, and does not allow any external MCP server, public REST API, or third-party AI agent or workflow connector to execute a YouTube upload, post, edit, or comment reply without the signed-in channel owner's prior specific, express approval and final control inside <code>postora.cloud</code> (YouTube API Services Developer Policies Sections III.G.1 and III.I.15, together with Sections III.C.3, III.E.3.d and III.I.2).</p>
 
 <h3 id="revoking-access">6.2 Revoking Access</h3>
 <p>You can revoke Postora's access to your Google and YouTube account at any time:</p>
@@ -226,20 +226,21 @@ footer nav a:hover { color: #1c1d20; }
 <li><strong>By asking us:</strong> email <a href="mailto:privacy@postora.cloud">privacy@postora.cloud</a> and we will delete the data and revoke the tokens we hold.</li>
 </ul>
 
-<h2 id="artificial-intelligence">7. Artificial Intelligence (BYO Providers &amp; Non-Training)</h2>
-<p>Postora does not train or fine-tune any AI or machine-learning model on your data, on your audience's data, or on Google or YouTube data, and we do not let any provider do so on our behalf. We also do not use a platform AI key on your behalf for any YouTube action.</p>
-<p>AI reaches your data only in the two ways you choose and control:</p>
+<h2 id="artificial-intelligence">7. Artificial Intelligence (Platform Credits, BYO Providers &amp; Non-Training)</h2>
+<p>Postora does not train or fine-tune any AI or machine-learning model on your data, on your audience's data, or on Google or YouTube data, and we do not permit any platform-configured AI provider to train models on your data or Google user data.</p>
+<p>AI reaches your data only in the ways you explicitly trigger or configure:</p>
 <ul>
-<li><strong>Your own AI provider key:</strong> where a feature offers an AI step — for example drafting a caption, or drafting a reply suggestion in the Comment Manager — it runs only with the API key or endpoint of a provider you add in your settings. The prompt and the relevant context go to that provider under your key and your account.</li>
-<li><strong>Your own AI client</strong> connected through the Postora REST API or MCP server. See <a href="#mcp-rest-api">section 8</a>.</li>
+<li><strong>Postora AI credits (platform-configured AI provider):</strong> when you explicitly trigger a creator-initiated AI drafting or generation step inside Postora using Postora AI credits — such as generating a caption or clicking <em>Suggest AI reply</em> to draft a reply in your composer — Postora sends only the prompt and relevant context to its platform-configured AI provider under zero-training API terms solely to return the draft to you.</li>
+<li><strong>Your own AI provider key or OAuth connection (BYOK):</strong> if you connect your own AI provider API key or account in your settings, the prompt and relevant context are sent to that provider under your own credentials and your own terms with that provider, acting as your processor rather than a Postora sub-processor. We store your credentials encrypted at rest and use them only for the steps you configure.</li>
+<li><strong>Your own external AI client</strong> connected to supported non-YouTube workflows through the Postora REST API or MCP server. See <a href="#mcp-rest-api">section 8</a>.</li>
 </ul>
-<p>In both cases the provider is your own processor, or an independent service you engage under your terms with it; it is not a Postora sub-processor. What it keeps, and whether it may train on the data, depend on those terms. We store your key encrypted and use it only for the steps you configure. You can remove the key or disconnect the client at any time.</p>
+<p>In every case, AI drafting never publishes or replies on YouTube automatically; any AI-assisted YouTube draft remains in your composer inside <code>postora.cloud</code> until you review and approve it yourself. You can disconnect your AI credentials or external clients at any time.</p>
 
 <h2 id="mcp-rest-api">8. MCP Server, REST API &amp; Workflow Connectors</h2>
 <p>You can create scoped API keys in Postora and connect external clients to the Postora REST API or MCP server. Those keys are stored as bcrypt hashes, and OAuth tokens are stored as SHA-256 hashes with expiry and rotation. Every key or token is bound to your account and to the scopes you approved, so a client can only reach the accounts and actions you granted it.</p>
 <p><strong>Audit records.</strong> We keep a record of each tool call a connected client makes: the time, the tool, the account, the credential used, the outcome, and the call's inputs and results. Those records stay with your account and are deleted with it.</p>
 <p><strong>Revocation.</strong> You can revoke any key or connected client from your account settings at any time; a revoked credential stops working immediately.</p>
-<p><strong>YouTube is excluded from this surface.</strong> Consistent with YouTube API Services Developer Policies Sections III.G.1 and III.I.15, no YouTube API data and no YouTube write or action capability is exposed through the Postora REST API, the MCP server, or any external AI agent connector. Every YouTube action stays inside <code>postora.cloud</code> and requires your prior specific, express consent and final control inside Postora, as described in <a href="#youtube-owner-approval">section 6.1</a>.</p>
+<p><strong>YouTube API Services boundary on developer connectors.</strong> Consistent with YouTube API Services Developer Policies Sections III.G.1 and III.I.15 (together with Sections III.C.3, III.E.3.d and III.I.2), Postora does not redistribute YouTube API data through the Postora REST API, the MCP server, or external workflow connectors, and no external client, API key, or AI agent connector can execute a YouTube upload, post, edit, or comment reply without the signed-in channel owner's prior specific, express consent and final control inside <code>postora.cloud</code>, as described in <a href="#youtube-owner-approval">section 6.1</a>.</p>
 
 <h2 id="data-retention">9. Data Retention &amp; Deletion</h2>
 <div class="table-wrap"><table>
@@ -293,7 +294,11 @@ footer nav a:hover { color: #1c1d20; }
 <li><a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener noreferrer">YouTube Terms of Service</a></li>
 <li><a href="https://www.facebook.com/privacy/policy/" target="_blank" rel="noopener noreferrer">Meta (Facebook/Instagram) Privacy Policy</a></li>
 <li><a href="https://www.tiktok.com/legal/privacy-policy" target="_blank" rel="noopener noreferrer">TikTok Privacy Policy</a></li>
+<li><a href="https://www.linkedin.com/legal/privacy-policy" target="_blank" rel="noopener noreferrer">LinkedIn Privacy Policy</a></li>
 <li><a href="https://policy.pinterest.com/privacy-policy" target="_blank" rel="noopener noreferrer">Pinterest Privacy Policy</a></li>
+<li><a href="https://x.com/en/privacy" target="_blank" rel="noopener noreferrer">X (Twitter) Privacy Policy</a></li>
+<li><a href="https://bsky.social/about/support/privacy-policy" target="_blank" rel="noopener noreferrer">Bluesky Privacy Policy</a></li>
+<li><a href="https://www.reddit.com/policies/privacy-policy" target="_blank" rel="noopener noreferrer">Reddit Privacy Policy</a></li>
 </ul>
 
 <h2 id="children">14. Children</h2>
@@ -312,7 +317,7 @@ footer nav a:hover { color: #1c1d20; }
 <p><strong>Support:</strong> <a href="mailto:support@postora.cloud">support@postora.cloud</a></p>
 </div>
 <!-- LEGAL_BODY_END -->
-</div>
+</main>
 <footer><div class="inner">
 <p>&copy; 2026 WALEED PROLIFE LLC. All rights reserved.</p>
 <nav>

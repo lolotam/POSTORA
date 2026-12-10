@@ -27,6 +27,8 @@ function readRepoFile(relativePath: string) {
 /** The fragment that `public/*.html` serves between the two legal-body markers. */
 function staticLegalBody(staticPath: string) {
   const html = readRepoFile(staticPath);
+  expect(html.match(/<!-- LEGAL_BODY_START -->/g)?.length, `${staticPath} must have exactly one start marker`).toBe(1);
+  expect(html.match(/<!-- LEGAL_BODY_END -->/g)?.length, `${staticPath} must have exactly one end marker`).toBe(1);
   const match = html.match(/<!-- LEGAL_BODY_START -->\n([\s\S]*?)\n<!-- LEGAL_BODY_END -->/);
   expect(match, `${staticPath} must contain the legal body markers`).not.toBeNull();
   return (match?.[1] ?? "").trim();
@@ -41,14 +43,13 @@ const EMBEDDED_PLAYER_DISCLOSURE =
 
 describe("YouTube legal disclosures", () => {
   it.each([
-    ["Google API Services Disclosure", <GoogleApiDisclosure />],
-    ["Postora Privacy Policy", <Privacy />],
-    ["Postora Terms of Service", <Terms />],
-  ])("pins the update date on %s", (_heading, page) => {
+    ["Google API Services Disclosure", <GoogleApiDisclosure />, "November 26, 2026"],
+    ["Postora Privacy Policy", <Privacy />, "December 10, 2026"],
+    ["Postora Terms of Service", <Terms />, "December 10, 2026"],
+  ])("pins the update date on %s", (_heading, page, date) => {
     const { container } = renderPage(page);
 
-    expect(pageText(container)).toContain("Last updated: December 10, 2026");
-    expect(pageText(container)).not.toContain("Last updated: November 26, 2026");
+    expect(pageText(container)).toContain(`Last updated: ${date}`);
     expect(pageText(container)).not.toContain("Last updated: January 8, 2026");
   });
 
@@ -250,7 +251,6 @@ describe("YouTube legal disclosures", () => {
     expect(screen.getByRole("link", { name: "YouTube Terms of Service" })).toHaveAttribute("href", "https://www.youtube.com/t/terms");
     expect(screen.getByRole("link", { name: "Google Privacy Policy" })).toHaveAttribute("href", "https://policies.google.com/privacy");
     expect(screen.getByRole("link", { name: "Google Account Permissions" })).toHaveAttribute("href", "https://myaccount.google.com/permissions");
-    expect(screen.getByRole("link", { name: "Google Security Permissions" })).toHaveAttribute("href", "https://security.google.com/settings/security/permissions");
   });
 
   it("reconciles Privacy collection, use, and retention with all Stage 1–5 capabilities", () => {
@@ -332,14 +332,31 @@ describe("YouTube owner-approval boundary", () => {
     expect(text).toContain("does not perform automated or background YouTube uploads, posts, or comment auto-replies");
     expect(text).toContain("explicit prior approval for each action");
 
-    // Sections III.G.1 and III.I.15: no resale, no external MCP / REST passthrough.
+    // Sections III.G.1 and III.I.15: no resale, no external MCP / REST execution without owner approval.
     expect(text).toContain("does not sell, lease, sublicense, or redistribute YouTube API Services");
     expect(text).toContain("Sections III.G.1 and III.I.15");
     expect(text).toContain("external MCP server");
     expect(text).toContain("public REST API");
 
+    // Owner-scheduled videos are supported under explicit owner control; AI credits and BYO keys are both disclosed.
+    expect(text).toContain("compose and schedule in advance inside Postora");
+    expect(text).toContain("edit or cancel before publication");
+    expect(text).not.toContain("no scheduled YouTube publishing");
+    expect(text).toContain("platform-configured AI provider");
+    expect(text).toContain("Postora AI credits");
+    expect(text).toMatch(/API key/i);
+    expect(text).toContain("OAuth");
+    expect(text).not.toContain("do not use a platform AI key on your behalf");
+
     // Section III.A.1: the YouTube Terms of Service are bound and linked.
     expect(text).toContain("YouTube Terms of Service");
+  });
+
+  it("attributes platform intellectual property to WALEED PROLIFE LLC", () => {
+    const { container: termsContainer } = renderPage(<Terms />);
+    const termsText = pageText(termsContainer);
+    expect(termsText).toContain("is owned by WALEED PROLIFE LLC");
+    expect(termsText).not.toContain("is owned by Postora");
   });
 
   it.each([
@@ -420,14 +437,33 @@ describe("Privacy Policy platform duties", () => {
     expect(text).toContain("does not train or fine-tune any AI or machine-learning model");
     expect(text).toContain("Bring-Your-Own AI Keys & Connected Developer / MCP Clients");
     expect(text).toContain("MCP Server, REST API & Workflow Connectors");
+
+    const hrefs = linkHrefs(container);
+    for (const url of [
+      "https://policies.google.com/privacy",
+      "https://www.youtube.com/t/terms",
+      "https://www.facebook.com/privacy/policy/",
+      "https://www.tiktok.com/legal/privacy-policy",
+      "https://www.linkedin.com/legal/privacy-policy",
+      "https://policy.pinterest.com/privacy-policy",
+      "https://x.com/en/privacy",
+      "https://bsky.social/about/support/privacy-policy",
+      "https://www.reddit.com/policies/privacy-policy",
+    ]) {
+      expect(hrefs).toContain(url);
+    }
   });
 });
 
 describe("Legal document parity", () => {
   it.each([
-    ["public/privacy.html", "src/legal/privacyBody.html"],
-    ["public/terms.html", "src/legal/termsBody.html"],
-  ])("serves %s with exactly the body in %s", (staticPath, bodyPath) => {
+    ["public/privacy.html", "src/legal/privacyBody.html", "https://postora.cloud/privacy"],
+    ["public/terms.html", "src/legal/termsBody.html", "https://postora.cloud/terms"],
+  ])("serves %s with exactly the body in %s and crawler metadata", (staticPath, bodyPath, canonicalUrl) => {
     expect(staticLegalBody(staticPath)).toBe(readRepoFile(bodyPath).trim());
+    const fullStaticHtml = readRepoFile(staticPath);
+    expect(fullStaticHtml).toContain('<meta name="robots" content="index, follow">');
+    expect(fullStaticHtml).toContain('<main class="container">');
+    expect(fullStaticHtml).toContain(`<link rel="canonical" href="${canonicalUrl}">`);
   });
 });

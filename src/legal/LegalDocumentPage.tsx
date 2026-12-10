@@ -46,13 +46,26 @@ export default function LegalDocumentPage({ html, siblingHref, siblingLabel }: L
   }, [location.hash]);
 
   const navigateInternalLink = (event: MouseEvent<HTMLElement>) => {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
 
     const anchor = (event.target as HTMLElement | null)?.closest("a");
-    const href = anchor?.getAttribute("href");
-    // Only in-app routes are intercepted. Static documents (*.html) keep their
-    // normal browser behaviour, and external links are left untouched.
-    if (!href || !href.startsWith("/") || href.endsWith(".html")) return;
+    if (!anchor || anchor.target === "_blank" || anchor.hasAttribute("download")) return;
+
+    const href = anchor.getAttribute("href");
+    // Only in-app routes are intercepted. Static documents (*.html), protocol-relative
+    // URLs (//...), hash-only anchors (#...), and external links keep native browser behaviour.
+    if (!href || !href.startsWith("/") || href.startsWith("//") || /\.html(?:[?#]|$)/i.test(href)) {
+      return;
+    }
 
     event.preventDefault();
     navigate(href);
@@ -60,7 +73,7 @@ export default function LegalDocumentPage({ html, siblingHref, siblingLabel }: L
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="container max-w-4xl mx-auto px-4 py-12">
+      <main className="container max-w-4xl mx-auto px-4 py-12">
         <Link to="/">
           <Button variant="ghost" className="mb-8">
             <ArrowLeft className="me-2 h-4 w-4" />
@@ -83,7 +96,7 @@ export default function LegalDocumentPage({ html, siblingHref, siblingLabel }: L
             ))}
           </div>
         </section>
-      </div>
+      </main>
     </div>
   );
 }

@@ -2,9 +2,9 @@
  * Styling for the legal documents.
  *
  * The legal bodies are static HTML fragments rendered with dangerouslySetInnerHTML,
- * so they cannot carry Tailwind utility classes. Every colour below is read from the
- * app's theme variables, which flip between light and dark with the `dark` class on
- * <html>, so one stylesheet serves both themes.
+ * so they cannot carry Tailwind utility classes. Most colours below are read from the
+ * app's theme variables (which flip between light and dark with the `dark` class on
+ * <html>), while body links use dedicated high-contrast WCAG AA colours for both themes.
  *
  * These rules are intentionally unlayered: unlayered CSS beats Tailwind's layered
  * base and utility layers regardless of import order, so the preflight reset of
@@ -81,9 +81,21 @@
 }
 
 .legal-document a {
-  color: hsl(var(--ring));
+  color: #0b74de;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.legal-document a:hover {
+  color: #0958ad;
+}
+
+.dark .legal-document a {
+  color: #6ea8fe;
+}
+
+.dark .legal-document a:hover {
+  color: #9cc4ff;
 }
 
 .legal-document .table-wrap {
