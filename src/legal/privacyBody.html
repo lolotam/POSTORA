@@ -175,9 +175,9 @@
 <p>Manual AI drafts remain in the composer for you to review and send. Automated replies depend on the Comment Manager or workflow settings you enable. You can disable the workflow or disconnect your AI credentials or external clients.</p>
 
 <h2 id="mcp-rest-api">8. MCP Server, REST API &amp; Workflow Connectors</h2>
-<p>You can create scoped API keys in Postora and connect external clients to the Postora REST API or MCP server. Those keys are stored as bcrypt hashes, and OAuth tokens are stored as SHA-256 hashes with expiry and rotation. Every key or token is bound to your account and to the scopes you approved, so a client can only reach the accounts and actions you granted it.</p>
-<p><strong>Audit records.</strong> We keep a record of each tool call a connected client makes: the time, the tool, the account, the credential used, the outcome, and the call's inputs and results. Those records stay with your account and are deleted with it.</p>
-<p><strong>Revocation.</strong> You can revoke any key or connected client from your account settings at any time; a revoked credential stops working immediately.</p>
+<p>External clients can connect to the Postora REST API or MCP server using an API key or a supported OAuth connection. These credentials are tied to your account. OAuth tokens are stored as SHA-256 hashes, expire, and carry the permissions you approved. An account API key can have broader access than a scoped OAuth token, so share it only with clients you trust.</p>
+<p><strong>Tool-call records.</strong> We keep audit information about connector activity to help you review and secure access. Depending on the connector, records can include the time, operation, account, and outcome. See <a href="#data-retention">section 9</a> for retention.</p>
+<p><strong>Revoking access.</strong> Remove an API key or revoke the connected client to prevent future requests under that credential. An external client receives the response to its own request, and its provider handles that response under your agreement with it.</p>
 <p><strong>YouTube on developer connectors.</strong> For an eligible connected account, authorized REST API or MCP clients can submit supported publishing requests and read supported comment data. An enabled n8n comment workflow can receive comment information and act on it. See <a href="#youtube-owner-approval">section 6.1</a> for the provider requirements and account controls.</p>
 
 <h2 id="data-retention">9. Data Retention &amp; Deletion</h2>
