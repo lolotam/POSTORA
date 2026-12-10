@@ -1,6 +1,8 @@
 import type { ReactElement } from "react";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import GoogleApiDisclosure from "@/pages/GoogleApiDisclosure";
 import Privacy from "@/pages/Privacy";
@@ -12,6 +14,22 @@ function renderPage(page: ReactElement) {
 
 function pageText(container: HTMLElement) {
   return (container.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+function linkHrefs(container: HTMLElement) {
+  return Array.from(container.querySelectorAll("a")).map((anchor) => anchor.getAttribute("href") ?? "");
+}
+
+function readRepoFile(relativePath: string) {
+  return readFileSync(path.resolve(process.cwd(), relativePath), "utf8").replace(/\r\n/g, "\n");
+}
+
+/** The fragment that `public/*.html` serves between the two legal-body markers. */
+function staticLegalBody(staticPath: string) {
+  const html = readRepoFile(staticPath);
+  const match = html.match(/<!-- LEGAL_BODY_START -->\n([\s\S]*?)\n<!-- LEGAL_BODY_END -->/);
+  expect(match, `${staticPath} must contain the legal body markers`).not.toBeNull();
+  return (match?.[1] ?? "").trim();
 }
 
 // The embedded player is loaded by the creator's own browser, so every legal
@@ -29,7 +47,8 @@ describe("YouTube legal disclosures", () => {
   ])("pins the update date on %s", (_heading, page) => {
     const { container } = renderPage(page);
 
-    expect(pageText(container)).toContain("Last updated: November 26, 2026");
+    expect(pageText(container)).toContain("Last updated: December 10, 2026");
+    expect(pageText(container)).not.toContain("Last updated: November 26, 2026");
     expect(pageText(container)).not.toContain("Last updated: January 8, 2026");
   });
 
@@ -231,6 +250,7 @@ describe("YouTube legal disclosures", () => {
     expect(screen.getByRole("link", { name: "YouTube Terms of Service" })).toHaveAttribute("href", "https://www.youtube.com/t/terms");
     expect(screen.getByRole("link", { name: "Google Privacy Policy" })).toHaveAttribute("href", "https://policies.google.com/privacy");
     expect(screen.getByRole("link", { name: "Google Account Permissions" })).toHaveAttribute("href", "https://myaccount.google.com/permissions");
+    expect(screen.getByRole("link", { name: "Google Security Permissions" })).toHaveAttribute("href", "https://security.google.com/settings/security/permissions");
   });
 
   it("reconciles Privacy collection, use, and retention with all Stage 1–5 capabilities", () => {
@@ -270,5 +290,144 @@ describe("YouTube legal disclosures", () => {
     expect(text).toContain("comment creation and moderation");
     expect(text).toContain("on-demand channel and video analytics");
     expect(text).toContain("accept the current Analytics Purpose Clause inside Postora for that connection");
+  });
+});
+
+describe("YouTube owner-approval boundary", () => {
+  it.each([
+    ["Postora Privacy Policy", <Privacy />],
+    ["Postora Terms of Service", <Terms />],
+  ])("does not claim automatic or scheduled YouTube comment handling on %s", (_heading, page) => {
+    const { container } = renderPage(page);
+    const text = pageText(container);
+
+    expect(text).not.toContain("auto-reply rules or the AI agent");
+    expect(text).not.toContain("by a scheduled check");
+  });
+
+  it("keeps the YouTube disclosures outside the LinkedIn section of the Privacy Policy", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+
+    const youtubeSection = text.indexOf("2.5 Google and YouTube User Data");
+    const linkedinSection = text.indexOf("2.7 LinkedIn Data Collection");
+    const nextSection = text.indexOf("2.8 Other Connected Social Platforms");
+
+    expect(youtubeSection).toBeGreaterThan(-1);
+    expect(linkedinSection).toBeGreaterThan(youtubeSection);
+    expect(nextSection).toBeGreaterThan(linkedinSection);
+    expect(text.slice(linkedinSection, nextSection)).not.toContain("YouTube");
+  });
+
+  it.each([
+    ["Postora Privacy Policy", <Privacy />],
+    ["Postora Terms of Service", <Terms />],
+  ])("requires prior owner approval and excludes YouTube from external connectors on %s", (_heading, page) => {
+    const { container } = renderPage(page);
+    const text = pageText(container);
+
+    // Sections III.C.3, III.E.3.d and III.I.2: the owner approves each action and keeps control.
+    expect(text).toContain("prior specific, express consent and final control");
+    expect(text).toContain("Sections III.C.3, III.E.3.d and III.I.2");
+    expect(text).toContain("does not perform automated or background YouTube uploads, posts, or comment auto-replies");
+    expect(text).toContain("explicit prior approval for each action");
+
+    // Sections III.G.1 and III.I.15: no resale, no external MCP / REST passthrough.
+    expect(text).toContain("does not sell, lease, sublicense, or redistribute YouTube API Services");
+    expect(text).toContain("Sections III.G.1 and III.I.15");
+    expect(text).toContain("external MCP server");
+    expect(text).toContain("public REST API");
+
+    // Section III.A.1: the YouTube Terms of Service are bound and linked.
+    expect(text).toContain("YouTube Terms of Service");
+  });
+
+  it.each([
+    ["Postora Privacy Policy", <Privacy />],
+    ["Postora Terms of Service", <Terms />],
+  ])("links both Google revocation screens on %s", (_heading, page) => {
+    const { container } = renderPage(page);
+    const hrefs = linkHrefs(container);
+
+    expect(hrefs).toContain("https://security.google.com/settings/security/permissions");
+    expect(hrefs).toContain("https://myaccount.google.com/permissions");
+    expect(hrefs).toContain("https://www.youtube.com/t/terms");
+    expect(hrefs).toContain("https://developers.google.com/terms/api-services-user-data-policy");
+    expect(hrefs).toContain("https://policies.google.com/privacy");
+  });
+});
+
+describe("Privacy Policy platform duties", () => {
+  it("renders the sub-processor and retention duties as real HTML tables", () => {
+    const { container } = renderPage(<Privacy />);
+    const tables = Array.from(container.querySelectorAll(".table-wrap table")).map((table) => table.textContent ?? "");
+
+    const subProcessors = tables.find((cells) => cells.includes("Contabo GmbH (self-hosted Supabase)"));
+    expect(subProcessors).toBeDefined();
+    for (const provider of ["Cloudinary", "Stripe", "Resend", "Sentry", "Cloudflare"]) {
+      expect(subProcessors).toContain(provider);
+    }
+
+    const retention = tables.find((cells) => cells.includes("On-demand YouTube Analytics numbers are never stored"));
+    expect(retention).toBeDefined();
+    expect(retention).toContain("Public channel benchmark figures are never stored");
+    expect(retention).toContain("Cache-Control: no-store");
+    expect(retention).toContain("LinkedIn member profile data");
+    expect(retention).toContain("within 24 hours of receipt");
+    expect(retention).toContain("within 48 hours");
+
+    // Account deletion runs on the same clock, outside the table.
+    expect(pageText(container)).toContain("delete or anonymize your personal data within 30 days");
+    expect(pageText(container)).toContain("account deletion option in your Postora account settings");
+    expect(pageText(container)).toContain("privacy@postora.cloud");
+  });
+
+  it("states the Meta data, disconnection and deletion duties", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+
+    expect(text).toContain("Meta Platform Data (Facebook, Instagram, WhatsApp, Threads)");
+    expect(text).toContain("Profiles → Connected Accounts → Disconnect");
+    expect(text).toContain("Settings & privacy → Settings → Apps and websites");
+    expect(text).toContain("To request deletion of your Meta data");
+  });
+
+  it("states the TikTok Direct Post duty and the unmodified-media promise", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+
+    expect(text).toContain("TikTok Platform Data (Direct Post)");
+    expect(text).toContain("creator_info/query");
+    expect(text).toContain("The video and photo files you upload are sent to TikTok unmodified");
+    expect(text).toContain("We do not add watermarks, overlays or Postora branding to your content");
+  });
+
+  it("states the LinkedIn 24/48-hour retention rule and its prohibited uses", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+
+    expect(text).toContain("LinkedIn Data Collection & Strict 24/48-Hour Retention Rule");
+    expect(text).toContain("permanently deleted from our servers within 24 hours of receipt");
+    expect(text).toContain("permanently deleted from our servers within 48 hours");
+    expect(text).toContain("lead generation, surveillance or any external tracking");
+    expect(linkHrefs(container)).toContain("https://legal.linkedin.com/api-terms-of-use");
+  });
+
+  it("states that Postora never trains AI models on user or Google data", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+
+    expect(text).toContain("does not train or fine-tune any AI or machine-learning model");
+    expect(text).toContain("Bring-Your-Own AI Keys & Connected Developer / MCP Clients");
+    expect(text).toContain("MCP Server, REST API & Workflow Connectors");
+  });
+});
+
+describe("Legal document parity", () => {
+  it.each([
+    ["public/privacy.html", "src/legal/privacyBody.html"],
+    ["public/terms.html", "src/legal/termsBody.html"],
+  ])("serves %s with exactly the body in %s", (staticPath, bodyPath) => {
+    expect(staticLegalBody(staticPath)).toBe(readRepoFile(bodyPath).trim());
   });
 });

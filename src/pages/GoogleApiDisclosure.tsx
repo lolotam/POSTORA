@@ -20,7 +20,7 @@ const GoogleApiDisclosure = () => {
               <Youtube className="h-8 w-8 text-red-500" />
               <h1 className="text-4xl font-bold">Google API Services Disclosure</h1>
             </div>
-            <p className="text-muted-foreground">Last updated: November 26, 2026</p>
+            <p className="text-muted-foreground">Last updated: December 10, 2026</p>
           </div>
 
           <Alert className="border-blue-500/50 bg-blue-500/10">
@@ -407,6 +407,11 @@ const GoogleApiDisclosure = () => {
                     <li>Use your data for training AI/ML models</li>
                     <li>Share your data with other users</li>
                     <li>Access your data for any purpose other than providing our service</li>
+                    <li>
+                      Execute unapproved automated YouTube uploads, posts, or comment replies, or
+                      redistribute or expose YouTube API data or functionality through external APIs
+                      or MCP connectors (Sections III.I.2 and III.I.15)
+                    </li>
                   </ul>
                 </AlertDescription>
               </Alert>
@@ -470,16 +475,26 @@ const GoogleApiDisclosure = () => {
                   <h3 className="font-semibold mb-2">Option 2: Through Google</h3>
                   <p className="text-muted-foreground text-sm">
                     Visit your{" "}
-                    <a 
-                      href="https://myaccount.google.com/permissions" 
-                      target="_blank" 
+                    <a
+                      href="https://myaccount.google.com/permissions"
+                      target="_blank"
                       rel="noopener noreferrer"
                       className="text-primary hover:underline inline-flex items-center gap-1"
                     >
                       Google Account Permissions
                       <ExternalLink className="h-3 w-3" />
-                    </a>
-                    {" "}page, find "Postora" in the list of connected apps, and click "Remove Access".
+                    </a>{" "}
+                    or your{" "}
+                    <a
+                      href="https://security.google.com/settings/security/permissions"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary hover:underline inline-flex items-center gap-1"
+                    >
+                      Google Security Permissions
+                      <ExternalLink className="h-3 w-3" />
+                    </a>{" "}
+                    page, find "Postora" in the list of connected apps, and click "Remove Access".
                   </p>
                 </div>
 
