@@ -300,6 +300,9 @@ describe("YouTube owner-approval boundary", () => {
 
     expect(text).toContain("check for new comments on a schedule");
     expect(text).toContain("An enabled n8n comment workflow can receive comment information");
+    expect(text).toContain("comment text and ID, author information, the associated video ID, and timestamps");
+    expect(screen.getByRole("heading", { name: "6.3 Deletion, Questions & Complaints" })).toBeInTheDocument();
+    expect(linkHrefs(container)).toContain("mailto:privacy@postora.cloud");
   });
 
   it("keeps the YouTube disclosures outside the LinkedIn section of the Privacy Policy", () => {
@@ -345,6 +348,8 @@ describe("YouTube owner-approval boundary", () => {
     const termsText = pageText(termsContainer);
     expect(termsText).toContain("is owned by WALEED PROLIFE LLC");
     expect(termsText).not.toContain("is owned by Postora");
+    expect(termsText).toContain("you agree to be bound by the YouTube Terms of Service");
+    expect(linkHrefs(termsContainer)).toContain("/privacy#google");
   });
 
   it.each([
