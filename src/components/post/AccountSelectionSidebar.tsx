@@ -62,6 +62,18 @@ interface AccountSelectionSidebarProps {
   // NEW: Media eligibility props
   platformEligibility?: PlatformEligibility[];
   mediaAnalysis?: MediaAnalysis;
+  /** The platforms the composer offers as targets, hidden ones excluded. */
+  targetPlatforms?: Platform[];
+  /** The platforms that are publishing right now. */
+  activePlatforms?: Platform[];
+  /** Turns a platform target on or off. */
+  onTogglePlatform?: (platform: Platform) => void;
+  /** Opens the settings of a platform. */
+  onConfigurePlatform?: (platform: Platform) => void;
+  /** How many compliance answers a platform still misses. */
+  platformMissing?: Partial<Record<Platform, number>>;
+  /** The platforms the current source cannot carry, on top of the media ones. */
+  ineligibleTargetPlatforms?: Platform[];
 }
 
 export function AccountSelectionSidebar({
@@ -81,6 +93,12 @@ export function AccountSelectionSidebar({
   onClearFilter,
   platformEligibility = [],
   mediaAnalysis,
+  targetPlatforms,
+  activePlatforms = [],
+  onTogglePlatform,
+  onConfigurePlatform,
+  platformMissing = {},
+  ineligibleTargetPlatforms = [],
 }: AccountSelectionSidebarProps) {
   const { t } = useTranslation("post");
   const sensors = useSensors(
@@ -106,8 +124,89 @@ export function AccountSelectionSidebar({
   // Get platforms with warnings
   const platformsWithWarnings = platformEligibility.filter(e => e.isEligible && e.warningReason);
 
+  // The platforms the current media or the current source cannot carry are
+  // shown, but not offered.
+  const mediaIneligiblePlatforms =
+    mediaAnalysis && !mediaAnalysis.isTextOnly
+      ? platformEligibility
+          .filter((entry) => !entry.isEligible)
+          .map((entry) => entry.platform)
+      : [];
+  const blockedTargetPlatforms = Array.from(new Set([
+    ...mediaIneligiblePlatforms,
+    ...ineligibleTargetPlatforms,
+  ]));
+  const eligibleTargetCount = targetPlatforms
+    ? targetPlatforms.filter((platform) => !blockedTargetPlatforms.includes(platform)).length
+    : 0;
+
   return (
     <GradientRingCard variant="emerald" hoverLift={false} ringIntensity="subtle" padded={false} innerClassName="p-4 sm:p-5">
+      {targetPlatforms && targetPlatforms.length > 0 && (
+        <div className="mb-4 space-y-2" data-testid="composer-target-platforms">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-[0.06em] text-muted-foreground">
+              {t("composer.targets.title", "POST TO & CONFIGURE (\u2699)")}
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              {t("composer.targets.eligible", "{{eligible}}/{{total}} eligible", {
+                eligible: eligibleTargetCount,
+                total: targetPlatforms.length,
+              })}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {targetPlatforms.map((platform) => {
+              const isActive = activePlatforms.includes(platform);
+              const missing = platformMissing[platform] ?? 0;
+              const isIneligible = blockedTargetPlatforms.includes(platform);
+              return (
+                <span
+                  key={platform}
+                  data-testid={"composer-target-" + platform}
+                  className={cn(
+                    "inline-flex items-center overflow-hidden rounded-full border text-xs",
+                    isActive
+                      ? "border-foreground bg-card"
+                      : "border-dashed border-border bg-card opacity-60",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onTogglePlatform?.(platform)}
+                    disabled={!onTogglePlatform || isIneligible}
+                    aria-pressed={isActive}
+                    data-testid={"composer-target-button-" + platform}
+                    className="flex items-center gap-1.5 px-2.5 py-1 font-medium text-foreground disabled:cursor-not-allowed"
+                  >
+                    <PlatformIcon platform={platform} size="sm" />
+                    {getPlatformName(platform)}
+                  </button>
+                  {isActive && onConfigurePlatform && (
+                    <button
+                      type="button"
+                      onClick={() => onConfigurePlatform(platform)}
+                      data-testid={"composer-target-configure-" + platform}
+                      aria-label={t("composer.targets.configureAria", "Configure {{platform}}", {
+                        platform: getPlatformName(platform),
+                      })}
+                      className={cn(
+                        "border-s border-border px-1.5 py-1 text-[10px] font-semibold",
+                        missing > 0
+                          ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                          : "bg-muted text-emerald-700 dark:text-emerald-300",
+                      )}
+                    >
+                      {missing > 0 ? "\u2699 " + missing : "\u2699 \u2713"}
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="flex items-center justify-between mb-4 group">
         <div className="flex items-center gap-3">
           <Icon3D icon={Users} variant="emerald" size="sm" />
@@ -173,6 +272,11 @@ export function AccountSelectionSidebar({
         </div>
       ) : (
         <div className="space-y-4">
+          {targetPlatforms && targetPlatforms.length > 0 && (
+            <span className="block text-[10px] font-bold uppercase tracking-[0.06em] text-muted-foreground">
+              {t("composer.from.title", "POST FROM (SELECTED ACCOUNTS)")}
+            </span>
+          )}
           {Object.entries(filteredAccountsForUploadMethod).map(([platform, accounts]) => {
             const platformAccountIds = accounts.map(acc => acc.id);
             const allSelected = platformAccountIds.every(id => selectedAccountIds.includes(id));

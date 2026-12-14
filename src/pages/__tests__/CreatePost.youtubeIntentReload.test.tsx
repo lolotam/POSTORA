@@ -61,6 +61,11 @@ vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () =>
 vi.mock("@/components/post/UploadMethodSelector", () => ({ UploadMethodSelector: () => null }));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
+// The platform settings live in the drawer now. The drawer is a thin shell
+// around them, so the test renders the settings directly.
+vi.mock("@/components/post/PlatformSettingsDrawer", () => ({
+  PlatformSettingsDrawer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+}));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 vi.mock("@/hooks/useYouTubeCategories", () => ({
   useYouTubeCategories: () => ({ categories: [], loading: false, unavailable: false, region: "US", retry: vi.fn() }),
@@ -193,10 +198,8 @@ async function customize(user: ReturnType<typeof userEvent.setup>) {
 
 async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText("Caption"), "YouTube customized");
-  await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
   await user.click(screen.getByRole("button", { name: "Choose account" }));
   await customize(user);
-  await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
   await user.click(screen.getByRole("button", { name: "Post Now" }));
 }
 
@@ -223,14 +226,11 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     await user.type(screen.getByLabelText("Caption"), "YouTube customized");
     // The restored draft is at step 1; reach step 2 so the real settings
     // surface is mounted and displays the hydrated state.
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent("unlisted"));
     expect(screen.getByTestId("youtube-values")).toHaveTextContent('"madeForKids":false');
     expect(screen.getByTestId("youtube-values")).toHaveTextContent('"containsSyntheticMedia":true');
     expect(screen.getByTestId("youtube-values")).toHaveTextContent('"thumbnailMediaId":"owned-thumb-1"');
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
@@ -242,11 +242,9 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube scheduled");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Schedule on YouTube" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect((fixture.stored!.metadata as Record<string, unknown>).youtube_publish_at).toBe(fixture.scheduledIso);
@@ -257,11 +255,8 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
 
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube scheduled");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent(fixture.scheduledIso));
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
@@ -273,12 +268,10 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube schedule missing time");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set public" }));
     await user.click(screen.getByRole("button", { name: "Request schedule without time" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     await waitFor(() =>
@@ -293,11 +286,9 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube schedule too soon");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Schedule too soon" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     await waitFor(() =>
@@ -312,11 +303,9 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube playlist");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set playlist" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect((fixture.stored!.metadata as Record<string, unknown>).youtube_playlist_id).toBe("PLfixture1");
@@ -326,11 +315,8 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
 
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube playlist");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent('"playlist":"PLfixture1"'));
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
@@ -341,10 +327,8 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube without playlist");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect("youtube_playlist_id" in (fixture.stored!.metadata as Record<string, unknown>)).toBe(false);
@@ -356,11 +340,9 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube caption track");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set caption track" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect((fixture.stored!.metadata as Record<string, unknown>).youtube_caption).toEqual({
@@ -381,15 +363,12 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
 
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube caption track");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await waitFor(() =>
       expect(screen.getByTestId("youtube-values")).toHaveTextContent(
         '"captionTrack":{"language":"en","name":"English","format":"vtt","content":"WEBVTT\\n\\n00:00.000 --> 00:02.000\\nHello world\\n"}',
       ),
     );
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
@@ -422,15 +401,12 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
 
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "Rehydrated settled caption");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await waitFor(() =>
       expect(screen.getByTestId("youtube-values")).toHaveTextContent(
         '"captionTrack":{"language":"en","name":"English","format":"vtt","alreadySubmitted":true}',
       ),
     );
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect("youtube_caption" in (fixture.stored!.metadata as Record<string, unknown>)).toBe(false);
@@ -445,11 +421,9 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const user = userEvent.setup();
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set caption track" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
     expect((fixture.stored!.metadata as Record<string, unknown>).instagram_cover_url).toBeNull();
@@ -470,7 +444,6 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
 
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     // The scrubbed caption rehydrates as an already-submitted one.
     await waitFor(() =>
@@ -478,8 +451,6 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
         '"captionTrack":{"language":"en","name":"English","format":"vtt","alreadySubmitted":true}',
       ),
     );
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);

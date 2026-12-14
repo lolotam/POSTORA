@@ -32,6 +32,8 @@ interface PostActionsProps {
   onPost: () => void;
   onBack?: () => void;
   hasAttributionError?: boolean;
+  /** Renders inside the readiness dock, which draws its own separator. */
+  docked?: boolean;
 }
 
 export function PostActions({
@@ -51,13 +53,17 @@ export function PostActions({
   onPost,
   onBack,
   hasAttributionError = false,
+  docked = false,
 }: PostActionsProps) {
   const { t } = useTranslation("post");
   const isScheduleIncomplete = scheduleEnabled && !scheduledAt;
   const isDisabled = isPosting || isUploading || selectedAccountIds.length === 0 || hasCharacterError || isScheduleIncomplete || hasAttributionError;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-border">
+    <div className={cn(
+      "flex flex-wrap items-center justify-between gap-3",
+      !docked && "border-t border-border pt-4",
+    )}>
       <div className="flex items-center gap-2">
         {onBack && (
           <Button

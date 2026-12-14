@@ -939,7 +939,10 @@ export function usePostForm() {
   };
 
   // Validate post
-  const validatePost = (unsplashValidationError?: string | null): boolean => {
+  const validatePost = (
+    unsplashValidationError?: string | null,
+    hasCharacterErrorOverride?: boolean,
+  ): boolean => {
     if (editPostId && editStatus !== "ready") {
       showErrorToast("Post not ready", editLoadError || "Wait for the complete post to load before saving.");
       return false;
@@ -960,7 +963,7 @@ export function usePostForm() {
       return false;
     }
 
-    if (hasCharacterError) {
+    if (hasCharacterErrorOverride ?? hasCharacterError) {
       showErrorToast("Caption too long", "Your caption exceeds the character limit for one or more platforms.");
       return false;
     }

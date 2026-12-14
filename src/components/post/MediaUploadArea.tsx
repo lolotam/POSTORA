@@ -48,6 +48,8 @@ interface MediaUploadAreaProps {
   mediaAnalysis?: MediaAnalysis;
   platformEligibility?: PlatformEligibility[];
   allPlatforms?: Platform[];
+  /** Extra actions shown in the header of the drop area, such as the pickers. */
+  headerActions?: React.ReactNode;
 }
 
 export function MediaUploadArea({
@@ -75,6 +77,7 @@ export function MediaUploadArea({
   mediaAnalysis,
   platformEligibility,
   allPlatforms,
+  headerActions,
 }: MediaUploadAreaProps) {
   const { t } = useTranslation("postmedia");
   const { flags, isLoading: isFlagsLoading } = useFeatureFlags();
@@ -162,7 +165,10 @@ export function MediaUploadArea({
   // Local upload method
   return (
     <div className="space-y-4">
-      <Label className="text-sm">{t("uploadArea.mediaLabel", "Media")}</Label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label className="text-sm">{t("uploadArea.mediaLabel", "Media")}</Label>
+        {headerActions}
+      </div>
       <div
         className={cn(
           "border-2 border-dashed rounded-2xl p-6 text-center transition-all duration-300",

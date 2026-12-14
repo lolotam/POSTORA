@@ -163,10 +163,8 @@ function libraryPayload(ids: string[]) {
   }))));
 }
 
-async function chooseAccountAndReview(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+async function chooseAccount(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Choose account" }));
-  await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
 }
 
 beforeEach(() => {
@@ -193,7 +191,7 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     const view = render(<CreatePost />, { wrapper: wrapper("/post") });
     await user.type(screen.getByLabelText("Caption"), "Stable submission");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     await waitFor(() => expect(fixture.inserts).toHaveLength(1));
@@ -220,7 +218,7 @@ describe("CreatePost media ordering and saved completion", () => {
     const { rerender } = render(<CreatePost />, { wrapper: wrapper("/post") });
     try {
       await user.type(screen.getByLabelText("Caption"), "Successfully submitted");
-      await chooseAccountAndReview(user);
+      await chooseAccount(user);
       await user.click(screen.getByRole("button", { name: "Post Now" }));
       await waitFor(() => phase === "saving"
         ? expect(fixture.persistenceAttempts).toBe(1)
@@ -265,7 +263,7 @@ describe("CreatePost media ordering and saved completion", () => {
     });
     try {
       await user.type(screen.getByLabelText("Caption"), "Committed route post");
-      await chooseAccountAndReview(user);
+      await chooseAccount(user);
       await user.click(screen.getByRole("button", { name: "Post Now" }));
       await waitFor(() => expect(fixture.enqueue).toHaveBeenCalledTimes(1));
       await user.click(screen.getByRole("button", { name: "Suspend navigation" }));
@@ -301,7 +299,7 @@ describe("CreatePost media ordering and saved completion", () => {
     </Routes></>, { wrapper: wrapper("/post") });
     try {
       await user.type(screen.getByLabelText("Caption"), "Successfully submitted");
-      await chooseAccountAndReview(user);
+      await chooseAccount(user);
       await user.click(screen.getByRole("button", { name: "Post Now" }));
       await waitFor(() => phase === "saving"
         ? expect(fixture.persistenceAttempts).toBe(1)
@@ -338,7 +336,7 @@ describe("CreatePost media ordering and saved completion", () => {
     render(<><Navigation /><CreatePost /></>, { wrapper: wrapper("/post") });
     try {
       await user.type(screen.getByLabelText("Caption"), "Original submission");
-      await chooseAccountAndReview(user);
+      await chooseAccount(user);
       await user.click(screen.getByRole("button", { name: "Post Now" }));
       await waitFor(() => phase === "saving"
         ? expect(fixture.persistenceAttempts).toBe(1)
@@ -372,7 +370,7 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     render(<><SidebarNavigation /><CreatePost /></>, { wrapper: wrapper("/post") });
     await user.type(screen.getByLabelText("Caption"), "Pending post");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => phase === "saving"
       ? expect(fixture.persistenceAttempts).toBe(1)
@@ -394,7 +392,7 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     render(<><SidebarNavigation /><CreatePost /></>, { wrapper: wrapper("/post") });
     await user.type(screen.getByLabelText("Caption"), "First post");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await screen.findByTestId("saved-post-id");
     expect(screen.queryByLabelText("Caption")).not.toBeInTheDocument();
@@ -417,7 +415,7 @@ describe("CreatePost media ordering and saved completion", () => {
     await user.click(screen.getByRole("button", { name: "Remove media 1" }));
     expect(screen.getByRole("textbox", { name: "Caption" })).toHaveValue("Retain my caption");
     expect(screen.getAllByRole("img")).toHaveLength(1);
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await screen.findByText("Submitted for publishing. Check History for the final result.");
     expect(fixture.inserts[0].media_file_ids).toEqual(["good"]);
@@ -441,7 +439,7 @@ describe("CreatePost media ordering and saved completion", () => {
     await waitFor(() => expect(screen.getAllByRole("img").map((image) => image.getAttribute("src"))).toEqual([
       "https://images.example/b.png", "https://images.example/a.png", "https://images.example/c.png",
     ]));
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await screen.findByText("Submitted for publishing. Check History for the final result.");
     expect(fixture.inserts).toHaveLength(1);
@@ -464,8 +462,6 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper("/post?edit=old-post") });
     await screen.findByDisplayValue("Old caption");
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Schedule Post" }));
     await screen.findByText("Scheduled. Check History for the publishing time and status.");
     expect(fixture.updates).toEqual([expect.objectContaining({ id: "old-post" })]);
@@ -475,7 +471,7 @@ describe("CreatePost media ordering and saved completion", () => {
     expect(screen.queryByRole("button", { name: /Move media/ })).not.toBeInTheDocument();
     expect(sessionStorage.getItem("unrelated-preference")).toBe("keep");
     await user.type(screen.getByLabelText("Caption"), "Fresh caption");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await screen.findByText("Submitted for publishing. Check History for the final result.");
     expect(fixture.updates).toHaveLength(1);
@@ -489,7 +485,7 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper("/post") });
     await user.type(screen.getByLabelText("Caption"), "Queued caption");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await screen.findByText("Saved, but publishing could not be confirmed. Check History before retrying.");
     expect(screen.getByRole("link", { name: "View History" })).toBeInTheDocument();
@@ -504,15 +500,13 @@ describe("CreatePost media ordering and saved completion", () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper("/post") });
     await user.type(screen.getByLabelText("Caption"), "Do not lose this");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.dblClick(screen.getByRole("button", { name: "Post Now" }));
     releasePersistence();
     await waitFor(() => expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled());
     expect(fixture.inserts).toHaveLength(0);
     expect(fixture.persistenceAttempts).toBe(1);
     expect(screen.queryByText("Post saved")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Back" }));
-    await user.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByLabelText("Caption")).toHaveValue("Do not lose this");
   });
 
@@ -526,13 +520,11 @@ describe("CreatePost media ordering and saved completion", () => {
     await user.type(screen.getByLabelText("Caption"), "URL draft");
     await user.click(screen.getByRole("button", { name: "URL mode" }));
     await user.type(screen.getByPlaceholderText("Enter image URLs (one per line, max 10)"), "https://images.example/good.png\nhttps://images.example/bad.png");
-    await chooseAccountAndReview(user);
+    await chooseAccount(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled());
     expect(fixture.inserts).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Back" }));
-    await user.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByPlaceholderText("Enter image URLs (one per line, max 10)")).toHaveValue("https://images.example/good.png\nhttps://images.example/bad.png");
     expect(screen.getByLabelText("Caption")).toHaveValue("URL draft");
   });

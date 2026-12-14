@@ -100,6 +100,10 @@ interface PlatformSettingsSectionProps {
   onPost?: () => void;
   ineligiblePlatforms?: Platform[];
   hiddenPlatforms?: Platform[];
+  /** The platform tab to show. Left out, the section keeps its own first tab. */
+  activeTab?: Platform | null;
+  /** Called when the creator picks another platform tab. */
+  onTabChange?: (platform: Platform) => void;
 }
 
 export function PlatformSettingsSection({
@@ -132,6 +136,8 @@ export function PlatformSettingsSection({
   onPost,
   ineligiblePlatforms = [],
   hiddenPlatforms = [],
+  activeTab,
+  onTabChange,
 }: PlatformSettingsSectionProps) {
   const { t } = useTranslation("postsettings");
   const isPlatformEligible = (platform: Platform) => !ineligiblePlatforms.includes(platform);
@@ -168,6 +174,14 @@ export function PlatformSettingsSection({
     if (uploadMethod === "text" && mediaRequiredPlatforms.includes(p)) return false;
     return isPlatformEligible(p) && isPlatformVisible(p) && hasPlatformSelected(p);
   });
+
+  // The composer drawer owns the tab, so the section can be opened on the
+  // platform that still misses a compliance answer.
+  const isControlledTab = activeTab !== undefined;
+  const controlledTabValue =
+    activeTab && visiblePlatforms.includes(activeTab)
+      ? activeTab
+      : (visiblePlatforms[0] ?? firstSelectedPlatform);
 
   // LinkedIn: build the destination avatar stack rendered under the chip
   const linkedinPagesAvailable = connectedAccounts
@@ -214,7 +228,16 @@ export function PlatformSettingsSection({
               </div>
             )}
 
-            <Tabs defaultValue={firstSelectedPlatform} key={firstSelectedPlatform} className="w-full">
+            {/* The drawer drives the tab; without it the section keeps its own first tab. */}
+            <Tabs
+              key={isControlledTab ? "controlled" : firstSelectedPlatform}
+              value={isControlledTab ? controlledTabValue : undefined}
+              defaultValue={firstSelectedPlatform}
+              onValueChange={(value) => {
+                if (isControlledTab) onTabChange?.(value as Platform);
+              }}
+              className="w-full"
+            >
               {!hasAnyPlatformSelected ? (
                 <div className="p-6 text-center text-muted-foreground text-sm">
                   {t("section.noAccountsSelected", "Select accounts in Step 2 to configure platform-specific settings.")}
