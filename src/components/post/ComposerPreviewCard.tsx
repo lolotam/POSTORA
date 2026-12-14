@@ -85,6 +85,7 @@ export function ComposerPreviewCard({
       </p>
       <div className="mt-3">
         <PostPreview
+          key={platform}
           caption={caption}
           mediaFiles={mediaFiles}
           selectedPlatforms={[platform]}

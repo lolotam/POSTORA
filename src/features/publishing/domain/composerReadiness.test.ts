@@ -69,6 +69,7 @@ describe("the readiness of the composer", () => {
 
     const tiktok = readiness.platforms.find((entry) => entry.platform === "tiktok");
     expect(tiktok?.warnings).toEqual(["tiktok_photo_only"]);
+    expect(readiness.warnings).toEqual([{ platform: "tiktok", code: "tiktok_photo_only" }]);
     expect(tiktok?.missing).toEqual([]);
   });
 
@@ -109,6 +110,7 @@ describe("the readiness of the composer", () => {
 
     const youtube = readiness.platforms.find((entry) => entry.platform === "youtube");
     expect(youtube?.warnings).toEqual(["youtube_composio_channel"]);
+    expect(readiness.warnings).toEqual([{ platform: "youtube", code: "youtube_composio_channel" }]);
     expect(youtube?.missing).toEqual([]);
   });
 
@@ -148,6 +150,18 @@ describe("the readiness of the composer", () => {
     expect(byId.get("tiktok")?.status).toBe("warn");
     expect(byId.get("schedule")?.status).toBe("warn");
     expect(byId.get("unsplashAttribution")?.status).toBe("ok");
+  });
+
+  it("marks account readiness incomplete when no target is selected", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: [],
+      selectedAccountIds: [],
+      accounts: [instagramAccount],
+    }));
+
+    const accounts = readiness.checklist.find((item) => item.id === "accounts");
+    expect(accounts?.status).toBe("warn");
+    expect(accounts?.missingCount).toBe(1);
   });
 
   it("refuses the caption that is longer than the tightest limit", () => {
@@ -219,22 +233,60 @@ describe("the copy of a platform", () => {
     expect(readiness.effectiveCaptions.tiktok).toBe("Master copy");
   });
 
-  it("offers an override only for the platforms that own a copy field", () => {
+  it("offers an override only for the platforms whose copy the worker actually consumes", () => {
     const readiness = computeComposerReadiness(baseInput({
       selectedPlatforms: ["tiktok", "youtube", "twitter", "facebook", "linkedin", "pinterest", "reddit", "instagram"],
       selectedAccountIds: ["a"],
       accounts: [{ id: "a", platform: "instagram" }],
+      masterCaption: "Master copy",
+      copyOverrides: {
+        linkedin: "Ignored LinkedIn override",
+        pinterest: "Pin title only",
+        reddit: "Reddit title only",
+      },
     }));
 
     const byPlatform = new Map(readiness.copyDescriptors.map((entry) => [entry.platform, entry]));
     expect(byPlatform.get("tiktok")?.field).toBe("tiktokTitle");
     expect(byPlatform.get("youtube")?.field).toBe("youtubeDescription");
     expect(byPlatform.get("twitter")?.field).toBe("twitterCustomTitle");
-    expect(byPlatform.get("linkedin")?.field).toBe("linkedinDescription");
-    expect(byPlatform.get("pinterest")?.field).toBe("pinterestTitle");
-    expect(byPlatform.get("reddit")?.field).toBe("redditTitle");
+    expect(byPlatform.get("linkedin")?.overridable).toBe(false);
+    expect(byPlatform.get("linkedin")?.reason).toBe("noOverrideField");
+    expect(byPlatform.get("pinterest")?.overridable).toBe(false);
+    expect(byPlatform.get("pinterest")?.reason).toBe("noOverrideField");
+    expect(byPlatform.get("reddit")?.overridable).toBe(false);
+    expect(byPlatform.get("reddit")?.reason).toBe("noOverrideField");
     expect(byPlatform.get("instagram")?.overridable).toBe(false);
     expect(byPlatform.get("instagram")?.reason).toBe("noOverrideField");
+    expect(readiness.effectiveCaptions.linkedin).toBe("Master copy");
+    expect(readiness.effectiveCaptions.pinterest).toBe("Master copy");
+    expect(readiness.effectiveCaptions.reddit).toBe("Master copy");
+  });
+
+  it("checks character limits against each platform's effective caption", () => {
+    const overOverride = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter"],
+      selectedAccountIds: ["tw-1"],
+      accounts: [{ id: "tw-1", platform: "twitter" }],
+      masterCaption: "Short master",
+      captionLength: 12,
+      characterLimit: 280,
+      copyOverrides: { twitter: "x".repeat(281) },
+    }));
+    expect(overOverride.hasCharacterLimitError).toBe(true);
+    expect(overOverride.checklist.find((item) => item.id === "characterLimits")?.status).toBe("warn");
+
+    const rescuedMaster = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["instagram", "twitter"],
+      selectedAccountIds: ["ig-1", "tw-1"],
+      accounts: [instagramAccount, { id: "tw-1", platform: "twitter" }],
+      masterCaption: "m".repeat(350),
+      captionLength: 350,
+      characterLimit: 280,
+      copyOverrides: { twitter: "Short X copy" },
+    }));
+    expect(rescuedMaster.hasCharacterLimitError).toBe(false);
+    expect(rescuedMaster.checklist.find((item) => item.id === "characterLimits")?.status).toBe("ok");
   });
 
   it("gives Facebook a reel description only when a reel is published", () => {

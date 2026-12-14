@@ -27,9 +27,13 @@
         "board": "البورد"
       },
       "reddit": {
-        "subreddit": "السابreddit",
+        "subreddit": "المجتمع الفرعي",
         "title": "العنوان"
       }
+    },
+    "warnings": {
+      "tiktokPhotoOnly": "فيديو بس (مينفعش تنشر صور بس على تيك توك)",
+      "youtubeComposio": "قناة YouTube المدارة عبر Composio غير متاحة للنشر المباشر حالياً"
     },
     "targets": {
       "title": "انشر على (\u2699)",

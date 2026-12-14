@@ -3,11 +3,16 @@ import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
-import type { ComposerComplianceCode } from "@/features/publishing/domain/composerReadiness";
+import type {
+  ComposerComplianceCode,
+  ComposerWarningCode,
+} from "@/features/publishing/domain/composerReadiness";
 
 interface ComposerComplianceBarProps {
   /** Every missing compliance answer, platform by platform. */
   items: Array<{ platform: Platform; code: ComposerComplianceCode }>;
+  /** Non-blocking platform warnings to surface alongside compliance items. */
+  warnings?: Array<{ platform: Platform; code: ComposerWarningCode }>;
   /** The platform the drawer opens on. */
   firstIncompletePlatform: Platform | null;
   onOpenPlatform: (platform: Platform) => void;
@@ -16,19 +21,20 @@ interface ComposerComplianceBarProps {
 /**
  * The actionable strip of the composer.
  *
- * It only appears when a platform still misses a compliance answer, and it
- * says which platform and which answer, so the creator never has to hunt for
- * the field. The button opens the settings drawer on the first incomplete
- * platform.
+ * It only appears when a platform still misses a compliance answer or carries a
+ * warning, and it says which platform and which item, so the creator never has
+ * to hunt for the field. The button opens the settings drawer on the first
+ * incomplete platform.
  */
 export function ComposerComplianceBar({
   items,
+  warnings = [],
   firstIncompletePlatform,
   onOpenPlatform,
 }: ComposerComplianceBarProps) {
   const { t } = useTranslation("post");
 
-  if (items.length === 0 || !firstIncompletePlatform) return null;
+  if (items.length === 0 && warnings.length === 0) return null;
 
   // Every missing answer has its own label, so the strip says which answer
   // the creator still owes instead of only naming the platform.
@@ -51,12 +57,36 @@ export function ComposerComplianceBar({
     }
   };
 
+  const warningLabelOf = (code: ComposerWarningCode): string => {
+    switch (code) {
+      case "tiktok_photo_only":
+        return t(
+          "composer.warnings.tiktokPhotoOnly",
+          "Videos only (photo-only posts cannot publish to TikTok)",
+        );
+      case "youtube_composio_channel":
+        return t(
+          "composer.warnings.youtubeComposio",
+          "Composio-managed channel cannot publish directly yet",
+        );
+    }
+  };
+
   const summary = Array.from(new Set(items.map((item) => item.platform))).map((platform) => {
     const labels = items
       .filter((item) => item.platform === platform)
       .map((item) => labelOf(item.code));
     return getPlatformName(platform) + ": " + labels.join(", ");
   });
+
+  const warningSummary = Array.from(new Set(warnings.map((item) => item.platform))).map((platform) => {
+    const labels = warnings
+      .filter((item) => item.platform === platform)
+      .map((item) => warningLabelOf(item.code));
+    return getPlatformName(platform) + ": " + labels.join(", ");
+  });
+
+  const allParts = [...summary, ...warningSummary];
 
   return (
     <div
@@ -69,17 +99,19 @@ export function ComposerComplianceBar({
         <p className="font-medium">
           <span className="font-semibold">{t("composer.compliance.actionNeeded", "Action needed")}</span>
           {" — "}
-          {summary.join(" · ")}
+          {allParts.join(" · ")}
         </p>
       </div>
-      <Button
-        type="button"
-        size="sm"
-        className="gap-1.5"
-        onClick={() => onOpenPlatform(firstIncompletePlatform)}
-      >
-        {t("composer.compliance.completeInDrawer", "Complete in Drawer")}
-      </Button>
+      {items.length > 0 && firstIncompletePlatform ? (
+        <Button
+          type="button"
+          size="sm"
+          className="gap-1.5"
+          onClick={() => onOpenPlatform(firstIncompletePlatform)}
+        >
+          {t("composer.compliance.completeInDrawer", "Complete in Drawer")}
+        </Button>
+      ) : null}
     </div>
   );
 }

@@ -103,6 +103,7 @@ interface ComposerMediaActionsProps {
   uploadFileToStorage: (file: UploadedFile) => Promise<void>;
   user: { id: string } | null;
   currentFileCount?: number;
+  onMediaAdded?: () => void;
 }
 
 /**
@@ -119,6 +120,7 @@ export function ComposerMediaActions({
   uploadFileToStorage,
   user,
   currentFileCount = 0,
+  onMediaAdded,
 }: ComposerMediaActionsProps) {
   const { t } = useTranslation("postmedia");
   const { flags } = useFeatureFlags();
@@ -146,6 +148,7 @@ export function ComposerMediaActions({
 
   const handleMediaLibrarySelect = (selectedFiles: UploadedFile[]) => {
     setFiles((prev) => [...prev, ...selectedFiles].slice(0, 10));
+    if (selectedFiles.length > 0) onMediaAdded?.();
   };
 
   const handleStockMediaSelect = async (media: SelectedMedia) => {
@@ -179,6 +182,7 @@ export function ComposerMediaActions({
       };
 
       setFiles((prev) => [...prev, newFile].slice(0, 10));
+      onMediaAdded?.();
       await uploadStockMediaToStorage(setFiles, newFile, media.url, media.source);
     } catch (error) {
       console.error("Failed to add stock media:", error);
@@ -243,6 +247,7 @@ export function ComposerMediaActions({
                       uploaded: false,
                     };
                     setFiles((prev) => [...prev, newFile].slice(0, 10));
+                    onMediaAdded?.();
                     await uploadFileToStorage(newFile);
                   }}
                   buttonClassName="h-7 gap-1.5 px-2 text-xs"

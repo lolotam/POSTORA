@@ -20,6 +20,8 @@ interface PlatformSettingsDrawerProps {
   platforms: Platform[];
   /** How many compliance answers each platform still misses. */
   missingByPlatform: Partial<Record<Platform, number>>;
+  /** Disables drawer controls while a post is submitting. */
+  disabled?: boolean;
   /** The platform settings of the composer. */
   children: React.ReactNode;
 }
@@ -38,13 +40,14 @@ export function PlatformSettingsDrawer({
   onPlatformChange,
   platforms,
   missingByPlatform,
+  disabled = false,
   children,
 }: PlatformSettingsDrawerProps) {
   const { t } = useTranslation("post");
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-4 overflow-y-auto bg-card p-5 sm:max-w-xl">
+      <SheetContent side="end" className="flex w-full flex-col gap-4 overflow-y-auto bg-card p-5 sm:max-w-xl">
         <SheetHeader className="text-start">
           <SheetTitle className="text-base font-semibold text-foreground">
             {t("composer.drawer.title", "Platform Settings & Compliance")}
@@ -54,34 +57,36 @@ export function PlatformSettingsDrawer({
           </SheetDescription>
         </SheetHeader>
 
-        {platforms.length > 0 && (
-          <div className="flex flex-wrap gap-2">
-            {platforms.map((platform) => {
-              const missing = missingByPlatform[platform] ?? 0;
-              const isActive = platform === activePlatform;
-              return (
-                <button
-                  key={platform}
-                  type="button"
-                  onClick={() => onPlatformChange(platform)}
-                  aria-pressed={isActive}
-                  data-testid={"composer-drawer-tab-" + platform}
-                  className={cn(
-                    "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                    isActive
-                      ? "border-foreground bg-primary text-primary-foreground"
-                      : "border-border bg-card text-muted-foreground hover:border-input",
-                  )}
-                >
-                  {getPlatformName(platform)}
-                  {missing > 0 ? " (" + missing + ")" : " ✓"}
-                </button>
-              );
-            })}
-          </div>
-        )}
+        <fieldset disabled={disabled} className="contents">
+          {platforms.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {platforms.map((platform) => {
+                const missing = missingByPlatform[platform] ?? 0;
+                const isActive = platform === activePlatform;
+                return (
+                  <button
+                    key={platform}
+                    type="button"
+                    onClick={() => onPlatformChange(platform)}
+                    aria-pressed={isActive}
+                    data-testid={"composer-drawer-tab-" + platform}
+                    className={cn(
+                      "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                      isActive
+                        ? "border-foreground bg-primary text-primary-foreground"
+                        : "border-border bg-card text-muted-foreground hover:border-input",
+                    )}
+                  >
+                    {getPlatformName(platform)}
+                    {missing > 0 ? " (" + missing + ")" : " ✓"}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
-        <div className="min-h-0 flex-1">{children}</div>
+          <div className="min-h-0 flex-1">{children}</div>
+        </fieldset>
       </SheetContent>
     </Sheet>
   );

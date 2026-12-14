@@ -7,7 +7,7 @@
  */
 import { Suspense, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { createInstance } from "i18next";
@@ -15,6 +15,8 @@ import { I18nextProvider } from "react-i18next";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProcessingJobsProvider } from "@/contexts/ProcessingJobsContext";
 import CreatePost from "../CreatePost";
+
+const postInsertSpy = vi.fn();
 
 vi.mock("@/hooks/useAuth", () => ({
   useAuth: () => ({ user: { id: "owner" }, profile: { preferred_timezone: "UTC", full_name: "Owner" } }),
@@ -25,6 +27,10 @@ vi.mock("@/hooks/useSocialAccounts", () => ({
       { id: "ig-account", platform: "instagram", platform_username: "ig_fixture", is_active: true },
       { id: "tt-account", platform: "tiktok", platform_username: "tt_fixture", is_active: true },
       { id: "yt-account", platform: "youtube", platform_username: "yt_fixture", is_active: true },
+      { id: "tw-account", platform: "twitter", platform_username: "tw_fixture", is_active: true },
+      { id: "li-account", platform: "linkedin", platform_username: "li_fixture", is_active: true },
+      { id: "pi-account", platform: "pinterest", platform_username: "pi_fixture", is_active: true },
+      { id: "rd-account", platform: "reddit", platform_username: "rd_fixture", is_active: true },
     ],
     isLoading: false,
   }),
@@ -104,14 +110,20 @@ vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     from: (table: string) => {
       if (table === "posts") {
+        const selectQuery = {
+          eq: () => selectQuery,
+          maybeSingle: async () => ({ data: null, error: null }),
+          single: async () => ({ data: null, error: null }),
+        };
         return {
-          select: () => ({
-            eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
-          }),
+          select: () => selectQuery,
           update: () => ({ eq: () => ({ is: async () => ({ error: null }) }) }),
-          insert: () => ({
-            select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }),
-          }),
+          insert: (payload: Record<string, unknown>) => {
+            postInsertSpy(payload);
+            return {
+              select: () => ({ single: async () => ({ data: { id: "post-1", ...payload }, error: null }) }),
+            };
+          },
         };
       }
       return { select: () => ({ in: async () => ({ data: [], error: null }) }) };
@@ -154,7 +166,12 @@ function wrapper() {
 
 beforeEach(() => {
   sessionStorage.clear();
+  postInsertSpy.mockClear();
 });
+
+function captionTabs() {
+  return within(screen.getByRole("heading", { name: /CAPTION WORKBENCH/i }).closest("section")!);
+}
 
 describe("the single-page composer", () => {
   it("shows the media, the copy, the targets, the preview and the schedule at once", async () => {
@@ -163,7 +180,7 @@ describe("the single-page composer", () => {
 
     // The caption workbench is on the page, not behind a step.
     expect(screen.getByLabelText("Caption")).toBeInTheDocument();
-    expect(screen.getByTestId("composer-caption-tab-master")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Master Copy", exact: true })).toBeInTheDocument();
 
     // The source switch and the media area are on the page.
     expect(screen.getByRole("button", { name: /Upload/ })).toBeInTheDocument();
@@ -192,7 +209,7 @@ describe("the single-page composer", () => {
     render(<CreatePost />, { wrapper: wrapper() });
 
     await user.click(screen.getByText("tt_fixture"));
-    await user.click(screen.getByTestId("composer-target-configure-tiktok"));
+    await user.click(screen.getByRole("button", { name: "Configure TikTok" }));
 
     await waitFor(() => expect(screen.getByTestId("platform-settings-tab")).toHaveTextContent("tiktok"));
   });
@@ -207,7 +224,7 @@ describe("the single-page composer", () => {
     // TikTok and YouTube still owe the composer an answer each.
     expect(screen.getByTestId("composer-compliance-bar")).toBeInTheDocument();
 
-    await user.click(screen.getByTestId("composer-target-configure-tiktok"));
+    await user.click(screen.getByRole("button", { name: "Configure TikTok" }));
     await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
     await user.click(screen.getByTestId("composer-drawer-tab-youtube"));
     await user.click(screen.getByRole("button", { name: "Answer YouTube" }));
@@ -223,15 +240,15 @@ describe("the single-page composer", () => {
 
     await user.click(screen.getByText("tt_fixture"));
 
-    await user.type(screen.getByLabelText("Caption"), "Master copy");
-    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
-    await user.type(screen.getByLabelText("Caption"), "TikTok copy");
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(captionTabs().getByRole("button", { name: /^TikTok(\s+•)?$/ }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "TikTok copy" } });
 
     // The override is the copy of TikTok now, and the master copy is intact.
-    await user.click(screen.getByTestId("composer-caption-tab-master"));
+    await user.click(screen.getByRole("button", { name: "Master Copy", exact: true }));
     expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
 
-    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    await user.click(captionTabs().getByRole("button", { name: /^TikTok(\s+•)?$/ }));
     expect(screen.getByLabelText("Caption")).toHaveValue("TikTok copy");
 
     // The preview shows the copy the previewed platform publishes.
@@ -242,10 +259,106 @@ describe("the single-page composer", () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper() });
 
+    await user.click(screen.getByText("tt_fixture"));
+    expect(screen.getByTestId("composer-compliance-bar")).toBeInTheDocument();
+
     await user.click(screen.getByRole("button", { name: /Text/ }));
 
+    expect(screen.getByRole("button", { name: /Library/ })).toBeInTheDocument();
     expect(screen.getByTestId("composer-target-button-instagram")).toBeDisabled();
     expect(screen.getByTestId("composer-target-button-tiktok")).toBeDisabled();
     expect(screen.getByTestId("composer-target-button-youtube")).toBeDisabled();
+    expect(screen.getByTestId("composer-target-button-tiktok")).toHaveAttribute("aria-pressed", "false");
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-compliance-bar")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows Master Copy inheritance on LinkedIn, Pinterest, and Reddit tabs instead of an override editor", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("li_fixture"));
+    await user.click(screen.getByText("pi_fixture"));
+    await user.click(screen.getByText("rd_fixture"));
+
+    for (const label of ["LinkedIn", "Pinterest", "Reddit"]) {
+      await user.click(captionTabs().getByRole("button", { name: label, exact: true }));
+      expect(screen.queryByLabelText("Caption")).not.toBeInTheDocument();
+      expect(screen.getByText("This platform publishes the Master Copy.")).toBeInTheDocument();
+    }
+  });
+
+  it("gates submit on effective per-platform character limits and lets short overrides rescue longer master copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("ig_fixture"));
+    await user.click(screen.getByText("tw_fixture"));
+
+    // An over-limit Twitter override disables submit even when the Master Copy is short.
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Short master" } });
+    await user.click(captionTabs().getByRole("button", { name: /^X-Twitter(\s+•)?$/ }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "x".repeat(281) } });
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+
+    // A short Twitter override rescues a 350-char Master Copy across Instagram + Twitter.
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Short X copy" } });
+    await user.click(screen.getByRole("button", { name: "Master Copy", exact: true }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "m".repeat(350) } });
+
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
+  });
+
+  it("reflects the selected Carousel format in the format bar", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    const carouselButton = screen.getByRole("button", { name: "Carousel", exact: true });
+    expect(carouselButton).toHaveAttribute("aria-pressed", "false");
+    await user.click(carouselButton);
+    expect(carouselButton).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("submits the platform override in metadata when publishing a text-only post", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("tw_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master text" } });
+    await user.click(captionTabs().getByRole("button", { name: /^X-Twitter(\s+•)?$/ }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Twitter override text" } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      caption: string;
+      platforms: string[];
+      metadata: Record<string, unknown>;
+    };
+    expect(inserted.caption).toBe("Master text");
+    expect(inserted.platforms).toEqual(["twitter"]);
+    expect(inserted.metadata.twitter_custom_title).toBe("Twitter override text");
+  });
+
+  it("normalizes whitespace-only overrides to null on submit", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("tw_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master text" } });
+    await user.click(captionTabs().getByRole("button", { name: /^X-Twitter(\s+•)?$/ }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "   " } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      metadata: Record<string, unknown>;
+    };
+    expect(inserted.metadata.twitter_custom_title).toBeNull();
   });
 });

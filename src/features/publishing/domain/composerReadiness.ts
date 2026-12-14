@@ -11,7 +11,7 @@
  * and no Edge Function change is needed for a platform to carry its own copy.
  */
 import type { Platform } from "@/lib/types";
-import { MEDIA_REQUIRED_PLATFORMS } from "@/lib/platformConstants";
+import { MEDIA_REQUIRED_PLATFORMS, platformCharLimits } from "@/lib/platformConstants";
 import {
   YOUTUBE_REQUIRED_DECLARATIONS,
   type YoutubeDeclarationKey,
@@ -22,10 +22,7 @@ export type ComposerOverrideField =
   | "tiktokTitle"
   | "youtubeDescription"
   | "twitterCustomTitle"
-  | "facebookReelDescription"
-  | "linkedinDescription"
-  | "pinterestTitle"
-  | "redditTitle";
+  | "facebookReelDescription";
 
 /** Why a platform does or does not carry its own copy. */
 export type ComposerCopyReason =
@@ -148,6 +145,10 @@ export interface ComposerReadiness {
   platforms: ComposerPlatformReadiness[];
   /** Every missing compliance answer, flattened, platform by platform. */
   complianceItems: Array<{ platform: Platform; code: ComposerComplianceCode }>;
+  /** Every non-blocking platform warning, flattened, platform by platform. */
+  warnings: Array<{ platform: Platform; code: ComposerWarningCode }>;
+  /** True when any selected platform's effective caption exceeds its limit. */
+  hasCharacterLimitError: boolean;
   /** The platform the compliance strip opens first. */
   firstIncompletePlatform: Platform | null;
   /** The live checklist of the bottom dock. */
@@ -175,9 +176,6 @@ const OVERRIDE_FIELDS: Partial<Record<Platform, ComposerOverrideField>> = {
   tiktok: "tiktokTitle",
   youtube: "youtubeDescription",
   twitter: "twitterCustomTitle",
-  linkedin: "linkedinDescription",
-  pinterest: "pinterestTitle",
-  reddit: "redditTitle",
 };
 
 /** The platforms that answer a compliance question of their own. */
@@ -335,12 +333,15 @@ function readinessFor(
 }
 
 function accountsCheck(input: ComposerReadinessInput): ComposerChecklistItem {
-  const everyPlatformHasAnAccount = input.selectedPlatforms.every((platform) =>
-    input.accounts.some(
-      (account) =>
-        account.platform === platform && input.selectedAccountIds.includes(account.id),
-    ),
-  );
+  const everyPlatformHasAnAccount =
+    input.selectedPlatforms.length > 0 &&
+    input.selectedAccountIds.length > 0 &&
+    input.selectedPlatforms.every((platform) =>
+      input.accounts.some(
+        (account) =>
+          account.platform === platform && input.selectedAccountIds.includes(account.id),
+      ),
+    );
   return {
     id: "accounts",
     status: everyPlatformHasAnAccount ? "ok" : "warn",
@@ -355,9 +356,7 @@ function mediaCheck(input: ComposerReadinessInput): ComposerChecklistItem {
   return { id, status: ready ? "ok" : "warn", missingCount: ready ? 0 : 1 };
 }
 
-function characterLimitCheck(input: ComposerReadinessInput): ComposerChecklistItem {
-  const overLimit =
-    input.characterLimit !== null && input.captionLength > input.characterLimit;
+function characterLimitCheck(overLimit: boolean): ComposerChecklistItem {
   return {
     id: "characterLimits",
     status: overLimit ? "warn" : "ok",
@@ -401,11 +400,12 @@ function complianceChecks(
 function checklistFor(
   input: ComposerReadinessInput,
   platforms: ComposerPlatformReadiness[],
+  hasCharacterLimitError: boolean,
 ): ComposerChecklistItem[] {
   return [
     accountsCheck(input),
     mediaCheck(input),
-    characterLimitCheck(input),
+    characterLimitCheck(hasCharacterLimitError),
     attributionCheck(input),
     ...complianceChecks(input, platforms),
     scheduleCheck(input),
@@ -418,6 +418,32 @@ function complianceItemsFor(
   return platforms.flatMap((entry) =>
     entry.missing.map((code) => ({ platform: entry.platform, code })),
   );
+}
+
+function warningsItemsFor(
+  platforms: ComposerPlatformReadiness[],
+): Array<{ platform: Platform; code: ComposerWarningCode }> {
+  return platforms.flatMap((entry) =>
+    entry.warnings.map((code) => ({ platform: entry.platform, code })),
+  );
+}
+
+function hasAnyCharacterLimitError(
+  input: ComposerReadinessInput,
+  effectiveCaptions: Partial<Record<Platform, string>>,
+): boolean {
+  let hasActiveOverride = false;
+  for (const platform of input.selectedPlatforms) {
+    const effective = effectiveCaptions[platform] ?? input.masterCaption;
+    if (effective.length > platformCharLimits[platform]) {
+      return true;
+    }
+    if (effective !== input.masterCaption) {
+      hasActiveOverride = true;
+    }
+  }
+  if (hasActiveOverride) return false;
+  return input.characterLimit !== null && input.captionLength > input.characterLimit;
 }
 
 function copyDescriptorsFor(
@@ -456,15 +482,20 @@ export function computeComposerReadiness(
     readinessFor(platform, input),
   );
   const complianceItems = complianceItemsFor(platforms);
+  const warnings = warningsItemsFor(platforms);
+  const effectiveCaptions = effectiveCaptionsFor(input);
+  const hasCharacterLimitError = hasAnyCharacterLimitError(input, effectiveCaptions);
 
   return {
     platforms,
     complianceItems,
+    warnings,
+    hasCharacterLimitError,
     firstIncompletePlatform:
       complianceItems.length > 0 ? complianceItems[0].platform : null,
-    checklist: checklistFor(input, platforms),
+    checklist: checklistFor(input, platforms, hasCharacterLimitError),
     copyDescriptors: copyDescriptorsFor(input),
-    effectiveCaptions: effectiveCaptionsFor(input),
+    effectiveCaptions,
     ineligibleTargets:
       input.uploadMethod === "text" ? [...MEDIA_REQUIRED_PLATFORMS] : [],
   };

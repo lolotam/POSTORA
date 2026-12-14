@@ -13,7 +13,7 @@ import { useMediaEditors } from "@/hooks/useMediaEditors";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
 import { supabase } from "@/integrations/supabase/client";
-import { TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
+import { MEDIA_REQUIRED_PLATFORMS, TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import {
   canonicalIntentJson,
@@ -195,7 +195,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     filteredAccountsForUploadMethod,
     hasOnlyImages,
     hasVideo,
-    hasCharacterError,
     accountsLoading,
     connectedAccounts,
     user,
@@ -318,17 +317,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     youtube: platformSettings.youtubeDescription,
     twitter: platformSettings.twitterCustomTitle,
     facebook: platformSettings.facebookReelDescription,
-    linkedin: platformSettings.linkedinDescription,
-    pinterest: platformSettings.pinterestTitle,
-    reddit: platformSettings.redditTitle,
   }), [
     platformSettings.tiktokTitle,
     platformSettings.youtubeDescription,
     platformSettings.twitterCustomTitle,
     platformSettings.facebookReelDescription,
-    platformSettings.linkedinDescription,
-    platformSettings.pinterestTitle,
-    platformSettings.redditTitle,
   ]);
 
   const composerReadiness = useMemo(() => computeComposerReadiness({
@@ -430,26 +423,34 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     return map;
   }, [composerReadiness]);
 
+  const [carouselFormatSelected, setCarouselFormatSelected] = useState(false);
+
   // The quick format bar shows the format the post types describe today.
   const activeFormat: ComposerFormat = useMemo(() => {
+    const trackIg = selectedPlatforms.length === 0 || selectedPlatforms.includes("instagram");
+    const trackFb = selectedPlatforms.length === 0 || selectedPlatforms.includes("facebook");
+    const trackYt = selectedPlatforms.length === 0 || selectedPlatforms.includes("youtube");
+
     if (
-      platformSettings.instagramPostTypes.includes("reel") ||
-      platformSettings.facebookPostTypes.includes("reel") ||
-      platformSettings.youtubeVideoType === "short"
+      (trackIg && platformSettings.instagramPostTypes.includes("reel")) ||
+      (trackFb && platformSettings.facebookPostTypes.includes("reel")) ||
+      (trackYt && platformSettings.youtubeVideoType === "short")
     ) {
       return "reel";
     }
     if (
-      platformSettings.instagramPostTypes.includes("story") ||
-      platformSettings.facebookPostTypes.includes("story")
+      (trackIg && platformSettings.instagramPostTypes.includes("story")) ||
+      (trackFb && platformSettings.facebookPostTypes.includes("story"))
     ) {
       return "story";
     }
-    return "post";
+    return carouselFormatSelected ? "carousel" : "post";
   }, [
+    selectedPlatforms,
     platformSettings.instagramPostTypes,
     platformSettings.facebookPostTypes,
     platformSettings.youtubeVideoType,
+    carouselFormatSelected,
   ]);
 
 
@@ -674,17 +675,43 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     }
   };
 
+  const { setPinterestBoards, setSelectedPinterestBoard, setYoutubePlaylist } = platformSettings;
+
   // The settings a platform owns are cleared when it leaves the post.
-  const clearPlatformSettings = (platform: Platform) => {
+  const clearPlatformSettings = useCallback((platform: Platform) => {
     if (platform === "pinterest") {
-      platformSettings.setPinterestBoards([]);
-      platformSettings.setSelectedPinterestBoard("");
+      setPinterestBoards([]);
+      setSelectedPinterestBoard("");
     }
     if (platform === "youtube") {
-      platformSettings.setYoutubePlaylist("");
-      platformSettings.setYoutubeCaption(null);
+      setYoutubePlaylist("");
+      setYoutubeCaption(null);
     }
-  };
+  }, [setPinterestBoards, setSelectedPinterestBoard, setYoutubePlaylist, setYoutubeCaption]);
+
+  const handleUploadMethodChange = useCallback((method: "local" | "url" | "text") => {
+    setUploadMethod(method);
+    if (method !== "text") return;
+
+    setSelectedAccountIds((prev) =>
+      prev.filter((id) => {
+        const account = connectedAccounts.find((entry) => entry.id === id);
+        return account ? !MEDIA_REQUIRED_PLATFORMS.includes(account.platform) : false;
+      }),
+    );
+    setSelectedPlatforms((prev) => prev.filter((platform) => !MEDIA_REQUIRED_PLATFORMS.includes(platform)));
+    for (const platform of MEDIA_REQUIRED_PLATFORMS) {
+      clearPlatformSettings(platform);
+    }
+    setActiveCopyPlatform((prev) => (prev && MEDIA_REQUIRED_PLATFORMS.includes(prev) ? null : prev));
+    setDrawerPlatform((prev) => {
+      if (prev && MEDIA_REQUIRED_PLATFORMS.includes(prev)) {
+        setDrawerOpen(false);
+        return null;
+      }
+      return prev;
+    });
+  }, [setUploadMethod, setSelectedAccountIds, connectedAccounts, setSelectedPlatforms, clearPlatformSettings]);
 
   // The accounts of a platform leave the post together with the platform.
   const removePlatformFromSelection = (platform: Platform, accountIds: string[]) => {
@@ -769,9 +796,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     youtubeDescription: platformSettings.setYoutubeDescription,
     twitterCustomTitle: platformSettings.setTwitterCustomTitle,
     facebookReelDescription: platformSettings.setFacebookReelDescription,
-    linkedinDescription: platformSettings.setLinkedinDescription,
-    pinterestTitle: platformSettings.setPinterestTitle,
-    redditTitle: platformSettings.setRedditTitle,
   };
 
   const handleCopyOverrideChange = (platform: Platform, value: string) => {
@@ -785,23 +809,29 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // The quick format bar writes the post types of the platforms that have
   // them, instead of asking the creator to open three settings panels.
   const handleFormatChange = (format: ComposerFormat) => {
+    setCarouselFormatSelected(format === "carousel");
+    const trackIg = selectedPlatforms.length === 0 || selectedPlatforms.includes("instagram");
+    const trackFb = selectedPlatforms.length === 0 || selectedPlatforms.includes("facebook");
+    const trackYt = selectedPlatforms.length === 0 || selectedPlatforms.includes("youtube");
+
     if (format === "reel") {
-      platformSettings.setInstagramPostTypes(["reel"]);
-      platformSettings.setFacebookPostTypes(["reel"]);
-      platformSettings.setYoutubeVideoType("short");
+      if (trackIg) platformSettings.setInstagramPostTypes(["reel"]);
+      if (trackFb) platformSettings.setFacebookPostTypes(["reel"]);
+      if (trackYt) platformSettings.setYoutubeVideoType("short");
       return;
     }
     if (format === "story") {
-      platformSettings.setInstagramPostTypes(["story"]);
-      platformSettings.setFacebookPostTypes(["story"]);
+      if (trackIg) platformSettings.setInstagramPostTypes(["story"]);
+      if (trackFb) platformSettings.setFacebookPostTypes(["story"]);
+      if (trackYt && platformSettings.youtubeVideoType === "short") {
+        platformSettings.setYoutubeVideoType("video");
+      }
       return;
     }
     // A post and a carousel are both a feed post on Instagram and Facebook.
-    platformSettings.setInstagramPostTypes(["feed"]);
-    platformSettings.setFacebookPostTypes(["feed"]);
-    if (format === "post") {
-      platformSettings.setYoutubeVideoType("video");
-    }
+    if (trackIg) platformSettings.setInstagramPostTypes(["feed"]);
+    if (trackFb) platformSettings.setFacebookPostTypes(["feed"]);
+    if (trackYt) platformSettings.setYoutubeVideoType("video");
   };
 
   // Build TikTok settings state
@@ -1250,7 +1280,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         }
       }
 
-      if (!recoveredPost && !validatePost(unsplashValidationError)) return;
+      if (!recoveredPost && !validatePost(unsplashValidationError, composerReadiness.hasCharacterLimitError)) return;
       const clearSubmittedDraft = captureDraftCleanup();
 
       if (!recoveredPost && selectedPlatforms.includes("youtube")) {
@@ -1628,6 +1658,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
 
         <ComposerComplianceBar
           items={composerReadiness.complianceItems}
+          warnings={composerReadiness.warnings}
           firstIncompletePlatform={composerReadiness.firstIncompletePlatform}
           onOpenPlatform={openPlatformDrawer}
         />
@@ -1666,13 +1697,26 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   {t("composer.content.title", "CONTENT & UPLOAD SOURCE")}
                 </h2>
 
-                <UploadMethodSelector
-                  uploadMethod={uploadMethod}
-                  setUploadMethod={setUploadMethod}
-                  setSelectedAccountIds={setSelectedAccountIds}
-                  connectedAccounts={connectedAccounts}
-                  isDragActive={isDragging}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <UploadMethodSelector
+                    uploadMethod={uploadMethod}
+                    setUploadMethod={handleUploadMethodChange}
+                    setSelectedAccountIds={setSelectedAccountIds}
+                    connectedAccounts={connectedAccounts}
+                    isDragActive={isDragging}
+                  />
+                  <ComposerMediaActions
+                    setFiles={setFiles}
+                    uploadFileToStorage={uploadFileToStorage}
+                    user={user}
+                    currentFileCount={files.length}
+                    onMediaAdded={() => {
+                      if (uploadMethod !== "local") {
+                        handleUploadMethodChange("local");
+                      }
+                    }}
+                  />
+                </div>
 
                 <MediaUploadArea
                   uploadMethod={uploadMethod}
@@ -1699,14 +1743,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   mediaAnalysis={mediaAnalysis}
                   platformEligibility={platformEligibility}
                   allPlatforms={allPlatforms}
-                  headerActions={
-                    <ComposerMediaActions
-                      setFiles={setFiles}
-                      uploadFileToStorage={uploadFileToStorage}
-                      user={user}
-                      currentFileCount={files.length}
-                    />
-                  }
                 />
 
                 <ComposerFormatBar
@@ -1803,7 +1839,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
               docked
               isPosting={isPosting}
               isUploading={isUploading}
-              hasCharacterError={hasCharacterError}
+              hasCharacterError={composerReadiness.hasCharacterLimitError}
               selectedAccountIds={selectedAccountIds}
               scheduleEnabled={scheduleEnabled}
               scheduledAt={scheduledAt}
@@ -1827,6 +1863,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           onPlatformChange={setDrawerPlatform}
           platforms={drawerPlatforms}
           missingByPlatform={missingByPlatform}
+          disabled={isPosting}
         >
           <PlatformSettingsSection
             isOpen={platformSettingsOpen}

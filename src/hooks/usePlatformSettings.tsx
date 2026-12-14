@@ -494,7 +494,7 @@ export function usePlatformSettings(
       tiktok_allow_comment: selectedPlatforms.includes("tiktok") ? tiktokAllowComment : null,
       tiktok_allow_duet: selectedPlatforms.includes("tiktok") ? tiktokAllowDuet : null,
       tiktok_allow_stitch: selectedPlatforms.includes("tiktok") ? tiktokAllowStitch : null,
-      tiktok_title: selectedPlatforms.includes("tiktok") ? tiktokTitle : null,
+      tiktok_title: selectedPlatforms.includes("tiktok") ? (tiktokTitle.trim() ? tiktokTitle : null) : null,
       tiktok_disclose_content: selectedPlatforms.includes("tiktok") ? tiktokDiscloseContent : null,
       tiktok_your_brand: selectedPlatforms.includes("tiktok") ? tiktokYourBrand : null,
       tiktok_branded_content: selectedPlatforms.includes("tiktok") ? tiktokBrandedContent : null,
@@ -553,7 +553,7 @@ export function usePlatformSettings(
       // Twitter settings
       twitter_thread_mode: selectedPlatforms.includes("twitter") ? twitterThreadMode : null,
       twitter_post_as_long_tweet: selectedPlatforms.includes("twitter") ? twitterPostAsLongTweet : null,
-      twitter_custom_title: twitterCustomTitle || null,
+      twitter_custom_title: twitterCustomTitle.trim() ? twitterCustomTitle : null,
       twitter_reply_settings: selectedPlatforms.includes("twitter") ? twitterReplySettings : null,
       twitter_for_super_followers_only: selectedPlatforms.includes("twitter") ? twitterForSuperFollowersOnly : null,
       twitter_share_with_followers: selectedPlatforms.includes("twitter") ? twitterShareWithFollowers : null,
@@ -579,7 +579,7 @@ export function usePlatformSettings(
       // YouTube settings
       youtube_video_type: selectedPlatforms.includes("youtube") ? youtubeVideoType : null,
       youtube_title: youtubeTitle || null,
-      youtube_description: youtubeDescription || null,
+      youtube_description: youtubeDescription.trim() ? youtubeDescription : null,
       // When native scheduling is active (or requested), never serialize a wider
       // privacy than private even if the creator had chosen public before switching.
       youtube_visibility: selectedPlatforms.includes("youtube")
@@ -647,7 +647,7 @@ export function usePlatformSettings(
           }
         : {}),
       // Facebook Reel description
-      facebook_reel_description: facebookReelDescription || null,
+      facebook_reel_description: facebookReelDescription.trim() ? facebookReelDescription : null,
       // Threads settings
       threads_reply_control: selectedPlatforms.includes("threads") ? threadsReplyControl : null,
       threads_hide_from_feed: selectedPlatforms.includes("threads") ? threadsHideFromFeed : null,
