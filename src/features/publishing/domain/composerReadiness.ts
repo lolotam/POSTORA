@@ -136,6 +136,11 @@ export interface ComposerReadinessInput {
   scheduleEnabled: boolean;
   scheduledAt: Date | null;
   facebookPostTypes: readonly ("feed" | "story" | "reel")[];
+  /** Twitter posting modes that lift the 280-char single-tweet limit. */
+  twitter?: {
+    threadMode?: boolean;
+    postAsLongTweet?: boolean;
+  };
   /** The copy written for a platform, when it has one. */
   copyOverrides: Partial<Record<Platform, string>>;
 }
@@ -432,8 +437,10 @@ function hasAnyCharacterLimitError(
   input: ComposerReadinessInput,
   effectiveCaptions: Partial<Record<Platform, string>>,
 ): boolean {
+  const twitterUnlimited = Boolean(input.twitter?.threadMode || input.twitter?.postAsLongTweet);
   let hasActiveOverride = false;
   for (const platform of input.selectedPlatforms) {
+    if (platform === "twitter" && twitterUnlimited) continue;
     const effective = effectiveCaptions[platform] ?? input.masterCaption;
     if (effective.length > platformCharLimits[platform]) {
       return true;
@@ -442,7 +449,9 @@ function hasAnyCharacterLimitError(
       hasActiveOverride = true;
     }
   }
-  if (hasActiveOverride) return false;
+  if (hasActiveOverride || (twitterUnlimited && input.selectedPlatforms.includes("twitter"))) {
+    return false;
+  }
   return input.characterLimit !== null && input.captionLength > input.characterLimit;
 }
 

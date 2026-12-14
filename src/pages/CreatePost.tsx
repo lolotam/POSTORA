@@ -358,6 +358,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     scheduleEnabled,
     scheduledAt,
     facebookPostTypes: platformSettings.facebookPostTypes,
+    twitter: {
+      threadMode: platformSettings.twitterThreadMode,
+      postAsLongTweet: platformSettings.twitterPostAsLongTweet,
+    },
     copyOverrides,
   }), [
     selectedPlatforms,
@@ -379,6 +383,8 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     scheduleEnabled,
     scheduledAt,
     platformSettings.facebookPostTypes,
+    platformSettings.twitterThreadMode,
+    platformSettings.twitterPostAsLongTweet,
     copyOverrides,
   ]);
 
@@ -1782,6 +1788,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   activePlatform={activeCopyPlatform}
                   onActivePlatformChange={setActiveCopyPlatform}
                   selectedPlatforms={selectedPlatforms}
+                  twitterUnlimited={platformSettings.twitterThreadMode || platformSettings.twitterPostAsLongTweet}
                   aiModel={profile?.ai_model}
                   showSuccessToast={showSuccessToast}
                   unsplashAttribution={unsplashAttribution}

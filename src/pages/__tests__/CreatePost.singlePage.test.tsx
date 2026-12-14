@@ -180,7 +180,7 @@ describe("the single-page composer", () => {
 
     // The caption workbench is on the page, not behind a step.
     expect(screen.getByLabelText("Caption")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Master Copy", exact: true })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Master Copy" })).toBeInTheDocument();
 
     // The source switch and the media area are on the page.
     expect(screen.getByRole("button", { name: /Upload/ })).toBeInTheDocument();
@@ -245,7 +245,7 @@ describe("the single-page composer", () => {
     fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "TikTok copy" } });
 
     // The override is the copy of TikTok now, and the master copy is intact.
-    await user.click(screen.getByRole("button", { name: "Master Copy", exact: true }));
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
     expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
 
     await user.click(captionTabs().getByRole("button", { name: /^TikTok(\s+•)?$/ }));
@@ -283,7 +283,7 @@ describe("the single-page composer", () => {
     await user.click(screen.getByText("rd_fixture"));
 
     for (const label of ["LinkedIn", "Pinterest", "Reddit"]) {
-      await user.click(captionTabs().getByRole("button", { name: label, exact: true }));
+      await user.click(captionTabs().getByRole("button", { name: label }));
       expect(screen.queryByLabelText("Caption")).not.toBeInTheDocument();
       expect(screen.getByText("This platform publishes the Master Copy.")).toBeInTheDocument();
     }
@@ -304,7 +304,7 @@ describe("the single-page composer", () => {
 
     // A short Twitter override rescues a 350-char Master Copy across Instagram + Twitter.
     fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Short X copy" } });
-    await user.click(screen.getByRole("button", { name: "Master Copy", exact: true }));
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
     fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "m".repeat(350) } });
 
     expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
@@ -314,7 +314,7 @@ describe("the single-page composer", () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper() });
 
-    const carouselButton = screen.getByRole("button", { name: "Carousel", exact: true });
+    const carouselButton = screen.getByRole("button", { name: "Carousel" });
     expect(carouselButton).toHaveAttribute("aria-pressed", "false");
     await user.click(carouselButton);
     expect(carouselButton).toHaveAttribute("aria-pressed", "true");

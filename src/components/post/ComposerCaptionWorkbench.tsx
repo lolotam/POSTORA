@@ -19,6 +19,7 @@ interface ComposerCaptionWorkbenchProps {
   activePlatform: Platform | null;
   onActivePlatformChange: (platform: Platform | null) => void;
   selectedPlatforms: Platform[];
+  twitterUnlimited?: boolean;
   aiModel?: string;
   showSuccessToast: (title: string, description: string) => void;
   unsplashAttribution?: UnsplashAttributionData | null;
@@ -42,6 +43,7 @@ export function ComposerCaptionWorkbench({
   activePlatform,
   onActivePlatformChange,
   selectedPlatforms,
+  twitterUnlimited = false,
   aiModel,
   showSuccessToast,
   unsplashAttribution,
@@ -74,10 +76,10 @@ export function ComposerCaptionWorkbench({
           platform,
           length: text.length,
           limit,
-          over: text.length > limit,
+          over: !(platform === "twitter" && twitterUnlimited) && text.length > limit,
         };
       }),
-    [selectedPlatforms, copyDescriptors, copyOverrides, masterCaption],
+    [selectedPlatforms, copyDescriptors, copyOverrides, masterCaption, twitterUnlimited],
   );
 
   return (

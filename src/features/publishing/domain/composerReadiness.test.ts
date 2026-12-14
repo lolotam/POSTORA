@@ -289,6 +289,59 @@ describe("the copy of a platform", () => {
     expect(rescuedMaster.checklist.find((item) => item.id === "characterLimits")?.status).toBe("ok");
   });
 
+  it("allows long Twitter copy in thread mode or long-tweet mode while enforcing other platforms", () => {
+    const threadOverride = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter"],
+      selectedAccountIds: ["tw-1"],
+      accounts: [{ id: "tw-1", platform: "twitter" }],
+      masterCaption: "Short master",
+      captionLength: 12,
+      characterLimit: 280,
+      twitter: { threadMode: true, postAsLongTweet: false },
+      copyOverrides: { twitter: "t".repeat(400) },
+    }));
+    expect(threadOverride.hasCharacterLimitError).toBe(false);
+    expect(threadOverride.checklist.find((item) => item.id === "characterLimits")?.status).toBe("ok");
+
+    const threadMaster = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter"],
+      selectedAccountIds: ["tw-1"],
+      accounts: [{ id: "tw-1", platform: "twitter" }],
+      masterCaption: "t".repeat(400),
+      captionLength: 400,
+      characterLimit: 280,
+      twitter: { threadMode: true, postAsLongTweet: false },
+    }));
+    expect(threadMaster.hasCharacterLimitError).toBe(false);
+    expect(threadMaster.checklist.find((item) => item.id === "characterLimits")?.status).toBe("ok");
+
+    const longTweetOverride = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter"],
+      selectedAccountIds: ["tw-1"],
+      accounts: [{ id: "tw-1", platform: "twitter" }],
+      masterCaption: "Short master",
+      captionLength: 12,
+      characterLimit: 280,
+      twitter: { threadMode: false, postAsLongTweet: true },
+      copyOverrides: { twitter: "l".repeat(400) },
+    }));
+    expect(longTweetOverride.hasCharacterLimitError).toBe(false);
+
+    const blueskyStillEnforced = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter", "bluesky"],
+      selectedAccountIds: ["tw-1", "bs-1"],
+      accounts: [
+        { id: "tw-1", platform: "twitter" },
+        { id: "bs-1", platform: "bluesky" },
+      ],
+      masterCaption: "m".repeat(350),
+      captionLength: 350,
+      characterLimit: 280,
+      twitter: { threadMode: true, postAsLongTweet: false },
+    }));
+    expect(blueskyStillEnforced.hasCharacterLimitError).toBe(true);
+  });
+
   it("gives Facebook a reel description only when a reel is published", () => {
     const feed = computeComposerReadiness(baseInput({
       selectedPlatforms: ["facebook"],
