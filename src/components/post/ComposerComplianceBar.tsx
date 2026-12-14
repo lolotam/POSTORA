@@ -109,7 +109,7 @@ export function ComposerComplianceBar({
           className="gap-1.5"
           onClick={() => onOpenPlatform(firstIncompletePlatform)}
         >
-          {t("composer.compliance.completeInDrawer", "Complete in Drawer")}
+          {t("composer.compliance.completeSettings", "Complete settings")}
         </Button>
       ) : null}
     </div>

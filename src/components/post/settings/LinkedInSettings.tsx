@@ -47,6 +47,13 @@ interface LinkedInSettingsProps {
   setLinkedInTitle: (v: string) => void;
   linkedInDescription: string;
   setLinkedInDescription: (v: string) => void;
+  /**
+   * Hides the plain description field.
+   *
+   * The copy of the platform is written above the settings, so a second field
+   * for the same text would be a duplicate.
+   */
+  hideDescriptionInput?: boolean;
   selectedDestinationIds: string[];
   setSelectedDestinationIds: (ids: string[]) => void;
   availablePages?: LinkedInPage[];
@@ -62,6 +69,7 @@ export function LinkedInSettings({
   setLinkedInTitle,
   linkedInDescription,
   setLinkedInDescription,
+  hideDescriptionInput = false,
   selectedDestinationIds,
   setSelectedDestinationIds,
   availablePages = [],
@@ -354,6 +362,7 @@ export function LinkedInSettings({
         </div>
       </div>
 
+      {hideDescriptionInput ? null : (
       <div className="space-y-2">
         <TooltipProvider>
           <Tooltip>
@@ -375,6 +384,7 @@ export function LinkedInSettings({
           onChange={(e) => setLinkedInDescription(e.target.value)}
         />
       </div>
+      )}
     </div>
   );
 }

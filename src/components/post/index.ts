@@ -13,7 +13,6 @@ export { ComposerMediaActions } from "./ComposerMediaActions";
 export type { ComposerFormat } from "./ComposerFormatBar";
 export { ComposerPreviewCard } from "./ComposerPreviewCard";
 export { ComposerReadinessDock } from "./ComposerReadinessDock";
-export { PlatformSettingsDrawer } from "./PlatformSettingsDrawer";
 export { HashtagSuggestions } from "./HashtagSuggestions";
 export { ImageAspectRatioValidator } from "./ImageAspectRatioValidator";
 export type { AspectRatioSuggestion } from "./ImageAspectRatioValidator";

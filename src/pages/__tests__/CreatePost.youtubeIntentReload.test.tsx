@@ -8,7 +8,7 @@
  */
 import { Suspense, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { createInstance } from "i18next";
@@ -61,11 +61,6 @@ vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () =>
 vi.mock("@/components/post/UploadMethodSelector", () => ({ UploadMethodSelector: () => null }));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
-// The platform settings live in the drawer now. The drawer is a thin shell
-// around them, so the test renders the settings directly.
-vi.mock("@/components/post/PlatformSettingsDrawer", () => ({
-  PlatformSettingsDrawer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-}));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 vi.mock("@/hooks/useYouTubeCategories", () => ({
   useYouTubeCategories: () => ({ categories: [], loading: false, unavailable: false, region: "US", retry: vi.fn() }),
@@ -74,7 +69,8 @@ vi.mock("@/hooks/useYouTubeCategories", () => ({
 // A thin real settings surface: the controls call the same change callback the
 // real YouTubeSettings uses, so buildPostMetadata sees the same state.
 vi.mock("@/components/post/PlatformSettingsSection", () => ({
-  PlatformSettingsSection: ({ youtubeSettingsState, onYoutubeSettingsChange }: {
+  PlatformSettingsSection: ({ inlinePlatform, youtubeSettingsState, onYoutubeSettingsChange }: {
+    inlinePlatform?: string | null;
     youtubeSettingsState: {
       visibility: string; madeForKids: boolean | null;
       containsSyntheticMedia: boolean | null; thumbnailMediaId: string | null;
@@ -90,6 +86,7 @@ vi.mock("@/components/post/PlatformSettingsSection", () => ({
     onYoutubeSettingsChange: (changes: Record<string, unknown>) => void;
   }) => (
     <div>
+      <span data-testid="platform-settings-platform">{inlinePlatform ?? ""}</span>
       <button type="button" onClick={() => onYoutubeSettingsChange({ visibility: "unlisted" })}>Set unlisted</button>
       <button type="button" onClick={() => onYoutubeSettingsChange({ visibility: "public" })}>Set public</button>
       <button type="button" onClick={() => onYoutubeSettingsChange({ madeForKids: false })}>Audience No</button>
@@ -189,6 +186,12 @@ function wrapper() {
   );
 }
 
+// The platform settings render inside the caption tab of their platform, so
+// the tab has to be open before the settings are reachable.
+async function openYouTubeTab(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByTestId("composer-caption-tab-youtube"));
+}
+
 async function customize(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Set unlisted" }));
   await user.click(screen.getByRole("button", { name: "Audience No" }));
@@ -199,6 +202,9 @@ async function customize(user: ReturnType<typeof userEvent.setup>) {
 async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText("Caption"), "YouTube customized");
   await user.click(screen.getByRole("button", { name: "Choose account" }));
+  // The settings live in the caption tab of their platform, so the tab has to
+  // be open before they can be answered.
+  await openYouTubeTab(user);
   await customize(user);
   await user.click(screen.getByRole("button", { name: "Post Now" }));
 }
@@ -227,6 +233,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     // The restored draft is at step 1; reach step 2 so the real settings
     // surface is mounted and displays the hydrated state.
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent("unlisted"));
     expect(screen.getByTestId("youtube-values")).toHaveTextContent('"madeForKids":false');
     expect(screen.getByTestId("youtube-values")).toHaveTextContent('"containsSyntheticMedia":true');
@@ -243,6 +250,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube scheduled");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Schedule on YouTube" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
@@ -256,6 +264,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube scheduled");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent(fixture.scheduledIso));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
@@ -269,6 +278,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube schedule missing time");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set public" }));
     await user.click(screen.getByRole("button", { name: "Request schedule without time" }));
@@ -287,6 +297,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube schedule too soon");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Schedule too soon" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
@@ -304,6 +315,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube playlist");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set playlist" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
@@ -316,6 +328,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube playlist");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await waitFor(() => expect(screen.getByTestId("youtube-values")).toHaveTextContent('"playlist":"PLfixture1"'));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
@@ -328,6 +341,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube without playlist");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.stored).toBeTruthy());
@@ -341,6 +355,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube caption track");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set caption track" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
@@ -364,6 +379,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube caption track");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await waitFor(() =>
       expect(screen.getByTestId("youtube-values")).toHaveTextContent(
         '"captionTrack":{"language":"en","name":"English","format":"vtt","content":"WEBVTT\\n\\n00:00.000 --> 00:02.000\\nHello world\\n"}',
@@ -402,6 +418,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const view = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "Rehydrated settled caption");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await waitFor(() =>
       expect(screen.getByTestId("youtube-values")).toHaveTextContent(
         '"captionTrack":{"language":"en","name":"English","format":"vtt","alreadySubmitted":true}',
@@ -422,6 +439,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const first = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     await customize(user);
     await user.click(screen.getByRole("button", { name: "Set caption track" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
@@ -445,6 +463,7 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     const second = render(<CreatePost />, { wrapper: wrapper() });
     await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
     // The scrubbed caption rehydrates as an already-submitted one.
     await waitFor(() =>
       expect(screen.getByTestId("youtube-values")).toHaveTextContent(
@@ -456,5 +475,43 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     second.unmount();
+  });
+
+  it("renders the platform settings inline in the caption tab of their platform, with no drawer", async () => {
+    const user = userEvent.setup();
+    const view = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "YouTube inline settings");
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+
+    // The settings of a platform are not on the page until its own tab is open.
+    expect(screen.queryByTestId("platform-settings-platform")).not.toBeInTheDocument();
+
+    await openYouTubeTab(user);
+    expect(screen.getByTestId("platform-settings-platform")).toHaveTextContent("youtube");
+
+    // There is no slide-over any more: the settings live in the tab.
+    expect(screen.queryByTestId("composer-drawer-tab-youtube")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    view.unmount();
+  });
+
+  it("serializes the copy written for YouTube into metadata.platform_captions", async () => {
+    const user = userEvent.setup();
+    const view = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "Master copy");
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await openYouTubeTab(user);
+
+    // The tab holds the copy of YouTube, not the master copy.
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "YouTube copy" } });
+    await customize(user);
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(fixture.stored).toBeTruthy());
+    const metadata = fixture.stored!.metadata as Record<string, unknown>;
+    expect(metadata.platform_captions).toEqual({ youtube: "YouTube copy" });
+    // The legacy field the platform owns carries the same copy.
+    expect(metadata.youtube_description).toBe("YouTube copy");
+    view.unmount();
   });
 });

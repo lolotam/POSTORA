@@ -187,17 +187,18 @@ export function AccountSelectionSidebar({
                       type="button"
                       onClick={() => onConfigurePlatform(platform)}
                       data-testid={"composer-target-configure-" + platform}
-                      aria-label={t("composer.targets.configureAria", "Configure {{platform}}", {
+                      title={t("composer.targets.configureTitle", "Customize caption & settings")}
+                      aria-label={t("composer.targets.configureAria", "Customize caption & settings for {{platform}}", {
                         platform: getPlatformName(platform),
                       })}
                       className={cn(
-                        "border-s border-border px-1.5 py-1 text-[10px] font-semibold",
+                        "border-s border-border px-2 py-1 text-[11px] font-semibold transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         missing > 0
                           ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
                           : "bg-muted text-emerald-700 dark:text-emerald-300",
                       )}
                     >
-                      {missing > 0 ? "\u2699 " + missing : "\u2699 \u2713"}
+                      {missing > 0 ? "\u2699 " + missing : "\u2699"}
                     </button>
                   )}
                 </span>

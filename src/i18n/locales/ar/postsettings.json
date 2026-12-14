@@ -682,12 +682,10 @@
     "titleTooltip": "العنوان الجذاب مهم جداً على Reddit - هو اللي بيحدد إذا كان المستخدم هيفتح المنشور ولا لأ"
   },
   "section": {
-    "description": "اضبط متطلبات كل منصة",
     "myBoardDefault": "لوحتي",
     "noAccountsSelected": "اختار حسابات في الخطوة 2 عشان تضبط الإعدادات الخاصة بالمنصة.",
     "textOnlyModeDesc": "Instagram وTikTok وPinterest وYouTube بيحتاجوا وسائط ومخفيين دلوقتي.",
     "textOnlyModeTitle": "وضع النص فقط:",
-    "title": "إعدادات خاصة بالمنصة",
     "toastCannotCheckDesc": "مش قادرين نلاقي رابط الفيديو لفحص حقوق النشر.",
     "toastCannotCheckTitle": "مش قادرين نفحص حقوق النشر",
     "toastDiscardedDesc": "تمت إعادة ضبط إعدادات TikTok.",

@@ -19,5 +19,6 @@
  */
 
 export * from "./types.ts";
+export * from "./caption.ts";
 export * from "./media-helpers.ts";
 export * from "./polling-helpers.ts";

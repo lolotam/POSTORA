@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   computeComposerReadiness,
+  readPlatformCaptions,
   resolveComposerCaption,
+  resolvePlatformCopyOverrides,
   type ComposerReadinessInput,
 } from "./composerReadiness";
 
@@ -23,7 +25,6 @@ const baseInput = (overrides: Partial<ComposerReadinessInput> = {}): ComposerRea
   reddit: { subreddit: null, title: null },
   scheduleEnabled: false,
   scheduledAt: null,
-  facebookPostTypes: ["feed"],
   copyOverrides: {},
   ...overrides,
 });
@@ -233,16 +234,17 @@ describe("the copy of a platform", () => {
     expect(readiness.effectiveCaptions.tiktok).toBe("Master copy");
   });
 
-  it("offers an override only for the platforms whose copy the worker actually consumes", () => {
+  it("lets every platform carry its own copy", () => {
     const readiness = computeComposerReadiness(baseInput({
       selectedPlatforms: ["tiktok", "youtube", "twitter", "facebook", "linkedin", "pinterest", "reddit", "instagram"],
       selectedAccountIds: ["a"],
       accounts: [{ id: "a", platform: "instagram" }],
       masterCaption: "Master copy",
       copyOverrides: {
-        linkedin: "Ignored LinkedIn override",
-        pinterest: "Pin title only",
-        reddit: "Reddit title only",
+        linkedin: "LinkedIn override",
+        pinterest: "Pin copy",
+        reddit: "Reddit copy",
+        instagram: "Instagram copy",
       },
     }));
 
@@ -250,17 +252,17 @@ describe("the copy of a platform", () => {
     expect(byPlatform.get("tiktok")?.field).toBe("tiktokTitle");
     expect(byPlatform.get("youtube")?.field).toBe("youtubeDescription");
     expect(byPlatform.get("twitter")?.field).toBe("twitterCustomTitle");
-    expect(byPlatform.get("linkedin")?.overridable).toBe(false);
-    expect(byPlatform.get("linkedin")?.reason).toBe("noOverrideField");
-    expect(byPlatform.get("pinterest")?.overridable).toBe(false);
-    expect(byPlatform.get("pinterest")?.reason).toBe("noOverrideField");
-    expect(byPlatform.get("reddit")?.overridable).toBe(false);
-    expect(byPlatform.get("reddit")?.reason).toBe("noOverrideField");
-    expect(byPlatform.get("instagram")?.overridable).toBe(false);
-    expect(byPlatform.get("instagram")?.reason).toBe("noOverrideField");
-    expect(readiness.effectiveCaptions.linkedin).toBe("Master copy");
-    expect(readiness.effectiveCaptions.pinterest).toBe("Master copy");
-    expect(readiness.effectiveCaptions.reddit).toBe("Master copy");
+    expect(byPlatform.get("facebook")?.field).toBe("facebookReelDescription");
+    expect(byPlatform.get("linkedin")?.field).toBe("linkedinDescription");
+    // Every platform can carry its own copy, and none of them refuses one.
+    for (const descriptor of readiness.copyDescriptors) {
+      expect(descriptor.overridable).toBe(true);
+      expect(descriptor.reason).toBe("hasOverrideField");
+    }
+    expect(readiness.effectiveCaptions.linkedin).toBe("LinkedIn override");
+    expect(readiness.effectiveCaptions.pinterest).toBe("Pin copy");
+    expect(readiness.effectiveCaptions.reddit).toBe("Reddit copy");
+    expect(readiness.effectiveCaptions.instagram).toBe("Instagram copy");
   });
 
   it("checks character limits against each platform's effective caption", () => {
@@ -343,28 +345,62 @@ describe("the copy of a platform", () => {
   });
 
   it("gives Facebook a reel description only when a reel is published", () => {
-    const feed = computeComposerReadiness(baseInput({
-      selectedPlatforms: ["facebook"],
-      selectedAccountIds: ["fb-1"],
-      accounts: [{ id: "fb-1", platform: "facebook" }],
-      facebookPostTypes: ["feed"],
-    }));
-    const reel = computeComposerReadiness(baseInput({
-      selectedPlatforms: ["facebook"],
-      selectedAccountIds: ["fb-1"],
-      accounts: [{ id: "fb-1", platform: "facebook" }],
-      facebookPostTypes: ["reel"],
-    }));
+    const feed = resolvePlatformCopyOverrides(
+      {},
+      { facebook: "Reel description" },
+      ["feed"],
+    );
+    const reel = resolvePlatformCopyOverrides(
+      {},
+      { facebook: "Reel description" },
+      ["reel"],
+    );
 
-    expect(feed.copyDescriptors[0].overridable).toBe(false);
-    expect(feed.copyDescriptors[0].reason).toBe("facebookFeedOnly");
-    expect(reel.copyDescriptors[0].overridable).toBe(true);
-    expect(reel.copyDescriptors[0].field).toBe("facebookReelDescription");
+    expect(feed.facebook).toBeUndefined();
+    expect(reel.facebook).toBe("Reel description");
+  });
+
+  it("prefers the copy written for the platform over its legacy field", () => {
+    const overrides = resolvePlatformCopyOverrides(
+      { youtube: "YouTube copy" },
+      { youtube: "YouTube description" },
+      ["feed"],
+    );
+    expect(overrides.youtube).toBe("YouTube copy");
+  });
+
+  it("falls back to the legacy field of the platform", () => {
+    const overrides = resolvePlatformCopyOverrides(
+      {},
+      { tiktok: "TikTok title", youtube: "YouTube description", twitter: "X title" },
+      ["feed"],
+    );
+    expect(overrides.tiktok).toBe("TikTok title");
+    expect(overrides.youtube).toBe("YouTube description");
+    expect(overrides.twitter).toBe("X title");
+  });
+
+  it("ignores a blank copy of a platform", () => {
+    const overrides = resolvePlatformCopyOverrides(
+      { tiktok: "   " },
+      { tiktok: "TikTok title" },
+      ["feed"],
+    );
+    expect(overrides.tiktok).toBe("TikTok title");
+  });
+
+  it("reads the copy of every platform out of a stored metadata", () => {
+    expect(readPlatformCaptions({
+      platform_captions: { instagram: "Instagram copy", tiktok: "  ", twitter: 42 },
+    })).toEqual({ instagram: "Instagram copy" });
+    expect(readPlatformCaptions({})).toEqual({});
+    expect(readPlatformCaptions(null)).toEqual({});
+    expect(readPlatformCaptions({ platform_captions: "nope" })).toEqual({});
   });
 
   it("resolves a caption from the master copy and the overrides", () => {
     expect(resolveComposerCaption("tiktok", "Master", { tiktok: "Own" })).toBe("Own");
     expect(resolveComposerCaption("tiktok", "Master", {})).toBe("Master");
-    expect(resolveComposerCaption("instagram", "Master", { instagram: "Own" })).toBe("Master");
+    expect(resolveComposerCaption("instagram", "Master", { instagram: "Own" })).toBe("Own");
   });
 });

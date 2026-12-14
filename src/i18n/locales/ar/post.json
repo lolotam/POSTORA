@@ -1,8 +1,8 @@
 {
   "composer": {
-    "title": "المحرر \u2014 إنشاء منشور جديد",
+    "title": "المحرر — إنشاء منشور جديد",
     "subtitle": "مساحة واحدة لوسائطك ونسخك ومنصاتك وموعد النشر",
-    "summary": "{{accounts}} حسابات \u00b7 {{platforms}} منصات",
+    "summary": "{{accounts}} حسابات · {{platforms}} منصات",
     "discardDraft": "امسح المسودة",
     "nav": {
       "label": "التنقل بين أقسام بوستورا",
@@ -14,7 +14,7 @@
     },
     "compliance": {
       "actionNeeded": "محتاج إجراء",
-      "completeInDrawer": "أكمل من الدرج",
+      "completeSettings": "إكمال الإعدادات",
       "tiktok": {
         "privacyLevel": "مستوى الخصوصية",
         "consent": "الموافقة على شروط تيك توك"
@@ -36,9 +36,10 @@
       "youtubeComposio": "قناة YouTube المدارة عبر Composio غير متاحة للنشر المباشر حالياً"
     },
     "targets": {
-      "title": "انشر على (\u2699)",
+      "title": "انشر على (⚙)",
       "eligible": "{{eligible}}/{{total}} متاحة",
-      "configureAria": "إعدادات {{platform}}"
+      "configureAria": "تخصيص الكابشن والإعدادات لـ {{platform}}",
+      "configureTitle": "تخصيص الكابشن والإعدادات"
     },
     "from": {
       "title": "انشر من (الحسابات المختارة)"
@@ -56,9 +57,12 @@
     "caption": {
       "title": "مساحة الكتابة (النص الأساسي أو تخصيص لكل منصة)",
       "masterCopy": "النص الأساسي",
-      "overrideHint": "سيبه فاضي ينشر النص الأساسي.",
-      "inheritsMaster": "المنصة دي بتنشر النص الأساسي.",
-      "inheritsFacebook": "فيسبوك بينشر النص الأساسي إلا لو اخترت ريل.",
+      "masterHint": "كل منصة بتنشر النص ده، إلا لو ليها نص خاص بيها.",
+      "platformCaptionTitle": "كابشن {{platform}}",
+      "customActive": "الكابشن الخاص مفعّل",
+      "usingMaster": "بيستخدم النص الأساسي",
+      "copyFromMaster": "نسخ من النص الأساسي",
+      "resetToMaster": "إرجوع للنص الأساسي",
       "budgetTitle": "الحد لكل منصة",
       "masterSummary": "النص المنشور: {{caption}}",
       "overrideSummary": "النص المنشور لـ {{platform}}: {{caption}}",
@@ -81,10 +85,6 @@
     },
     "dock": {
       "discard": "امسح"
-    },
-    "drawer": {
-      "title": "إعدادات المنصات والالتزام",
-      "description": "جاوب على اشتراطات كل منصة بتنشر عليها."
     }
   },
   "saved": {

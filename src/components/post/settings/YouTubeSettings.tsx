@@ -136,6 +136,14 @@ interface YouTubeSettingsProps {
   selectedAccounts?: SelectedAccount[];
   /** Caption used by the native request when no title override was saved. */
   caption?: string;
+  /**
+   * Hides the plain description field.
+   *
+   * The copy of the platform is written above the settings, so a second field
+   * for the same text would be a duplicate. The AI suggestions stay: they
+   * write the description of the video.
+   */
+  hideDescriptionInput?: boolean;
 }
 
 const MAX_THUMBNAIL_REFERENCES = 5;
@@ -246,6 +254,7 @@ export function YouTubeSettings({
   onDownloadThumbnail,
   selectedAccounts = [],
   caption,
+  hideDescriptionInput = false,
 }: YouTubeSettingsProps) {
   const { flags } = useFeatureFlags();
   const { t, i18n } = useTranslation("postsettings");
@@ -1172,6 +1181,7 @@ export function YouTubeSettings({
 
       {/* Description */}
       <div className="space-y-2">
+        {hideDescriptionInput ? null : (
         <Label className="text-sm font-medium flex items-center gap-2">
           {t("youtube.description", "Description")}
           <Tooltip>
@@ -1183,6 +1193,9 @@ export function YouTubeSettings({
             </TooltipContent>
           </Tooltip>
         </Label>
+        )}
+        {hideDescriptionInput ? null : (
+        <>
         <Textarea
           placeholder={settings.videoType === "short" 
             ? t("youtube.shortDescriptionPlaceholder", "Add a short description with relevant hashtags")
@@ -1193,6 +1206,8 @@ export function YouTubeSettings({
           className="min-h-[80px]"
         />
         <p className="text-xs text-muted-foreground">{settings.description?.length || 0}/5000</p>
+        </>
+        )}
         <YouTubeAISuggestions
           type="description"
           context={settings.title || ""}
