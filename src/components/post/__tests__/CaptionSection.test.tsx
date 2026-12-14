@@ -186,4 +186,43 @@ describe("CaptionSection", () => {
       expect((invoke.mock.calls.at(-1)![1] as { body: Record<string, unknown> }).body.webSearch).toBe(true)
     );
   });
+
+  // Issue #736: a thread or a long tweet is not bound by the 280 characters of
+  // a single tweet, so Twitter alone stops producing the over-limit warning.
+  it("warns when a Twitter caption is over the single tweet limit", () => {
+    render(
+      <CaptionSection {...defaultProps} caption={"a".repeat(300)} selectedPlatforms={["twitter"]} />,
+      { wrapper: createWrapper() },
+    );
+
+    expect(screen.getByText(/Caption exceeds/)).toBeInTheDocument();
+  });
+
+  it("does not warn about the Twitter limit when the tweet is unlimited", () => {
+    render(
+      <CaptionSection
+        {...defaultProps}
+        caption={"a".repeat(300)}
+        selectedPlatforms={["twitter"]}
+        twitterUnlimited
+      />,
+      { wrapper: createWrapper() },
+    );
+
+    expect(screen.queryByText(/Caption exceeds/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the limit of the other platforms when Twitter is unlimited", () => {
+    render(
+      <CaptionSection
+        {...defaultProps}
+        caption={"a".repeat(350)}
+        selectedPlatforms={["twitter", "bluesky"]}
+        twitterUnlimited
+      />,
+      { wrapper: createWrapper() },
+    );
+
+    expect(screen.getByText(/Caption exceeds/)).toBeInTheDocument();
+  });
 });

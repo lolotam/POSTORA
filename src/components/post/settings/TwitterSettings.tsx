@@ -66,6 +66,13 @@ interface TwitterSettingsProps {
   onChange: (changes: Partial<TwitterSettingsState>) => void;
   caption: string;
   selectedAccounts?: SelectedAccount[];
+  /**
+   * Hides the plain X Title field.
+   *
+   * The copy of the platform is written above the settings, so a second field
+   * for the same text would be a duplicate.
+   */
+  hideCustomTitleInput?: boolean;
 }
 
 export function TwitterSettings({
@@ -73,6 +80,7 @@ export function TwitterSettings({
   onChange,
   caption,
   selectedAccounts = [],
+  hideCustomTitleInput = false,
 }: TwitterSettingsProps) {
   const { t } = useTranslation("postsettings");
   const charCount = caption.length;
@@ -194,6 +202,7 @@ export function TwitterSettings({
 
       {/* Title and Reply Settings Row */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 border-b pb-4">
+        {hideCustomTitleInput ? null : (
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <Label className="text-sm font-medium">{t("twitter.title", "X Title (optional)")}</Label>
@@ -206,6 +215,7 @@ export function TwitterSettings({
             className="min-h-[80px] bg-background/50 resize-y"
           />
         </div>
+        )}
 
         <div className="space-y-2">
           <Label className="text-sm font-medium flex items-center gap-2">

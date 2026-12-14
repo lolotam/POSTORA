@@ -13,6 +13,12 @@ import {
 interface CharacterCounterProps {
   caption: string;
   selectedPlatforms: Platform[];
+  /**
+   * Twitter publishes the copy in a thread or as a long tweet, so the 280
+   * characters of a single tweet do not limit it. Every other platform keeps
+   * its own limit.
+   */
+  twitterUnlimited?: boolean;
 }
 
 const platformLimits: Record<Platform, number> = {
@@ -29,7 +35,11 @@ const platformLimits: Record<Platform, number> = {
   whatsapp: 4096,
 };
 
-export function CharacterCounter({ caption, selectedPlatforms }: CharacterCounterProps) {
+export function CharacterCounter({
+  caption,
+  selectedPlatforms,
+  twitterUnlimited = false,
+}: CharacterCounterProps) {
   const { t } = useTranslation("post");
   const length = caption.length;
 
@@ -37,15 +47,18 @@ export function CharacterCounter({ caption, selectedPlatforms }: CharacterCounte
     return null;
   }
 
-  // Check if any platform is over limit
-  const hasOverLimit = selectedPlatforms.some(p => length > platformLimits[p]);
+  // Check if any platform is over limit. An unlimited Twitter is not one
+  // of them: the copy is published as a thread or as a long tweet.
+  const hasOverLimit = selectedPlatforms.some(
+    (platform) => !(platform === "twitter" && twitterUnlimited) && length > platformLimits[platform],
+  );
 
   return (
     <div className="flex flex-wrap gap-2">
       {selectedPlatforms.map((platform) => {
         const limit = platformLimits[platform];
         const percentage = (length / limit) * 100;
-        const isOverLimit = length > limit;
+        const isOverLimit = !(platform === "twitter" && twitterUnlimited) && length > limit;
         const isNearLimit = percentage >= 90 && !isOverLimit;
         const overBy = length - limit;
 

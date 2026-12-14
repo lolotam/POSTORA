@@ -6,9 +6,9 @@
  * The rules themselves live here so the compliance strip, the readiness dock
  * and the platform pills cannot drift apart.
  *
- * The per-platform caption overrides reuse the fields the backend already
- * stores (see `usePlatformSettings.buildPostMetadata`): no new metadata key
- * and no Edge Function change is needed for a platform to carry its own copy.
+ * Every platform publishes a caption, so every platform can carry its own
+ * copy: the copy written for it in `metadata.platform_captions`, then the
+ * legacy metadata field the platform already owns, then the master copy.
  */
 import type { Platform } from "@/lib/types";
 import { MEDIA_REQUIRED_PLATFORMS, platformCharLimits } from "@/lib/platformConstants";
@@ -17,21 +17,24 @@ import {
   type YoutubeDeclarationKey,
 } from "@/lib/youtubePublishSafety";
 
-/** The metadata field that carries a platform's own copy. */
+/**
+ * The legacy metadata field that also carries a platform's own copy.
+ *
+ * These fields existed before every platform had its own caption slot, and the
+ * worker still reads them. A platform without one of them carries its copy in
+ * `platform_captions` only.
+ */
 export type ComposerOverrideField =
   | "tiktokTitle"
   | "youtubeDescription"
   | "twitterCustomTitle"
-  | "facebookReelDescription";
+  | "facebookReelDescription"
+  | "linkedinDescription";
 
 /** Why a platform does or does not carry its own copy. */
 export type ComposerCopyReason =
-  /** The platform has an override field in the post metadata. */
-  | "hasOverrideField"
-  /** Facebook is posting to the feed only, which publishes the master copy. */
-  | "facebookFeedOnly"
-  /** The platform has no override field at all and always publishes the master copy. */
-  | "noOverrideField";
+  /** The platform publishes a copy of its own when one is written for it. */
+  | "hasOverrideField";
 
 export interface ComposerCopyDescriptor {
   platform: Platform;
@@ -135,13 +138,17 @@ export interface ComposerReadinessInput {
   };
   scheduleEnabled: boolean;
   scheduledAt: Date | null;
-  facebookPostTypes: readonly ("feed" | "story" | "reel")[];
   /** Twitter posting modes that lift the 280-char single-tweet limit. */
   twitter?: {
     threadMode?: boolean;
     postAsLongTweet?: boolean;
   };
-  /** The copy written for a platform, when it has one. */
+  /**
+   * The copy every platform publishes instead of the master copy.
+   *
+   * Resolved by `resolvePlatformCopyOverrides`, so the composer shows the
+   * copy the worker will publish.
+   */
   copyOverrides: Partial<Record<Platform, string>>;
 }
 
@@ -154,6 +161,8 @@ export interface ComposerReadiness {
   warnings: Array<{ platform: Platform; code: ComposerWarningCode }>;
   /** True when any selected platform's effective caption exceeds its limit. */
   hasCharacterLimitError: boolean;
+  /** True when every selected platform has non-blank effective copy. */
+  everyTargetHasCopy: boolean;
   /** The platform the compliance strip opens first. */
   firstIncompletePlatform: Platform | null;
   /** The live checklist of the bottom dock. */
@@ -172,15 +181,24 @@ export interface ComposerReadiness {
 }
 
 /**
- * The platforms that own a copy field in the post metadata.
+ * The legacy metadata field of every platform.
  *
- * A platform that is missing here publishes the master copy, and the composer
- * says so instead of offering an editor that would never be published.
+ * Every platform can carry its own copy. The field names the legacy metadata
+ * that also carries that copy, so the composer can keep it in step with the
+ * copy the worker publishes.
  */
-const OVERRIDE_FIELDS: Partial<Record<Platform, ComposerOverrideField>> = {
+const OVERRIDE_FIELDS: Record<Platform, ComposerOverrideField | null> = {
+  facebook: "facebookReelDescription",
+  instagram: null,
   tiktok: "tiktokTitle",
-  youtube: "youtubeDescription",
   twitter: "twitterCustomTitle",
+  linkedin: "linkedinDescription",
+  pinterest: null,
+  youtube: "youtubeDescription",
+  threads: null,
+  bluesky: null,
+  reddit: null,
+  whatsapp: null,
 };
 
 /** The platforms that answer a compliance question of their own. */
@@ -193,40 +211,16 @@ function isBlank(value: string | null | undefined): boolean {
 /**
  * The copy descriptor of a platform.
  *
- * It is the single source of truth for the rule that decides whether a
- * platform can carry its own copy.
+ * Every platform can carry its own copy, so the descriptor never refuses one.
  */
 export function composerCopyDescriptor(
   platform: Platform,
-  facebookPostTypes: readonly ("feed" | "story" | "reel")[],
   value: string,
 ): ComposerCopyDescriptor {
-  // Facebook publishes the feed caption from the master copy. The reel
-  // description is a separate field, so it only exists when a reel is posted.
-  if (platform === "facebook") {
-    const publishesReel = facebookPostTypes.includes("reel");
-    return {
-      platform,
-      overridable: publishesReel,
-      field: publishesReel ? "facebookReelDescription" : null,
-      value,
-      reason: publishesReel ? "hasOverrideField" : "facebookFeedOnly",
-    };
-  }
-  const field = OVERRIDE_FIELDS[platform];
-  if (!field) {
-    return {
-      platform,
-      overridable: false,
-      field: null,
-      value: "",
-      reason: "noOverrideField",
-    };
-  }
   return {
     platform,
     overridable: true,
-    field,
+    field: OVERRIDE_FIELDS[platform],
     value,
     reason: "hasOverrideField",
   };
@@ -237,22 +231,76 @@ export function composerCopyDescriptor(
  *
  * A platform with its own copy publishes that copy; a blank override falls
  * back to the master copy, so an empty override is never published as an
- * empty caption. A platform that owns no copy field always publishes the
- * master copy.
+ * empty caption.
  */
 export function resolveComposerCaption(
   platform: Platform,
   masterCaption: string,
   copyOverrides: Partial<Record<Platform, string>>,
-  facebookPostTypes: readonly ("feed" | "story" | "reel")[] = ["feed"],
 ): string {
-  const descriptor = composerCopyDescriptor(
-    platform,
-    facebookPostTypes,
-    copyOverrides[platform] ?? "",
-  );
-  if (!descriptor.overridable || isBlank(descriptor.value)) return masterCaption;
-  return descriptor.value;
+  const override = copyOverrides[platform];
+  if (isBlank(override)) return masterCaption;
+  return override;
+}
+
+/**
+ * The copy every platform carries in a stored post metadata.
+ *
+ * A stored value that is not a string, or that is blank, is no copy: the
+ * platform publishes the master copy instead.
+ */
+export function readPlatformCaptions(metadata: unknown): Partial<Record<Platform, string>> {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return {};
+  const raw = (metadata as { platform_captions?: unknown }).platform_captions;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const captions: Partial<Record<Platform, string>> = {};
+  for (const [platform, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      captions[platform as Platform] = value;
+    }
+  }
+  return captions;
+}
+
+/**
+ * The copy every platform publishes instead of the master copy.
+ *
+ * A Facebook Reel prefers its dedicated `facebook_reel_description` over the
+ * platform copy (matching `resolvePlatformCaption` in the worker); a feed post
+ * publishes only the copy written for Facebook, never the description of a
+ * Reel that was not posted. Every other platform prefers the copy written for
+ * the platform, then its legacy metadata field, then the master copy.
+ */
+export function resolvePlatformCopyOverrides(
+  ownCaptions: Partial<Record<Platform, string>>,
+  legacyCopy: Partial<Record<Platform, string>>,
+  facebookPostTypes: readonly ("feed" | "story" | "reel")[],
+): Partial<Record<Platform, string>> {
+  const overrides: Partial<Record<Platform, string>> = {};
+  const platforms = new Set<Platform>([
+    ...(Object.keys(ownCaptions) as Platform[]),
+    ...(Object.keys(legacyCopy) as Platform[]),
+  ]);
+  for (const platform of platforms) {
+    const own = ownCaptions[platform];
+    const legacy = legacyCopy[platform];
+    if (platform === "facebook") {
+      if (facebookPostTypes.includes("reel") && !isBlank(legacy)) {
+        overrides[platform] = legacy;
+      } else if (!isBlank(own)) {
+        overrides[platform] = own;
+      }
+      continue;
+    }
+    if (!isBlank(own)) {
+      overrides[platform] = own;
+      continue;
+    }
+    if (!isBlank(legacy)) {
+      overrides[platform] = legacy;
+    }
+  }
+  return overrides;
 }
 
 function tiktokMissing(input: ComposerReadinessInput): ComposerComplianceCode[] {
@@ -438,9 +486,15 @@ function hasAnyCharacterLimitError(
   effectiveCaptions: Partial<Record<Platform, string>>,
 ): boolean {
   const twitterUnlimited = Boolean(input.twitter?.threadMode || input.twitter?.postAsLongTweet);
+  // Only Twitter's 280 characters are lifted, and only in the modes that lift
+  // them. Every other platform keeps its own limit.
+  const enforcedPlatforms = input.selectedPlatforms.filter(
+    (platform) => !(platform === "twitter" && twitterUnlimited),
+  );
+  if (enforcedPlatforms.length === 0) return false;
+
   let hasActiveOverride = false;
-  for (const platform of input.selectedPlatforms) {
-    if (platform === "twitter" && twitterUnlimited) continue;
+  for (const platform of enforcedPlatforms) {
     const effective = effectiveCaptions[platform] ?? input.masterCaption;
     if (effective.length > platformCharLimits[platform]) {
       return true;
@@ -449,21 +503,23 @@ function hasAnyCharacterLimitError(
       hasActiveOverride = true;
     }
   }
-  if (hasActiveOverride || (twitterUnlimited && input.selectedPlatforms.includes("twitter"))) {
-    return false;
-  }
-  return input.characterLimit !== null && input.captionLength > input.characterLimit;
+  if (hasActiveOverride) return false;
+
+  // The tightest limit that still applies to the copy of the post. An
+  // unlimited Twitter does not contribute its 280 characters, but the limit of
+  // every other platform still counts.
+  const applicableLimit = enforcedPlatforms.length === input.selectedPlatforms.length
+    ? input.characterLimit
+    : Math.min(...enforcedPlatforms.map((platform) => platformCharLimits[platform]));
+  if (applicableLimit === null) return false;
+  return input.captionLength > applicableLimit;
 }
 
 function copyDescriptorsFor(
   input: ComposerReadinessInput,
 ): ComposerCopyDescriptor[] {
   return input.selectedPlatforms.map((platform) =>
-    composerCopyDescriptor(
-      platform,
-      input.facebookPostTypes,
-      input.copyOverrides[platform] ?? "",
-    ),
+    composerCopyDescriptor(platform, input.copyOverrides[platform] ?? ""),
   );
 }
 
@@ -474,7 +530,6 @@ function effectiveCaptionsFor(input: ComposerReadinessInput): Partial<Record<Pla
       platform,
       input.masterCaption,
       input.copyOverrides,
-      input.facebookPostTypes,
     );
   }
   return captions;
@@ -494,12 +549,16 @@ export function computeComposerReadiness(
   const warnings = warningsItemsFor(platforms);
   const effectiveCaptions = effectiveCaptionsFor(input);
   const hasCharacterLimitError = hasAnyCharacterLimitError(input, effectiveCaptions);
+  const everyTargetHasCopy = input.selectedPlatforms.length > 0
+    ? input.selectedPlatforms.every((platform) => !isBlank(effectiveCaptions[platform]))
+    : !isBlank(input.masterCaption);
 
   return {
     platforms,
     complianceItems,
     warnings,
     hasCharacterLimitError,
+    everyTargetHasCopy,
     firstIncompletePlatform:
       complianceItems.length > 0 ? complianceItems[0].platform : null,
     checklist: checklistFor(input, platforms, hasCharacterLimitError),

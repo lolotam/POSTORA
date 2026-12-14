@@ -19,6 +19,25 @@ export type TikTokPrivacyLevel =
 
 export type TikTokPostMode = "DIRECT_POST";
 
+/**
+ * The platforms that can carry their own caption in the post metadata.
+ *
+ * Every platform Postora publishes to has a caption, so every platform can
+ * carry one of its own. The key is the platform, the value is the copy.
+ */
+export type PlatformCaptionKey =
+  | "facebook"
+  | "instagram"
+  | "tiktok"
+  | "twitter"
+  | "linkedin"
+  | "pinterest"
+  | "youtube"
+  | "threads"
+  | "bluesky"
+  | "reddit"
+  | "whatsapp";
+
 export interface PlatformMetadata {
   // Account selection & request-level delivery
   selected_account_ids?: string[] | null;
@@ -32,6 +51,14 @@ export interface PlatformMetadata {
   timezone?: string;
   alt_text?: string | null;
   first_comment?: string | null;
+
+  /**
+   * The copy every platform publishes, when the creator wrote one for it.
+   *
+   * A platform without an entry here publishes the master copy. The keys are
+   * the platforms, so the map stays readable in the database and in the API.
+   */
+  platform_captions?: Partial<Record<PlatformCaptionKey, string | null>> | null;
 
   // ─────────────────────────────────────────────────────────────────────────
   // BLUESKY
@@ -104,6 +131,8 @@ export interface PlatformMetadata {
   // ─────────────────────────────────────────────────────────────────────────
   linkedin_visibility?: "public" | "connections" | null;
   linkedin_first_comment?: string | null;
+  /** The copy LinkedIn publishes when the creator wrote one for it. */
+  linkedin_description?: string | null;
   linkedin_article_link?: string | null;
   linkedin_destination_ids?: string[] | null;
   linkedin_destinations?: LinkedInDestinationRef[] | null;

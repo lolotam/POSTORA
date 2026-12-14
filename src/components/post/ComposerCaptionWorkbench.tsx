@@ -6,6 +6,10 @@ import { platformCharLimits } from "@/lib/platformConstants";
 import { getPlatformName } from "@/components/PlatformIcon";
 import type { UnsplashAttributionData } from "@/lib/unsplashAttribution";
 import { CaptionSection } from "./CaptionSection";
+import {
+  PlatformSettingsSection,
+  type PlatformSettingsSectionProps,
+} from "./PlatformSettingsSection";
 import type { ComposerCopyDescriptor } from "@/features/publishing/domain/composerReadiness";
 
 interface ComposerCaptionWorkbenchProps {
@@ -18,21 +22,189 @@ interface ComposerCaptionWorkbenchProps {
   /** The platform whose copy is being edited, null for the master copy. */
   activePlatform: Platform | null;
   onActivePlatformChange: (platform: Platform | null) => void;
+  /** The platform the live preview shows. */
+  onPreviewPlatformChange?: (platform: Platform | null) => void;
   selectedPlatforms: Platform[];
   twitterUnlimited?: boolean;
   aiModel?: string;
   showSuccessToast: (title: string, description: string) => void;
   unsplashAttribution?: UnsplashAttributionData | null;
   isAttributionValid?: boolean;
+  /** The settings of the platform, shown under the copy of the platform. */
+  platformSettingsProps?: PlatformSettingsSectionProps;
+  isPosting?: boolean;
+}
+
+interface ComposerPlatformCaptionPanelProps {
+  platform: Platform;
+  /** The descriptor of the platform, null when it is not selected. */
+  descriptor: ComposerCopyDescriptor | null;
+  /** The platform carries a copy of its own right now. */
+  hasOwnCopy: boolean;
+  masterCaption: string;
+  onOverrideChange: (platform: Platform, caption: string) => void;
+  twitterUnlimited: boolean;
+  aiModel?: string;
+  showSuccessToast: (title: string, description: string) => void;
+  isAttributionValid: boolean;
+}
+
+/**
+ * The copy of one platform.
+ *
+ * The copy is written here, above the settings of the platform, so the two
+ * never show different text.
+ */
+function ComposerPlatformCaptionPanel({
+  platform,
+  descriptor,
+  hasOwnCopy,
+  masterCaption,
+  onOverrideChange,
+  twitterUnlimited,
+  aiModel,
+  showSuccessToast,
+  isAttributionValid,
+}: ComposerPlatformCaptionPanelProps) {
+  const { t } = useTranslation("post");
+
+  return (
+    <section
+      className="space-y-3 rounded-lg border border-border bg-muted/30 p-4"
+      data-testid={"composer-platform-caption-" + platform}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-foreground">
+            {t("composer.caption.platformCaptionTitle", "{{platform}} Caption", {
+              platform: getPlatformName(platform),
+            })}
+          </h3>
+          <span
+            data-testid="composer-platform-copy-state"
+            className={cn(
+              "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
+              hasOwnCopy
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                : "border-border bg-card text-muted-foreground",
+            )}
+          >
+            {hasOwnCopy
+              ? t("composer.caption.customActive", "Custom caption active")
+              : t("composer.caption.usingMaster", "Using Master Copy")}
+          </span>
+        </div>
+        {hasOwnCopy ? (
+          <button
+            type="button"
+            onClick={() => onOverrideChange(platform, "")}
+            data-testid="composer-platform-reset-copy"
+            className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-input"
+          >
+            {t("composer.caption.resetToMaster", "Reset to Master Copy")}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onOverrideChange(platform, masterCaption)}
+            data-testid="composer-platform-copy-from-master"
+            className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-input"
+          >
+            {t("composer.caption.copyFromMaster", "Copy from Master")}
+          </button>
+        )}
+      </div>
+      {descriptor ? (
+        <CaptionSection
+          caption={descriptor.value}
+          setCaption={(caption) => onOverrideChange(platform, caption)}
+          selectedPlatforms={[platform]}
+          twitterUnlimited={platform === "twitter" && twitterUnlimited}
+          aiModel={aiModel}
+          showSuccessToast={showSuccessToast}
+          unsplashAttribution={null}
+          isAttributionValid={isAttributionValid}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+interface ComposerBudgetPillsProps {
+  selectedPlatforms: Platform[];
+  copyDescriptors: ComposerCopyDescriptor[];
+  copyOverrides: Partial<Record<Platform, string>>;
+  masterCaption: string;
+  twitterUnlimited: boolean;
+  onOpenPlatform: (platform: Platform) => void;
+}
+
+/**
+ * The length of the copy of every platform against the limit of the platform.
+ *
+ * A pill opens the platform, so the creator can shorten the copy that is over
+ * its limit.
+ */
+function ComposerBudgetPills({
+  selectedPlatforms,
+  copyDescriptors,
+  copyOverrides,
+  masterCaption,
+  twitterUnlimited,
+  onOpenPlatform,
+}: ComposerBudgetPillsProps) {
+  const { t } = useTranslation("post");
+
+  const pills = useMemo(
+    () =>
+      selectedPlatforms.map((platform) => {
+        const descriptor = copyDescriptors.find((entry) => entry.platform === platform);
+        const override = descriptor?.overridable ? copyOverrides[platform] : undefined;
+        const text = override && override.trim().length > 0 ? override : masterCaption;
+        const limit = platformCharLimits[platform];
+        return {
+          platform,
+          length: text.length,
+          limit,
+          custom: Boolean(override && override.trim().length > 0),
+          over: !(platform === "twitter" && twitterUnlimited) && text.length > limit,
+        };
+      }),
+    [selectedPlatforms, copyDescriptors, copyOverrides, masterCaption, twitterUnlimited],
+  );
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-border pt-3">
+      <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        {t("composer.caption.budgetTitle", "Per-platform budget")}
+      </span>
+      {pills.map((pill) => (
+        <button
+          key={pill.platform}
+          type="button"
+          onClick={() => onOpenPlatform(pill.platform)}
+          data-testid={"composer-budget-" + pill.platform}
+          className={cn(
+            "rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors hover:border-input",
+            pill.over
+              ? "border-destructive/50 bg-destructive/10 text-destructive"
+              : "border-border bg-muted text-foreground",
+          )}
+        >
+          {getPlatformName(pill.platform)}: {pill.length}/{pill.limit}
+          {pill.custom ? " •" : ""}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 /**
  * The caption workbench of the single-page composer.
  *
- * One shared caption, and an optional copy per platform. A platform that owns
- * a copy field in the post metadata gets an override tab; a platform that does
- * not says so plainly instead of offering an editor whose text would never be
- * published.
+ * One shared caption, and an optional copy per platform. Every platform can
+ * carry its own copy, so every platform has a tab: the copy of the platform,
+ * and the settings of the platform, in one place.
  */
 export function ComposerCaptionWorkbench({
   masterCaption,
@@ -42,12 +214,15 @@ export function ComposerCaptionWorkbench({
   copyDescriptors,
   activePlatform,
   onActivePlatformChange,
+  onPreviewPlatformChange,
   selectedPlatforms,
   twitterUnlimited = false,
   aiModel,
   showSuccessToast,
   unsplashAttribution,
   isAttributionValid = true,
+  platformSettingsProps,
+  isPosting = false,
 }: ComposerCaptionWorkbenchProps) {
   const { t } = useTranslation("post");
 
@@ -59,28 +234,21 @@ export function ComposerCaptionWorkbench({
   const isMaster = activePlatform === null;
   const effectiveCaption = useMemo(() => {
     if (isMaster) return masterCaption;
-    const override = activeDescriptor?.overridable && activePlatform
-      ? copyOverrides[activePlatform]
-      : undefined;
+    const override = activePlatform ? copyOverrides[activePlatform] : undefined;
     return override && override.trim().length > 0 ? override : masterCaption;
-  }, [isMaster, masterCaption, activeDescriptor, activePlatform, copyOverrides]);
+  }, [isMaster, masterCaption, activePlatform, copyOverrides]);
 
-  const budgetPills = useMemo(
-    () =>
-      selectedPlatforms.map((platform) => {
-        const descriptor = copyDescriptors.find((entry) => entry.platform === platform);
-        const override = descriptor?.overridable ? copyOverrides[platform] : undefined;
-        const text = override && override.trim().length > 0 ? override : masterCaption;
-        const limit = platformCharLimits[platform];
-        return {
-          platform,
-          length: text.length,
-          limit,
-          over: !(platform === "twitter" && twitterUnlimited) && text.length > limit,
-        };
-      }),
-    [selectedPlatforms, copyDescriptors, copyOverrides, masterCaption, twitterUnlimited],
+  const hasOwnCopy = Boolean(
+    activePlatform &&
+    (copyOverrides[activePlatform] ?? "").trim().length > 0,
   );
+
+  // Opening a platform shows its copy and its settings, and the preview of the
+  // platform follows, so the two never show different copy.
+  const openPlatform = (platform: Platform) => {
+    onActivePlatformChange(platform);
+    onPreviewPlatformChange?.(platform);
+  };
 
   return (
     <div className="space-y-4">
@@ -106,7 +274,7 @@ export function ComposerCaptionWorkbench({
             <button
               key={descriptor.platform}
               type="button"
-              onClick={() => onActivePlatformChange(descriptor.platform)}
+              onClick={() => openPlatform(descriptor.platform)}
               aria-pressed={isActive}
               data-testid={"composer-caption-tab-" + descriptor.platform}
               className={cn(
@@ -124,60 +292,58 @@ export function ComposerCaptionWorkbench({
       </div>
 
       {isMaster ? (
-        <CaptionSection
-          caption={masterCaption}
-          setCaption={setMasterCaption}
-          selectedPlatforms={selectedPlatforms}
-          aiModel={aiModel}
-          showSuccessToast={showSuccessToast}
-          unsplashAttribution={unsplashAttribution}
-          isAttributionValid={isAttributionValid}
-        />
-      ) : activeDescriptor && activeDescriptor.overridable ? (
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">
-            {t("composer.caption.overrideHint", "Leave this empty to publish the Master Copy.")}
+            {t(
+              "composer.caption.masterHint",
+              "Every platform publishes this copy, unless it has a copy of its own.",
+            )}
           </p>
           <CaptionSection
-            caption={activeDescriptor.value}
-            setCaption={(caption) => onOverrideChange(activeDescriptor.platform, caption)}
-            selectedPlatforms={[activeDescriptor.platform]}
+            caption={masterCaption}
+            setCaption={setMasterCaption}
+            selectedPlatforms={selectedPlatforms}
+            twitterUnlimited={twitterUnlimited}
             aiModel={aiModel}
             showSuccessToast={showSuccessToast}
-            unsplashAttribution={null}
+            unsplashAttribution={unsplashAttribution}
             isAttributionValid={isAttributionValid}
           />
         </div>
       ) : (
-        <div className="space-y-2 rounded-lg border border-border bg-muted/40 p-4">
-          <p className="text-xs font-medium text-foreground">
-            {activeDescriptor?.reason === "facebookFeedOnly"
-              ? t("composer.caption.inheritsFacebook", "Facebook publishes the Master Copy unless a Reel is selected.")
-              : t("composer.caption.inheritsMaster", "This platform publishes the Master Copy.")}
-          </p>
-          <p className="whitespace-pre-wrap text-sm text-muted-foreground">{masterCaption}</p>
+        <div className="space-y-4">
+          <ComposerPlatformCaptionPanel
+            platform={activePlatform}
+            descriptor={activeDescriptor}
+            hasOwnCopy={hasOwnCopy}
+            masterCaption={masterCaption}
+            onOverrideChange={onOverrideChange}
+            twitterUnlimited={twitterUnlimited}
+            aiModel={aiModel}
+            showSuccessToast={showSuccessToast}
+            isAttributionValid={isAttributionValid}
+          />
+
+          {platformSettingsProps ? (
+            <fieldset disabled={isPosting} className="contents">
+              <PlatformSettingsSection
+                {...platformSettingsProps}
+                inlinePlatform={activePlatform}
+                effectiveCaption={effectiveCaption}
+              />
+            </fieldset>
+          ) : null}
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-border pt-3">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-          {t("composer.caption.budgetTitle", "Per-platform budget")}
-        </span>
-        {budgetPills.map((pill) => (
-          <span
-            key={pill.platform}
-            data-testid={"composer-budget-" + pill.platform}
-            className={cn(
-              "rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold",
-              pill.over
-                ? "border-destructive/50 bg-destructive/10 text-destructive"
-                : "border-border bg-muted text-foreground",
-            )}
-          >
-            {getPlatformName(pill.platform)}: {pill.length}/{pill.limit}
-          </span>
-        ))}
-      </div>
+      <ComposerBudgetPills
+        selectedPlatforms={selectedPlatforms}
+        copyDescriptors={copyDescriptors}
+        copyOverrides={copyOverrides}
+        masterCaption={masterCaption}
+        twitterUnlimited={twitterUnlimited}
+        onOpenPlatform={openPlatform}
+      />
 
       <p className="text-[11px] text-muted-foreground">
         {isMaster

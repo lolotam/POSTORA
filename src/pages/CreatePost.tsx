@@ -48,10 +48,10 @@ import { ComposerFormatBar, type ComposerFormat } from "@/components/post/Compos
 import { ComposerMediaActions } from "@/components/post/ComposerMediaActions";
 import { ComposerPreviewCard } from "@/components/post/ComposerPreviewCard";
 import { ComposerReadinessDock } from "@/components/post/ComposerReadinessDock";
-import { PlatformSettingsDrawer } from "@/components/post/PlatformSettingsDrawer";
 import {
   computeComposerReadiness,
-  type ComposerOverrideField,
+  readPlatformCaptions,
+  resolvePlatformCopyOverrides,
 } from "@/features/publishing/domain/composerReadiness";
 import { Button } from "@/components/ui/button";
 import { ArrowRight } from "lucide-react";
@@ -63,7 +63,7 @@ import { SchedulingSection } from "@/components/post/SchedulingSection";
 import { AccountSelectionSidebar } from "@/components/post/AccountSelectionSidebar";
 import { PostActions } from "@/components/post/PostActions";
 import { PostSavedActions } from "@/components/post/PostSavedActions";
-import { PlatformSettingsSection } from "@/components/post/PlatformSettingsSection";
+import type { PlatformSettingsSectionProps } from "@/components/post/PlatformSettingsSection";
 import { MediaEditorDialogs } from "@/components/post/MediaEditorDialogs";
 import { MediaSummaryBanner } from "@/components/post/MediaSummaryBanner";
 import { ProcessingStatusPanel } from "@/components/post/ProcessingStatusPanel";
@@ -310,19 +310,33 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     autoAppend: true, // Auto-append attribution when Unsplash images are added
   });
 
-  // The copy a platform owns, read from the fields the post metadata already
-  // carries. The readiness rules are pure and live in the domain module.
-  const copyOverrides = useMemo<Partial<Record<Platform, string>>>(() => ({
-    tiktok: platformSettings.tiktokTitle,
-    youtube: platformSettings.youtubeDescription,
-    twitter: platformSettings.twitterCustomTitle,
-    facebook: platformSettings.facebookReelDescription,
-  }), [
-    platformSettings.tiktokTitle,
-    platformSettings.youtubeDescription,
-    platformSettings.twitterCustomTitle,
-    platformSettings.facebookReelDescription,
-  ]);
+  // The copy every platform publishes instead of the master copy.
+  //
+  // The copy written for the platform wins, then the legacy metadata field the
+  // platform owns. The rule is pure and lives in the domain module, so the
+  // composer and the worker can never disagree about what a platform publishes.
+  const copyOverrides = useMemo(
+    () => resolvePlatformCopyOverrides(
+      platformSettings.platformCaptions,
+      {
+        tiktok: platformSettings.tiktokTitle,
+        youtube: platformSettings.youtubeDescription,
+        twitter: platformSettings.twitterCustomTitle,
+        linkedin: platformSettings.linkedinDescription,
+        facebook: platformSettings.facebookReelDescription,
+      },
+      platformSettings.facebookPostTypes,
+    ),
+    [
+      platformSettings.platformCaptions,
+      platformSettings.tiktokTitle,
+      platformSettings.youtubeDescription,
+      platformSettings.twitterCustomTitle,
+      platformSettings.linkedinDescription,
+      platformSettings.facebookReelDescription,
+      platformSettings.facebookPostTypes,
+    ],
+  );
 
   const composerReadiness = useMemo(() => computeComposerReadiness({
     selectedPlatforms,
@@ -357,7 +371,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     },
     scheduleEnabled,
     scheduledAt,
-    facebookPostTypes: platformSettings.facebookPostTypes,
     twitter: {
       threadMode: platformSettings.twitterThreadMode,
       postAsLongTweet: platformSettings.twitterPostAsLongTweet,
@@ -382,26 +395,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     platformSettings.redditTitle,
     scheduleEnabled,
     scheduledAt,
-    platformSettings.facebookPostTypes,
     platformSettings.twitterThreadMode,
     platformSettings.twitterPostAsLongTweet,
     copyOverrides,
   ]);
-
-  // The platforms the drawer can show: the ones the post targets.
-  //
-  // A platform stays in the drawer even when the media of the post cannot
-  // carry it yet, because the compliance answer of the platform is asked
-  // before the media is picked.
-  const drawerPlatforms = useMemo(() => {
-    const order: Platform[] = [
-      "instagram", "tiktok", "facebook", "twitter", "linkedin",
-      "youtube", "pinterest", "threads", "bluesky", "reddit",
-    ];
-    return order.filter((platform) =>
-      selectedPlatforms.includes(platform) && !hiddenPlatforms.includes(platform)
-    );
-  }, [selectedPlatforms, hiddenPlatforms]);
 
   // The platforms the composer offers as targets, hidden ones excluded.
   const composerTargetPlatforms = useMemo(
@@ -504,7 +501,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // reloads blank and its changed fingerprint is rejected as a new intent.
   const intentSnapshotKey = `youtube-stage3-intent:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
   const [restoredIntent] = useState<{
-    youtubeSettings?: Partial<YouTubeSettingsState> & { instagram_cover_url?: unknown };
+    youtubeSettings?: Partial<YouTubeSettingsState> & Record<string, unknown>;
     scheduleRequested?: boolean;
     intake?: {
       uploadMethod?: "local" | "url" | "text";
@@ -520,6 +517,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       return null;
     }
   });
+  // A stored metadata field that carries text.
+  const storedText = (value: unknown): string =>
+    typeof value === "string" ? value : "";
+
   const getOrCreateSubmitId = () => {
     let id = sessionStorage.getItem(submitStorageKey);
     if (!id) {
@@ -534,14 +535,13 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     sessionStorage.removeItem(intentSnapshotKey);
   };
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [platformSettingsOpen, setPlatformSettingsOpen] = useState(true);
   const [schedulingOpen, setSchedulingOpen] = useState(true);
-  // The platform settings live in a slide-over, so the composer never scrolls
-  // past the copy to answer a compliance question.
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerPlatform, setDrawerPlatform] = useState<Platform | null>(null);
   // The copy being edited: the master copy, or the copy of one platform.
   const [activeCopyPlatform, setActiveCopyPlatform] = useState<Platform | null>(null);
+  // The workbench that holds the copy and the settings of a platform. It is
+  // scrolled into view when a platform is opened from a target pill or from
+  // the compliance strip.
+  const workbenchRef = useRef<HTMLDivElement>(null);
   // The platform the live preview shows.
   const [previewPlatform, setPreviewPlatform] = useState<Platform | null>(null);
 
@@ -681,7 +681,17 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     }
   };
 
-  const { setPinterestBoards, setSelectedPinterestBoard, setYoutubePlaylist } = platformSettings;
+  const {
+    setPinterestBoards,
+    setSelectedPinterestBoard,
+    setYoutubePlaylist,
+    setPlatformCaption,
+    replacePlatformCaptions,
+    setTiktokTitle,
+    setTwitterCustomTitle,
+    setFacebookReelDescription,
+    setLinkedinDescription,
+  } = platformSettings;
 
   // The settings a platform owns are cleared when it leaves the post.
   const clearPlatformSettings = useCallback((platform: Platform) => {
@@ -693,7 +703,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       setYoutubePlaylist("");
       setYoutubeCaption(null);
     }
-  }, [setPinterestBoards, setSelectedPinterestBoard, setYoutubePlaylist, setYoutubeCaption]);
+    // The copy of the platform leaves the post with it.
+    setPlatformCaption(platform, "");
+  }, [
+    setPinterestBoards,
+    setSelectedPinterestBoard,
+    setYoutubePlaylist,
+    setYoutubeCaption,
+    setPlatformCaption,
+  ]);
 
   const handleUploadMethodChange = useCallback((method: "local" | "url" | "text") => {
     setUploadMethod(method);
@@ -710,13 +728,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       clearPlatformSettings(platform);
     }
     setActiveCopyPlatform((prev) => (prev && MEDIA_REQUIRED_PLATFORMS.includes(prev) ? null : prev));
-    setDrawerPlatform((prev) => {
-      if (prev && MEDIA_REQUIRED_PLATFORMS.includes(prev)) {
-        setDrawerOpen(false);
-        return null;
-      }
-      return prev;
-    });
   }, [setUploadMethod, setSelectedAccountIds, connectedAccounts, setSelectedPlatforms, clearPlatformSettings]);
 
   // The accounts of a platform leave the post together with the platform.
@@ -724,6 +735,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     setSelectedAccountIds((prev) => prev.filter((id) => !accountIds.includes(id)));
     setSelectedPlatforms((prev) => prev.filter((entry) => entry !== platform));
     clearPlatformSettings(platform);
+    setActiveCopyPlatform((prev) => (prev === platform ? null : prev));
   };
 
   // The accounts of a platform join the post together with the platform.
@@ -789,27 +801,18 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     addPlatformToSelection(platform, platformAccountIds);
   };
 
-  // Opens the platform settings of a platform on the first missing answer.
-  const openPlatformDrawer = (platform: Platform) => {
-    setDrawerPlatform(platform);
-    setDrawerOpen(true);
+  // Opens the copy and the settings of a platform in the workbench, so the
+  // creator answers a compliance question where the copy is written.
+  const openPlatformSettings = (platform: Platform) => {
+    setActiveCopyPlatform(platform);
+    setPreviewPlatform(platform);
+    workbenchRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   };
 
-  // The copy of a platform is written into the field the post metadata
-  // already carries, so an override reaches the worker with no new contract.
-  const copyOverrideSetters: Partial<Record<ComposerOverrideField, (value: string) => void>> = {
-    tiktokTitle: platformSettings.setTiktokTitle,
-    youtubeDescription: platformSettings.setYoutubeDescription,
-    twitterCustomTitle: platformSettings.setTwitterCustomTitle,
-    facebookReelDescription: platformSettings.setFacebookReelDescription,
-  };
-
+  // The copy of a platform is written into the slot the post metadata carries
+  // for it, so an override reaches the worker with no new contract.
   const handleCopyOverrideChange = (platform: Platform, value: string) => {
-    const descriptor = composerReadiness.copyDescriptors.find(
-      (entry) => entry.platform === platform,
-    );
-    const setter = descriptor?.field ? copyOverrideSetters[descriptor.field] : undefined;
-    setter?.(value);
+    platformSettings.setPlatformCaption(platform, value);
   };
 
   // The quick format bar writes the post types of the platforms that have
@@ -861,7 +864,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     if (changes.allowComment !== undefined) platformSettings.setTiktokAllowComment(changes.allowComment);
     if (changes.allowDuet !== undefined) platformSettings.setTiktokAllowDuet(changes.allowDuet);
     if (changes.allowStitch !== undefined) platformSettings.setTiktokAllowStitch(changes.allowStitch);
-    if (changes.title !== undefined) platformSettings.setTiktokTitle(changes.title);
+    if (changes.title !== undefined) platformSettings.setPlatformCaption("tiktok", changes.title);
     if (changes.discloseContent !== undefined) platformSettings.setTiktokDiscloseContent(changes.discloseContent);
     if (changes.yourBrand !== undefined) platformSettings.setTiktokYourBrand(changes.yourBrand);
     if (changes.brandedContent !== undefined) platformSettings.setTiktokBrandedContent(changes.brandedContent);
@@ -976,6 +979,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // post's answers into a new save. Applying full defaults first resets every
   // control, then the stored metadata (if any) restores only proven values.
   const resetYoutubeSettings = () => youtubeSettingsFromMetadata({});
+
+  // The YouTube panel writes the copy of YouTube, so the AI suggestions and
+  // the description field write the copy of the platform as well.
+  const handleYoutubePanelChange = (changes: Partial<YouTubeSettingsState>) => {
+    handleYoutubeSettingsChange(changes);
+    if (changes.description !== undefined) {
+      platformSettings.setPlatformCaption("youtube", changes.description);
+    }
+  };
 
   const handleYoutubeSettingsChange = (changes: Partial<YouTubeSettingsState>) => {
     // A thumbnail has exactly one source. Switching between the URL field and
@@ -1094,11 +1106,19 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     if (!restoredIntent) return;
     youtubeChangeRef.current(youtubeResetRef.current());
     if (restoredIntent.youtubeSettings) {
-      youtubeChangeRef.current(youtubeSettingsFromMetadata(restoredIntent.youtubeSettings));
+      const stored = restoredIntent.youtubeSettings;
+      youtubeChangeRef.current(youtubeSettingsFromMetadata(stored));
       // The cover is part of the submission: it is restored before the retry
       // fingerprint is computed, or the retry would look like a changed intent.
-      const cover = restoredIntent.youtubeSettings.instagram_cover_url;
+      const cover = stored.instagram_cover_url;
       setInstagramCoverUrl(typeof cover === "string" ? cover : "");
+      // The copy of every platform and mirrored legacy fields are part of the
+      // submission fingerprint, so restore both before comparing intents.
+      replacePlatformCaptions(readPlatformCaptions(stored));
+      setTiktokTitle(storedText(stored.tiktok_title));
+      setTwitterCustomTitle(storedText(stored.twitter_custom_title));
+      setFacebookReelDescription(storedText(stored.facebook_reel_description));
+      setLinkedinDescription(storedText(stored.linkedin_description));
     }
     if (typeof restoredIntent.scheduleRequested === "boolean") {
       youtubeChangeRef.current({ scheduleRequested: restoredIntent.scheduleRequested });
@@ -1115,7 +1135,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       setImageUrls(restoredIntent.intake.imageUrls ?? "");
       setVideoUrl(restoredIntent.intake.videoUrl ?? "");
     }
-  }, [restoredIntent, setInstagramCoverUrl]);
+  }, [
+    restoredIntent,
+    setInstagramCoverUrl,
+    replacePlatformCaptions,
+    setTiktokTitle,
+    setTwitterCustomTitle,
+    setFacebookReelDescription,
+    setLinkedinDescription,
+  ]);
 
   // Switching scheduled posts on one mounted route resets ALL YouTube controls
   // and declarations first. A legacy post with no proof cannot inherit the
@@ -1134,7 +1162,23 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     setInstagramCoverUrl(
       typeof editMetadata.instagram_cover_url === "string" ? editMetadata.instagram_cover_url : "",
     );
-  }, [editMetadata, setInstagramCoverUrl, singleVideoIdentity, coverUploadCoordinator]);
+    // The copy of every platform, and the legacy fields that also carry it.
+    replacePlatformCaptions(readPlatformCaptions(editMetadata));
+    setTiktokTitle(storedText(editMetadata.tiktok_title));
+    setTwitterCustomTitle(storedText(editMetadata.twitter_custom_title));
+    setFacebookReelDescription(storedText(editMetadata.facebook_reel_description));
+    setLinkedinDescription(storedText(editMetadata.linkedin_description));
+  }, [
+    editMetadata,
+    setInstagramCoverUrl,
+    singleVideoIdentity,
+    coverUploadCoordinator,
+    replacePlatformCaptions,
+    setTiktokTitle,
+    setTwitterCustomTitle,
+    setFacebookReelDescription,
+    setLinkedinDescription,
+  ]);
 
   // Validate and post
   const handlePost = async () => {
@@ -1283,10 +1327,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           // actually submitted, including the thumbnail source and declarations.
           const stored = (lookup.post.metadata ?? {}) as Record<string, unknown>;
           handleYoutubeSettingsChange(youtubeSettingsFromMetadata(stored));
+          replacePlatformCaptions(readPlatformCaptions(stored));
+          setTiktokTitle(storedText(stored.tiktok_title));
+          setTwitterCustomTitle(storedText(stored.twitter_custom_title));
+          setFacebookReelDescription(storedText(stored.facebook_reel_description));
+          setLinkedinDescription(storedText(stored.linkedin_description));
         }
       }
 
-      if (!recoveredPost && !validatePost(unsplashValidationError, composerReadiness.hasCharacterLimitError)) return;
+      if (!recoveredPost && !validatePost(unsplashValidationError, composerReadiness.hasCharacterLimitError, composerReadiness.everyTargetHasCopy)) return;
       const clearSubmittedDraft = captureDraftCleanup();
 
       if (!recoveredPost && selectedPlatforms.includes("youtube")) {
@@ -1642,6 +1691,50 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     previewDescriptor && previewDescriptor.overridable && previewDescriptor.value.trim().length > 0,
   );
 
+  // The settings of the platform, shown under the copy of the platform.
+  const platformSettingsProps: PlatformSettingsSectionProps = {
+    uploadMethod,
+    files,
+    publishesAsReel,
+    canHaveCover,
+    coverUploadCoordinator,
+    caption,
+    setCaption: setCaption,
+    hasVideo,
+    hasOnlyImages,
+    selectedPlatforms,
+    selectedAccountIds,
+    connectedAccounts,
+    platformSettings,
+    tiktokSettingsState,
+    onTiktokSettingsChange: handleTiktokSettingsChange,
+    youtubeSettingsState,
+    onYoutubeSettingsChange: handleYoutubePanelChange,
+    youtubeThumbnails,
+    musicCopyright: {
+      isChecking: isCheckingMusic,
+      result: musicCopyrightResult,
+      checkMusicCopyright,
+    },
+    isPosting,
+    scheduleEnabled,
+    toast,
+    supabase,
+    flags,
+    onPost: handlePost,
+    ineligiblePlatforms: isAdmin
+      ? []
+      : Array.from(
+          new Set([
+            ...(mediaAnalysis && !mediaAnalysis.isTextOnly
+              ? platformEligibility.filter((e) => !e.isEligible).map((e) => e.platform)
+              : []),
+            ...composerReadiness.ineligibleTargets,
+          ]),
+        ),
+    hiddenPlatforms,
+  };
+
   return (
     <>
       <div className="space-y-6 pb-8">
@@ -1666,7 +1759,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           items={composerReadiness.complianceItems}
           warnings={composerReadiness.warnings}
           firstIncompletePlatform={composerReadiness.firstIncompletePlatform}
-          onOpenPlatform={openPlatformDrawer}
+          onOpenPlatform={openPlatformSettings}
         />
 
         <fieldset disabled={isPosting} className="contents">
@@ -1693,7 +1786,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 targetPlatforms={composerTargetPlatforms}
                 activePlatforms={selectedPlatforms}
                 onTogglePlatform={handleTogglePlatform}
-                onConfigurePlatform={openPlatformDrawer}
+                onConfigurePlatform={openPlatformSettings}
                 platformMissing={missingByPlatform}
                 ineligibleTargetPlatforms={composerReadiness.ineligibleTargets}
               />
@@ -1775,7 +1868,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 )}
               </section>
 
-              <section className="rounded-lg border border-border bg-card p-4 sm:p-5 space-y-4">
+              <section
+                ref={workbenchRef}
+                className="rounded-lg border border-border bg-card p-4 sm:p-5 space-y-4 scroll-mt-4"
+              >
                 <h2 className="text-[10px] font-bold uppercase tracking-[0.06em] text-muted-foreground">
                   {t("composer.caption.title", "CAPTION WORKBENCH (MASTER OR OVERRIDE)")}
                 </h2>
@@ -1787,13 +1883,30 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   copyDescriptors={composerReadiness.copyDescriptors}
                   activePlatform={activeCopyPlatform}
                   onActivePlatformChange={setActiveCopyPlatform}
+                  onPreviewPlatformChange={setPreviewPlatform}
                   selectedPlatforms={selectedPlatforms}
                   twitterUnlimited={platformSettings.twitterThreadMode || platformSettings.twitterPostAsLongTweet}
                   aiModel={profile?.ai_model}
                   showSuccessToast={showSuccessToast}
                   unsplashAttribution={unsplashAttribution}
                   isAttributionValid={isAttributionValid}
+                  platformSettingsProps={platformSettingsProps}
+                  isPosting={isPosting}
                 />
+                {activeCopyPlatform === "tiktok" && selectedPlatforms.includes("tiktok") && hasVideo && files.find(f => f.fileType === "video") && (
+                  <div className="mt-4">
+                    <TikTokForYouPreview
+                      caption={composerReadiness.effectiveCaptions.tiktok ?? caption}
+                      mediaFile={{
+                        previewUrl: files.find(f => f.fileType === "video")!.previewUrl,
+                        fileType: "video"
+                      }}
+                      username={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.platform_username || "your_account"}
+                      avatarUrl={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.avatar_url || undefined}
+                      soundName={copyOverrides.tiktok || t("preview.originalSound", "Original sound")}
+                    />
+                  </div>
+                )}
               </section>
             </div>
 
@@ -1838,7 +1951,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         <ComposerReadinessDock
           checklist={composerReadiness.checklist}
           quotaLooksFull={quotaDayLooksFull(postQuota)}
-          onOpenPlatform={openPlatformDrawer}
+          onOpenPlatform={openPlatformSettings}
           onDiscard={onStartNewPost}
           discardDisabled={isPosting}
           actions={
@@ -1862,79 +1975,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             />
           }
         />
-
-        <PlatformSettingsDrawer
-          open={drawerOpen}
-          onOpenChange={setDrawerOpen}
-          activePlatform={drawerPlatform}
-          onPlatformChange={setDrawerPlatform}
-          platforms={drawerPlatforms}
-          missingByPlatform={missingByPlatform}
-          disabled={isPosting}
-        >
-          <PlatformSettingsSection
-            isOpen={platformSettingsOpen}
-            onOpenChange={setPlatformSettingsOpen}
-            uploadMethod={uploadMethod}
-            files={files}
-            publishesAsReel={publishesAsReel}
-            canHaveCover={canHaveCover}
-            coverUploadCoordinator={coverUploadCoordinator}
-            caption={caption}
-            setCaption={setCaption}
-            hasVideo={hasVideo}
-            hasOnlyImages={hasOnlyImages}
-            selectedPlatforms={selectedPlatforms}
-            selectedAccountIds={selectedAccountIds}
-            connectedAccounts={connectedAccounts}
-            platformSettings={platformSettings}
-            tiktokSettingsState={tiktokSettingsState}
-            onTiktokSettingsChange={handleTiktokSettingsChange}
-            youtubeSettingsState={youtubeSettingsState}
-            onYoutubeSettingsChange={handleYoutubeSettingsChange}
-            youtubeThumbnails={youtubeThumbnails}
-            musicCopyright={{
-              isChecking: isCheckingMusic,
-              result: musicCopyrightResult,
-              checkMusicCopyright,
-            }}
-            isPosting={isPosting}
-            scheduleEnabled={scheduleEnabled}
-            toast={toast}
-            supabase={supabase}
-            flags={flags}
-            onPost={handlePost}
-            ineligiblePlatforms={
-              isAdmin
-                ? []
-                : Array.from(
-                    new Set([
-                      ...(mediaAnalysis && !mediaAnalysis.isTextOnly
-                        ? platformEligibility.filter((e) => !e.isEligible).map((e) => e.platform)
-                        : []),
-                      ...composerReadiness.ineligibleTargets,
-                    ]),
-                  )
-            }
-            hiddenPlatforms={hiddenPlatforms}
-            activeTab={drawerPlatform}
-            onTabChange={setDrawerPlatform}
-          />
-          {selectedPlatforms.includes("tiktok") && hasVideo && files.find(f => f.fileType === "video") && (
-            <div className="mt-4">
-              <TikTokForYouPreview
-                caption={caption}
-                mediaFile={{
-                  previewUrl: files.find(f => f.fileType === "video")!.previewUrl,
-                  fileType: "video"
-                }}
-                username={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.platform_username || "your_account"}
-                avatarUrl={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.avatar_url || undefined}
-                soundName={platformSettings.tiktokTitle || t("preview.originalSound", "Original sound")}
-              />
-            </div>
-          )}
-        </PlatformSettingsDrawer>
 
         {/* Media Editor Dialogs */}
         <MediaEditorDialogs

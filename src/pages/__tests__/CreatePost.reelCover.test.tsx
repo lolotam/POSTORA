@@ -129,12 +129,6 @@ vi.mock("@/components/post/MediaUploadArea", () => ({
 }));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
-// The platform settings live in the drawer now. The drawer is a thin shell
-// around them, so the test renders the settings directly and keeps driving
-// the cover coordinator from there.
-vi.mock("@/components/post/PlatformSettingsDrawer", () => ({
-  PlatformSettingsDrawer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-}));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 
 // The cover lives in the platform settings: the test drives it from here.
@@ -214,8 +208,15 @@ function wrapper(initialEntry: string) {
   );
 }
 
+// The cover lives in the platform settings, and the platform settings render
+// inside the caption tab of their platform, so the tab has to be open.
+async function openInstagramTab(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByTestId("composer-caption-tab-instagram"));
+}
+
 async function chooseAccount(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Choose account" }));
+  await openInstagramTab(user);
 }
 
 beforeEach(() => {
@@ -258,6 +259,7 @@ describe("the Reel cover in the composer", () => {
 
     // The cover belongs to the post being edited, so it survives the switch.
     await waitFor(() => expect(screen.getByDisplayValue("Scheduled reel")).toBeInTheDocument());
+    await openInstagramTab(user);
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );
@@ -322,6 +324,7 @@ describe("the Reel cover in the composer", () => {
     render(<CreatePost />, { wrapper: wrapper("/post?edit=post-video-1") });
 
     await waitFor(() => expect(screen.getByDisplayValue("Scheduled video reel")).toBeInTheDocument());
+    await openInstagramTab(user);
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );

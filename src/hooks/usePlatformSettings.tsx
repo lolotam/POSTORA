@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { Platform } from "@/lib/types";
 import { useToast } from "@/hooks/use-toast";
@@ -226,6 +226,13 @@ export function usePlatformSettings(
   // Facebook Reel settings
   const [facebookReelDescription, setFacebookReelDescription] = useState("");
 
+  // The copy written for each platform.
+  //
+  // Every platform publishes a caption, so every platform can carry its own.
+  // The legacy metadata field of a platform is kept in step with this copy, so
+  // the worker publishes exactly what the composer shows.
+  const [platformCaptions, setPlatformCaptions] = useState<Partial<Record<Platform, string>>>({});
+
   // Threads settings
   const [threadsReplyControl, setThreadsReplyControl] = useState<"everyone" | "followers" | "following" | "mentioned">("everyone");
   const [threadsHideFromFeed, setThreadsHideFromFeed] = useState(false);
@@ -320,13 +327,48 @@ export function usePlatformSettings(
     setHasTiktokDraft(true);
   };
 
+  /**
+   * The copy of a platform.
+   *
+   * Writing it also writes the legacy metadata field the platform owns, so the
+   * worker publishes the same text the composer shows. An empty copy clears
+   * both, which publishes the master copy again.
+   *
+   * The identity never changes: it only writes state, so an effect that
+   * restores a draft does not re-run on every render.
+   */
+  const setPlatformCaption = useCallback((platform: Platform, value: string) => {
+    setPlatformCaptions((previous) => {
+      const next = { ...previous };
+      if (value.trim().length === 0) {
+        delete next[platform];
+      } else {
+        next[platform] = value;
+      }
+      return next;
+    });
+    if (platform === "tiktok") setTiktokTitle(value);
+    if (platform === "youtube") setYoutubeDescription(value);
+    if (platform === "twitter") setTwitterCustomTitle(value);
+    if (platform === "linkedin") setLinkedinDescription(value);
+    if (platform === "facebook") setFacebookReelDescription(value);
+  }, []);
+
+  /** The copy of every platform, replacing what was written before. */
+  const replacePlatformCaptions = useCallback(
+    (captions: Partial<Record<Platform, string>>) => {
+      setPlatformCaptions(captions);
+    },
+    [],
+  );
+
   // Reset TikTok settings
   const resetTiktokSettings = () => {
     setTiktokPrivacyLevel("");
     setTiktokAllowComment(false);
     setTiktokAllowDuet(false);
     setTiktokAllowStitch(false);
-    setTiktokTitle("");
+    setPlatformCaption("tiktok", "");
     setTiktokDiscloseContent(false);
     setTiktokYourBrand(false);
     setTiktokBrandedContent(false);
@@ -481,8 +523,19 @@ export function usePlatformSettings(
       }
     }
 
+    // The copy written for each platform of the post. A platform without a
+    // copy of its own publishes the master copy, so it is left out.
+    const platformCaptionEntries = selectedPlatforms
+      .filter((platform) => (platformCaptions[platform] ?? "").trim().length > 0)
+      .map((platform) => [platform, platformCaptions[platform]!] as const);
+    const platformCaptionsMetadata = platformCaptionEntries.length > 0
+      ? Object.fromEntries(platformCaptionEntries)
+      : null;
+
     return {
       selected_account_ids: selectedAccountIds,
+      // The copy of every platform that has one.
+      platform_captions: platformCaptionsMetadata,
       // Pinterest settings
       pinterest_board_id: selectedPinterestBoard || null,
       pinterest_title: pinterestTitle || null,
@@ -572,7 +625,7 @@ export function usePlatformSettings(
       // LinkedIn settings
       linkedin_visibility: selectedPlatforms.includes("linkedin") ? linkedinVisibility : null,
       linkedin_title: linkedinTitle || null,
-      linkedin_description: linkedinDescription || null,
+      linkedin_description: linkedinDescription.trim() ? linkedinDescription : null,
       linkedin_destination_ids: selectedPlatforms.includes("linkedin") ? linkedinSelectedDestinationIds : null,
       // Back-compat: legacy single page id consumed by older deploys of process-post.
       linkedin_page_id: linkedinSelectedDestinationIds.find((id) => id !== "personal") ?? null,
@@ -965,6 +1018,11 @@ export function usePlatformSettings(
 
     // Facebook Reel
     facebookReelDescription, setFacebookReelDescription,
+
+    // The copy of every platform
+    platformCaptions,
+    setPlatformCaption,
+    replacePlatformCaptions,
 
     // Threads
     threadsReplyControl, setThreadsReplyControl,

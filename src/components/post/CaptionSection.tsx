@@ -32,6 +32,12 @@ interface CaptionSectionProps {
   unsplashAttribution?: UnsplashAttributionData | null;
   /** Whether the caption has valid attribution */
   isAttributionValid?: boolean;
+  /**
+   * Twitter publishes the copy in a thread or as a long tweet, so the 280
+   * characters of a single tweet do not limit it. Every other platform keeps
+   * its own limit.
+   */
+  twitterUnlimited?: boolean;
 }
 
 // Platform character limits
@@ -57,6 +63,7 @@ export function CaptionSection({
   showSuccessToast,
   unsplashAttribution,
   isAttributionValid = true,
+  twitterUnlimited = false,
 }: CaptionSectionProps) {
   const { flags } = useFeatureFlags();
   const { t } = useTranslation("post");
@@ -89,6 +96,8 @@ export function CaptionSection({
     let minPlatform: Platform | null = null;
     
     for (const platform of selectedPlatforms) {
+      // An unlimited Twitter does not limit the copy of the post.
+      if (platform === "twitter" && twitterUnlimited) continue;
       const limit = platformLimits[platform];
       if (limit < minLimit) {
         minLimit = limit;
@@ -103,7 +112,7 @@ export function CaptionSection({
       isOverLimit: caption.length > minLimit,
       isNearLimit: percentage >= 90 && caption.length <= minLimit,
     };
-  }, [selectedPlatforms, caption.length]);
+  }, [selectedPlatforms, caption.length, twitterUnlimited]);
 
   const handleGenerateCaption = async () => {
     if (!aiPrompt.trim()) return;
@@ -489,7 +498,11 @@ export function CaptionSection({
         {/* Unsplash attribution badge inline */}
         {unsplashAttribution && (
           <div className="flex items-center justify-between">
-            <CharacterCounter caption={caption} selectedPlatforms={selectedPlatforms} />
+            <CharacterCounter
+              caption={caption}
+              selectedPlatforms={selectedPlatforms}
+              twitterUnlimited={twitterUnlimited}
+            />
             <UnsplashAttributionBadge
               photographerName={unsplashAttribution.photographerName}
               isValid={isAttributionValid}
@@ -497,7 +510,11 @@ export function CaptionSection({
           </div>
         )}
         {!unsplashAttribution && (
-          <CharacterCounter caption={caption} selectedPlatforms={selectedPlatforms} />
+          <CharacterCounter
+            caption={caption}
+            selectedPlatforms={selectedPlatforms}
+            twitterUnlimited={twitterUnlimited}
+          />
         )}
       </div>
       

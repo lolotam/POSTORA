@@ -6,7 +6,7 @@
 import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import type { PlatformMetadata } from "./metadata.ts";
 
-export type { PlatformMetadata } from "./metadata.ts";
+export type { PlatformCaptionKey, PlatformMetadata } from "./metadata.ts";
 
 /**
  * Result returned by platform posting functions

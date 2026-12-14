@@ -1,12 +1,6 @@
-import { useTranslation } from "react-i18next";
-import { Tabs, TabsContent, TabsList } from "@/components/ui/tabs";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ChevronDown } from "lucide-react";
-import { cn } from "@/lib/utils";
+﻿import { useTranslation } from "react-i18next";
 import { Platform } from "@/lib/types";
 import { hasSelectedConnectedAccount } from "@/features/publishing/domain/accountSelection";
-import { PlatformChip } from "@/components/post/PlatformChip";
-import { LinkedInDestinationStack } from "@/components/post/LinkedInDestinationStack";
 import {
   InstagramSettings,
   FacebookSettings,
@@ -56,9 +50,14 @@ interface ConnectedAccount {
   auth_provider?: "native" | "composio";
 }
 
-interface PlatformSettingsSectionProps {
-  isOpen: boolean;
-  onOpenChange: (open: boolean) => void;
+export interface PlatformSettingsSectionProps {
+  /**
+   * The platform whose settings are shown.
+   *
+   * The settings live in the tab of their own platform, so one platform is
+   * shown at a time, expanded, with no tab strip and no collapsible.
+   */
+  inlinePlatform?: Platform | null;
   uploadMethod: string;
   files: MediaFile[];
   /** The worker will publish the post as an Instagram Reel: the first media file is a video. */
@@ -68,7 +67,14 @@ interface PlatformSettingsSectionProps {
   /** The composer refuses the submission while a cover is uploading. */
   coverUploadCoordinator?: CoverUploadCoordinator;
   caption: string;
+  /** The master copy of the post, which a restored draft writes back to. */
   setCaption: (caption: string) => void;
+  /**
+   * The copy the platform publishes: its own copy, or the master copy.
+   *
+   * The previews show what the platform will publish, not the master copy.
+   */
+  effectiveCaption?: string;
   hasVideo: boolean;
   hasOnlyImages: boolean;
   selectedPlatforms: Platform[];
@@ -100,15 +106,10 @@ interface PlatformSettingsSectionProps {
   onPost?: () => void;
   ineligiblePlatforms?: Platform[];
   hiddenPlatforms?: Platform[];
-  /** The platform tab to show. Left out, the section keeps its own first tab. */
-  activeTab?: Platform | null;
-  /** Called when the creator picks another platform tab. */
-  onTabChange?: (platform: Platform) => void;
 }
 
 export function PlatformSettingsSection({
-  isOpen,
-  onOpenChange,
+  inlinePlatform = null,
   uploadMethod,
   files,
   publishesAsReel,
@@ -116,6 +117,7 @@ export function PlatformSettingsSection({
   coverUploadCoordinator,
   caption,
   setCaption,
+  effectiveCaption,
   hasVideo,
   hasOnlyImages,
   selectedPlatforms,
@@ -136,21 +138,23 @@ export function PlatformSettingsSection({
   onPost,
   ineligiblePlatforms = [],
   hiddenPlatforms = [],
-  activeTab,
-  onTabChange,
 }: PlatformSettingsSectionProps) {
   const { t } = useTranslation("postsettings");
   const isPlatformEligible = (platform: Platform) => !ineligiblePlatforms.includes(platform);
   const isPlatformVisible = (platform: Platform) => !hiddenPlatforms.includes(platform);
   const hasPlatformSelected = (platform: Platform) =>
     hasSelectedConnectedAccount(connectedAccounts, selectedAccountIds, platform);
+  // A platform shows its settings when it is offered, not hidden, and has an
+  // account in the post.
+  const isPlatformInPost = (platform: Platform) =>
+    isPlatformEligible(platform) &&
+    isPlatformVisible(platform) &&
+    hasPlatformSelected(platform);
   const selectedTikTokAccounts = connectedAccounts.filter(
     a => a.platform === "tiktok" && selectedAccountIds.includes(a.id)
   );
 
-  // Determine the first platform that has a selected account for default tab
   const allPlatformOrder: Platform[] = ["instagram", "tiktok", "facebook", "twitter", "linkedin", "youtube", "pinterest", "threads", "bluesky", "reddit"];
-  const firstSelectedPlatform = allPlatformOrder.find(p => hasPlatformSelected(p) && isPlatformEligible(p) && isPlatformVisible(p)) || "facebook";
   const hasAnyPlatformSelected = allPlatformOrder.some(p => hasPlatformSelected(p) && isPlatformEligible(p) && isPlatformVisible(p));
 
   // Helper to get all selected accounts for a platform
@@ -168,22 +172,10 @@ export function PlatformSettingsSection({
   const getAccountForPlatform = (platform: Platform) =>
     connectedAccounts.find(a => a.platform === platform && selectedAccountIds.includes(a.id));
 
-  // Platforms that require media (hidden in text-only mode)
-  const mediaRequiredPlatforms: Platform[] = ["instagram", "tiktok", "youtube", "pinterest"];
-  const visiblePlatforms = allPlatformOrder.filter((p) => {
-    if (uploadMethod === "text" && mediaRequiredPlatforms.includes(p)) return false;
-    return isPlatformEligible(p) && isPlatformVisible(p) && hasPlatformSelected(p);
-  });
+  // The copy the previews show: the copy the platform publishes.
+  const previewCaption = effectiveCaption ?? caption;
 
-  // The composer drawer owns the tab, so the section can be opened on the
-  // platform that still misses a compliance answer.
-  const isControlledTab = activeTab !== undefined;
-  const controlledTabValue =
-    activeTab && visiblePlatforms.includes(activeTab)
-      ? activeTab
-      : (visiblePlatforms[0] ?? firstSelectedPlatform);
-
-  // LinkedIn: build the destination avatar stack rendered under the chip
+  // LinkedIn: the pages of the account, for the destination picker
   const linkedinPagesAvailable = connectedAccounts
     .filter((a) => a.platform === "linkedin" && selectedAccountIds.includes(a.id))
     .flatMap(
@@ -191,70 +183,13 @@ export function PlatformSettingsSection({
         (a.account_metadata as { linkedin_pages?: Array<{ id: string; name: string; vanityName?: string; logoUrl?: string }> })
           ?.linkedin_pages || []
     );
-  const linkedinPrimaryAccount = getAccountForPlatform("linkedin");
-  const linkedinDestinations = (platformSettings.linkedinSelectedDestinationIds as string[] | undefined ?? ["personal"]).map((id) => {
-    if (id === "personal") {
-      return {
-        id: "personal",
-        name: linkedinPrimaryAccount?.platform_username || t("linkedin.personalProfile", "Personal Profile"),
-        avatarUrl: linkedinPrimaryAccount?.avatar_url ?? undefined,
-        isPersonal: true,
-      };
-    }
-    const page = linkedinPagesAvailable.find((p) => p.id === id);
-    return {
-      id,
-      name: page?.name || id,
-      avatarUrl: page?.logoUrl,
-      isPersonal: false,
-    };
-  });
-
-  return (
-    <Collapsible open={isOpen} onOpenChange={onOpenChange}>
-      <div className="rounded-xl border border-border bg-card/50">
-        <CollapsibleTrigger className="w-full p-4 sm:p-6 flex items-center justify-between">
-          <div>
-            <h3 className="font-semibold text-start">{t("section.title", "Platform-specific settings")}</h3>
-            <p className="text-xs text-muted-foreground text-start">{t("section.description", "Adjust requirements for each platform")}</p>
-          </div>
-          <ChevronDown className={cn("w-5 h-5 transition-transform", isOpen && "rotate-180")} />
-        </CollapsibleTrigger>
-        <CollapsibleContent>
-          <div className="px-4 sm:px-6 pb-4 sm:pb-6 space-y-4">
-            {uploadMethod === "text" && (
-              <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-sm text-amber-700 dark:text-amber-300 mb-2">
-                <strong>{t("section.textOnlyModeTitle", "Text-Only Mode:")}</strong> {t("section.textOnlyModeDesc", "Instagram, TikTok, Pinterest, and YouTube require media and are hidden.")}
-              </div>
-            )}
-
-            {/* The drawer drives the tab; without it the section keeps its own first tab. */}
-            <Tabs
-              key={isControlledTab ? "controlled" : firstSelectedPlatform}
-              value={isControlledTab ? controlledTabValue : undefined}
-              defaultValue={firstSelectedPlatform}
-              onValueChange={(value) => {
-                if (isControlledTab) onTabChange?.(value as Platform);
-              }}
-              className="w-full"
-            >
-              {!hasAnyPlatformSelected ? (
-                <div className="p-6 text-center text-muted-foreground text-sm">
-                  {t("section.noAccountsSelected", "Select accounts in Step 2 to configure platform-specific settings.")}
-                </div>
-              ) : (
-              <>
-              <TabsList className="flex flex-wrap justify-start sm:justify-center items-start gap-3 sm:gap-4 h-auto p-2 bg-transparent">
-                {visiblePlatforms.map((p) => (
-                  <PlatformChip key={p} platform={p} value={p}>
-                    {p === "linkedin" && linkedinDestinations.length > 0 && (
-                      <LinkedInDestinationStack destinations={linkedinDestinations} />
-                    )}
-                  </PlatformChip>
-                ))}
-              </TabsList>
-
-              {isPlatformEligible("instagram") && isPlatformVisible("instagram") && hasPlatformSelected("instagram") && <TabsContent value="instagram" className="mt-4 space-y-6">
+  // The settings of the platform whose copy is being edited.
+  //
+  // They are shown where the copy is written, so a platform has no tab of
+  // its own and no collapsible to open.
+  const panels = (
+    <>
+              {isPlatformInPost("instagram") && inlinePlatform === "instagram" && <div className="mt-4 space-y-6">
                 <InstagramSettings
                   postTypes={platformSettings.instagramPostTypes}
                   setPostTypes={platformSettings.setInstagramPostTypes}
@@ -303,7 +238,7 @@ export function PlatformSettingsSection({
                 {/* Carousel Preview */}
                 {files.length > 1 && platformSettings.instagramPostTypes.includes("feed") && (
                   <InstagramCarouselPreview
-                    caption={caption}
+                    caption={previewCaption}
                     mediaFiles={files.map(f => ({ previewUrl: f.previewUrl, fileType: f.fileType }))}
                     username={getAccountForPlatform("instagram")?.platform_username || "your_account"}
                     avatarUrl={getAccountForPlatform("instagram")?.avatar_url || undefined}
@@ -313,15 +248,15 @@ export function PlatformSettingsSection({
                 {/* Reels Preview */}
                 {platformSettings.instagramPostTypes.includes("reel") && hasVideo && (
                   <InstagramReelsPreview
-                    caption={caption}
+                    caption={previewCaption}
                     mediaFile={files.find(f => f.fileType === "video") ? { previewUrl: files.find(f => f.fileType === "video")!.previewUrl, fileType: "video" } : undefined}
                     username={getAccountForPlatform("instagram")?.platform_username || "your_account"}
                     avatarUrl={getAccountForPlatform("instagram")?.avatar_url || undefined}
                   />
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("tiktok") && isPlatformVisible("tiktok") && hasPlatformSelected("tiktok") && <TabsContent value="tiktok" className="mt-4">
+              {isPlatformInPost("tiktok") && inlinePlatform === "tiktok" && <div className="mt-4">
                 {flags?.tiktokPreCheck && hasVideo && files.find(f => f.fileType === "video") && (
                   <TikTokPreCheck
                     file={files.find(f => f.fileType === "video")?.file || null}
@@ -439,13 +374,14 @@ export function PlatformSettingsSection({
                     file: f.file,
                     fileName: f.file?.name,
                   }))}
-                  caption={caption}
+                  caption={previewCaption}
                   onUpload={onPost}
                 />
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("facebook") && isPlatformVisible("facebook") && hasPlatformSelected("facebook") && <TabsContent value="facebook" className="mt-4 space-y-6">
+              {isPlatformInPost("facebook") && inlinePlatform === "facebook" && <div className="mt-4 space-y-6">
                 <FacebookSettings
+                  hideReelDescriptionInput
                   postTypes={platformSettings.facebookPostTypes}
                   setPostTypes={platformSettings.setFacebookPostTypes}
                   location={platformSettings.facebookLocation}
@@ -480,16 +416,17 @@ export function PlatformSettingsSection({
                 
                 {platformSettings.facebookPostTypes.includes("reel") && hasVideo && (
                   <FacebookReelsPreview
-                    caption={caption}
+                    caption={previewCaption}
                     mediaFile={files.find(f => f.fileType === "video") ? { previewUrl: files.find(f => f.fileType === "video")!.previewUrl, fileType: "video" } : undefined}
                     username={getAccountForPlatform("facebook")?.platform_username || t("section.yourPageDefault", "Your Page")}
                     avatarUrl={getAccountForPlatform("facebook")?.avatar_url || undefined}
                   />
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("twitter") && isPlatformVisible("twitter") && hasPlatformSelected("twitter") && <TabsContent value="twitter" className="mt-4">
+              {isPlatformInPost("twitter") && inlinePlatform === "twitter" && <div className="mt-4">
                 <TwitterSettings
+                  hideCustomTitleInput
                   settings={{
                     threadMode: platformSettings.twitterThreadMode,
                     postAsLongTweet: platformSettings.twitterPostAsLongTweet,
@@ -532,7 +469,7 @@ export function PlatformSettingsSection({
                     if (changes.pollOptions !== undefined) platformSettings.setTwitterPollOptions(changes.pollOptions);
                     if (changes.pollDuration !== undefined) platformSettings.setTwitterPollDuration(changes.pollDuration);
                   }}
-                  caption={caption}
+                  caption={previewCaption}
                   selectedAccounts={getSelectedAccountsForPlatform("twitter")}
                 />
                 
@@ -540,7 +477,7 @@ export function PlatformSettingsSection({
                 {(caption || files.length > 0) && (
                   <div className="mt-6 border-t pt-4">
                     <TwitterPostPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
                       username={getAccountForPlatform("twitter")?.platform_username || "your_handle"}
                       avatarUrl={getAccountForPlatform("twitter")?.avatar_url || undefined}
@@ -548,10 +485,11 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("linkedin") && isPlatformVisible("linkedin") && hasPlatformSelected("linkedin") && <TabsContent value="linkedin" className="mt-4 space-y-6">
+              {isPlatformInPost("linkedin") && inlinePlatform === "linkedin" && <div className="mt-4 space-y-6">
                 <LinkedInSettings
+                  hideDescriptionInput
                   visibility={platformSettings.linkedinVisibility}
                   setVisibility={platformSettings.setLinkedinVisibility}
                   linkedInTitle={platformSettings.linkedinTitle}
@@ -572,7 +510,7 @@ export function PlatformSettingsSection({
                 {(caption || files.length > 0) && (
                   <div className="border-t pt-4">
                     <LinkedInPostPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
                       username={getAccountForPlatform("linkedin")?.platform_username || "Your Name"}
                       avatarUrl={getAccountForPlatform("linkedin")?.avatar_url || undefined}
@@ -581,13 +519,14 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("youtube") && isPlatformVisible("youtube") && hasPlatformSelected("youtube") && (() => {
+              {isPlatformInPost("youtube") && inlinePlatform === "youtube" && (() => {
                 const youtubeVideoFile = files.find((f) => f.fileType === "video");
                 return (
-                  <TabsContent value="youtube" className="mt-4 space-y-6">
+                  <div className="mt-4 space-y-6">
                     <YouTubeSettings
+                      hideDescriptionInput
                       settings={youtubeSettingsState}
                       onSettingsChange={onYoutubeSettingsChange}
                       hasVideo={hasVideo}
@@ -613,11 +552,11 @@ export function PlatformSettingsSection({
                         avatarUrl={getAccountForPlatform("youtube")?.avatar_url || undefined}
                       />
                     )}
-                  </TabsContent>
+                  </div>
                 );
               })()}
 
-              {isPlatformEligible("pinterest") && isPlatformVisible("pinterest") && hasPlatformSelected("pinterest") && <TabsContent value="pinterest" className="mt-4 space-y-6">
+              {isPlatformInPost("pinterest") && inlinePlatform === "pinterest" && <div className="mt-4 space-y-6">
                 <PinterestSettings
                   boards={platformSettings.pinterestBoards}
                   selectedBoard={platformSettings.selectedPinterestBoard}
@@ -640,9 +579,9 @@ export function PlatformSettingsSection({
                 {files.length > 0 && (
                   <div className="border-t pt-4">
                     <PinterestPinPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
-                      title={platformSettings.pinterestTitle}
+                      title={platformSettings.pinterestTitle || previewCaption}
                       link={platformSettings.pinterestLink}
                       boardName={platformSettings.selectedPinterestBoard?.name || t("section.myBoardDefault", "My Board")}
                       username={getAccountForPlatform("pinterest")?.platform_username || "your_profile"}
@@ -650,9 +589,9 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("threads") && isPlatformVisible("threads") && hasPlatformSelected("threads") && <TabsContent value="threads" className="mt-4 space-y-6">
+              {isPlatformInPost("threads") && inlinePlatform === "threads" && <div className="mt-4 space-y-6">
                 <ThreadsSettings
                   settings={{
                     replyControl: platformSettings.threadsReplyControl,
@@ -693,7 +632,7 @@ export function PlatformSettingsSection({
                 {(caption || files.length > 0) && (
                   <div className="border-t pt-4">
                     <ThreadsPostPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
                       username={getAccountForPlatform("threads")?.platform_username || "your_account"}
                       avatarUrl={getAccountForPlatform("threads")?.avatar_url || undefined}
@@ -703,9 +642,9 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("bluesky") && isPlatformVisible("bluesky") && hasPlatformSelected("bluesky") && <TabsContent value="bluesky" className="mt-4 space-y-6">
+              {isPlatformInPost("bluesky") && inlinePlatform === "bluesky" && <div className="mt-4 space-y-6">
                 <BlueskySettings
                   settings={{
                     altText: platformSettings.blueskyAltText,
@@ -735,7 +674,7 @@ export function PlatformSettingsSection({
                 {(caption || files.length > 0) && (
                   <div className="border-t pt-4">
                     <BlueskyPostPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
                       username={getAccountForPlatform("bluesky")?.platform_username || "your.handle"}
                       avatarUrl={getAccountForPlatform("bluesky")?.avatar_url || undefined}
@@ -744,9 +683,9 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
+              </div>}
 
-              {isPlatformEligible("reddit") && isPlatformVisible("reddit") && hasPlatformSelected("reddit") && <TabsContent value="reddit" className="mt-4 space-y-6">
+              {isPlatformInPost("reddit") && inlinePlatform === "reddit" && <div className="mt-4 space-y-6">
                 <RedditSettings
                   settings={{
                     subreddit: platformSettings.redditSubreddit,
@@ -776,7 +715,7 @@ export function PlatformSettingsSection({
                 {(caption || platformSettings.redditTitle || files.length > 0) && (
                   <div className="border-t pt-4">
                     <RedditPostPreview
-                      caption={caption}
+                      caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
                       title={platformSettings.redditTitle}
                       subreddit={platformSettings.redditSubreddit}
@@ -789,13 +728,27 @@ export function PlatformSettingsSection({
                     />
                   </div>
                 )}
-              </TabsContent>}
-              </>
-              )}
-            </Tabs>
-          </div>
-        </CollapsibleContent>
-      </div>
-    </Collapsible>
+              </div>}
+    </>
+  );
+
+  if (!inlinePlatform) return null;
+
+  return (
+    <div className="space-y-4">
+      {uploadMethod === "text" && (
+        <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-sm text-amber-700 dark:text-amber-300">
+          <strong>{t("section.textOnlyModeTitle", "Text-Only Mode:")}</strong> {t("section.textOnlyModeDesc", "Instagram, TikTok, Pinterest, and YouTube require media and are hidden.")}
+        </div>
+      )}
+
+      {!hasAnyPlatformSelected ? (
+        <div className="p-6 text-center text-muted-foreground text-sm">
+          {t("section.noAccountsSelected", "Select accounts in Step 2 to configure platform-specific settings.")}
+        </div>
+      ) : (
+        panels
+      )}
+    </div>
   );
 }

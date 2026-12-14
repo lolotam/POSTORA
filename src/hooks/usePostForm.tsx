@@ -942,6 +942,7 @@ export function usePostForm() {
   const validatePost = (
     unsplashValidationError?: string | null,
     hasCharacterErrorOverride?: boolean,
+    hasCopyForAllTargets?: boolean,
   ): boolean => {
     if (editPostId && editStatus !== "ready") {
       showErrorToast("Post not ready", editLoadError || "Wait for the complete post to load before saving.");
@@ -958,7 +959,8 @@ export function usePostForm() {
       return false;
     }
 
-    if (!caption.trim() && files.length === 0) {
+    const hasTextCopy = hasCopyForAllTargets ?? Boolean(caption.trim());
+    if (!hasTextCopy && files.length === 0) {
       showErrorToast("Empty post", "Please add a caption or media to your post.");
       return false;
     }

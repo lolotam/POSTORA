@@ -43,6 +43,13 @@ interface FacebookSettingsProps {
   hasVideo: boolean;
   reelDescription?: string;
   setReelDescription?: (v: string) => void;
+  /**
+   * Hides the plain Reel Description field.
+   *
+   * The copy of the platform is written above the settings, so a second field
+   * for the same text would be a duplicate.
+   */
+  hideReelDescriptionInput?: boolean;
   selectedAccounts?: SelectedAccount[];
   tags?: string;
   setTags?: (v: string) => void;
@@ -70,6 +77,7 @@ export function FacebookSettings({
   hasVideo,
   reelDescription = "",
   setReelDescription,
+  hideReelDescriptionInput = false,
   selectedAccounts = [],
   tags = "",
   setTags,
@@ -206,7 +214,7 @@ export function FacebookSettings({
           </div>
 
           {/* Reel Description */}
-          {setReelDescription && (
+          {setReelDescription && !hideReelDescriptionInput && (
             <div className="space-y-2">
               <Label className="text-sm font-medium">{t("facebook.reelDescription", "Reel Description")}</Label>
               <Textarea

@@ -31,6 +31,9 @@ vi.mock("@/hooks/useSocialAccounts", () => ({
       { id: "li-account", platform: "linkedin", platform_username: "li_fixture", is_active: true },
       { id: "pi-account", platform: "pinterest", platform_username: "pi_fixture", is_active: true },
       { id: "rd-account", platform: "reddit", platform_username: "rd_fixture", is_active: true },
+      { id: "fb-account", platform: "facebook", platform_username: "fb_fixture", is_active: true },
+      { id: "th-account", platform: "threads", platform_username: "th_fixture", is_active: true },
+      { id: "bs-account", platform: "bluesky", platform_username: "bs_fixture", is_active: true },
     ],
     isLoading: false,
   }),
@@ -60,25 +63,35 @@ vi.mock("@/components/post/CaptionSection", () => ({
   ),
 }));
 
-// The platform settings live in the drawer now. The test answers the
-// compliance questions through the real handlers of the composer.
+// The platform settings render inline under the copy of their platform. The
+// test answers the compliance questions through the real handlers of the
+// composer.
 vi.mock("@/components/post/PlatformSettingsSection", () => ({
   PlatformSettingsSection: ({
-    activeTab,
+    inlinePlatform,
+    platformSettings,
     onTiktokSettingsChange,
     onYoutubeSettingsChange,
   }: {
-    activeTab?: string | null;
+    inlinePlatform?: string | null;
+    platformSettings: { selectedPinterestBoard?: string };
     onTiktokSettingsChange: (changes: Record<string, unknown>) => void;
     onYoutubeSettingsChange: (changes: Record<string, unknown>) => void;
   }) => (
     <div>
-      <span data-testid="platform-settings-tab">{activeTab ?? ""}</span>
+      <span data-testid="platform-settings-tab">{inlinePlatform ?? ""}</span>
+      <span data-testid="platform-settings-board">{platformSettings.selectedPinterestBoard ?? ""}</span>
       <button
         type="button"
         onClick={() => onTiktokSettingsChange({ privacyLevel: "SELF_ONLY", consentAgreed: true })}
       >
         Answer TikTok
+      </button>
+      <button
+        type="button"
+        onClick={() => onTiktokSettingsChange({ title: "Preview Dialog Title" })}
+      >
+        Edit TikTok Preview Title
       </button>
       <button
         type="button"
@@ -129,7 +142,15 @@ vi.mock("@/integrations/supabase/client", () => ({
       return { select: () => ({ in: async () => ({ data: [], error: null }) }) };
     },
     storage: { from: () => ({ getPublicUrl: (path: string) => ({ data: { publicUrl: path } }) }) },
-    functions: { invoke: vi.fn().mockResolvedValue({ data: null, error: null }) },
+    functions: {
+      // Pinterest asks the edge function for its boards before it can save a
+      // pin, so the fixture answers with one board.
+      invoke: vi.fn(async (name: string) =>
+        name === "pinterest-boards"
+          ? { data: { boards: [{ id: "board-1", name: "Fixture board" }] }, error: null }
+          : { data: null, error: null },
+      ),
+    },
   },
 }));
 
@@ -204,14 +225,21 @@ describe("the single-page composer", () => {
     expect(screen.getByRole("button", { name: "Schedule Post" })).toBeInTheDocument();
   });
 
-  it("opens the platform settings of a platform in the drawer", async () => {
+  it("opens the copy and the settings of a platform in the caption workbench", async () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper() });
 
     await user.click(screen.getByText("tt_fixture"));
-    await user.click(screen.getByRole("button", { name: "Configure TikTok" }));
+    await user.click(screen.getByTestId("composer-target-configure-tiktok"));
 
     await waitFor(() => expect(screen.getByTestId("platform-settings-tab")).toHaveTextContent("tiktok"));
+    // The workbench shows the copy of the platform next to its settings.
+    expect(screen.getByTestId("composer-caption-tab-tiktok")).toHaveAttribute("aria-pressed", "true");
+
+    // The settings live in the tab of their platform, so there is no
+    // slide-over any more.
+    expect(screen.queryByTestId("composer-drawer-tab-tiktok")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("asks for the compliance answers and drops the strip once they are given", async () => {
@@ -224,9 +252,10 @@ describe("the single-page composer", () => {
     // TikTok and YouTube still owe the composer an answer each.
     expect(screen.getByTestId("composer-compliance-bar")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Configure TikTok" }));
+    // The compliance strip opens the platform that owes an answer.
+    await user.click(screen.getByRole("button", { name: "Complete settings" }));
     await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
-    await user.click(screen.getByTestId("composer-drawer-tab-youtube"));
+    await user.click(screen.getByTestId("composer-caption-tab-youtube"));
     await user.click(screen.getByRole("button", { name: "Answer YouTube" }));
 
     await waitFor(() =>
@@ -274,7 +303,7 @@ describe("the single-page composer", () => {
     );
   });
 
-  it("shows Master Copy inheritance on LinkedIn, Pinterest, and Reddit tabs instead of an override editor", async () => {
+  it("gives every platform its own copy and says when it still publishes the Master Copy", async () => {
     const user = userEvent.setup();
     render(<CreatePost />, { wrapper: wrapper() });
 
@@ -284,8 +313,11 @@ describe("the single-page composer", () => {
 
     for (const label of ["LinkedIn", "Pinterest", "Reddit"]) {
       await user.click(captionTabs().getByRole("button", { name: label }));
-      expect(screen.queryByLabelText("Caption")).not.toBeInTheDocument();
-      expect(screen.getByText("This platform publishes the Master Copy.")).toBeInTheDocument();
+
+      // Every platform carries a copy of its own, and it starts as the master copy.
+      expect(screen.getByLabelText("Caption")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-platform-copy-state")).toHaveTextContent("Using Master Copy");
+      expect(screen.getByTestId("composer-platform-copy-from-master")).toBeInTheDocument();
     }
   });
 
@@ -360,5 +392,155 @@ describe("the single-page composer", () => {
       metadata: Record<string, unknown>;
     };
     expect(inserted.metadata.twitter_custom_title).toBeNull();
+  });
+
+  it("copies the master copy into a platform and resets it back to the master copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("li_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+
+    await user.click(screen.getByTestId("composer-caption-tab-linkedin"));
+    // The platform publishes the master copy until it is given one.
+    expect(screen.getByTestId("composer-platform-copy-state")).toHaveTextContent("Using Master Copy");
+    expect(screen.getByLabelText("Caption")).toHaveValue("");
+
+    // Copying the master copy gives the platform a copy of its own.
+    await user.click(screen.getByTestId("composer-platform-copy-from-master"));
+    expect(screen.getByTestId("composer-platform-copy-state")).toHaveTextContent("Custom caption active");
+    expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
+
+    // Resetting it drops the copy of the platform, so the master copy is
+    // published again.
+    await user.click(screen.getByTestId("composer-platform-reset-copy"));
+    expect(screen.getByTestId("composer-platform-copy-state")).toHaveTextContent("Using Master Copy");
+    expect(screen.getByLabelText("Caption")).toHaveValue("");
+  });
+
+  it("gives every platform its own copy and serializes them into metadata.platform_captions", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    const platforms = [
+      { fixture: "ig_fixture", platform: "instagram" },
+      { fixture: "fb_fixture", platform: "facebook" },
+      { fixture: "li_fixture", platform: "linkedin" },
+      { fixture: "th_fixture", platform: "threads" },
+      { fixture: "bs_fixture", platform: "bluesky" },
+      { fixture: "pi_fixture", platform: "pinterest" },
+      { fixture: "rd_fixture", platform: "reddit" },
+      { fixture: "tt_fixture", platform: "tiktok" },
+      { fixture: "tw_fixture", platform: "twitter" },
+      { fixture: "yt_fixture", platform: "youtube" },
+    ];
+
+    for (const { fixture } of platforms) {
+      await user.click(screen.getByText(fixture));
+    }
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+
+    // Every platform gets a copy of its own, written in its own tab.
+    const expected: Record<string, string> = {};
+    for (const { platform } of platforms) {
+      await user.click(screen.getByTestId("composer-caption-tab-" + platform));
+      const copy = `${platform} copy`;
+      expected[platform] = copy;
+      fireEvent.change(screen.getByLabelText("Caption"), { target: { value: copy } });
+    }
+
+    // The compliance answers the publisher needs are given in the tabs of
+    // their own platforms.
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
+    await user.click(screen.getByTestId("composer-caption-tab-youtube"));
+    await user.click(screen.getByRole("button", { name: "Answer YouTube" }));
+    // Pinterest publishes to a board, so one has to be chosen.
+    await user.click(screen.getByTestId("composer-caption-tab-pinterest"));
+    await waitFor(() =>
+      expect(screen.getByTestId("platform-settings-board")).toHaveTextContent("board-1"),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      caption: string;
+      metadata: Record<string, unknown>;
+    };
+    expect(inserted.caption).toBe("Master copy");
+    expect(inserted.metadata.platform_captions).toEqual(expected);
+  });
+
+  it("resets the active workbench tab back to Master Copy when that platform is deselected", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tw_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-twitter"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Twitter copy" } });
+
+    await user.click(screen.getByTestId("composer-target-button-twitter"));
+
+    expect(screen.getByTestId("composer-caption-tab-master")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
+  });
+
+  it("synchronizes TikTok preview title edits into metadata.platform_captions.tiktok", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tt_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Stale TikTok copy" } });
+    await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
+    await user.click(screen.getByRole("button", { name: "Edit TikTok Preview Title" }));
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("Preview Dialog Title");
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as { metadata: Record<string, unknown> };
+    expect(inserted.metadata.platform_captions).toEqual({ tiktok: "Preview Dialog Title" });
+    expect(inserted.metadata.tiktok_title).toBe("Preview Dialog Title");
+  });
+
+  it("allows a text-only post with a blank Master Copy when every selected platform has its own copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Facebook-only copy" } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      caption: string | null;
+      platforms: string[];
+      metadata: Record<string, unknown>;
+    };
+    expect(inserted.caption).toBeNull();
+    expect(inserted.platforms).toEqual(["facebook"]);
+    expect(inserted.metadata.platform_captions).toEqual({ facebook: "Facebook-only copy" });
+  });
+
+  it("refuses a text-only post with a blank Master Copy when another selected platform still has no copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByText("li_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Facebook-only copy" } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    expect(postInsertSpy).not.toHaveBeenCalled();
   });
 });

@@ -88,6 +88,7 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 // NOTE: These modules are now extracted to reduce file size and improve maintainability
 // See: supabase/functions/_shared/platforms/ for reusable platform utilities
 import type { PlatformMetadata as CanonicalPlatformMetadata } from "../_shared/platforms/metadata.ts";
+import { resolvePlatformCaption } from "../_shared/platforms/caption.ts";
 import { classifyMetaFailure } from "../_shared/metaErrors.ts";
 import {
   CANDIDATE_LESS_RETRY_KEY,
@@ -5941,7 +5942,7 @@ async function parseBlueskyFacets(
  * Post to Bluesky using AT Protocol
  * Supports both OAuth (with DPoP) and legacy app password authentication
  */
-async function postToBluesky(
+export async function postToBluesky(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],
@@ -6143,11 +6144,15 @@ async function postToBluesky(
     return response;
   }
 
+  // The copy Bluesky publishes: the creator's own copy for Bluesky, or the
+  // master copy of the post.
+  const blueskyText = resolvePlatformCaption("bluesky", post.caption, metadata);
+
   // Build the post record
   const now = new Date().toISOString();
   const postRecord: Record<string, unknown> = {
     $type: "app.bsky.feed.post",
-    text: post.caption || "",
+    text: blueskyText,
     createdAt: now,
   };
 
@@ -6161,7 +6166,7 @@ async function postToBluesky(
   const replySettings = metadata?.bluesky_reply_settings;
 
   // Parse facets (links, mentions, hashtags) from text
-  const facets = await parseBlueskyFacets(post.caption || "", accessToken);
+  const facets = await parseBlueskyFacets(blueskyText, accessToken);
   if (facets.length > 0) {
     postRecord.facets = facets;
   }
@@ -6493,7 +6498,6 @@ async function postFacebookReel(
   username: string,
   caption: string,
   videoUrl: string,
-  reelDescription?: string | null,
   post?: PostData | null,
   observeReply?: ObserveMetaReply,
 ): Promise<PlatformPostResult> {
@@ -6562,7 +6566,7 @@ async function postFacebookReel(
         upload_phase: "finish",
         video_id: videoId,
         video_state: "PUBLISHED",
-        description: reelDescription || caption,
+        description: caption,
         access_token: accessToken,
       }),
     }
@@ -6626,7 +6630,7 @@ async function postFacebookReel(
  * native publishing requests of the Page login, and the other formats keep
  * their own failure contracts.
  */
-async function postToFacebook(
+export async function postToFacebook(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],
@@ -6645,6 +6649,11 @@ async function postToFacebook(
 
   // Get Facebook settings from metadata
   const metadata = post.metadata;
+  // The copy the Facebook feed publishes: the creator's own copy for Facebook,
+  // or the master copy of the post.
+  const facebookCaption = resolvePlatformCaption("facebook", post.caption, metadata, {
+    facebookMediaKind: "feed",
+  });
   const rawPostType = metadata?.facebook_post_type || "feed";
   // Normalize to array for multi-select support (backward compatible with string)
   const postTypes: string[] = Array.isArray(rawPostType) ? rawPostType : [rawPostType];
@@ -6676,13 +6685,17 @@ async function postToFacebook(
       const reelMediaUrl = (videoIndex >= 0 && videoIndex < mediaUrls.length ? mediaUrls[videoIndex] : undefined) ??
         mediaUrls.find(isVideoUrl) ??
         mediaUrls[0];
+      // A Reel has its own description field, then the Facebook copy, then the
+      // master copy of the post.
+      const reelCaption = resolvePlatformCaption("facebook", post.caption, metadata, {
+        facebookMediaKind: "reel",
+      });
       const reelResult = await postFacebookReel(
         pageId,
         accessToken,
         username,
-        post.caption || "",
+        reelCaption,
         reelMediaUrl,
-        metadata?.facebook_reel_description,
         post,
         observeReply
       );
@@ -7047,7 +7060,7 @@ async function postToFacebook(
   if (mediaUrls.length === 0) {
     // Text-only post to Page feed
     const feedBody: Record<string, unknown> = {
-      message: post.caption,
+      message: facebookCaption,
       access_token: accessToken,
     };
     if (metadata?.facebook_link) {
@@ -7091,7 +7104,7 @@ async function postToFacebook(
       // Single video post — use /videos endpoint (not /photos)
       const videoBody: Record<string, unknown> = {
         file_url: mediaUrl,
-        description: post.caption,
+        description: facebookCaption,
         access_token: accessToken,
       };
       if (hasFbLocation) {
@@ -7124,7 +7137,7 @@ async function postToFacebook(
       // Single photo post to Page
       const photoBody: Record<string, unknown> = {
         url: mediaUrl,
-        caption: post.caption,
+        caption: facebookCaption,
         access_token: accessToken,
       };
       if (hasFbLocation) {
@@ -7201,7 +7214,7 @@ async function postToFacebook(
     // Publish all photos together as a post
     const attachedMedia = photoIds.map(id => ({ media_fbid: id }));
     const feedBody: Record<string, unknown> = {
-      message: post.caption,
+      message: facebookCaption,
       attached_media: attachedMedia,
       access_token: accessToken,
     };
@@ -7455,21 +7468,24 @@ async function listRecentMedia(mediaListUrl: string, accessToken: string): Promi
 /**
  * Step 4's retry guard: on a retry, the post as it already is on the account, or null to publish
  * as usual (not a retry, no caption, a story-only post, nothing live, or the media unreadable).
+ *
+ * `caption` is the copy Instagram published, so the guard looks for exactly that text.
  */
 async function liveOnRetry(
   post: PostData,
   retry: RetryState,
   mediaListUrl: string,
   accessToken: string,
-  publish: { storyOnly: boolean; mediaType: string },
+  publish: { storyOnly: boolean; mediaType: string; caption?: string | null },
 ): Promise<Exclude<RetryGuardDecision, { kind: "publish" }> | null> {
-  if (publish.storyOnly || !post.caption?.trim() || !retry.recordedMediaIds) return null;
+  const caption = publish.caption ?? post.caption;
+  if (publish.storyOnly || !caption?.trim() || !retry.recordedMediaIds) return null;
   const media = await listRecentMedia(mediaListUrl, accessToken);
   if (!media) {
     console.warn(`[instagram] retry guard could not read media for post ${post.id}; publishing`);
     return null;
   }
-  const window = { caption: post.caption, notBeforeMs: retryWindowStart(post), mediaType: publish.mediaType };
+  const window = { caption, notBeforeMs: retryWindowStart(post), mediaType: publish.mediaType };
   const sameCaption = candidateMedia(media, window, new Set());
   const recorded = sameCaption.length ? await retry.recordedMediaIds(sameCaption.map((item) => item.id)) : new Set<string>();
   if (!recorded) {
@@ -7820,6 +7836,9 @@ export async function postToInstagram(
 
   // Get Instagram settings from metadata
   const metadata = post.metadata;
+  // The copy Instagram publishes: the creator's own copy for Instagram, or the
+  // master copy of the post.
+  const igCaption = resolvePlatformCaption("instagram", post.caption, metadata);
   const rawIgPostType = metadata?.instagram_post_type || "feed";
   // Normalize to array for multi-select support (backward compatible with string)
   const igPostTypes: string[] = Array.isArray(rawIgPostType) ? rawIgPostType : [rawIgPostType];
@@ -8207,6 +8226,8 @@ export async function postToInstagram(
     // Nothing to look for when no feed/reel is wanted, or this post's own row already records it.
     storyOnly: igPostTypes.every((type) => type === "story") || retry.feedRecorded === true,
     mediaType: expectedMediaType(mediaType, mediaUrls.length),
+    // The copy Instagram published, so the guard looks for exactly that text.
+    caption: igCaption,
   });
 
   // Handle story separately if included in post types
@@ -8358,7 +8379,7 @@ export async function postToInstagram(
     const reelsBody: Record<string, unknown> = {
       media_type: "REELS",
       video_url: mediaUrls[0],
-      caption: post.caption,
+      caption: igCaption,
       share_to_feed: shareToFeed,
       access_token: accessToken,
     };
@@ -8522,7 +8543,7 @@ export async function postToInstagram(
       const media = await findPublishedMedia(
         `https://graph.facebook.com/v18.0/${igUserId}/media`,
         accessToken,
-        post.caption,
+        igCaption,
         (Number.isFinite(firstDeferredAt) ? firstDeferredAt : Date.now()) - PUBLISHED_LOOKBACK_MS,
       );
       if (!media) {
@@ -8607,7 +8628,7 @@ export async function postToInstagram(
     // ─────────────────────────────────────────────────────────────────────
     const imageBody: Record<string, unknown> = {
       image_url: optimizedMediaUrls[0],
-      caption: post.caption,
+      caption: igCaption,
       access_token: accessToken,
     };
 
@@ -8745,7 +8766,7 @@ export async function postToInstagram(
       const carouselBody: Record<string, unknown> = {
         media_type: "CAROUSEL",
         children: children.finished.join(","),
-        caption: post.caption,
+        caption: igCaption,
         access_token: accessToken,
       };
 
@@ -8803,7 +8824,7 @@ export async function postToInstagram(
       const media = await findPublishedMedia(
         `https://graph.facebook.com/v18.0/${igUserId}/media`,
         accessToken,
-        post.caption,
+        igCaption,
         (Number.isFinite(firstDeferredAt) ? firstDeferredAt : Date.now()) - PUBLISHED_LOOKBACK_MS,
       );
       if (!media) {
@@ -8956,6 +8977,9 @@ export async function postToInstagramBusinessLogin(
   }
 
   const metadata = post.metadata;
+  // The copy Instagram publishes: the creator's own copy for Instagram, or the
+  // master copy of the post.
+  const igCaption = resolvePlatformCaption("instagram", post.caption, metadata);
   const rawBLPostType = metadata?.instagram_post_type || "feed";
   const blPostTypes: string[] = Array.isArray(rawBLPostType) ? rawBLPostType : [rawBLPostType];
   const coverThumbnailOffset = metadata?.instagram_cover_thumbnail_offset || 0;
@@ -9400,6 +9424,8 @@ export async function postToInstagramBusinessLogin(
     // Nothing to look for when no feed/reel is wanted, or this post's own row already records it.
     storyOnly: (!blPostTypes.includes("feed") && !blPostTypes.includes("reel")) || retry.feedRecorded === true,
     mediaType: expectedMediaType(mediaType, mediaUrls.length),
+    // The copy Instagram published, so the guard looks for exactly that text.
+    caption: igCaption,
   });
   const optimizedMediaUrls = await optimizeUrlsForInstagram(mediaUrls);
 
@@ -9483,7 +9509,7 @@ export async function postToInstagramBusinessLogin(
       const reelsBody: Record<string, unknown> = {
         media_type: "REELS",
         video_url: mediaUrls[0],
-        caption: post.caption,
+        caption: igCaption,
         share_to_feed: shareToFeed,
         access_token: accessToken,
       };
@@ -9601,7 +9627,7 @@ export async function postToInstagramBusinessLogin(
           const media = await findPublishedMedia(
             `https://graph.instagram.com/v22.0/${igUserId}/media`,
             accessToken,
-            post.caption,
+            igCaption,
             (Number.isFinite(firstDeferredAt) ? firstDeferredAt : Date.now()) - PUBLISHED_LOOKBACK_MS,
           );
           if (media) {
@@ -9668,7 +9694,7 @@ export async function postToInstagramBusinessLogin(
       if (mediaUrls.length === 1) {
         const imageBody: Record<string, unknown> = {
           image_url: optimizedMediaUrls[0],
-          caption: post.caption,
+          caption: igCaption,
           access_token: accessToken,
         };
         if (collaborator) {
@@ -9751,7 +9777,7 @@ export async function postToInstagramBusinessLogin(
           const carouselBody: Record<string, unknown> = {
             media_type: "CAROUSEL",
             children: children.finished.join(","),
-            caption: post.caption,
+            caption: igCaption,
             access_token: accessToken,
           };
           if (collaborator) {
@@ -9792,7 +9818,7 @@ export async function postToInstagramBusinessLogin(
           const media = await findPublishedMedia(
             `https://graph.instagram.com/v22.0/${igUserId}/media`,
             accessToken,
-            post.caption,
+            igCaption,
             (Number.isFinite(firstDeferredAt) ? firstDeferredAt : Date.now()) - PUBLISHED_LOOKBACK_MS,
           );
           if (media) {
@@ -9883,7 +9909,7 @@ export async function postToInstagramBusinessLogin(
 /**
  * Post to LinkedIn (text posts, images, articles)
  */
-async function postToLinkedIn(
+export async function postToLinkedIn(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[]
@@ -9891,6 +9917,9 @@ async function postToLinkedIn(
   const accessToken = account.access_token;
   const personUrn = `urn:li:person:${account.platform_user_id}`;
   const metadata = post.metadata;
+  // The copy LinkedIn publishes: the creator's own copy for LinkedIn, then the
+  // LinkedIn description, then the master copy of the post.
+  const linkedinCaption = resolvePlatformCaption("linkedin", post.caption, metadata);
   const visibility = metadata?.linkedin_visibility || "public";
   const articleLink = metadata?.linkedin_article_link;
 
@@ -9935,7 +9964,7 @@ async function postToLinkedIn(
       },
       specificContent: {
         "com.linkedin.ugc.ShareContent": {
-          shareCommentary: { text: post.caption || "" },
+          shareCommentary: { text: linkedinCaption },
           shareMediaCategory: "NONE",
         },
       },
@@ -9943,7 +9972,7 @@ async function postToLinkedIn(
 
     if (articleLink) {
       (shareContent.specificContent as Record<string, unknown>)["com.linkedin.ugc.ShareContent"] = {
-        shareCommentary: { text: post.caption || "" },
+        shareCommentary: { text: linkedinCaption },
         shareMediaCategory: "ARTICLE",
         media: [{ status: "READY", originalUrl: articleLink }],
       };
@@ -10002,7 +10031,7 @@ async function postToLinkedIn(
         }
 
         (shareContent.specificContent as Record<string, unknown>)["com.linkedin.ugc.ShareContent"] = {
-          shareCommentary: { text: post.caption || "" },
+          shareCommentary: { text: linkedinCaption },
           shareMediaCategory: "IMAGE",
           media: [{ status: "READY", media: asset }],
         };
@@ -10191,7 +10220,7 @@ async function uploadPinterestVideo(
 /**
  * Post to Pinterest (creates pins for images or videos)
  */
-async function postToPinterest(
+export async function postToPinterest(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],
@@ -10206,6 +10235,9 @@ async function postToPinterest(
 
   // Get Pinterest settings from metadata
   const metadata = post.metadata;
+  // The copy Pinterest publishes: the creator's own copy for Pinterest, or the
+  // master copy of the post. The Pin Title stays its own field.
+  const pinCaption = resolvePlatformCaption("pinterest", post.caption, metadata);
 
   // Nested Pinterest metadata (used by our API): metadata.pinterest.{ boardId, title, link }
   const pinterestMetaUnknown = (metadata as unknown as { pinterest?: unknown } | null | undefined)?.pinterest;
@@ -10362,7 +10394,7 @@ async function postToPinterest(
       let baseTitle =
         nestedTitle ||
         metadata?.pinterest_title ||
-        post.caption ||
+        pinCaption ||
         "New Video Pin";
       if (baseTitle.length > 100) {
         baseTitle = baseTitle.substring(0, 97).trim() + "...";
@@ -10370,7 +10402,7 @@ async function postToPinterest(
       pinBody.title = baseTitle;
 
       // Use caption as description
-      pinBody.description = post.caption?.substring(0, 500) || "";
+      pinBody.description = pinCaption.substring(0, 500);
 
       // Add destination link if provided
       const destinationLink = nestedLink || metadata?.pinterest_link;
@@ -10442,14 +10474,14 @@ async function postToPinterest(
     const suffix = mediaUrls.length > 1 ? ` (${i + 1}/${mediaUrls.length})` : "";
     const maxTitleLength = 100 - suffix.length;
 
-    let baseTitle = metadata?.pinterest_title || post.caption || "New Pin";
+    let baseTitle = metadata?.pinterest_title || pinCaption || "New Pin";
     if (baseTitle.length > maxTitleLength) {
       baseTitle = baseTitle.substring(0, maxTitleLength - 3).trim() + "...";
     }
     pinBody.title = baseTitle + suffix;
 
     // Use caption as description
-    pinBody.description = post.caption?.substring(0, 500) || "";
+    pinBody.description = pinCaption.substring(0, 500);
 
     // Add destination link if provided
     if (metadata?.pinterest_link) {
@@ -10548,7 +10580,7 @@ async function postToPinterest(
 /**
  * Post to Reddit (self posts, link posts, image posts)
  */
-async function postToReddit(
+export async function postToReddit(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[]
@@ -10556,6 +10588,9 @@ async function postToReddit(
   const accessToken = account.access_token;
   const username = account.platform_username;
   const metadata = post.metadata;
+  // The copy Reddit publishes: the creator's own copy for Reddit, or the master
+  // copy of the post. The Post Title stays its own field.
+  const redditBody = resolvePlatformCaption("reddit", post.caption, metadata);
 
   console.log(`Reddit: Starting post for user u/${username}...`);
 
@@ -10566,7 +10601,7 @@ async function postToReddit(
   }
 
   // Reddit requires a title
-  const title = metadata?.reddit_title || post.caption?.substring(0, 300) || "Untitled";
+  const title = metadata?.reddit_title || redditBody.substring(0, 300) || "Untitled";
   if (!title) {
     throw new Error("Reddit requires a title");
   }
@@ -10618,7 +10653,7 @@ async function postToReddit(
   } else {
     // Self post (text)
     apiParams.kind = "self";
-    apiParams.text = post.caption || "";
+    apiParams.text = redditBody;
   }
 
   console.log(`Reddit: Creating ${apiParams.kind} post in r/${subreddit}...`);
@@ -10742,7 +10777,9 @@ export async function postToThreads(
     accepted: false,
     returned_by_meta: null as string | null,
   };
-  let threadsText = post.caption || "";
+  // The copy Threads publishes: the creator's own copy for Threads, or the
+  // master copy of the post.
+  let threadsText = resolvePlatformCaption("threads", post.caption, metadata);
   if (threadsText.length > THREADS_CHAR_LIMIT) {
     const originalLength = threadsText.length;
     const truncated = threadsText.substring(0, THREADS_CHAR_LIMIT - 1);
@@ -11598,9 +11635,9 @@ async function postToTikTok(
 
   // Build post_info with all TikTok settings
   // Use tiktok_title override if provided, otherwise fall back to main caption
-  const titleToUse = (metadata?.tiktok_title && metadata.tiktok_title.trim())
-    ? metadata.tiktok_title
-    : (post.caption || "");
+  // The copy TikTok publishes: the creator's own copy for TikTok, then the
+  // TikTok title, then the master copy of the post.
+  const titleToUse = resolvePlatformCaption("tiktok", post.caption, metadata);
 
   console.log(`TikTok title - using override: ${!!metadata?.tiktok_title?.trim()}, title: "${titleToUse.substring(0, 50)}..."`);
 
@@ -12145,7 +12182,9 @@ async function postToTwitter(
   // ─────────────────────────────────────────────────────────────────────
   // Build tweet payload
   // ─────────────────────────────────────────────────────────────────────
-  const tweetText = metadata?.twitter_custom_title || post.caption || "";
+  // The copy Twitter publishes: the creator's own copy for Twitter, then the
+  // custom title, then the master copy of the post.
+  const tweetText = resolvePlatformCaption("twitter", post.caption, metadata);
 
   const tweetPayload: Record<string, unknown> = {
     text: tweetText,
@@ -13206,7 +13245,9 @@ async function postToYouTube(
     videoType: isShort ? "short" : "video",
   });
 
-  const description = metadata?.youtube_description || post.caption || "";
+  // The copy YouTube publishes: the creator's own copy for YouTube, then the
+  // description, then the master copy of the post.
+  const description = resolvePlatformCaption("youtube", post.caption, metadata);
   const tags = metadata?.youtube_tags || [];
   const privacyStatus = effectiveYoutubePrivacy(metadata);
 
