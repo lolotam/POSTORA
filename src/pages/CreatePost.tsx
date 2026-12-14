@@ -1860,7 +1860,18 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             supabase={supabase}
             flags={flags}
             onPost={handlePost}
-            ineligiblePlatforms={isAdmin ? [] : platformEligibility.filter(e => !e.isEligible).map(e => e.platform)}
+            ineligiblePlatforms={
+              isAdmin
+                ? []
+                : Array.from(
+                    new Set([
+                      ...(mediaAnalysis && !mediaAnalysis.isTextOnly
+                        ? platformEligibility.filter((e) => !e.isEligible).map((e) => e.platform)
+                        : []),
+                      ...composerReadiness.ineligibleTargets,
+                    ]),
+                  )
+            }
             hiddenPlatforms={hiddenPlatforms}
             activeTab={drawerPlatform}
             onTabChange={setDrawerPlatform}

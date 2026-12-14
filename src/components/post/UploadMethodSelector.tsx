@@ -139,12 +139,12 @@ export function UploadMethodSelector({
                   >
                     <Icon className="h-3.5 w-3.5" />
                     {mode.label}
-                    <span className="text-[10px] opacity-70">\u2318{mode.shortcut}</span>
+                    <span className="text-[10px] opacity-70">{"\u2318"}{mode.shortcut}</span>
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="bottom" className="max-w-[220px]">
                   <p>{mode.description}</p>
-                  <p className="text-xs text-muted-foreground">\u2318/Ctrl + {mode.shortcut}</p>
+                  <p className="text-xs text-muted-foreground">{"\u2318/Ctrl + "}{mode.shortcut}</p>
                 </TooltipContent>
               </Tooltip>
             );

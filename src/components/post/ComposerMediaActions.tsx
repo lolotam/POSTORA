@@ -199,7 +199,7 @@ export function ComposerMediaActions({
             >
               <FolderOpen className="h-3.5 w-3.5" />
               {t("uploadMethod.libraryLabel", "Library")}
-              <span className="text-[10px] text-muted-foreground">\u23184</span>
+              <span className="text-[10px] text-muted-foreground">{"\u23184"}</span>
             </Button>
           </TooltipTrigger>
           <TooltipContent side="bottom" className="max-w-[220px]">
@@ -218,7 +218,7 @@ export function ComposerMediaActions({
               >
                 <ImageIcon className="h-3.5 w-3.5" />
                 {t("uploadMethod.stockLabel", "Stock")}
-                <span className="text-[10px] text-muted-foreground">\u23185</span>
+                <span className="text-[10px] text-muted-foreground">{"\u23185"}</span>
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom" className="max-w-[220px]">

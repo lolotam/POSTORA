@@ -57,14 +57,17 @@ export function ComposerCaptionWorkbench({
   const isMaster = activePlatform === null;
   const effectiveCaption = useMemo(() => {
     if (isMaster) return masterCaption;
-    const override = activePlatform ? copyOverrides[activePlatform] : undefined;
+    const override = activeDescriptor?.overridable && activePlatform
+      ? copyOverrides[activePlatform]
+      : undefined;
     return override && override.trim().length > 0 ? override : masterCaption;
-  }, [isMaster, masterCaption, activePlatform, copyOverrides]);
+  }, [isMaster, masterCaption, activeDescriptor, activePlatform, copyOverrides]);
 
   const budgetPills = useMemo(
     () =>
       selectedPlatforms.map((platform) => {
-        const override = copyOverrides[platform];
+        const descriptor = copyDescriptors.find((entry) => entry.platform === platform);
+        const override = descriptor?.overridable ? copyOverrides[platform] : undefined;
         const text = override && override.trim().length > 0 ? override : masterCaption;
         const limit = platformCharLimits[platform];
         return {
@@ -74,7 +77,7 @@ export function ComposerCaptionWorkbench({
           over: text.length > limit,
         };
       }),
-    [selectedPlatforms, copyOverrides, masterCaption],
+    [selectedPlatforms, copyDescriptors, copyOverrides, masterCaption],
   );
 
   return (

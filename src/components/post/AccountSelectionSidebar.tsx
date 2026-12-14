@@ -126,10 +126,14 @@ export function AccountSelectionSidebar({
 
   // The platforms the current media or the current source cannot carry are
   // shown, but not offered.
+  const mediaIneligiblePlatforms =
+    mediaAnalysis && !mediaAnalysis.isTextOnly
+      ? platformEligibility
+          .filter((entry) => !entry.isEligible)
+          .map((entry) => entry.platform)
+      : [];
   const blockedTargetPlatforms = Array.from(new Set([
-    ...platformEligibility
-      .filter((entry) => !entry.isEligible)
-      .map((entry) => entry.platform),
+    ...mediaIneligiblePlatforms,
     ...ineligibleTargetPlatforms,
   ]));
   const eligibleTargetCount = targetPlatforms
