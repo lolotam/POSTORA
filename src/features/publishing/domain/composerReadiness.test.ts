@@ -344,9 +344,14 @@ describe("the copy of a platform", () => {
     expect(blueskyStillEnforced.hasCharacterLimitError).toBe(true);
   });
 
-  it("gives Facebook a reel description only when a reel is published", () => {
+  it("gives Facebook a reel description only when a reel is published and prefers it over platform copy on reels", () => {
     const feed = resolvePlatformCopyOverrides(
       {},
+      { facebook: "Reel description" },
+      ["feed"],
+    );
+    const feedBoth = resolvePlatformCopyOverrides(
+      { facebook: "Facebook copy" },
       { facebook: "Reel description" },
       ["feed"],
     );
@@ -355,9 +360,16 @@ describe("the copy of a platform", () => {
       { facebook: "Reel description" },
       ["reel"],
     );
+    const reelBoth = resolvePlatformCopyOverrides(
+      { facebook: "Facebook copy" },
+      { facebook: "Reel description" },
+      ["reel"],
+    );
 
     expect(feed.facebook).toBeUndefined();
+    expect(feedBoth.facebook).toBe("Facebook copy");
     expect(reel.facebook).toBe("Reel description");
+    expect(reelBoth.facebook).toBe("Reel description");
   });
 
   it("prefers the copy written for the platform over its legacy field", () => {

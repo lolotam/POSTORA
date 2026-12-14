@@ -29,7 +29,10 @@ vi.mock("@/hooks/useAuth", () => ({
 }));
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({
-    data: [{ id: "account", platform: "youtube", platform_username: "fixture", is_active: true }],
+    data: [
+      { id: "account", platform: "youtube", platform_username: "fixture", is_active: true },
+      { id: "fb-account", platform: "facebook", platform_username: "fb_fixture", is_active: true },
+    ],
     isLoading: false,
   }),
 }));
@@ -54,7 +57,10 @@ vi.mock("@/components/post/CaptionSection", () => ({
 }));
 vi.mock("@/components/post/AccountSelectionSidebar", () => ({
   AccountSelectionSidebar: ({ onAccountToggle }: { onAccountToggle: (id: string, platform: string) => void }) => (
-    <button type="button" onClick={() => onAccountToggle("account", "youtube")}>Choose account</button>
+    <div>
+      <button type="button" onClick={() => onAccountToggle("account", "youtube")}>Choose account</button>
+      <button type="button" onClick={() => onAccountToggle("fb-account", "facebook")}>Choose Facebook</button>
+    </div>
   ),
 }));
 vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () => null }));
@@ -513,5 +519,36 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     // The legacy field the platform owns carries the same copy.
     expect(metadata.youtube_description).toBe("YouTube copy");
     view.unmount();
+  });
+
+  it("restores mirrored legacy caption fields alongside platform_captions so a Facebook feed retry recovers instead of reporting Submission changed", async () => {
+    const user = userEvent.setup();
+    const first = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "Master copy");
+    await user.click(screen.getByRole("button", { name: "Choose Facebook" }));
+    await user.click(await screen.findByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Facebook custom copy" } });
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(fixture.stored).toBeTruthy());
+    const storedMeta = fixture.stored!.metadata as Record<string, unknown>;
+    expect(storedMeta.platform_captions).toEqual({ facebook: "Facebook custom copy" });
+    expect(storedMeta.facebook_reel_description).toBe("Facebook custom copy");
+    first.unmount();
+
+    // Simulate reload after a lost ACK: draft cache is cleared while submit id and intent survive.
+    sessionStorage.removeItem("postora_post_draft");
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "Master copy");
+    await user.click(screen.getByRole("button", { name: "Choose Facebook" }));
+    await user.click(await screen.findByTestId("composer-caption-tab-facebook"));
+    await waitFor(() => expect(screen.getByLabelText("Caption")).toHaveValue("Facebook custom copy"));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
+    expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    second.unmount();
   });
 });

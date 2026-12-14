@@ -540,12 +540,12 @@ export function PlatformSettingsSection({
                       isGeneratingAiThumbnail={platformSettings.youtubeGeneratingAiThumbnail}
                       onDownloadThumbnail={youtubeThumbnails.downloadThumbnail}
                       selectedAccounts={getSelectedAccountsForPlatform("youtube")}
-                      caption={previewCaption}
+                      caption={caption}
                     />
 
                     {youtubeSettingsState.videoType === "short" && hasVideo && (
                       <YouTubeShortsPreview
-                        title={youtubeSettingsState.title || previewCaption}
+                        title={youtubeSettingsState.title || caption}
                         description={youtubeSettingsState.description}
                         mediaFile={youtubeVideoFile ? { previewUrl: youtubeVideoFile.previewUrl, fileType: "video" } : undefined}
                         username={getAccountForPlatform("youtube")?.platform_username || t("section.yourChannelDefault", "Your Channel")}
@@ -581,7 +581,7 @@ export function PlatformSettingsSection({
                     <PinterestPinPreview
                       caption={previewCaption}
                       mediaFile={files[0] ? { previewUrl: files[0].previewUrl, fileType: files[0].fileType } : undefined}
-                      title={platformSettings.pinterestTitle}
+                      title={platformSettings.pinterestTitle || previewCaption}
                       link={platformSettings.pinterestLink}
                       boardName={platformSettings.selectedPinterestBoard?.name || t("section.myBoardDefault", "My Board")}
                       username={getAccountForPlatform("pinterest")?.platform_username || "your_profile"}

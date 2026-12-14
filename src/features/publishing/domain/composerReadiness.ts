@@ -263,14 +263,11 @@ export function readPlatformCaptions(metadata: unknown): Partial<Record<Platform
 /**
  * The copy every platform publishes instead of the master copy.
  *
- * The worker publishes the copy written for the platform, then the legacy
- * metadata field the platform owns, then the master copy. Resolving the first
- * two here keeps the composer and the worker from disagreeing about what a
- * platform publishes.
- *
- * Facebook only publishes its reel description when a Reel is published: a
- * feed post publishes the copy written for Facebook, never the description of
- * a Reel that was not posted.
+ * A Facebook Reel prefers its dedicated `facebook_reel_description` over the
+ * platform copy (matching `resolvePlatformCaption` in the worker); a feed post
+ * publishes only the copy written for Facebook, never the description of a
+ * Reel that was not posted. Every other platform prefers the copy written for
+ * the platform, then its legacy metadata field, then the master copy.
  */
 export function resolvePlatformCopyOverrides(
   ownCaptions: Partial<Record<Platform, string>>,
@@ -284,14 +281,22 @@ export function resolvePlatformCopyOverrides(
   ]);
   for (const platform of platforms) {
     const own = ownCaptions[platform];
+    const legacy = legacyCopy[platform];
+    if (platform === "facebook") {
+      if (facebookPostTypes.includes("reel") && !isBlank(legacy)) {
+        overrides[platform] = legacy;
+      } else if (!isBlank(own)) {
+        overrides[platform] = own;
+      }
+      continue;
+    }
     if (!isBlank(own)) {
       overrides[platform] = own;
       continue;
     }
-    const legacy = legacyCopy[platform];
-    if (isBlank(legacy)) continue;
-    if (platform === "facebook" && !facebookPostTypes.includes("reel")) continue;
-    overrides[platform] = legacy;
+    if (!isBlank(legacy)) {
+      overrides[platform] = legacy;
+    }
   }
   return overrides;
 }

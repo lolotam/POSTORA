@@ -89,6 +89,12 @@ vi.mock("@/components/post/PlatformSettingsSection", () => ({
       </button>
       <button
         type="button"
+        onClick={() => onTiktokSettingsChange({ title: "Preview Dialog Title" })}
+      >
+        Edit TikTok Preview Title
+      </button>
+      <button
+        type="button"
         onClick={() => onYoutubeSettingsChange({ madeForKids: false, containsSyntheticMedia: false })}
       >
         Answer YouTube
@@ -464,5 +470,40 @@ describe("the single-page composer", () => {
     };
     expect(inserted.caption).toBe("Master copy");
     expect(inserted.metadata.platform_captions).toEqual(expected);
+  });
+
+  it("resets the active workbench tab back to Master Copy when that platform is deselected", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tw_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-twitter"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Twitter copy" } });
+
+    await user.click(screen.getByTestId("composer-target-button-twitter"));
+
+    expect(screen.getByTestId("composer-caption-tab-master")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
+  });
+
+  it("synchronizes TikTok preview title edits into metadata.platform_captions.tiktok", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tt_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Stale TikTok copy" } });
+    await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
+    await user.click(screen.getByRole("button", { name: "Edit TikTok Preview Title" }));
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("Preview Dialog Title");
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as { metadata: Record<string, unknown> };
+    expect(inserted.metadata.platform_captions).toEqual({ tiktok: "Preview Dialog Title" });
+    expect(inserted.metadata.tiktok_title).toBe("Preview Dialog Title");
   });
 });

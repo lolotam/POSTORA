@@ -362,23 +362,13 @@ export function usePlatformSettings(
     [],
   );
 
-  /** Clears the copy of every platform, so every platform publishes the master copy. */
-  const resetPlatformSettings = useCallback(() => {
-    setPlatformCaptions({});
-    setTiktokTitle("");
-    setYoutubeDescription("");
-    setTwitterCustomTitle("");
-    setLinkedinDescription("");
-    setFacebookReelDescription("");
-  }, []);
-
   // Reset TikTok settings
   const resetTiktokSettings = () => {
     setTiktokPrivacyLevel("");
     setTiktokAllowComment(false);
     setTiktokAllowDuet(false);
     setTiktokAllowStitch(false);
-    setTiktokTitle("");
+    setPlatformCaption("tiktok", "");
     setTiktokDiscloseContent(false);
     setTiktokYourBrand(false);
     setTiktokBrandedContent(false);
@@ -1033,7 +1023,6 @@ export function usePlatformSettings(
     platformCaptions,
     setPlatformCaption,
     replacePlatformCaptions,
-    resetPlatformSettings,
 
     // Threads
     threadsReplyControl, setThreadsReplyControl,

@@ -501,10 +501,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // reloads blank and its changed fingerprint is rejected as a new intent.
   const intentSnapshotKey = `youtube-stage3-intent:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
   const [restoredIntent] = useState<{
-    youtubeSettings?: Partial<YouTubeSettingsState> & {
-      instagram_cover_url?: unknown;
-      platform_captions?: unknown;
-    };
+    youtubeSettings?: Partial<YouTubeSettingsState> & Record<string, unknown>;
     scheduleRequested?: boolean;
     intake?: {
       uploadMethod?: "local" | "url" | "text";
@@ -738,6 +735,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     setSelectedAccountIds((prev) => prev.filter((id) => !accountIds.includes(id)));
     setSelectedPlatforms((prev) => prev.filter((entry) => entry !== platform));
     clearPlatformSettings(platform);
+    setActiveCopyPlatform((prev) => (prev === platform ? null : prev));
   };
 
   // The accounts of a platform join the post together with the platform.
@@ -866,7 +864,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     if (changes.allowComment !== undefined) platformSettings.setTiktokAllowComment(changes.allowComment);
     if (changes.allowDuet !== undefined) platformSettings.setTiktokAllowDuet(changes.allowDuet);
     if (changes.allowStitch !== undefined) platformSettings.setTiktokAllowStitch(changes.allowStitch);
-    if (changes.title !== undefined) platformSettings.setTiktokTitle(changes.title);
+    if (changes.title !== undefined) platformSettings.setPlatformCaption("tiktok", changes.title);
     if (changes.discloseContent !== undefined) platformSettings.setTiktokDiscloseContent(changes.discloseContent);
     if (changes.yourBrand !== undefined) platformSettings.setTiktokYourBrand(changes.yourBrand);
     if (changes.brandedContent !== undefined) platformSettings.setTiktokBrandedContent(changes.brandedContent);
@@ -1108,15 +1106,19 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     if (!restoredIntent) return;
     youtubeChangeRef.current(youtubeResetRef.current());
     if (restoredIntent.youtubeSettings) {
-      youtubeChangeRef.current(youtubeSettingsFromMetadata(restoredIntent.youtubeSettings));
+      const stored = restoredIntent.youtubeSettings;
+      youtubeChangeRef.current(youtubeSettingsFromMetadata(stored));
       // The cover is part of the submission: it is restored before the retry
       // fingerprint is computed, or the retry would look like a changed intent.
-      const cover = restoredIntent.youtubeSettings.instagram_cover_url;
+      const cover = stored.instagram_cover_url;
       setInstagramCoverUrl(typeof cover === "string" ? cover : "");
-      // The copy of every platform is part of the intent of the draft.
-      replacePlatformCaptions(
-        readPlatformCaptions(restoredIntent.youtubeSettings),
-      );
+      // The copy of every platform and mirrored legacy fields are part of the
+      // submission fingerprint, so restore both before comparing intents.
+      replacePlatformCaptions(readPlatformCaptions(stored));
+      setTiktokTitle(storedText(stored.tiktok_title));
+      setTwitterCustomTitle(storedText(stored.twitter_custom_title));
+      setFacebookReelDescription(storedText(stored.facebook_reel_description));
+      setLinkedinDescription(storedText(stored.linkedin_description));
     }
     if (typeof restoredIntent.scheduleRequested === "boolean") {
       youtubeChangeRef.current({ scheduleRequested: restoredIntent.scheduleRequested });
@@ -1133,7 +1135,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       setImageUrls(restoredIntent.intake.imageUrls ?? "");
       setVideoUrl(restoredIntent.intake.videoUrl ?? "");
     }
-  }, [restoredIntent, setInstagramCoverUrl, replacePlatformCaptions]);
+  }, [
+    restoredIntent,
+    setInstagramCoverUrl,
+    replacePlatformCaptions,
+    setTiktokTitle,
+    setTwitterCustomTitle,
+    setFacebookReelDescription,
+    setLinkedinDescription,
+  ]);
 
   // Switching scheduled posts on one mounted route resets ALL YouTube controls
   // and declarations first. A legacy post with no proof cannot inherit the
@@ -1317,6 +1327,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           // actually submitted, including the thumbnail source and declarations.
           const stored = (lookup.post.metadata ?? {}) as Record<string, unknown>;
           handleYoutubeSettingsChange(youtubeSettingsFromMetadata(stored));
+          replacePlatformCaptions(readPlatformCaptions(stored));
+          setTiktokTitle(storedText(stored.tiktok_title));
+          setTwitterCustomTitle(storedText(stored.twitter_custom_title));
+          setFacebookReelDescription(storedText(stored.facebook_reel_description));
+          setLinkedinDescription(storedText(stored.linkedin_description));
         }
       }
 
@@ -1881,14 +1896,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 {activeCopyPlatform === "tiktok" && selectedPlatforms.includes("tiktok") && hasVideo && files.find(f => f.fileType === "video") && (
                   <div className="mt-4">
                     <TikTokForYouPreview
-                      caption={caption}
+                      caption={composerReadiness.effectiveCaptions.tiktok ?? caption}
                       mediaFile={{
                         previewUrl: files.find(f => f.fileType === "video")!.previewUrl,
                         fileType: "video"
                       }}
                       username={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.platform_username || "your_account"}
                       avatarUrl={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.avatar_url || undefined}
-                      soundName={platformSettings.tiktokTitle || t("preview.originalSound", "Original sound")}
+                      soundName={copyOverrides.tiktok || t("preview.originalSound", "Original sound")}
                     />
                   </div>
                 )}
