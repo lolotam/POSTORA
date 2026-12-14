@@ -415,4 +415,45 @@ describe("the copy of a platform", () => {
     expect(resolveComposerCaption("tiktok", "Master", {})).toBe("Master");
     expect(resolveComposerCaption("instagram", "Master", { instagram: "Own" })).toBe("Own");
   });
+
+  it("reports everyTargetHasCopy from effective per-platform captions when master copy is blank", () => {
+    const singleTargetWithOwnCopy = computeComposerReadiness(baseInput({
+      uploadMethod: "text",
+      selectedPlatforms: ["facebook"],
+      selectedAccountIds: ["fb-1"],
+      accounts: [{ id: "fb-1", platform: "facebook" }],
+      masterCaption: "",
+      captionLength: 0,
+      copyOverrides: { facebook: "Facebook-only copy" },
+    }));
+    expect(singleTargetWithOwnCopy.everyTargetHasCopy).toBe(true);
+
+    const multiTargetAllCovered = computeComposerReadiness(baseInput({
+      uploadMethod: "text",
+      selectedPlatforms: ["facebook", "linkedin"],
+      selectedAccountIds: ["fb-1", "li-1"],
+      accounts: [
+        { id: "fb-1", platform: "facebook" },
+        { id: "li-1", platform: "linkedin" },
+      ],
+      masterCaption: "   ",
+      captionLength: 3,
+      copyOverrides: { facebook: "FB copy", linkedin: "LI copy" },
+    }));
+    expect(multiTargetAllCovered.everyTargetHasCopy).toBe(true);
+
+    const multiTargetMissingOne = computeComposerReadiness(baseInput({
+      uploadMethod: "text",
+      selectedPlatforms: ["facebook", "linkedin"],
+      selectedAccountIds: ["fb-1", "li-1"],
+      accounts: [
+        { id: "fb-1", platform: "facebook" },
+        { id: "li-1", platform: "linkedin" },
+      ],
+      masterCaption: "",
+      captionLength: 0,
+      copyOverrides: { facebook: "FB copy", linkedin: "   " },
+    }));
+    expect(multiTargetMissingOne.everyTargetHasCopy).toBe(false);
+  });
 });

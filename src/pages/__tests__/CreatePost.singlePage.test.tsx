@@ -506,4 +506,41 @@ describe("the single-page composer", () => {
     expect(inserted.metadata.platform_captions).toEqual({ tiktok: "Preview Dialog Title" });
     expect(inserted.metadata.tiktok_title).toBe("Preview Dialog Title");
   });
+
+  it("allows a text-only post with a blank Master Copy when every selected platform has its own copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Facebook-only copy" } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      caption: string | null;
+      platforms: string[];
+      metadata: Record<string, unknown>;
+    };
+    expect(inserted.caption).toBeNull();
+    expect(inserted.platforms).toEqual(["facebook"]);
+    expect(inserted.metadata.platform_captions).toEqual({ facebook: "Facebook-only copy" });
+  });
+
+  it("refuses a text-only post with a blank Master Copy when another selected platform still has no copy", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByRole("button", { name: /Text/ }));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByText("li_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Facebook-only copy" } });
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    expect(postInsertSpy).not.toHaveBeenCalled();
+  });
 });

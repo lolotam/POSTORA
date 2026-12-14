@@ -1335,7 +1335,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         }
       }
 
-      if (!recoveredPost && !validatePost(unsplashValidationError, composerReadiness.hasCharacterLimitError)) return;
+      if (!recoveredPost && !validatePost(unsplashValidationError, composerReadiness.hasCharacterLimitError, composerReadiness.everyTargetHasCopy)) return;
       const clearSubmittedDraft = captureDraftCleanup();
 
       if (!recoveredPost && selectedPlatforms.includes("youtube")) {

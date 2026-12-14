@@ -161,6 +161,8 @@ export interface ComposerReadiness {
   warnings: Array<{ platform: Platform; code: ComposerWarningCode }>;
   /** True when any selected platform's effective caption exceeds its limit. */
   hasCharacterLimitError: boolean;
+  /** True when every selected platform has non-blank effective copy. */
+  everyTargetHasCopy: boolean;
   /** The platform the compliance strip opens first. */
   firstIncompletePlatform: Platform | null;
   /** The live checklist of the bottom dock. */
@@ -547,12 +549,16 @@ export function computeComposerReadiness(
   const warnings = warningsItemsFor(platforms);
   const effectiveCaptions = effectiveCaptionsFor(input);
   const hasCharacterLimitError = hasAnyCharacterLimitError(input, effectiveCaptions);
+  const everyTargetHasCopy = input.selectedPlatforms.length > 0
+    ? input.selectedPlatforms.every((platform) => !isBlank(effectiveCaptions[platform]))
+    : !isBlank(input.masterCaption);
 
   return {
     platforms,
     complianceItems,
     warnings,
     hasCharacterLimitError,
+    everyTargetHasCopy,
     firstIncompletePlatform:
       complianceItems.length > 0 ? complianceItems[0].platform : null,
     checklist: checklistFor(input, platforms, hasCharacterLimitError),
