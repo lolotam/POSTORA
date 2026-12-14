@@ -141,11 +141,7 @@ function wrapper() {
 }
 
 async function submit(user: ReturnType<typeof userEvent.setup>, caption: string) {
-  await user.type(screen.getByLabelText("Caption"), caption);
-  await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
-  await user.click(screen.getByRole("button", { name: "Choose account" }));
-  await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
-  await user.click(screen.getByRole("button", { name: "Post Now" }));
+  await user.type(screen.getByLabelText("Caption"), caption);  await user.click(screen.getByRole("button", { name: "Choose account" }));  await user.click(screen.getByRole("button", { name: "Post Now" }));
 }
 
 const QUOTA = {

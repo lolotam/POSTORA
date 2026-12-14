@@ -1,0 +1,265 @@
+import { describe, expect, it } from "vitest";
+import {
+  computeComposerReadiness,
+  resolveComposerCaption,
+  type ComposerReadinessInput,
+} from "./composerReadiness";
+
+const baseInput = (overrides: Partial<ComposerReadinessInput> = {}): ComposerReadinessInput => ({
+  selectedPlatforms: [],
+  selectedAccountIds: [],
+  accounts: [],
+  uploadMethod: "local",
+  fileCount: 0,
+  hasOnlyImages: false,
+  masterCaption: "",
+  captionLength: 0,
+  characterLimit: null,
+  hasUnsplashImages: false,
+  isAttributionValid: true,
+  tiktok: { privacyLevel: null, consentAgreed: false },
+  youtube: { madeForKids: null, containsSyntheticMedia: null },
+  pinterest: { boardId: null },
+  reddit: { subreddit: null, title: null },
+  scheduleEnabled: false,
+  scheduledAt: null,
+  facebookPostTypes: ["feed"],
+  copyOverrides: {},
+  ...overrides,
+});
+
+const instagramAccount = { id: "ig-1", platform: "instagram" as const };
+const tiktokAccount = { id: "tt-1", platform: "tiktok" as const };
+const youtubeAccount = { id: "yt-1", platform: "youtube" as const };
+
+describe("the readiness of the composer", () => {
+  it("asks TikTok for a privacy level and a consent it cannot default", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok"],
+      selectedAccountIds: ["tt-1"],
+      accounts: [tiktokAccount],
+    }));
+
+    const tiktok = readiness.platforms.find((entry) => entry.platform === "tiktok");
+    expect(tiktok?.missing).toEqual(["tiktok_privacy_level", "tiktok_consent"]);
+    expect(readiness.firstIncompletePlatform).toBe("tiktok");
+  });
+
+  it("accepts a TikTok privacy level and a consent", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok"],
+      selectedAccountIds: ["tt-1"],
+      accounts: [tiktokAccount],
+      tiktok: { privacyLevel: "SELF_ONLY", consentAgreed: true },
+    }));
+
+    expect(readiness.complianceItems).toHaveLength(0);
+    expect(readiness.firstIncompletePlatform).toBeNull();
+  });
+
+  it("warns that TikTok cannot publish a photo-only post", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok"],
+      selectedAccountIds: ["tt-1"],
+      accounts: [tiktokAccount],
+      hasOnlyImages: true,
+      fileCount: 2,
+      tiktok: { privacyLevel: "SELF_ONLY", consentAgreed: true },
+    }));
+
+    const tiktok = readiness.platforms.find((entry) => entry.platform === "tiktok");
+    expect(tiktok?.warnings).toEqual(["tiktok_photo_only"]);
+    expect(tiktok?.missing).toEqual([]);
+  });
+
+  it("asks YouTube for the two declarations the worker enforces", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["youtube"],
+      selectedAccountIds: ["yt-1"],
+      accounts: [youtubeAccount],
+    }));
+
+    const youtube = readiness.platforms.find((entry) => entry.platform === "youtube");
+    expect(youtube?.missing).toEqual([
+      "youtube_made_for_kids",
+      "youtube_contains_synthetic_media",
+    ]);
+  });
+
+  it("treats an unanswered YouTube declaration as missing and an answered one as given", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["youtube"],
+      selectedAccountIds: ["yt-1"],
+      accounts: [youtubeAccount],
+      youtube: { madeForKids: false, containsSyntheticMedia: true },
+    }));
+
+    const youtube = readiness.platforms.find((entry) => entry.platform === "youtube");
+    expect(youtube?.missing).toEqual([]);
+    expect(youtube?.ready).toBe(true);
+  });
+
+  it("warns that a Composio-managed YouTube channel cannot publish yet", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["youtube"],
+      selectedAccountIds: ["yt-1"],
+      accounts: [{ ...youtubeAccount, auth_provider: "composio" }],
+      youtube: { madeForKids: false, containsSyntheticMedia: false },
+    }));
+
+    const youtube = readiness.platforms.find((entry) => entry.platform === "youtube");
+    expect(youtube?.warnings).toEqual(["youtube_composio_channel"]);
+    expect(youtube?.missing).toEqual([]);
+  });
+
+  it("asks Pinterest for a board and Reddit for a subreddit and a title", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["pinterest", "reddit"],
+      selectedAccountIds: ["pi-1", "rd-1"],
+      accounts: [
+        { id: "pi-1", platform: "pinterest" },
+        { id: "rd-1", platform: "reddit" },
+      ],
+    }));
+
+    expect(readiness.platforms.find((entry) => entry.platform === "pinterest")?.missing)
+      .toEqual(["pinterest_board"]);
+    expect(readiness.platforms.find((entry) => entry.platform === "reddit")?.missing)
+      .toEqual(["reddit_subreddit", "reddit_title"]);
+  });
+
+  it("lists the checks of the dock", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["instagram", "tiktok"],
+      selectedAccountIds: ["ig-1"],
+      accounts: [instagramAccount, tiktokAccount],
+      fileCount: 0,
+      uploadMethod: "local",
+      captionLength: 10,
+      characterLimit: 280,
+      scheduleEnabled: true,
+      scheduledAt: null,
+    }));
+
+    const byId = new Map(readiness.checklist.map((item) => [item.id, item]));
+    expect(byId.get("accounts")?.status).toBe("warn");
+    expect(byId.get("media")?.status).toBe("warn");
+    expect(byId.get("characterLimits")?.status).toBe("ok");
+    expect(byId.get("tiktok")?.status).toBe("warn");
+    expect(byId.get("schedule")?.status).toBe("warn");
+    expect(byId.get("unsplashAttribution")?.status).toBe("ok");
+  });
+
+  it("refuses the caption that is longer than the tightest limit", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["twitter"],
+      selectedAccountIds: ["tw-1"],
+      accounts: [{ id: "tw-1", platform: "twitter" }],
+      captionLength: 300,
+      characterLimit: 280,
+    }));
+
+    const limits = readiness.checklist.find((item) => item.id === "characterLimits");
+    expect(limits?.status).toBe("warn");
+  });
+
+  it("reports an Unsplash image without a valid attribution", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["instagram"],
+      selectedAccountIds: ["ig-1"],
+      accounts: [instagramAccount],
+      hasUnsplashImages: true,
+      isAttributionValid: false,
+    }));
+
+    const attribution = readiness.checklist.find((item) => item.id === "unsplashAttribution");
+    expect(attribution?.status).toBe("warn");
+  });
+
+  it("does not offer the platforms that need media to a text-only post", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      uploadMethod: "text",
+      selectedPlatforms: ["instagram", "twitter"],
+      selectedAccountIds: ["ig-1", "tw-1"],
+      accounts: [instagramAccount, { id: "tw-1", platform: "twitter" }],
+    }));
+
+    expect(readiness.ineligibleTargets).toEqual(["instagram", "tiktok", "pinterest", "youtube"]);
+  });
+
+  it("keeps every platform eligible when the post carries media", () => {
+    const readiness = computeComposerReadiness(baseInput({ uploadMethod: "local" }));
+    expect(readiness.ineligibleTargets).toEqual([]);
+  });
+});
+
+describe("the copy of a platform", () => {
+  it("publishes its own copy when it has one", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok", "youtube"],
+      selectedAccountIds: ["tt-1", "yt-1"],
+      accounts: [tiktokAccount, youtubeAccount],
+      masterCaption: "Master copy",
+      copyOverrides: { tiktok: "TikTok copy", youtube: "YouTube copy" },
+    }));
+
+    expect(readiness.effectiveCaptions.tiktok).toBe("TikTok copy");
+    expect(readiness.effectiveCaptions.youtube).toBe("YouTube copy");
+  });
+
+  it("falls back to the master copy when the override is empty", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok"],
+      selectedAccountIds: ["tt-1"],
+      accounts: [tiktokAccount],
+      masterCaption: "Master copy",
+      copyOverrides: { tiktok: "   " },
+    }));
+
+    expect(readiness.effectiveCaptions.tiktok).toBe("Master copy");
+  });
+
+  it("offers an override only for the platforms that own a copy field", () => {
+    const readiness = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["tiktok", "youtube", "twitter", "facebook", "linkedin", "pinterest", "reddit", "instagram"],
+      selectedAccountIds: ["a"],
+      accounts: [{ id: "a", platform: "instagram" }],
+    }));
+
+    const byPlatform = new Map(readiness.copyDescriptors.map((entry) => [entry.platform, entry]));
+    expect(byPlatform.get("tiktok")?.field).toBe("tiktokTitle");
+    expect(byPlatform.get("youtube")?.field).toBe("youtubeDescription");
+    expect(byPlatform.get("twitter")?.field).toBe("twitterCustomTitle");
+    expect(byPlatform.get("linkedin")?.field).toBe("linkedinDescription");
+    expect(byPlatform.get("pinterest")?.field).toBe("pinterestTitle");
+    expect(byPlatform.get("reddit")?.field).toBe("redditTitle");
+    expect(byPlatform.get("instagram")?.overridable).toBe(false);
+    expect(byPlatform.get("instagram")?.reason).toBe("noOverrideField");
+  });
+
+  it("gives Facebook a reel description only when a reel is published", () => {
+    const feed = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["facebook"],
+      selectedAccountIds: ["fb-1"],
+      accounts: [{ id: "fb-1", platform: "facebook" }],
+      facebookPostTypes: ["feed"],
+    }));
+    const reel = computeComposerReadiness(baseInput({
+      selectedPlatforms: ["facebook"],
+      selectedAccountIds: ["fb-1"],
+      accounts: [{ id: "fb-1", platform: "facebook" }],
+      facebookPostTypes: ["reel"],
+    }));
+
+    expect(feed.copyDescriptors[0].overridable).toBe(false);
+    expect(feed.copyDescriptors[0].reason).toBe("facebookFeedOnly");
+    expect(reel.copyDescriptors[0].overridable).toBe(true);
+    expect(reel.copyDescriptors[0].field).toBe("facebookReelDescription");
+  });
+
+  it("resolves a caption from the master copy and the overrides", () => {
+    expect(resolveComposerCaption("tiktok", "Master", { tiktok: "Own" })).toBe("Own");
+    expect(resolveComposerCaption("tiktok", "Master", {})).toBe("Master");
+    expect(resolveComposerCaption("instagram", "Master", { instagram: "Own" })).toBe("Master");
+  });
+});

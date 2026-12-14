@@ -1,4 +1,88 @@
 {
+  "composer": {
+    "title": "المحرر \u2014 إنشاء منشور جديد",
+    "subtitle": "مساحة واحدة لوسائطك ونسخك ومنصاتك وموعد النشر",
+    "summary": "{{accounts}} حسابات \u00b7 {{platforms}} منصات",
+    "discardDraft": "امسح المسودة",
+    "nav": {
+      "label": "التنقل بين أقسام بوستورا",
+      "calendar": "التقويم",
+      "composer": "المحرر",
+      "history": "السجل",
+      "mediaLibrary": "مكتبة الوسائط",
+      "scheduled": "المجدول"
+    },
+    "compliance": {
+      "actionNeeded": "محتاج إجراء",
+      "completeInDrawer": "أكمل من الدرج",
+      "tiktok": {
+        "privacyLevel": "مستوى الخصوصية",
+        "consent": "الموافقة على شروط تيك توك"
+      },
+      "youtube": {
+        "madeForKids": "محتوى موجه للأطفال",
+        "syntheticMedia": "محتوى مُولَّد بالذكاء الاصطناعي"
+      },
+      "pinterest": {
+        "board": "البورد"
+      },
+      "reddit": {
+        "subreddit": "السابreddit",
+        "title": "العنوان"
+      }
+    },
+    "targets": {
+      "title": "انشر على (\u2699)",
+      "eligible": "{{eligible}}/{{total}} متاحة",
+      "configureAria": "إعدادات {{platform}}"
+    },
+    "from": {
+      "title": "انشر من (الحسابات المختارة)"
+    },
+    "content": {
+      "title": "المحتوى ومصدر الرفع"
+    },
+    "format": {
+      "label": "النوع",
+      "post": "منشور",
+      "reel": "ريل / شورت",
+      "story": "ستوري",
+      "carousel": "كاروسيل"
+    },
+    "caption": {
+      "title": "مساحة الكتابة (النص الأساسي أو تخصيص لكل منصة)",
+      "masterCopy": "النص الأساسي",
+      "overrideHint": "سيبه فاضي ينشر النص الأساسي.",
+      "inheritsMaster": "المنصة دي بتنشر النص الأساسي.",
+      "inheritsFacebook": "فيسبوك بينشر النص الأساسي إلا لو اخترت ريل.",
+      "budgetTitle": "الحد لكل منصة",
+      "masterSummary": "النص المنشور: {{caption}}",
+      "overrideSummary": "النص المنشور لـ {{platform}}: {{caption}}",
+      "empty": "(فاضي)"
+    },
+    "preview": {
+      "title": "معاينة",
+      "empty": "اختار منصة عشان تشوف المعاينة.",
+      "select": "منصة المعاينة",
+      "overrideSource": "بتعرض نص المنصة",
+      "masterSource": "بتعرض النص الأساسي"
+    },
+    "checklist": {
+      "accounts": "حسابات",
+      "media": "وسائط",
+      "url": "رابط وسائط",
+      "text": "نص بس",
+      "schedule": "الموعد",
+      "quota": "الحصة"
+    },
+    "dock": {
+      "discard": "امسح"
+    },
+    "drawer": {
+      "title": "إعدادات المنصات والالتزام",
+      "description": "جاوب على اشتراطات كل منصة بتنشر عليها."
+    }
+  },
   "saved": {
     "title": "تم حفظ البوست",
     "history": "عرض السجل",
@@ -31,8 +115,6 @@
   },
   "actions": {
     "defaultAccount": "حسابك",
-    "nextReviewSchedule": "التالي: المراجعة والجدولة",
-    "nextSelectPlatforms": "التالي: اختيار المنصات",
     "postNow": "انشر دلوقتي",
     "postPreview": "معاينة المنشور",
     "retryLoad": "إعادة التحميل",
@@ -144,12 +226,6 @@
     "overLimit": "زيادة {{count}} حرف عن الحد الأقصى لـ {{platform}}!",
     "remaining": "فاضل {{count}} حرف لـ {{platform}}"
   },
-  "content": {
-    "captionDetails": "الوصف والتفاصيل",
-    "captionDetailsSubtitle": "اكتب وصف المنشور",
-    "uploadMedia": "رفع الوسائط",
-    "uploadMediaSubtitle": "ضيف صور أو فيديوهات أو صور متحركة (GIF) لمنشورك"
-  },
   "hashtags": {
     "addSelected": "إضافة المحدد ({{count}})",
     "addedDesc": "تمت إضافة {{count}} هاشتاج للوصف.",
@@ -165,15 +241,6 @@
     "noSelectedDesc": "اضغط على الهاشتاجات عشان تختارها الأول.",
     "noSelectedTitle": "ما اخترتش أي هاشتاج",
     "suggest": "اقتراح هاشتاجات"
-  },
-  "header": {
-    "discard": "تجاهل",
-    "discardTooltip": "امسح كل المحتوى المحفوظ وابدأ من جديد",
-    "step1Desc": "ضيف الوسائط واكتب وصف المنشور",
-    "step2Desc": "اختار الحسابات اللي هتنشر عليها",
-    "step3Desc": "حدد ميعاد النشر وانشر",
-    "stepIndicator": "خطوة {{step}}: {{description}}",
-    "title": "إنشاء منشور جديد"
   },
   "multiSelect": {
     "accounts": "الحسابات",
@@ -208,11 +275,6 @@
     "enable": "تفعيل النشر المجدول",
     "subtitle": "جدول منشوراتك عشان تنزل في أوقات محددة",
     "title": "الجدولة والنشر التلقائي"
-  },
-  "steps": {
-    "content": "المحتوى",
-    "platforms": "المنصات",
-    "schedule": "الجدولة"
   },
   "tabs": {
     "accounts": "الحسابات",

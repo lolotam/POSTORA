@@ -13,7 +13,7 @@ import { useMediaEditors } from "@/hooks/useMediaEditors";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
 import { supabase } from "@/integrations/supabase/client";
-import { TIKTOK_PHOTO_WARNING } from "@/lib/platformConstants";
+import { TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import {
   canonicalIntentJson,
@@ -42,7 +42,17 @@ import { useTranslation } from "react-i18next";
 
 // Extracted components
 import { CreatePostHeader } from "@/components/post/CreatePostHeader";
-import { StepProgressBar, PostStep } from "@/components/post/StepProgressBar";
+import { ComposerComplianceBar } from "@/components/post/ComposerComplianceBar";
+import { ComposerCaptionWorkbench } from "@/components/post/ComposerCaptionWorkbench";
+import { ComposerFormatBar, type ComposerFormat } from "@/components/post/ComposerFormatBar";
+import { ComposerMediaActions } from "@/components/post/ComposerMediaActions";
+import { ComposerPreviewCard } from "@/components/post/ComposerPreviewCard";
+import { ComposerReadinessDock } from "@/components/post/ComposerReadinessDock";
+import { PlatformSettingsDrawer } from "@/components/post/PlatformSettingsDrawer";
+import {
+  computeComposerReadiness,
+  type ComposerOverrideField,
+} from "@/features/publishing/domain/composerReadiness";
 import { Button } from "@/components/ui/button";
 import { ArrowRight } from "lucide-react";
 import { Separator } from "@/components/ui/separator";
@@ -301,6 +311,148 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     autoAppend: true, // Auto-append attribution when Unsplash images are added
   });
 
+  // The copy a platform owns, read from the fields the post metadata already
+  // carries. The readiness rules are pure and live in the domain module.
+  const copyOverrides = useMemo<Partial<Record<Platform, string>>>(() => ({
+    tiktok: platformSettings.tiktokTitle,
+    youtube: platformSettings.youtubeDescription,
+    twitter: platformSettings.twitterCustomTitle,
+    facebook: platformSettings.facebookReelDescription,
+    linkedin: platformSettings.linkedinDescription,
+    pinterest: platformSettings.pinterestTitle,
+    reddit: platformSettings.redditTitle,
+  }), [
+    platformSettings.tiktokTitle,
+    platformSettings.youtubeDescription,
+    platformSettings.twitterCustomTitle,
+    platformSettings.facebookReelDescription,
+    platformSettings.linkedinDescription,
+    platformSettings.pinterestTitle,
+    platformSettings.redditTitle,
+  ]);
+
+  const composerReadiness = useMemo(() => computeComposerReadiness({
+    selectedPlatforms,
+    selectedAccountIds,
+    accounts: connectedAccounts.map((account) => ({
+      id: account.id,
+      platform: account.platform,
+      auth_provider: (account as { auth_provider?: string }).auth_provider ?? null,
+    })),
+    uploadMethod,
+    fileCount: files.length,
+    hasOnlyImages,
+    masterCaption: caption,
+    captionLength: caption.length,
+    characterLimit: selectedPlatforms.length > 0
+      ? Math.min(...selectedPlatforms.map((platform) => platformCharLimits[platform]))
+      : null,
+    hasUnsplashImages,
+    isAttributionValid,
+    tiktok: {
+      privacyLevel: platformSettings.tiktokPrivacyLevel,
+      consentAgreed: platformSettings.tiktokConsentAgreed,
+    },
+    youtube: {
+      madeForKids: platformSettings.youtubeMadeForKids,
+      containsSyntheticMedia: platformSettings.youtubeContainsSyntheticMedia,
+    },
+    pinterest: { boardId: platformSettings.selectedPinterestBoard },
+    reddit: {
+      subreddit: platformSettings.redditSubreddit,
+      title: platformSettings.redditTitle,
+    },
+    scheduleEnabled,
+    scheduledAt,
+    facebookPostTypes: platformSettings.facebookPostTypes,
+    copyOverrides,
+  }), [
+    selectedPlatforms,
+    selectedAccountIds,
+    connectedAccounts,
+    uploadMethod,
+    files.length,
+    hasOnlyImages,
+    caption,
+    hasUnsplashImages,
+    isAttributionValid,
+    platformSettings.tiktokPrivacyLevel,
+    platformSettings.tiktokConsentAgreed,
+    platformSettings.youtubeMadeForKids,
+    platformSettings.youtubeContainsSyntheticMedia,
+    platformSettings.selectedPinterestBoard,
+    platformSettings.redditSubreddit,
+    platformSettings.redditTitle,
+    scheduleEnabled,
+    scheduledAt,
+    platformSettings.facebookPostTypes,
+    copyOverrides,
+  ]);
+
+  // The platforms the drawer can show: the ones the post targets.
+  //
+  // A platform stays in the drawer even when the media of the post cannot
+  // carry it yet, because the compliance answer of the platform is asked
+  // before the media is picked.
+  const drawerPlatforms = useMemo(() => {
+    const order: Platform[] = [
+      "instagram", "tiktok", "facebook", "twitter", "linkedin",
+      "youtube", "pinterest", "threads", "bluesky", "reddit",
+    ];
+    return order.filter((platform) =>
+      selectedPlatforms.includes(platform) && !hiddenPlatforms.includes(platform)
+    );
+  }, [selectedPlatforms, hiddenPlatforms]);
+
+  // The platforms the composer offers as targets, hidden ones excluded.
+  const composerTargetPlatforms = useMemo(
+    () => allPlatforms.filter((platform) => !hiddenPlatforms.includes(platform)),
+    [allPlatforms, hiddenPlatforms],
+  );
+
+  const previewMediaFiles = useMemo(
+    () => files.map((file) => ({
+      previewUrl: file.previewUrl,
+      fileType: file.fileType,
+      mediaSource: file.mediaSource,
+      photographerName: file.photographerName,
+      photographerUrl: file.photographerUrl,
+      unsplashUrl: file.unsplashUrl,
+    })),
+    [files],
+  );
+
+  const missingByPlatform = useMemo(() => {
+    const map: Partial<Record<Platform, number>> = {};
+    for (const entry of composerReadiness.platforms) {
+      map[entry.platform] = entry.missing.length;
+    }
+    return map;
+  }, [composerReadiness]);
+
+  // The quick format bar shows the format the post types describe today.
+  const activeFormat: ComposerFormat = useMemo(() => {
+    if (
+      platformSettings.instagramPostTypes.includes("reel") ||
+      platformSettings.facebookPostTypes.includes("reel") ||
+      platformSettings.youtubeVideoType === "short"
+    ) {
+      return "reel";
+    }
+    if (
+      platformSettings.instagramPostTypes.includes("story") ||
+      platformSettings.facebookPostTypes.includes("story")
+    ) {
+      return "story";
+    }
+    return "post";
+  }, [
+    platformSettings.instagramPostTypes,
+    platformSettings.facebookPostTypes,
+    platformSettings.youtubeVideoType,
+  ]);
+
+
   // Pre-fill caption from Brand Intelligence "Use in Post"
   useEffect(() => {
     if (location.state?.caption && !caption) {
@@ -309,7 +461,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   }, [location.state]);
 
   // UI state
-  const [currentStep, setCurrentStep] = useState<PostStep>(1);
   const submittingRef = useRef(false);
   // A cover that is still uploading is not part of the post yet: the
   // submission waits for it rather than publishing without it. The composer
@@ -378,6 +529,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const [previewOpen, setPreviewOpen] = useState(false);
   const [platformSettingsOpen, setPlatformSettingsOpen] = useState(true);
   const [schedulingOpen, setSchedulingOpen] = useState(true);
+  // The platform settings live in a slide-over, so the composer never scrolls
+  // past the copy to answer a compliance question.
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerPlatform, setDrawerPlatform] = useState<Platform | null>(null);
+  // The copy being edited: the master copy, or the copy of one platform.
+  const [activeCopyPlatform, setActiveCopyPlatform] = useState<Platform | null>(null);
+  // The platform the live preview shows.
+  const [previewPlatform, setPreviewPlatform] = useState<Platform | null>(null);
 
   // Build map of ALL selected accounts per platform (for preview identity switching)
   const previewIdentitiesByPlatform = useMemo(() => {
@@ -515,6 +674,37 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     }
   };
 
+  // The settings a platform owns are cleared when it leaves the post.
+  const clearPlatformSettings = (platform: Platform) => {
+    if (platform === "pinterest") {
+      platformSettings.setPinterestBoards([]);
+      platformSettings.setSelectedPinterestBoard("");
+    }
+    if (platform === "youtube") {
+      platformSettings.setYoutubePlaylist("");
+      platformSettings.setYoutubeCaption(null);
+    }
+  };
+
+  // The accounts of a platform leave the post together with the platform.
+  const removePlatformFromSelection = (platform: Platform, accountIds: string[]) => {
+    setSelectedAccountIds((prev) => prev.filter((id) => !accountIds.includes(id)));
+    setSelectedPlatforms((prev) => prev.filter((entry) => entry !== platform));
+    clearPlatformSettings(platform);
+  };
+
+  // The accounts of a platform join the post together with the platform.
+  const addPlatformToSelection = (platform: Platform, accountIds: string[]) => {
+    setSelectedAccountIds((prev) => [...new Set([...prev, ...accountIds])]);
+    setSelectedPlatforms((prev) => (prev.includes(platform) ? prev : [...prev, platform]));
+    if (platform === "pinterest") {
+      platformSettings.fetchPinterestBoards();
+    }
+    if (platform === "tiktok") {
+      platformSettings.fetchTiktokCreatorInfo(accountIds[0]);
+    }
+  };
+
   // Handle Select All for a platform
   const handleSelectAllPlatform = (platform: Platform) => {
     if (platform === "tiktok" && hasOnlyImages) {
@@ -527,16 +717,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     const allSelected = platformAccountIds.every(id => selectedAccountIds.includes(id));
 
     if (allSelected) {
-      setSelectedAccountIds(prev => prev.filter(id => !platformAccountIds.includes(id)));
-      setSelectedPlatforms(prev => prev.filter(p => p !== platform));
-      if (platform === "pinterest") {
-        platformSettings.setPinterestBoards([]);
-        platformSettings.setSelectedPinterestBoard("");
-      }
-      if (platform === "youtube") {
-        platformSettings.setYoutubePlaylist("");
-        platformSettings.setYoutubeCaption(null);
-      }
+      removePlatformFromSelection(platform, platformAccountIds);
     } else {
       setSelectedAccountIds(prev => [...new Set([...prev, ...platformAccountIds])]);
       if (!selectedPlatforms.includes(platform)) {
@@ -545,6 +726,81 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       if (platform === "pinterest") {
         platformSettings.fetchPinterestBoards();
       }
+    }
+  };
+
+  // The platform pills of the composer turn a whole platform on or off.
+  //
+  // A platform is on when at least one of its accounts is selected, so the
+  // pill and the account chips can never disagree about the target.
+  const handleTogglePlatform = (platform: Platform) => {
+    if (platform === "tiktok" && hasOnlyImages) {
+      toast({
+        title: TIKTOK_PHOTO_WARNING.title,
+        description: TIKTOK_PHOTO_WARNING.message,
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const platformAccountIds = (accountsByPlatform[platform] || []).map((account) => account.id);
+    const isOn = platformAccountIds.some((id) => selectedAccountIds.includes(id));
+
+    if (isOn) {
+      removePlatformFromSelection(platform, platformAccountIds);
+      return;
+    }
+
+    if (platformAccountIds.length === 0) return;
+
+    addPlatformToSelection(platform, platformAccountIds);
+  };
+
+  // Opens the platform settings of a platform on the first missing answer.
+  const openPlatformDrawer = (platform: Platform) => {
+    setDrawerPlatform(platform);
+    setDrawerOpen(true);
+  };
+
+  // The copy of a platform is written into the field the post metadata
+  // already carries, so an override reaches the worker with no new contract.
+  const copyOverrideSetters: Partial<Record<ComposerOverrideField, (value: string) => void>> = {
+    tiktokTitle: platformSettings.setTiktokTitle,
+    youtubeDescription: platformSettings.setYoutubeDescription,
+    twitterCustomTitle: platformSettings.setTwitterCustomTitle,
+    facebookReelDescription: platformSettings.setFacebookReelDescription,
+    linkedinDescription: platformSettings.setLinkedinDescription,
+    pinterestTitle: platformSettings.setPinterestTitle,
+    redditTitle: platformSettings.setRedditTitle,
+  };
+
+  const handleCopyOverrideChange = (platform: Platform, value: string) => {
+    const descriptor = composerReadiness.copyDescriptors.find(
+      (entry) => entry.platform === platform,
+    );
+    const setter = descriptor?.field ? copyOverrideSetters[descriptor.field] : undefined;
+    setter?.(value);
+  };
+
+  // The quick format bar writes the post types of the platforms that have
+  // them, instead of asking the creator to open three settings panels.
+  const handleFormatChange = (format: ComposerFormat) => {
+    if (format === "reel") {
+      platformSettings.setInstagramPostTypes(["reel"]);
+      platformSettings.setFacebookPostTypes(["reel"]);
+      platformSettings.setYoutubeVideoType("short");
+      return;
+    }
+    if (format === "story") {
+      platformSettings.setInstagramPostTypes(["story"]);
+      platformSettings.setFacebookPostTypes(["story"]);
+      return;
+    }
+    // A post and a carousel are both a feed post on Instagram and Facebook.
+    platformSettings.setInstagramPostTypes(["feed"]);
+    platformSettings.setFacebookPostTypes(["feed"]);
+    if (format === "post") {
+      platformSettings.setYoutubeVideoType("video");
     }
   };
 
@@ -1332,21 +1588,33 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     }
   };
 
+  // The copy the previewed platform publishes: its own, or the master copy.
+  const effectivePreviewPlatform =
+    previewPlatform && selectedPlatforms.includes(previewPlatform)
+      ? previewPlatform
+      : (selectedPlatforms[0] ?? null);
+  const previewDescriptor = effectivePreviewPlatform
+    ? composerReadiness.copyDescriptors.find(
+      (entry) => entry.platform === effectivePreviewPlatform,
+    ) ?? null
+    : null;
+  const previewCaption =
+    previewDescriptor && previewDescriptor.overridable && previewDescriptor.value.trim().length > 0
+      ? previewDescriptor.value
+      : caption;
+  const previewIsOverride = Boolean(
+    previewDescriptor && previewDescriptor.overridable && previewDescriptor.value.trim().length > 0,
+  );
+
   return (
     <>
       <div className="space-y-6 pb-8">
         <CreatePostHeader
-          currentStep={currentStep}
           onDiscardDraft={isPosting ? undefined : onStartNewPost}
           hasDraft={!!(caption || files.length > 0 || selectedAccountIds.length > 0)}
           selectedPlatforms={selectedPlatforms}
           connectedAccounts={connectedAccounts}
           selectedAccountIds={selectedAccountIds}
-        />
-
-        <StepProgressBar
-          currentStep={currentStep}
-          onStepChange={(step) => { if (!isPosting) setCurrentStep(step); }}
         />
 
         {editLoadError && (
@@ -1358,129 +1626,16 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           </div>
         )}
 
+        <ComposerComplianceBar
+          items={composerReadiness.complianceItems}
+          firstIncompletePlatform={composerReadiness.firstIncompletePlatform}
+          onOpenPlatform={openPlatformDrawer}
+        />
+
         <fieldset disabled={isPosting} className="contents">
-        {/* Step 1: Content */}
-        {currentStep === 1 && (
-          <div className="rounded-lg border border-border bg-card overflow-hidden animate-fade-in" style={{ boxShadow: "var(--shadow-card)" }}>
-            {/* Upload Media Section */}
-            <div className="p-5 sm:p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <Icon3D icon={ImagePlus} variant="violet" size="sm" />
-                  <div>
-                    <Label className="text-base font-semibold leading-tight text-foreground">
-                      {t("content.uploadMedia", "Upload Media")}
-                    </Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      {t("content.uploadMediaSubtitle", "Add images, videos or GIFs for your post")}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <GradientDivider tone="violet" />
-
-              <UploadMethodSelector
-                uploadMethod={uploadMethod}
-                setUploadMethod={setUploadMethod}
-                setSelectedAccountIds={setSelectedAccountIds}
-                connectedAccounts={connectedAccounts}
-                user={user}
-                setFiles={setFiles}
-                uploadFileToStorage={uploadFileToStorage}
-                currentFileCount={files.length}
-                isDragActive={isDragging}
-              />
-
-              <MediaUploadArea
-                uploadMethod={uploadMethod}
-                files={files}
-                isDragging={isDragging}
-                isUploading={isUploading}
-                selectedPlatforms={selectedPlatforms}
-                urlMediaType={urlMediaType}
-                setUrlMediaType={setUrlMediaType}
-                imageUrls={imageUrls}
-                setImageUrls={setImageUrls}
-                videoUrl={videoUrl}
-                setVideoUrl={setVideoUrl}
-                fileInputRef={fileInputRef}
-                onFileSelect={handleFileSelect}
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={handleDrop}
-                onRemoveFile={removeFile}
-                onOpenCropper={mediaEditors.openCropper}
-                onOpenCompressor={mediaEditors.openCompressor}
-                onImageCropRequest={mediaEditors.handleImageCropRequest}
-                onReorderFiles={setFiles}
-                mediaAnalysis={mediaAnalysis}
-                platformEligibility={platformEligibility}
-                allPlatforms={allPlatforms}
-              />
-
-              {mediaEditors.processingJobs.length > 0 && (
-                <ProcessingStatusPanel
-                  jobs={mediaEditors.processingJobs}
-                  onRetry={mediaEditors.onRetryJob}
-                  onDismiss={mediaEditors.onDismissJob}
-                  onClear={mediaEditors.onClearJobs}
-                />
-              )}
-            </div>
-
-            <Separator />
-
-            {/* Caption & Details Section */}
-            <div className="p-5 sm:p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <Icon3D icon={Type} variant="sky" size="sm" />
-                  <div>
-                    <Label className="text-base font-semibold leading-tight text-foreground">
-                      {t("content.captionDetails", "Caption & Details")}
-                    </Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      {t("content.captionDetailsSubtitle", "Write your post caption")}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <GradientDivider tone="sky" />
-
-              <CaptionSection
-                caption={caption}
-                setCaption={setCaption}
-                selectedPlatforms={selectedPlatforms}
-                aiModel={profile?.ai_model}
-                showSuccessToast={showSuccessToast}
-                unsplashAttribution={unsplashAttribution}
-                isAttributionValid={isAttributionValid}
-              />
-            </div>
-
-            {/* Card Footer */}
-            <div className="px-5 sm:px-6 py-4 border-t border-border flex justify-end bg-muted/40">
-              <Button onClick={() => setCurrentStep(2)} className="gap-2 shadow-md hover:shadow-lg transition-shadow">
-                {t("actions.nextSelectPlatforms", "Next: Select Platforms")}
-                <ArrowRight className="w-4 h-4" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* Step 2: Platforms */}
-        {currentStep === 2 && (
-          <div className="rounded-lg border border-border bg-card overflow-hidden animate-fade-in" style={{ boxShadow: "var(--shadow-card)" }}>
-            <div className="p-5 sm:p-6 space-y-4">
-              {files.length > 0 && (
-                <MediaSummaryBanner
-                  analysis={mediaAnalysis}
-                  eligibleCount={eligiblePlatforms.length}
-                  totalPlatforms={allPlatforms.length}
-                />
-              )}
+          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]">
+            {/* LEFT COLUMN: targets, content, caption */}
+            <div className="space-y-6">
               <AccountSelectionSidebar
                 availableAccounts={availableAccounts}
                 accountsByPlatform={accountsByPlatform}
@@ -1498,82 +1653,120 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 onClearFilter={() => setPlatformFilter([])}
                 platformEligibility={platformEligibility}
                 mediaAnalysis={mediaAnalysis}
+                targetPlatforms={composerTargetPlatforms}
+                activePlatforms={selectedPlatforms}
+                onTogglePlatform={handleTogglePlatform}
+                onConfigurePlatform={openPlatformDrawer}
+                platformMissing={missingByPlatform}
+                ineligibleTargetPlatforms={composerReadiness.ineligibleTargets}
               />
-            </div>
 
-            {/* Platform Settings */}
-            {selectedPlatforms.length > 0 && (
-              <>
-                <Separator />
-                <PlatformSettingsSection
-                  isOpen={platformSettingsOpen}
-                  onOpenChange={setPlatformSettingsOpen}
+              <section className="rounded-lg border border-border bg-card p-4 sm:p-5 space-y-4">
+                <h2 className="text-[10px] font-bold uppercase tracking-[0.06em] text-muted-foreground">
+                  {t("composer.content.title", "CONTENT & UPLOAD SOURCE")}
+                </h2>
+
+                <UploadMethodSelector
+                  uploadMethod={uploadMethod}
+                  setUploadMethod={setUploadMethod}
+                  setSelectedAccountIds={setSelectedAccountIds}
+                  connectedAccounts={connectedAccounts}
+                  isDragActive={isDragging}
+                />
+
+                <MediaUploadArea
                   uploadMethod={uploadMethod}
                   files={files}
-                  publishesAsReel={publishesAsReel}
-                  canHaveCover={canHaveCover}
-                  coverUploadCoordinator={coverUploadCoordinator}
-                  caption={caption}
-                  setCaption={setCaption}
-                  hasVideo={hasVideo}
-                  hasOnlyImages={hasOnlyImages}
+                  isDragging={isDragging}
+                  isUploading={isUploading}
                   selectedPlatforms={selectedPlatforms}
-                  selectedAccountIds={selectedAccountIds}
-                  connectedAccounts={connectedAccounts}
-                  platformSettings={platformSettings}
-                  tiktokSettingsState={tiktokSettingsState}
-                  onTiktokSettingsChange={handleTiktokSettingsChange}
-                  youtubeSettingsState={youtubeSettingsState}
-                  onYoutubeSettingsChange={handleYoutubeSettingsChange}
-                  youtubeThumbnails={youtubeThumbnails}
-                  musicCopyright={{
-                    isChecking: isCheckingMusic,
-                    result: musicCopyrightResult,
-                    checkMusicCopyright,
-                  }}
-                  isPosting={isPosting}
-                  scheduleEnabled={scheduleEnabled}
-                  toast={toast}
-                  supabase={supabase}
-                  flags={flags}
-                  onPost={handlePost}
-                   ineligiblePlatforms={isAdmin ? [] : platformEligibility.filter(e => !e.isEligible).map(e => e.platform)}
-                   hiddenPlatforms={hiddenPlatforms}
-                 />
-                {selectedPlatforms.includes("tiktok") && hasVideo && files.find(f => f.fileType === "video") && (
-                  <div className="p-5 sm:p-6">
-                    <TikTokForYouPreview
-                      caption={caption}
-                      mediaFile={files.find(f => f.fileType === "video") ? {
-                        previewUrl: files.find(f => f.fileType === "video")!.previewUrl,
-                        fileType: "video"
-                      } : undefined}
-                      username={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.platform_username || "your_account"}
-                      avatarUrl={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.avatar_url || undefined}
-                      soundName={platformSettings.tiktokTitle || t("preview.originalSound", "Original sound")}
+                  urlMediaType={urlMediaType}
+                  setUrlMediaType={setUrlMediaType}
+                  imageUrls={imageUrls}
+                  setImageUrls={setImageUrls}
+                  videoUrl={videoUrl}
+                  setVideoUrl={setVideoUrl}
+                  fileInputRef={fileInputRef}
+                  onFileSelect={handleFileSelect}
+                  onDragOver={handleDragOver}
+                  onDragLeave={handleDragLeave}
+                  onDrop={handleDrop}
+                  onRemoveFile={removeFile}
+                  onOpenCropper={mediaEditors.openCropper}
+                  onOpenCompressor={mediaEditors.openCompressor}
+                  onImageCropRequest={mediaEditors.handleImageCropRequest}
+                  onReorderFiles={setFiles}
+                  mediaAnalysis={mediaAnalysis}
+                  platformEligibility={platformEligibility}
+                  allPlatforms={allPlatforms}
+                  headerActions={
+                    <ComposerMediaActions
+                      setFiles={setFiles}
+                      uploadFileToStorage={uploadFileToStorage}
+                      user={user}
+                      currentFileCount={files.length}
                     />
-                  </div>
+                  }
+                />
+
+                <ComposerFormatBar
+                  value={activeFormat}
+                  onChange={handleFormatChange}
+                  disabled={isPosting}
+                />
+
+                {files.length > 0 && (
+                  <MediaSummaryBanner
+                    analysis={mediaAnalysis}
+                    eligibleCount={eligiblePlatforms.length}
+                    totalPlatforms={allPlatforms.length}
+                  />
                 )}
-              </>
-            )}
 
-            {/* Card Footer */}
-            <div className="px-5 sm:px-6 py-4 border-t border-border flex justify-between bg-muted/40">
-              <Button variant="outline" onClick={() => setCurrentStep(1)} className="gap-2 shadow-sm hover:shadow-md transition-shadow">
-                {t("common:back", "Back")}
-              </Button>
-              <Button onClick={() => setCurrentStep(3)} className="gap-2 shadow-md hover:shadow-lg transition-shadow">
-                {t("actions.nextReviewSchedule", "Next: Review & Schedule")}
-                <ArrowRight className="w-4 h-4" />
-              </Button>
+                {mediaEditors.processingJobs.length > 0 && (
+                  <ProcessingStatusPanel
+                    jobs={mediaEditors.processingJobs}
+                    onRetry={mediaEditors.onRetryJob}
+                    onDismiss={mediaEditors.onDismissJob}
+                    onClear={mediaEditors.onClearJobs}
+                  />
+                )}
+              </section>
+
+              <section className="rounded-lg border border-border bg-card p-4 sm:p-5 space-y-4">
+                <h2 className="text-[10px] font-bold uppercase tracking-[0.06em] text-muted-foreground">
+                  {t("composer.caption.title", "CAPTION WORKBENCH (MASTER OR OVERRIDE)")}
+                </h2>
+                <ComposerCaptionWorkbench
+                  masterCaption={caption}
+                  setMasterCaption={setCaption}
+                  copyOverrides={copyOverrides}
+                  onOverrideChange={handleCopyOverrideChange}
+                  copyDescriptors={composerReadiness.copyDescriptors}
+                  activePlatform={activeCopyPlatform}
+                  onActivePlatformChange={setActiveCopyPlatform}
+                  selectedPlatforms={selectedPlatforms}
+                  aiModel={profile?.ai_model}
+                  showSuccessToast={showSuccessToast}
+                  unsplashAttribution={unsplashAttribution}
+                  isAttributionValid={isAttributionValid}
+                />
+              </section>
             </div>
-          </div>
-        )}
 
-        {/* Step 3: Schedule & Publish */}
-        {currentStep === 3 && (
-          <div className="rounded-lg border border-border bg-card overflow-hidden animate-fade-in" style={{ boxShadow: "var(--shadow-card)" }}>
-            <div className="p-5 sm:p-6">
+            {/* RIGHT RAIL: preview and schedule */}
+            <div className="space-y-4 lg:sticky lg:top-6">
+              <ComposerPreviewCard
+                selectedPlatforms={selectedPlatforms}
+                previewPlatform={effectivePreviewPlatform}
+                onPreviewPlatformChange={setPreviewPlatform}
+                caption={previewCaption}
+                isOverride={previewIsOverride}
+                mediaFiles={previewMediaFiles}
+                username={profile?.full_name || connectedAccounts[0]?.platform_username || t("actions.defaultAccount", "Your Account")}
+                platformIdentities={previewIdentitiesByPlatform}
+              />
+
               <SchedulingSection
                 isOpen={schedulingOpen}
                 onOpenChange={setSchedulingOpen}
@@ -1590,45 +1783,103 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                 <p
                   role="status"
                   data-testid="post-quota-hint"
-                  className="mt-3 rounded-md border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  className="rounded-md border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
                 >
                   {formatQuotaHint()}
                 </p>
               )}
             </div>
+          </div>
+        </fieldset>
 
-            {/* Card Footer with Post Actions */}
-            <div className="px-5 sm:px-6 pb-5">
-              <PostActions
-                isPosting={isPosting}
-                isUploading={isUploading}
-                hasCharacterError={hasCharacterError}
-                selectedAccountIds={selectedAccountIds}
-                scheduleEnabled={scheduleEnabled}
-                scheduledAt={scheduledAt}
-                selectedPlatforms={selectedPlatforms}
+        <ComposerReadinessDock
+          checklist={composerReadiness.checklist}
+          quotaLooksFull={quotaDayLooksFull(postQuota)}
+          onOpenPlatform={openPlatformDrawer}
+          onDiscard={onStartNewPost}
+          discardDisabled={isPosting}
+          actions={
+            <PostActions
+              docked
+              isPosting={isPosting}
+              isUploading={isUploading}
+              hasCharacterError={hasCharacterError}
+              selectedAccountIds={selectedAccountIds}
+              scheduleEnabled={scheduleEnabled}
+              scheduledAt={scheduledAt}
+              selectedPlatforms={selectedPlatforms}
+              caption={caption}
+              mediaFiles={previewMediaFiles}
+              username={profile?.full_name || connectedAccounts[0]?.platform_username || t("actions.defaultAccount", "Your Account")}
+              platformIdentities={previewIdentitiesByPlatform}
+              previewOpen={previewOpen}
+              setPreviewOpen={setPreviewOpen}
+              onPost={handlePost}
+              hasAttributionError={hasUnsplashImages && !isAttributionValid}
+            />
+          }
+        />
+
+        <PlatformSettingsDrawer
+          open={drawerOpen}
+          onOpenChange={setDrawerOpen}
+          activePlatform={drawerPlatform}
+          onPlatformChange={setDrawerPlatform}
+          platforms={drawerPlatforms}
+          missingByPlatform={missingByPlatform}
+        >
+          <PlatformSettingsSection
+            isOpen={platformSettingsOpen}
+            onOpenChange={setPlatformSettingsOpen}
+            uploadMethod={uploadMethod}
+            files={files}
+            publishesAsReel={publishesAsReel}
+            canHaveCover={canHaveCover}
+            coverUploadCoordinator={coverUploadCoordinator}
+            caption={caption}
+            setCaption={setCaption}
+            hasVideo={hasVideo}
+            hasOnlyImages={hasOnlyImages}
+            selectedPlatforms={selectedPlatforms}
+            selectedAccountIds={selectedAccountIds}
+            connectedAccounts={connectedAccounts}
+            platformSettings={platformSettings}
+            tiktokSettingsState={tiktokSettingsState}
+            onTiktokSettingsChange={handleTiktokSettingsChange}
+            youtubeSettingsState={youtubeSettingsState}
+            onYoutubeSettingsChange={handleYoutubeSettingsChange}
+            youtubeThumbnails={youtubeThumbnails}
+            musicCopyright={{
+              isChecking: isCheckingMusic,
+              result: musicCopyrightResult,
+              checkMusicCopyright,
+            }}
+            isPosting={isPosting}
+            scheduleEnabled={scheduleEnabled}
+            toast={toast}
+            supabase={supabase}
+            flags={flags}
+            onPost={handlePost}
+            ineligiblePlatforms={isAdmin ? [] : platformEligibility.filter(e => !e.isEligible).map(e => e.platform)}
+            hiddenPlatforms={hiddenPlatforms}
+            activeTab={drawerPlatform}
+            onTabChange={setDrawerPlatform}
+          />
+          {selectedPlatforms.includes("tiktok") && hasVideo && files.find(f => f.fileType === "video") && (
+            <div className="mt-4">
+              <TikTokForYouPreview
                 caption={caption}
-                mediaFiles={files.map((f) => ({
-                  previewUrl: f.previewUrl,
-                  fileType: f.fileType,
-                  mediaSource: f.mediaSource,
-                  photographerName: f.photographerName,
-                  photographerUrl: f.photographerUrl,
-                  unsplashUrl: f.unsplashUrl,
-                }))}
-                username={profile?.full_name || connectedAccounts[0]?.platform_username || t("actions.defaultAccount", "Your Account")}
-                platformIdentities={previewIdentitiesByPlatform}
-                previewOpen={previewOpen}
-                setPreviewOpen={setPreviewOpen}
-                onPost={handlePost}
-                onBack={() => setCurrentStep(2)}
-                hasAttributionError={hasUnsplashImages && !isAttributionValid}
+                mediaFile={{
+                  previewUrl: files.find(f => f.fileType === "video")!.previewUrl,
+                  fileType: "video"
+                }}
+                username={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.platform_username || "your_account"}
+                avatarUrl={connectedAccounts.find(a => a.platform === "tiktok" && selectedAccountIds.includes(a.id))?.avatar_url || undefined}
+                soundName={platformSettings.tiktokTitle || t("preview.originalSound", "Original sound")}
               />
             </div>
-          </div>
-        )}
-
-        </fieldset>
+          )}
+        </PlatformSettingsDrawer>
 
         {/* Media Editor Dialogs */}
         <MediaEditorDialogs

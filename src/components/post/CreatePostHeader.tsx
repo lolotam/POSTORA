@@ -1,17 +1,9 @@
-import React from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Trash2 } from "lucide-react";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { PostStep } from "./StepProgressBar";
 import { Platform } from "@/lib/types";
-import { PlatformIcon } from "@/components/PlatformIcon";
-import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
-import { motion, AnimatePresence } from "framer-motion";
+import { cn } from "@/lib/utils";
 
 interface ConnectedAccount {
   id: string;
@@ -23,7 +15,6 @@ interface ConnectedAccount {
 
 interface CreatePostHeaderProps {
   title?: string;
-  currentStep?: PostStep;
   onDiscardDraft?: () => void;
   hasDraft?: boolean;
   selectedPlatforms?: Platform[];
@@ -31,9 +22,18 @@ interface CreatePostHeaderProps {
   selectedAccountIds?: string[];
 }
 
+/** The sections of Postora the composer sits in. */
+const SUB_NAV: string[] = ["/calendar", "/post", "/history", "/media", "/scheduled"];
+
+/**
+ * The header of the single-page composer.
+ *
+ * One page instead of three steps, so the header carries the summary of the
+ * post instead of the step indicator, and the sections of Postora the
+ * creator can jump to.
+ */
 export function CreatePostHeader({
   title,
-  currentStep = 1,
   onDiscardDraft,
   hasDraft = false,
   selectedPlatforms = [],
@@ -42,140 +42,86 @@ export function CreatePostHeader({
 }: CreatePostHeaderProps) {
   const { t } = useTranslation("post");
 
-  const stepDescriptions: Record<PostStep, string> = {
-    1: t("header.step1Desc", "Add your media and write your caption"),
-    2: t("header.step2Desc", "Choose which accounts to publish to"),
-    3: t("header.step3Desc", "Set your schedule and publish"),
-  };
+  const displayTitle = title ?? t("composer.title", "Composer \u2014 Create New Post");
 
-  const displayTitle = title ?? t("header.title", "Create New Post");
+  const navLabel = (to: string): string => {
+    switch (to) {
+      case "/calendar":
+        return t("composer.nav.calendar", "Calendar");
+      case "/post":
+        return t("composer.nav.composer", "Composer");
+      case "/history":
+        return t("composer.nav.history", "History");
+      case "/media":
+        return t("composer.nav.mediaLibrary", "Media Library");
+      case "/scheduled":
+        return t("composer.nav.scheduled", "Scheduled");
+      default:
+        return to;
+    }
+  };
   const uniquePlatforms = Array.from(new Set(selectedPlatforms));
-
-  const getAccountsForPlatform = (platform: Platform) => {
-    return connectedAccounts.filter(
-      (acc) =>
-        acc.platform === platform &&
-        selectedAccountIds.includes(acc.id)
-    );
-  };
-
-  const selectedAccounts = connectedAccounts.filter((acc) =>
-    selectedAccountIds.includes(acc.id)
-  );
-
-  const showPlatformIcons = currentStep >= 2 && uniquePlatforms.length > 0;
+  const selectedAccountCount = connectedAccounts.filter((account) =>
+    selectedAccountIds.includes(account.id)
+  ).length;
 
   return (
-    <div className="relative text-center py-4">
-      <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
-        {displayTitle}
-      </h1>
-      <p className="text-muted-foreground mt-1 text-sm">
-        {t("header.stepIndicator", "Step {{step}}: {{description}}", {
-          step: currentStep,
-          description: stepDescriptions[currentStep],
-        })}
-      </p>
-
-      <AnimatePresence>
-        {showPlatformIcons && (
-          <motion.div
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.25 }}
-            className="flex flex-col items-center gap-2 mt-3"
-          >
-            <div className="flex items-start justify-center gap-3 flex-wrap">
-              {uniquePlatforms.map((platform, index) => {
-                const accounts = getAccountsForPlatform(platform);
-                const username =
-                  accounts[0]?.platform_username ||
-                  accounts[0]?.platformUsername ||
-                  platform;
-
-                return (
-                  <React.Fragment key={platform}>
-                    <div className="flex flex-col items-center gap-1.5">
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <motion.div
-                            initial={{ scale: 0 }}
-                            animate={{ scale: 1 }}
-                            transition={{ type: "spring", stiffness: 400, damping: 20 }}
-                            className="flex items-center justify-center w-8 h-8 rounded-lg bg-muted border border-border"
-                          >
-                            <PlatformIcon platform={platform} size="sm" />
-                          </motion.div>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          <p className="text-xs">@{username}</p>
-                        </TooltipContent>
-                      </Tooltip>
-                      <div className="flex items-center gap-1">
-                        {accounts.map((account) => {
-                          const accUsername =
-                            account.platform_username ||
-                            account.platformUsername ||
-                            account.platform;
-                          const initial = (accUsername || "?")[0].toUpperCase();
-                          return (
-                            <Tooltip key={account.id}>
-                              <TooltipTrigger asChild>
-                                <motion.div
-                                  initial={{ scale: 0 }}
-                                  animate={{ scale: 1 }}
-                                  transition={{ type: "spring", stiffness: 400, damping: 20 }}
-                                >
-                                  <Avatar className="w-7 h-7 border border-border">
-                                    {account.avatar_url ? (
-                                      <AvatarImage src={account.avatar_url} alt={accUsername} />
-                                    ) : null}
-                                    <AvatarFallback className="text-[10px] bg-muted text-muted-foreground">
-                                      {initial}
-                                    </AvatarFallback>
-                                  </Avatar>
-                                </motion.div>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                <p className="text-xs">@{accUsername}</p>
-                              </TooltipContent>
-                            </Tooltip>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    {index < uniquePlatforms.length - 1 && (
-                      <div className="w-px h-10 bg-border self-stretch" />
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {hasDraft && onDiscardDraft && (
-        <div className="absolute end-0 top-1/2 -translate-y-1/2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={onDiscardDraft}
-                className="gap-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span className="hidden sm:inline">{t("header.discard", "Discard")}</span>
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              <p>{t("header.discardTooltip", "Clear all saved content and start fresh")}</p>
-            </TooltipContent>
-          </Tooltip>
+    <header className="rounded-xl border border-border bg-card p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
+            {displayTitle}
+          </h1>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {t("composer.subtitle", "One workspace for your media, your copy, your platforms and your schedule.")}
+          </p>
         </div>
-      )}
-    </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            data-testid="composer-header-summary"
+            className="rounded-full border border-border bg-muted px-3 py-1 text-[11px] font-semibold text-foreground"
+          >
+            {t("composer.summary", "{{accounts}} accounts \u00b7 {{platforms}} platforms", {
+              accounts: selectedAccountCount,
+              platforms: uniquePlatforms.length,
+            })}
+          </span>
+          {hasDraft && onDiscardDraft && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onDiscardDraft}
+              className="gap-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+            >
+              <Trash2 className="h-4 w-4" />
+              {t("composer.discardDraft", "Discard Draft")}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <nav aria-label={t("composer.nav.label", "Postora section navigation")} className="mt-3 flex items-center gap-1 overflow-x-auto border-t border-border pt-2">
+        {SUB_NAV.map((target) => {
+          const isActive = target === "/post";
+          return (
+            <Link
+              key={target}
+              to={target}
+              aria-current={isActive ? "page" : undefined}
+              className={cn(
+                "whitespace-nowrap border-b-2 px-2.5 py-1 text-xs font-medium transition-colors",
+                isActive
+                  ? "border-foreground font-semibold text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {navLabel(target)}
+            </Link>
+          );
+        })}
+      </nav>
+    </header>
   );
 }

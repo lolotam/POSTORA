@@ -57,26 +57,50 @@ vi.mock("@/components/post/AccountSelectionSidebar", () => ({
 vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () => null }));
 vi.mock("@/components/post/UploadMethodSelector", () => ({
   UploadMethodSelector: ({
-    setFiles,
     setUploadMethod,
   }: {
-    setFiles: React.Dispatch<React.SetStateAction<Array<Record<string, unknown>>>>;
     setUploadMethod?: (method: "local" | "url" | "text") => void;
   }) => (
+    <button type="button" onClick={() => setUploadMethod?.("url")}>
+      Switch to URL method
+    </button>
+  ),
+}));
+vi.mock("@/components/post/MediaUploadArea", () => ({
+  MediaUploadArea: ({
+    uploadMethod,
+    imageUrls,
+    setImageUrls,
+    onReorderFiles,
+  }: {
+    uploadMethod: string;
+    imageUrls: string;
+    setImageUrls: (urls: string) => void;
+    onReorderFiles: React.Dispatch<React.SetStateAction<Array<Record<string, unknown>>>>;
+  }) => (
     <>
+      {uploadMethod === "url" && (
+        <textarea
+          placeholder="Enter image URLs (one per line, max 10)"
+          value={imageUrls}
+          onChange={(event) => setImageUrls(event.target.value)}
+        />
+      )}
       <button
         type="button"
         onClick={() =>
-          setFiles([{
-            id: "video-a",
-            file: new File([], "a.mp4"),
-            previewUrl: "https://cdn.example.com/a.mp4",
-            fileType: "video",
-            uploadProgress: 100,
-            uploaded: true,
-            storagePath: "media-a",
-            cloudinaryUrl: "https://cdn.example.com/a.mp4",
-          }])
+          onReorderFiles([
+            {
+              id: "video-a",
+              file: new File([], "a.mp4"),
+              previewUrl: "https://cdn.example.com/a.mp4",
+              fileType: "video",
+              uploadProgress: 100,
+              uploaded: true,
+              storagePath: "media-a",
+              cloudinaryUrl: "https://cdn.example.com/a.mp4",
+            },
+          ])
         }
       >
         Select Video A
@@ -84,28 +108,33 @@ vi.mock("@/components/post/UploadMethodSelector", () => ({
       <button
         type="button"
         onClick={() =>
-          setFiles([{
-            id: "video-b",
-            file: new File([], "b.mp4"),
-            previewUrl: "https://cdn.example.com/b.mp4",
-            fileType: "video",
-            uploadProgress: 100,
-            uploaded: true,
-            storagePath: "media-b",
-            cloudinaryUrl: "https://cdn.example.com/b.mp4",
-          }])
+          onReorderFiles([
+            {
+              id: "video-b",
+              file: new File([], "b.mp4"),
+              previewUrl: "https://cdn.example.com/b.mp4",
+              fileType: "video",
+              uploadProgress: 100,
+              uploaded: true,
+              storagePath: "media-b",
+              cloudinaryUrl: "https://cdn.example.com/b.mp4",
+            },
+          ])
         }
       >
         Select Video B
-      </button>
-      <button type="button" onClick={() => setUploadMethod?.("url")}>
-        Switch to URL method
       </button>
     </>
   ),
 }));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
+// The platform settings live in the drawer now. The drawer is a thin shell
+// around them, so the test renders the settings directly and keeps driving
+// the cover coordinator from there.
+vi.mock("@/components/post/PlatformSettingsDrawer", () => ({
+  PlatformSettingsDrawer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+}));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 
 // The cover lives in the platform settings: the test drives it from here.
@@ -186,7 +215,6 @@ function wrapper(initialEntry: string) {
 }
 
 async function chooseAccount(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
   await user.click(screen.getByRole("button", { name: "Choose account" }));
 }
 
@@ -210,7 +238,6 @@ describe("the Reel cover in the composer", () => {
     await chooseAccount(user);
 
     await user.click(screen.getByRole("button", { name: "Start cover upload" }));
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     // The submission is refused before anything is saved: the cover would
@@ -231,7 +258,6 @@ describe("the Reel cover in the composer", () => {
 
     // The cover belongs to the post being edited, so it survives the switch.
     await waitFor(() => expect(screen.getByDisplayValue("Scheduled reel")).toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );
@@ -262,8 +288,6 @@ describe("the Reel cover in the composer", () => {
     await user.click(screen.getByRole("button", { name: "Invalidate cover upload" }));
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(false);
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.inserts).toHaveLength(1));
   });
@@ -276,10 +300,7 @@ describe("the Reel cover in the composer", () => {
 
     await user.click(screen.getByRole("button", { name: "Set cover URL" }));
     expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
-
-    await user.click(screen.getByRole("button", { name: "Back" }));
     await user.click(screen.getByRole("button", { name: "Select Video B" }));
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
 
     await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
   });
@@ -301,7 +322,6 @@ describe("the Reel cover in the composer", () => {
     render(<CreatePost />, { wrapper: wrapper("/post?edit=post-video-1") });
 
     await waitFor(() => expect(screen.getByDisplayValue("Scheduled video reel")).toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );
@@ -318,13 +338,9 @@ describe("the Reel cover in the composer", () => {
     await user.click(screen.getByRole("button", { name: "Start cover upload" }));
     await user.click(screen.getByRole("button", { name: "Set cover URL" }));
     expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
-
-    await user.click(screen.getByRole("button", { name: "Back" }));
     await user.click(screen.getByRole("button", { name: "Switch to URL method" }));
     const imageUrlsInput = screen.getByPlaceholderText(/Enter image URLs/i);
     await user.type(imageUrlsInput, "https://cdn.example.com/extra.jpg");
-
-    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
 
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
@@ -343,11 +359,8 @@ describe("the Reel cover in the composer", () => {
     await user.click(screen.getByRole("button", { name: "Start cover upload" }));
 
     // Ordinary Step 2 -> Step 3 -> Step 2 navigation must keep the in-flight upload alive.
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.inserts).toHaveLength(0));
-
-    await user.click(screen.getByRole("button", { name: "Back" }));
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(true);
 
@@ -360,8 +373,6 @@ describe("the Reel cover in the composer", () => {
 
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(false);
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.inserts).toHaveLength(1));
   });
@@ -391,8 +402,6 @@ describe("the Reel cover in the composer", () => {
 
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(false);
-
-    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(fixture.inserts).toHaveLength(1));
   });
