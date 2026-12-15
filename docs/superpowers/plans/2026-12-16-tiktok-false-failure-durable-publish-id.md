@@ -108,7 +108,7 @@ Recorded right after `video/init` answers, before the first `PUT`:
 | Clock | The worker's. | The database's. |
 | Cost | No schema risk. | Three new functions. No existing function, table or policy changes. Heavy migration gates apply. |
 
-**Why M.** The deciding question is whether a second dispatch can be admitted while the row is pending. Both claims refuse a `processing` post (`claim_post_processing` admits only `pending`/`scheduled`, `claim_post_action_processing` only `failed`/`completed`; both in `20261209100000…`). But a parent can leave `processing` without the worker: the owner may update the row, and `process-post` itself stops a fan-out when it finds the parent "canceled, superseded, or content changed" (`index.ts:5252-5255`). A worker that is still alive (up to 150 s) would then record and upload for a claim that no longer exists, while a new claim uploads the same video. Only a fence inside the insert closes that. It is also what `AGENTS.md` rule 1 asks for: the service role bypasses RLS, so the ownership and attempt checks belong in the SQL, not in the caller.
+**Why M.** The deciding question is whether a second dispatch can be admitted while the row is pending. Both claims refuse a `processing` post (`claim_post_processing` admits only `pending`/`scheduled`, `claim_post_action_processing` only `failed`/`completed`; both in `20261209100000…`). But a parent can leave `processing` without the worker. `process-post` itself expects it: it stops a fan-out when it finds the parent "canceled, superseded, or content changed" (`index.ts:5254`). A browser is refused only while the public guard switch is on (R6), and service-role writers are not refused at all. A worker that is still alive (up to 150 s) would then record and upload for a claim that no longer exists, while a new claim uploads the same video. Only a fence inside the insert closes that. It is also what `AGENTS.md` rule 1 asks for: the service role bypasses RLS, so the ownership and attempt checks belong in the SQL, not in the caller.
 
 Option R remains valid as a fallback if the debate rejects the migration. Its residual risks are the unfenced window above and a second row after a lost acknowledgement. **This is debate item D1.**
 
@@ -135,11 +135,16 @@ The generated database types are updated in the same change (ARCHITECTURE §23).
 New order. Steps marked *new* are the change; the rest is today's code.
 
 1. Creator checks, download, chunk plan: unchanged.
-2. *New, before init:* read the TikTok rows of this post and account. A failed read refuses the destination before any provider call (a failed read must not look like an empty one, `AGENTS.md` rule 3). A row that is `pending` or `uncertain` from an **earlier** attempt refuses this destination with a new failed row that carries `publish_outcome: 'uncertain'` and points at the earlier row, through the existing `error.responseData` path (`index.ts:5418`, `:5517`). The earlier row keeps being reconciled on its own. This read is only an early exit; the function of §4.2 is the authority.
+2. *New, before init:* read the TikTok rows of this post and account. A failed read refuses the destination before any provider call (a failed read must not look like an empty one, `AGENTS.md` rule 3). No second row is ever written for a destination that already has an attempt:
+   - an earlier row that is still `pending` is **adopted**: the worker makes no provider call and returns `pendingContinuation` with that row's id, so the run reports the destination as still pending and the row keeps being reconciled;
+   - an earlier row that was closed as `uncertain` stops the destination with an error marked `selfWroteRows: true`, so the catch writes nothing (`index.ts:5408-5410`). The stored row already says what is known. The retry gates refuse this case before the worker starts (§3); this is the second line of defence.
+
+   This read is only an early exit; the function of §4.2 is the authority.
 3. `video/init`: unchanged, except that the log line prints the error code and whether a publish id came back, not the whole answer. Today `index.ts:11693` logs the full init answer, which contains the signed upload URL (ARCHITECTURE §17).
 4. *New:* record the attempt (§4.2). On a transport error, call once more; the call is idempotent. If it still fails, or answers `recorded: false`, stop before the upload:
    - `attempt_changed`: throw `TIKTOK_ATTEMPT_SUPERSEDED`. Nothing was uploaded.
-   - `attempt_open` / `outcome_protected`: as step 2.
+   - `attempt_open`: adopt the returned row, as in step 2. Nothing was uploaded, and the unused init expires on TikTok's side.
+   - `outcome_protected`: stop as in step 2, with no new row.
    - unknown commit state: throw with `selfWroteRows: true` so the catch writes no second row. If the row did commit, the recovery pass drains it; if it did not, the sweep fails the post as safe to retry, which is true.
 5. Review posts: `recordReviewPublishId` still runs, first, exactly as today. The attempt row is recorded for review posts too (debate item D3).
 6. Upload chunks. A failure is classified by §4.4.
@@ -232,7 +237,7 @@ Not touched: `tiktok-webhook`, `tiktok-check-status`, `tiktok-review`, `tiktok-d
 
 Every case asserts three things where they apply: the number of TikTok rows for the destination (always one), the parent status, and exactly one final notification.
 
-**CI gap found while planning.** `tiktok-webhook/handler.test.ts`, `_shared/tiktokPublishOutcome.test.ts` and `tiktok-review/statusRefresh.test.ts` are not named in `ci.yml` (the only TikTok entries are `tiktok-review/errors.ts` and its test, `ci.yml:389`, `:396`), and the suites there are enumerated, not globbed. They do not run today. Add all three, and every new `_shared` or `reconcile-deferred-publishes` suite, to the step "Typecheck and test process-post" (`ci.yml:542-548`). Files under `process-post/` are discovered by that step already.
+**CI gap found while planning.** `tiktok-webhook/handler.test.ts`, `_shared/tiktokPublishOutcome.test.ts` and `tiktok-review/statusRefresh.test.ts` are not named in `ci.yml` (the only TikTok entries are `tiktok-review/errors.ts` and its test, `ci.yml:389`, `:396`), and the suites there are enumerated, not globbed. They do not run today: every `deno test` line of `ci.yml` was read, the other workflow (`owner-analytics-local.yml`) has no TikTok entry, and no step passes `_shared/`, `tiktok-webhook/` or `tiktok-review/` as a directory. Register them as follows. Files under `process-post/` are discovered by "Typecheck and test process-post" (`ci.yml:542-548`) already. `handler.test.ts` and `tiktokPublishOutcome.test.ts` import `esm.sh`, so they join that step, which has an import map. The recovery suite joins `run.test.ts` in "Test deferred publishing and Threads carousel recovery" (`ci.yml:337-345`), which runs with `--no-config --no-lock`; the recovery use case therefore takes its collaborators as ports and imports nothing remote, as `run.ts` does. `statusRefresh.test.ts` has only local imports and joins the step at `ci.yml:391-397` beside `tiktok-review/errors.test.ts`.
 
 | # | Case | Suite | CI step |
 |---|---|---|---|
@@ -247,17 +252,18 @@ Every case asserts three things where they apply: the number of TikTok rows for 
 | T9 | A chunk before the last fails: same row `failed`. | same | process-post |
 | T10 | Status `FAILED`: same row `failed` with TikTok's reason. | same | process-post |
 | T11 | Status answers `access_token_invalid`: row stays pending. | same | process-post |
-| T12 | Earlier pending row for the destination: **zero init calls**, the earlier row untouched. | same | process-post |
-| T13 | Worker dies after the upload (row pending, nothing else): the recovery pass settles from the status endpoint. | `tiktokPublishRecovery.test.ts` | process-post (registered) |
+| T12 | Earlier pending row for the destination: **zero init calls, zero new rows**, the earlier row untouched and handed over as the pending row of this run. Earlier uncertain row: zero init calls, zero new rows. `attempt_open` after init: zero `PUT` calls, zero new rows. | same | process-post |
+| T13 | Worker dies after the upload (row pending, nothing else): the recovery pass settles from the status endpoint. | `tiktokPublishRecovery.test.ts` | deferred publishing (`ci.yml:337`, registered) |
 | T14 | Recovery order: replay events first; a stored `complete` event settles with no status call. | same | same |
 | T15 | Recovery backoff, lease expiry and re-claim; a pass that crashes loses nothing. | same + pgTAP | same, Postgres |
 | T16 | Horizon: uncertain close; `post_retry_block_reason` answers `publish_outcome_protected`. | same + pgTAP | same, Postgres |
 | T17 | `record_tiktok_publish_attempt`: cross-owner pairing refused, non-TikTok account refused, `attempt_changed`, `attempt_open`, `outcome_protected`, replay. No grant to `anon` or `authenticated`. | `supabase/tests/tiktok_publish_attempts.sql` | Postgres harness (`ci.yml:1134`) |
 | T18 | `claim_tiktok_publish_checks` skips rows without `tiktok_attempt`, rows with a `deferred` key, leased rows, and rows whose account changed owner. | same | Postgres harness |
 | T19 | `claim_deferred_publishes` never returns a TikTok attempt row. | same | Postgres harness |
+| T26 | **The path every Deno case fakes, proved in SQL:** a parent restored to `processing` with one pending attempt row and one settled sibling; `partner_settle_platform_post` alone on the attempt row. The parent becomes `completed`, the notification candidate is readied exactly once, and a second settle call answers `already terminal` and readies nothing. Same for a `failed` settle with the uncertain marker. | `supabase/tests/tiktok_publish_attempts.sql` | Postgres harness |
 | T20 | Multi-platform post: Facebook succeeds, TikTok pending. Parent stays `processing`, no final notice; after the webhook, `completed` and one notice. | `process-post/claimAndTikTokFanout.test.ts` | process-post |
 | T21 | Restore race: the row settles between step 8 and the restore; the parent ends `completed`. | same | process-post |
-| T22 | **Review flow unchanged:** `tiktokReview.test.ts` and `tiktok-review/statusRefresh.test.ts` stay green; one added case shows a pending attempt row is refreshed and that reopen is still refused; `supabase/tests/tiktok_review_lifecycle.sql` stays green. | existing | process-post (`statusRefresh.test.ts` newly registered), Postgres |
+| T22 | **Review flow unchanged:** `tiktokReview.test.ts` and `tiktok-review/statusRefresh.test.ts` stay green; one added case shows a pending attempt row is refreshed and that reopen is still refused; `supabase/tests/tiktok_review_lifecycle.sql` stays green. | existing | process-post, `ci.yml:391` (`statusRefresh.test.ts` newly registered), Postgres |
 | T23 | **Legacy pending row** (publish id, no `tiktok_attempt`): the webhook still settles it; the recovery pass never claims it. | handler test + pgTAP | process-post, Postgres |
 | T24 | The init log contains no upload URL. | `tiktokPublishAttempt.test.ts` | process-post |
 | T25 | Allowlist-dropped TikTok destinations and the daily cap behave as before. | `claimAndTikTokFanout.test.ts` (existing) | process-post |
@@ -270,7 +276,9 @@ Order matters, and the runbook is explicit: a merge to `main` deploys the edge f
 
 1. Database snapshot, receipt kept (Heavy rule).
 2. Apply the migration. It is inert: nothing calls the new functions yet, and no existing object changes.
-3. Merge. One PR, two commits in this order: the settler (recovery pass, tests, CI registration), then the producer (`process-post`). The settler alone is inert too, because no row carries `tiktok_attempt` until the producer runs.
+3. Merge **two PRs**, not one. `main` is squash-merged (every recent commit is a single `(#NNN)` commit; the last merge commit is #477), so two commits inside one PR would deploy together and could not be reverted apart.
+   - **PR A, settler:** the migration, its pgTAP suite, the recovery pass, its tests and the CI registration. It contains the migration, so it merges on Waleed's card. It is inert: no row carries `tiktok_attempt` until the producer runs. Confirm one clean cron run of `reconcile-deferred-publishes` in `system_logs` before PR B.
+   - **PR B, producer:** `process-post` only. Heavy without a migration.
 4. Watch for one day: `system_logs` rows of the recovery pass, the count of pending TikTok rows with `tiktok_attempt` older than 30 minutes (expected near zero), unapplied `tiktok_webhook_events` (expected to fall), and any `tiktok_outcome_conflict`.
 5. Verify with one real private (`SELF_ONLY`) post on the owner's test account. This is the first provider call of the whole task and it is the manager's step.
 
@@ -278,8 +286,8 @@ Order matters, and the runbook is explicit: a merge to `main` deploys the edge f
 
 ## 8. Rollback
 
-- **Producer only.** Revert the second commit. New posts go back to today's behaviour. The settler stays, so rows the producer already created keep draining through the recovery pass and the webhook. This is the default rollback.
-- **Everything.** Revert both commits. Rows already created still settle from the webhook, because the reverted code matches on `tiktok_publish_id` too. Rows whose webhook is lost stay pending, and their posts stay in `processing`; the operator lists them by `response_data ? 'tiktok_attempt'` and closes them by hand through `partner_settle_platform_post`.
+- **Producer only.** Revert PR B. New posts go back to today's behaviour. The settler stays, so rows the producer already created keep draining through the recovery pass and the webhook. This is the default rollback.
+- **Everything.** Revert PR B, then PR A's function files (not its migration). Rows already created still settle from the webhook, because the reverted code matches on `tiktok_publish_id` too. Rows whose webhook is lost stay pending, and their posts stay in `processing`; the operator lists them by `response_data ? 'tiktok_attempt'` and closes them by hand through `partner_settle_platform_post`.
 - **Migration.** Leave it in place. Unused functions do nothing. Dropping them is a later, separate migration, only once no pending row carries `tiktok_attempt`.
 - **Pause the recovery pass without a deploy.** Not available in this design. If the debate wants a switch, it is an `app_settings` key read by the port (debate item D8).
 
@@ -291,8 +299,8 @@ Order matters, and the runbook is explicit: a merge to `main` deploys the edge f
 | R2 | A provider-side stall keeps a post in `processing` for up to 24 hours. | Horizon and backoff are constants in one place. **D6.** |
 | R3 | The uncertain close is a visible failure for a post that may be live, and a late webhook cannot repair it. | D2. The row keeps the publish id, so the operator can settle it. |
 | R4 | `process-post/index.ts` is 13,629 lines and legacy-critical. A reordered `postToTikTok` can disturb neighbours. | New logic in its own module; the diff in `index.ts` is mostly removals; T20, T25 and the existing fan-out suite. |
-| R5 | Review flow regressions. Database triggers that follow `platform_posts` for review submissions were not traced in this plan. | T22. The implementer reads `20261002150000…` and `20261003120000…` for triggers on `platform_posts` before coding. **D3.** |
-| R6 | The fence assumes a parent can leave `processing` through an owner update. The update policy and triggers on `posts` were not fully traced. | If the debate shows the parent cannot move, Option R is enough (D1). |
+| R5 | Review flow regressions. | Traced: the only triggers on `platform_posts` are two delete guards (`20261003120000…:360-366` for TikTok, `20261118200000…:94-99` for YouTube) and the Instagram story enqueue (`20261108160000…:100`). None reacts to a new pending TikTok row, and a browser can no longer insert or update these rows (`20261209100000…:2922-2924`). The review side reads the row, it is not driven by a trigger. A pending attempt row makes `tiktok_review_post_in_flight` true earlier (before the upload instead of after it), so a review post cannot be deleted during the upload; that is the intended lock. T22. **D3.** |
+| R6 | How a parent leaves `processing` while its worker is alive. Traced: with the public guard on, a browser cannot (`posts_guard_public_write`, `20261209100000…:1366-1387`: a status may only move between `pending` and `scheduled`, and a post being published cannot be changed). The guard is a rollout switch (`app_settings.post_quota_rollout`, `post_public_guard_enabled`), and its production value was not read, because no production call was allowed. With the guard off the owner's update policy applies, and `trg_posts_invalidate_rollup` exists for exactly that owner cancellation (`20261117120000…:28-58`). Service-role writers (the stale sweep, `restoreUnpublishedClaim`, the API edit and cancel routes) were not all traced. | The fence in §4.2 covers every writer, whatever the switch says. If the debate accepts the guard as permanent and the service-role writers as safe, Option R is enough (D1). |
 | R7 | A recovery pass under a stale lease writes after another pass. | Every write is compare-and-set on the lease token; terminal writes are idempotent. T15. |
 | R8 | The token of the account is invalid for the whole horizon. | The webhook needs no token. Otherwise the row closes as uncertain, which is the truthful answer. |
 | R9 | Facts about TikTok that this plan could not check, because no external call was allowed: how long a publish id stays readable, how long the upload URL is valid, and the full list of status error codes. | The implementer confirms them in TikTok's documentation before fixing the constants. The design does not depend on any error-code list: every error is `unavailable`. |
