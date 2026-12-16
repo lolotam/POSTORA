@@ -194,8 +194,21 @@ BEGIN
       queued := queued + 1;
       ASSERT work.kind = 'notification_only', format('R1 the queue dispatches a notification-only run: %s', work.kind);
       ASSERT work.candidate_id = before_candidate, 'R1 the queue binds the prepared candidate';
-      claim := public.claim_legacy_notification_candidate(
-        p, work.attempt_started_at, pg_temp.content(p), work.candidate_id, interval '3 minutes', work.claim_id);
+      -- A stale pre-read must leave both the send marker and the lease usable.
+      claim := public.claim_legacy_notification_snapshot(
+        p, work.attempt_started_at, pg_temp.content(p),
+        '{"status":"completed","authorized_platform_post_ids":[],"detached_results":[]}'::jsonb,
+        work.candidate_id, interval '3 minutes', work.claim_id);
+      ASSERT claim @> '{"claimed":false,"reason":"snapshot_changed"}'::jsonb,
+        format('R1 stale results cannot consume a notification: %s', claim);
+      ASSERT (pg_temp.candidate(p) ->> 'consumed')::boolean IS NOT TRUE
+        AND (SELECT metadata ->> 'final_notified_at' FROM public.posts WHERE id = p) IS NULL,
+        'R1 no notification marker is spent on a stale snapshot';
+      claim := public.claim_legacy_notification_snapshot(
+        p, work.attempt_started_at, pg_temp.content(p),
+        jsonb_build_object('status', 'completed', 'authorized_platform_post_ids', '[]'::jsonb,
+                           'detached_results', public.tiktok_detached_results(p)),
+        work.candidate_id, interval '3 minutes', work.claim_id);
     END IF;
   END LOOP;
   ASSERT queued = 1, format('R1 the queue handed the rowless post out exactly once (%s)', queued);
@@ -996,6 +1009,7 @@ BEGIN
     'public.refresh_legacy_notification_candidate(uuid,timestamptz,jsonb)',
     'public.close_post_fanout(uuid,timestamptz,jsonb,uuid[],uuid[])',
     'public.claim_legacy_notification_candidate(uuid,timestamptz,jsonb,uuid,interval,uuid)',
+    'public.claim_legacy_notification_snapshot(uuid,timestamptz,jsonb,jsonb,uuid,interval,uuid)',
     'public.close_tiktok_attempt_receipt_parent(uuid,text)',
     'public.sweep_stale_processing_posts(interval)',
     'public.claim_tiktok_publish_receipt_events(integer)'
@@ -1009,7 +1023,7 @@ BEGIN
   SELECT string_agg(p.proname, ', ') INTO v_bad
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
    WHERE n.nspname = 'public'
-     AND p.proname IN ('tiktok_receipt_evidence', 'tiktok_detached_receipt', 'tiktok_detached_results', 'refresh_legacy_notification_candidate')
+     AND p.proname IN ('tiktok_receipt_evidence', 'tiktok_detached_receipt', 'tiktok_detached_results', 'refresh_legacy_notification_candidate', 'claim_legacy_notification_snapshot')
      AND (NOT p.prosecdef OR p.proconfig IS NULL OR NOT (p.proconfig::text LIKE '%search_path=public, pg_temp%'));
   ASSERT v_bad IS NULL, format('G4 the receipt readers are SECURITY DEFINER with a pinned search_path (%s)', v_bad);
   ASSERT EXISTS (

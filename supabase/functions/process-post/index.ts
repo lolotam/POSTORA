@@ -3166,16 +3166,13 @@ async function finishDeferredPost(
  * The destination of a post whose result row went with a disconnected TikTok
  * account, as the database's receipt snapshot states it. `null` means the
  * snapshot could not be read: the caller must not claim and retries later,
- * because an unreadable answer is never "none". Only a database that predates
- * the function (PostgREST PGRST202 / Postgres 42883) answers "none", which
- * agrees with the claim that same database makes.
+ * including when the PostgREST schema cache has not refreshed yet.
  */
 async function readDetachedResults(
   supabase: SupabaseClient,
   post: { id: string; user_id: string },
 ): Promise<PlatformResultSummary[] | null> {
   const { data, error } = await supabase.rpc("tiktok_detached_results", { p_post_id: post.id });
-  if (error?.code === "PGRST202" || error?.code === "42883") return [];
   const parsed = error ? null : parseDetachedResults(data);
   if (parsed === null) {
     await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery could not read its detached TikTok result", metadata: { event: "legacy_notification_detached_unavailable", post_id: post.id, reason: error ? "read_failed" : "malformed" } });
@@ -3184,17 +3181,10 @@ async function readDetachedResults(
 }
 
 /**
- * Handle notification_only requests: strictly validate claim and enrollment,
- * atomically claim legacy notification candidate, read exact authorized results,
- * dispatch notifications, and return immediately.
- * Never executes any provider calls, media downloads, or processing claims.
- */
-/**
  * Runs the claim's own revalidation on the candidate before it is read, so a
  * result row that vanished with a disconnected account is dropped from its
  * scope. `true`: the candidate was refreshed (its id changed) and the queue
  * hands out the new one. `null`: the refresh could not run; retry later.
- * Only a database that predates the function answers "nothing to refresh".
  */
 async function refreshStaleCandidate(
   supabase: SupabaseClient,
@@ -3207,11 +3197,16 @@ async function refreshStaleCandidate(
     p_expected_processing_started_at: attemptStartedAt,
     p_expected_content: content,
   });
-  if (error?.code === "PGRST202" || error?.code === "42883") return false;
-  if (error) return null;
-  return (data as { refreshed?: unknown } | null)?.refreshed === true;
+  const refreshed = (data as { refreshed?: unknown } | null)?.refreshed;
+  return error || typeof refreshed !== "boolean" ? null : refreshed;
 }
 
+/**
+ * Handle notification_only requests: strictly validate claim and enrollment,
+ * atomically claim legacy notification candidate, read exact authorized results,
+ * dispatch notifications, and return immediately.
+ * Never executes any provider calls, media downloads, or processing claims.
+ */
 async function handleNotificationOnly(
   supabase: SupabaseClient,
   postId: string,
@@ -3279,7 +3274,12 @@ async function handleNotificationOnly(
     await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery withheld an incomplete result read", metadata: { event: "legacy_notification_results_unavailable", post_id: postId } });
     return createErrorResponse("Notification results unavailable", 503);
   }
-  const { data: claimData, error: claimError } = await supabase.rpc("claim_legacy_notification_candidate", {
+  const { data: claimData, error: claimError } = await supabase.rpc("claim_legacy_notification_snapshot", {
+    p_expected_snapshot: {
+      status: outcome.status,
+      authorized_platform_post_ids: authorizedIds,
+      detached_results: detached,
+    },
     p_post_id: post.id,
     p_expected_processing_started_at: attemptStartedAt,
     p_expected_content: expectedContent,
@@ -3299,7 +3299,9 @@ async function handleNotificationOnly(
   if (claimError || !claimRes?.claimed) {
     const reason = claimRes?.reason ?? claimError?.message ?? "claim_refused";
     await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery claim refused", metadata: { event: "legacy_notification_candidate_refused", post_id: postId, reason: claimError ? "claim_unavailable" : reason } });
-    if (claimError) return createErrorResponse("Notification claim unavailable", 503);
+    if (claimError || !claimRes || reason === "snapshot_changed") {
+      return createErrorResponse("Notification claim unavailable", 503);
+    }
     await scrubSettledPostCaptionForPost(supabase, post.id);
     return createJsonResponse({
       success: true,
@@ -3309,10 +3311,7 @@ async function handleNotificationOnly(
     });
   }
 
-  // The claim describes the detached destination under its own lock. A database
-  // that predates the snapshot answers without the key, which only agrees with
-  // a post that has no detached destination.
-  const claimedDetached = claimRes.detached_results === undefined ? [] : parseDetachedResults(claimRes.detached_results);
+  const claimedDetached = parseDetachedResults(claimRes.detached_results);
   if (claimRes.status !== outcome.status || !Array.isArray(claimRes.authorized_platform_post_ids) ||
       claimRes.authorized_platform_post_ids.length !== authorizedIds.length ||
       !authorizedIds.every((id: string) => claimRes.authorized_platform_post_ids!.includes(id)) ||

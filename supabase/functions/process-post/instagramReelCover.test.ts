@@ -5551,7 +5551,8 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               cand.ready = true;
               return Response.json({ platform_post_id: RESUME_ROW_ID, settled: false, reason: "already terminal" });
             }
-            if (table === "rpc/claim_legacy_notification_candidate") {
+            if (table === "rpc/tiktok_detached_results") return Response.json([]);
+            if (table === "rpc/claim_legacy_notification_snapshot") {
               claimNotificationAttempts += 1;
               const payload = await req.json() as Record<string, unknown>;
               const cand = postMetadata.legacy_notification_candidate as Record<string, unknown>;
@@ -5562,7 +5563,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               cand.consumed = true;
               postMetadata.final_notified_at = new Date(nowMs).toISOString();
               return Response.json({
-                claimed: true,
+                claimed: true, detached_results: [],
                 claim_id: claimId,
                 status: "completed",
                 authorized_platform_post_ids: cand.authorized_platform_post_ids,

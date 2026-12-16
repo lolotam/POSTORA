@@ -2,7 +2,8 @@
 
 The migrations `supabase/migrations/20261216120000_tiktok_publish_attempts.sql`,
 `20261216130000_tiktok_publish_attempt_contract.sql`,
-`20261216140000_tiktok_publish_fanout_recovery.sql` and
+`20261216140000_tiktok_publish_fanout_recovery.sql`,
+`20261216150000_tiktok_fanout_preflight_and_rotation.sql` and
 `20261216160000_tiktok_attempt_receipts.sql` add the durable publish attempt,
 its admission contract, the settlement of that attempt, the fan-out a dead worker
 leaves behind, and the limited attempt receipt that outlives an account deletion.
@@ -486,28 +487,28 @@ lease (3 minutes) later. A claim made with the old candidate id after a refresh 
 
 **The consumer.** `process-post`'s notification-only path (`handleNotificationOnly`) reads
 `tiktok_detached_results` for every post with a readable scope before it claims, so a
-TikTok target added by a request-level override is covered too. A read error or a
-malformed answer is a 503 before the send-once marker is spent; only a database that
-answers `PGRST202`/`42883` (the function does not exist yet) is read as "none". After the
-claim it compares `claim.detached_results` with that read and answers 503 on a
-disagreement. A post with no result row and no snapshot is refused
+TikTok target added by a request-level override is covered too. A failed or malformed read, including
+a missing RPC in the PostgREST schema cache, stops the request with HTTP 503.
+The worker sends its expected status, row IDs and detached results to
+`claim_legacy_notification_snapshot`. Under the parent and result locks the database
+revalidates that snapshot before writing `final_notified_at`. If the snapshot changed,
+the database returns `snapshot_changed` without consuming the notification. The next
+attempt reads fresh results. The worker checks the returned snapshot again before
+sending. A post with no result row and no snapshot is refused
 (`legacy_notification_scope_unavailable`). `posts.metadata` is browser-writable and is
 never believed for this.
 
 #### Deployment order
 
-1. Apply the migration **first**. It is additive: `CREATE OR REPLACE` of existing functions
-   plus new ones, nothing dropped.
+1. After approval and a verified snapshot, apply all six migrations in timestamp order
+   through `20261216170000_tiktok_receipt_revalidation.sql` before deploying the worker.
 2. Then redeploy `process-post` (the consumer changed) through the runbook in
    `docs/runbooks/deploy-edge-function.md`.
 
-Between the two steps the old consumer still answers 503 for a sole-detached post and
-announces a mixed post **without** the TikTok line; nothing is lost, the marker is not
-spent. **Do not deploy the consumer first.** A database without the new functions answers
-`PGRST202`, which the consumer reads as "none"; for a post with a detached destination that
-is dispatched while PostgREST's schema cache is still stale, the consumer would pre-read
-"none", the claim would then report the destination, and the mismatch is detected only
-after `final_notified_at` is spent, so that notification is lost.
+Confirm that PostgREST exposes the receipt read, candidate refresh and snapshot
+claim RPCs before switching the consumer. Keep the producer off until both layers
+are in place. The old consumer cannot include detached evidence in its notices.
+The new consumer has no fallback to an unchecked claim if an RPC is missing.
 
 ### Limitations
 
@@ -521,10 +522,8 @@ re-bound to another identity, cannot be resolved: the close refuses
 retention the owner has not approved.
 - A closed parent has **no result row** for the receipt's destination, so the final
   notification names it by platform and status only and cannot show a URL.
-- The send-once marker can still be spent on a snapshot mismatch if the database changes
-  between the consumer's read and its claim (for example a receipt that settles in that
-  window). The consumer answers 503 and logs `legacy_notification_claim_snapshot_invalid`;
-  that notification is not retried.
+- The claim prevents duplicate notification attempts. A crash after a committed claim
+  but before delivery can still lose a notice.
 - A receipt that stays `pending` with no live row and no webhook event ever arriving is
   not terminal evidence, so nothing closes the post: it stays `processing` until an event
   arrives or an operator intervenes. This is deliberate; a pending receipt does not prove
@@ -542,6 +541,7 @@ retention the owner has not approved.
 `supabase/tests/tiktok_receipt_revalidation.sql` (R1–R9, E1–E4, F1, G; registered in
 `scripts/db-harness.sh`). The Deno side is
 `supabase/functions/_shared/tiktokPublishOutcome.test.ts`,
-`supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.test.ts` and
+`supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.test.ts`,
+`supabase/functions/process-post/threadsImageResume.test.ts` and
 `supabase/functions/reconcile-deferred-publishes/tiktokRecoveryPorts.test.ts`, all
 registered in `.github/workflows/ci.yml`.

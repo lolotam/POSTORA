@@ -591,3 +591,19 @@ typecheck`, the three Heavy guard skills. `npm run lint` still reports the
 pre-existing `no-explicit-any` findings inherited from `996d3350` in
 `_shared/tiktokPublishOutcome.test.ts` and `tiktok-webhook/handler.test.ts`; they
 are not suppressed.
+
+### PR A final receipt and notification checks
+
+The sixth migration, `20261216170000_tiktok_receipt_revalidation.sql`, adds a
+bounded pass for current attempts whose terminal receipts could not close the
+parent immediately. It preserves the original target scope when the worker
+closed the fan-out while waiting for a result. The notification worker passes
+its observed status, authorized result IDs and detached results to
+`claim_legacy_notification_snapshot`. A mismatch under the parent lock leaves
+the notification available for another attempt. A missing RPC stops processing
+before the worker can claim a notice.
+
+Use `supabase/tests/tiktok_receipt_revalidation.sql` for the queue and claim
+checks and `supabase/functions/process-post/threadsImageResume.test.ts` for
+the notification-only handler. Follow the migration and consumer order in
+[the recovery runbook](../../runbooks/tiktok-publish-recovery.md).

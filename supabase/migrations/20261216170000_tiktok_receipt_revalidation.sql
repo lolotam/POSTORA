@@ -552,10 +552,11 @@ GRANT EXECUTE ON FUNCTION public.close_post_fanout(uuid, timestamptz, jsonb, uui
 -- consumed.
 -- ---------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION public.claim_legacy_notification_candidate(
+CREATE OR REPLACE FUNCTION public.claim_legacy_notification_snapshot(
   p_post_id uuid,
   p_expected_processing_started_at timestamp with time zone,
   p_expected_content jsonb,
+  p_expected_snapshot jsonb,
   p_candidate_id uuid DEFAULT NULL::uuid,
   p_lease interval DEFAULT '00:03:00'::interval,
   p_claim_id uuid DEFAULT NULL::uuid
@@ -563,7 +564,7 @@ CREATE OR REPLACE FUNCTION public.claim_legacy_notification_candidate(
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
- SET search_path TO 'public'
+ SET search_path TO public, pg_temp
 AS $function$
 DECLARE
   v_post public.posts%ROWTYPE;
@@ -571,6 +572,7 @@ DECLARE
   v_candidate jsonb;
   v_claim_id uuid := gen_random_uuid();
   v_readiness jsonb;
+  v_snapshot jsonb;
 BEGIN
   IF p_post_id IS NULL OR p_expected_processing_started_at IS NULL THEN
     RETURN jsonb_build_object('claimed', false, 'reason', 'invalid_arguments');
@@ -684,6 +686,17 @@ BEGIN
     RETURN jsonb_build_object('claimed', false, 'reason', 'stale_scheduling_claim');
   END IF;
 
+  -- Compare the consumer's pre-read under the parent and result locks.
+  -- A stale reader keeps the right to retry. Return exactly what was checked.
+  v_snapshot := jsonb_build_object(
+    'status', v_post.status,
+    'authorized_platform_post_ids', v_candidate -> 'authorized_platform_post_ids',
+    'detached_results', public.tiktok_detached_results(p_post_id)
+  );
+  IF p_expected_snapshot IS NOT NULL AND p_expected_snapshot IS DISTINCT FROM v_snapshot THEN
+    RETURN jsonb_build_object('claimed', false, 'reason', 'snapshot_changed');
+  END IF;
+
   -- ATOMICALLY claim and consume: stamp final_notified_at and mark candidate consumed
   UPDATE public.posts
      SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
@@ -697,17 +710,34 @@ BEGIN
          )
    WHERE id = p_post_id;
 
-  RETURN jsonb_build_object(
-    'claimed', true,
-    'claim_id', v_claim_id,
-    'status', v_post.status,
-    'authorized_platform_post_ids', v_candidate -> 'authorized_platform_post_ids',
-    -- CHANGED: the destination whose result row is gone, summarised from its
-    -- receipt. [] for every post that has none.
-    'detached_results', public.tiktok_detached_results(p_post_id)
-  );
+  RETURN v_snapshot || jsonb_build_object('claimed', true, 'claim_id', v_claim_id);
 END;
 $function$;
+
+REVOKE ALL ON FUNCTION public.claim_legacy_notification_snapshot(uuid, timestamptz, jsonb, jsonb, uuid, interval, uuid)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_legacy_notification_snapshot(uuid, timestamptz, jsonb, jsonb, uuid, interval, uuid)
+  TO service_role;
+
+-- Preserve the existing service-only signature during the migration-first rollout.
+CREATE OR REPLACE FUNCTION public.claim_legacy_notification_candidate(
+  p_post_id uuid,
+  p_expected_processing_started_at timestamp with time zone,
+  p_expected_content jsonb,
+  p_candidate_id uuid DEFAULT NULL::uuid,
+  p_lease interval DEFAULT '00:03:00'::interval,
+  p_claim_id uuid DEFAULT NULL::uuid
+)
+RETURNS jsonb
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT public.claim_legacy_notification_snapshot(
+    p_post_id, p_expected_processing_started_at, p_expected_content,
+    NULL::jsonb, p_candidate_id, p_lease, p_claim_id
+  );
+$$;
 
 REVOKE ALL ON FUNCTION public.claim_legacy_notification_candidate(uuid, timestamptz, jsonb, uuid, interval, uuid)
   FROM PUBLIC, anon, authenticated;

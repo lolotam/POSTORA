@@ -243,9 +243,10 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
       return Response.json({ closed: cand.ready, ready: cand.ready, status: post.status, authorized_platform_post_ids: closedExactIds });
     }
 
-    if (table === "rpc/claim_legacy_notification_candidate") {
-      events.push("rpc:claim_legacy_notification_candidate");
-      return Response.json({ claimed: true, status: post.status, authorized_platform_post_ids: closedExactIds });
+    if (table === "rpc/tiktok_detached_results") return Response.json([]);
+    if (table === "rpc/claim_legacy_notification_snapshot") {
+      events.push("rpc:claim_legacy_notification_snapshot");
+      return Response.json({ claimed: true, detached_results: [], status: post.status, authorized_platform_post_ids: closedExactIds });
     }
 
     if (table === "system_logs") {

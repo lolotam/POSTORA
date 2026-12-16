@@ -12757,6 +12757,18 @@ export type Database = {
         }
         Returns: Json
       }
+      claim_legacy_notification_snapshot: {
+        Args: {
+          p_post_id: string
+          p_expected_processing_started_at: string
+          p_expected_content: Json
+          p_expected_snapshot: Json
+          p_candidate_id?: string | null
+          p_lease?: unknown
+          p_claim_id?: string | null
+        }
+        Returns: Json
+      }
       claim_post_completion_work: {
         Args: {
           p_limit?: number
