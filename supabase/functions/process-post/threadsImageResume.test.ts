@@ -214,6 +214,8 @@ Deno.test("registered process-post durably completes single-image Threads contai
   let detachedReads = 0;
   // What the claim itself reports; `undefined` follows the snapshot, `omit` is a database that predates it.
   let detachedClaimReport: unknown = undefined;
+  let candidateRefresh: "unchanged" | "refreshed" | "error" = "unchanged";
+  let candidateRefreshCalls = 0;
   let instagramFeedFailureMode: "none" | "error" | "missing" | "ok" = "none";
   let instagramStoryPublishes = 0;
   let enrollmentFailure: "none" | "error" | "lost" = "none";
@@ -318,6 +320,8 @@ Deno.test("registered process-post durably completes single-image Threads contai
     detachedReadFails = false;
     detachedReads = 0;
     detachedClaimReport = undefined;
+    candidateRefresh = "unchanged";
+    candidateRefreshCalls = 0;
     instagramFeedFailureMode = "none";
     instagramStoryPublishes = 0;
     enrollmentFailure = "none";
@@ -1135,6 +1139,11 @@ Deno.test("registered process-post durably completes single-image Threads contai
         authorized_platform_post_ids: cand.authorized_platform_post_ids,
         ...(detachedClaimReport === "omit" ? {} : { detached_results: detachedClaimReport === undefined ? detachedSnapshot : detachedClaimReport }),
       });
+    }
+    if (table === "rpc/refresh_legacy_notification_candidate") {
+      candidateRefreshCalls++;
+      if (candidateRefresh === "error") return Response.json({ message: "refresh unavailable" }, { status: 500 });
+      return Response.json({ refreshed: candidateRefresh === "refreshed", ready: true });
     }
     if (table === "rpc/tiktok_detached_results") {
       detachedReads++;
@@ -2739,12 +2748,14 @@ Deno.test("registered process-post durably completes single-image Threads contai
     for (const mode of [
       "sole_success", "sole_failed", "mixed", "no_snapshot", "forged_metadata", "read_error", "malformed",
       "claim_disagrees", "old_database", "not_terminal", "platforms_override", "old_function",
+      "stale_candidate", "refresh_error",
     ] as const) {
       await test.step(`notification-only recovery of a detached TikTok destination: ${mode}`, async () => {
         reset();
         // platforms_override: the TikTok target came from a request-level override,
         // so posts.platforms does not list it; the read must not depend on that list.
-        const mixed = mode === "mixed" || mode === "platforms_override" || mode === "old_function";
+        const mixed = mode === "mixed" || mode === "platforms_override" || mode === "old_function" ||
+          mode === "stale_candidate" || mode === "refresh_error";
         if (mixed) {
           addFailedRow("facebook");
           rows[0].status = "failed";
@@ -2767,6 +2778,10 @@ Deno.test("registered process-post durably completes single-image Threads contai
         detachedReadFails = mode === "read_error" ? true : mode === "old_function" ? "missing" : false;
         if (mode === "claim_disagrees") detachedClaimReport = [];
         if (mode === "old_database" || mode === "old_function") detachedClaimReport = "omit";
+        // stale_candidate: the listed row vanished after the fan-out closed ready, so the
+        // database refreshes the candidate (new id) and the queue hands out the new one.
+        if (mode === "stale_candidate") candidateRefresh = "refreshed";
+        if (mode === "refresh_error") candidateRefresh = "error";
         const background: Promise<unknown>[] = [];
         const runtime = globalThis as Record<string, unknown>;
         const previous = runtime.EdgeRuntime;
@@ -2781,6 +2796,15 @@ Deno.test("registered process-post durably completes single-image Threads contai
           const noPublishing = { creates, statusReads, publishes, settlements, inlineClaims };
           assertEquals(noPublishing, { creates: 0, statusReads: 0, publishes: 0, settlements: 0, inlineClaims: 0 });
           const event = (name: string) => logs.some(entry => (entry.metadata as Record<string, unknown>)?.event === name);
+          if (mode === "stale_candidate") {
+            assertEquals(response.status, 200, await response.clone().text());
+            assertEquals((await response.json()).reason, "candidate_refreshed");
+            assertEquals(candidateRefreshCalls, 1);
+            assertEquals(recoveryClaims, 0);
+            assertEquals((post.metadata as Record<string, unknown>).final_notified_at, undefined);
+            assertEquals(deliveredNotifications.length, 0);
+            return;
+          }
           if (mode === "old_function") {
             // A database that predates the function answers "none" on both sides: the post notifies as before.
             assertEquals(response.status, 200, await response.clone().text());
@@ -2825,6 +2849,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
           assertEquals(deliveredNotifications.length, 0);
           assert(event(
             mode === "read_error" || mode === "malformed" ? "legacy_notification_detached_unavailable"
+              : mode === "refresh_error" ? "legacy_notification_refresh_unavailable"
               : mode === "not_terminal" ? "legacy_notification_results_unavailable"
               : "legacy_notification_scope_unavailable",
           ));

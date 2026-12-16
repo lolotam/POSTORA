@@ -715,6 +715,66 @@ GRANT EXECUTE ON FUNCTION public.claim_legacy_notification_candidate(uuid, times
   TO service_role;
 
 -- ---------------------------------------------------------------------------
+-- 4b. Refreshing a ready candidate whose frozen row vanished.
+--
+-- A destination can lose its result row AFTER the fan-out was closed ready
+-- (the account was disconnected). The unconsumed candidate still lists that
+-- row, so a consumer that reads the listed rows before it claims cannot read
+-- it. This runs the SAME revalidation the claim runs, under the same parent
+-- lock, and nothing else: it never consumes the candidate, never stamps the
+-- send-once marker and never writes a status the revalidation would not.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.refresh_legacy_notification_candidate(
+  p_post_id uuid,
+  p_expected_processing_started_at timestamptz,
+  p_expected_content jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_before    jsonb;
+  v_after     jsonb;
+  v_readiness jsonb;
+BEGIN
+  IF p_post_id IS NULL OR p_expected_processing_started_at IS NULL THEN
+    RETURN jsonb_build_object('refreshed', false, 'reason', 'invalid_arguments');
+  END IF;
+
+  SELECT metadata -> 'legacy_notification_candidate' INTO v_before FROM public.posts WHERE id = p_post_id;
+  IF v_before IS NULL
+     OR coalesce((v_before ->> 'consumed')::boolean, false)
+     OR (v_before ->> 'ready') IS DISTINCT FROM 'true'
+     OR (v_before ->> 'fanout_closed') IS DISTINCT FROM 'true' THEN
+    RETURN jsonb_build_object('refreshed', false, 'reason', 'nothing_to_refresh');
+  END IF;
+
+  v_readiness := public.close_post_fanout(
+    p_post_id, p_expected_processing_started_at, p_expected_content,
+    ARRAY(SELECT jsonb_array_elements_text(v_before -> 'exact_platform_post_ids')::uuid),
+    ARRAY(SELECT jsonb_array_elements_text(v_before -> 'retained_platform_post_ids')::uuid)
+  );
+
+  SELECT metadata -> 'legacy_notification_candidate' INTO v_after FROM public.posts WHERE id = p_post_id;
+  RETURN jsonb_build_object(
+    'refreshed', v_after ->> 'candidate_id' IS DISTINCT FROM v_before ->> 'candidate_id',
+    'ready', coalesce(v_readiness ->> 'ready', 'false') = 'true'
+  );
+END;
+$$;
+
+COMMENT ON FUNCTION public.refresh_legacy_notification_candidate(uuid, timestamptz, jsonb) IS
+  'Runs the claim''s own revalidation on an unconsumed ready candidate so a row '
+  'that vanished with its account is dropped from the scope before a consumer '
+  'reads it. Never consumes, never stamps the send-once marker.';
+
+REVOKE ALL ON FUNCTION public.refresh_legacy_notification_candidate(uuid, timestamptz, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.refresh_legacy_notification_candidate(uuid, timestamptz, jsonb) TO service_role;
+
+-- ---------------------------------------------------------------------------
 -- 5. close_tiktok_attempt_receipt_parent.
 --
 -- Two changes:

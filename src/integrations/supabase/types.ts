@@ -12036,6 +12036,14 @@ export type Database = {
         Args: { p_post_id: string }
         Returns: Json
       }
+      refresh_legacy_notification_candidate: {
+        Args: {
+          p_post_id: string
+          p_expected_processing_started_at: string
+          p_expected_content: Json
+        }
+        Returns: Json
+      }
       claim_tiktok_publish_checks: {
         Args: { p_limit?: number; p_lease?: string }
         Returns: {

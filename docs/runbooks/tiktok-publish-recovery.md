@@ -473,6 +473,17 @@ receipt is not already terminal with a different outcome than the event implies
 never apply is excluded instead of being returned first, and the window rotates by the
 same bucket, so five wrong-identity events can no longer starve a valid sixth.
 
+**A row that vanishes after a ready close.** When the worker closed the fan-out ready and
+the account was disconnected afterwards, the unconsumed candidate still lists the vanished
+row. `refresh_legacy_notification_candidate(post_id, attempt, content)` runs the claim's own
+revalidation on it (same parent lock, same checks) and nothing else: it drops the vanished
+row from the scope and mints a new `candidate_id`, and it never consumes the candidate or
+stamps `final_notified_at`. The consumer calls it before it reads the listed rows whenever
+the post has a detached destination; a refresh answers `candidate_refreshed` (HTTP 200,
+nothing sent) and the queue hands out the new candidate when the lease expires, up to one
+lease (3 minutes) later. A claim made with the old candidate id after a refresh is refused
+`candidate_id_mismatch` before anything is written.
+
 **The consumer.** `process-post`'s notification-only path (`handleNotificationOnly`) reads
 `tiktok_detached_results` for every post with a readable scope before it claims, so a
 TikTok target added by a request-level override is covered too. A read error or a
@@ -492,9 +503,11 @@ never believed for this.
 
 Between the two steps the old consumer still answers 503 for a sole-detached post and
 announces a mixed post **without** the TikTok line; nothing is lost, the marker is not
-spent. Deploying the consumer first is safe for posts with a result row (a database
-without the function answers `PGRST202`, read as "none") but a detached destination
-cannot be notified until the migration lands.
+spent. **Do not deploy the consumer first.** A database without the new functions answers
+`PGRST202`, which the consumer reads as "none"; for a post with a detached destination that
+is dispatched while PostgREST's schema cache is still stale, the consumer would pre-read
+"none", the claim would then report the destination, and the mismatch is detected only
+after `final_notified_at` is spent, so that notification is lost.
 
 ### Limitations
 
@@ -508,6 +521,10 @@ re-bound to another identity, cannot be resolved: the close refuses
 retention the owner has not approved.
 - A closed parent has **no result row** for the receipt's destination, so the final
   notification names it by platform and status only and cannot show a URL.
+- The send-once marker can still be spent on a snapshot mismatch if the database changes
+  between the consumer's read and its claim (for example a receipt that settles in that
+  window). The consumer answers 503 and logs `legacy_notification_claim_snapshot_invalid`;
+  that notification is not retried.
 - A receipt that stays `pending` with no live row and no webhook event ever arriving is
   not terminal evidence, so nothing closes the post: it stays `processing` until an event
   arrives or an operator intervenes. This is deliberate; a pending receipt does not prove

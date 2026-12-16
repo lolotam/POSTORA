@@ -3189,6 +3189,29 @@ async function readDetachedResults(
  * dispatch notifications, and return immediately.
  * Never executes any provider calls, media downloads, or processing claims.
  */
+/**
+ * Runs the claim's own revalidation on the candidate before it is read, so a
+ * result row that vanished with a disconnected account is dropped from its
+ * scope. `true`: the candidate was refreshed (its id changed) and the queue
+ * hands out the new one. `null`: the refresh could not run; retry later.
+ * Only a database that predates the function answers "nothing to refresh".
+ */
+async function refreshStaleCandidate(
+  supabase: SupabaseClient,
+  post: { id: string },
+  attemptStartedAt: string,
+  content: unknown,
+): Promise<boolean | null> {
+  const { data, error } = await supabase.rpc("refresh_legacy_notification_candidate", {
+    p_post_id: post.id,
+    p_expected_processing_started_at: attemptStartedAt,
+    p_expected_content: content,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return false;
+  if (error) return null;
+  return (data as { refreshed?: unknown } | null)?.refreshed === true;
+}
+
 async function handleNotificationOnly(
   supabase: SupabaseClient,
   postId: string,
@@ -3224,6 +3247,19 @@ async function handleNotificationOnly(
   const detached = idsReadable ? await readDetachedResults(supabase, post) : [];
   if (detached === null) {
     return createErrorResponse("Notification detached results unavailable", 503);
+  }
+  // A listed row can have vanished with its account after the fan-out closed
+  // ready. The claim would drop it, but this handler reads the listed rows
+  // first, so the candidate is refreshed before it is read.
+  if (detached.length > 0 && Array.isArray(authorizedIds) && authorizedIds.length > 0) {
+    const refreshed = await refreshStaleCandidate(supabase, post, attemptStartedAt, expectedContent);
+    if (refreshed === null) {
+      await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery could not refresh its candidate", metadata: { event: "legacy_notification_refresh_unavailable", post_id: postId } });
+      return createErrorResponse("Notification candidate refresh unavailable", 503);
+    }
+    if (refreshed) {
+      return createJsonResponse({ success: true, notification_only: true, claimed: false, reason: "candidate_refreshed" });
+    }
   }
 
   if (!candidate || typeof candidate.candidate_id !== "string" || !candidate.candidate_id ||

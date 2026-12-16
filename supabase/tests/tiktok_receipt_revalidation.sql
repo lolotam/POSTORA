@@ -105,6 +105,44 @@ LANGUAGE sql AS $$
   SELECT public.claim_legacy_notification_candidate(p_post, pg_temp.started(p_post), pg_temp.content(p_post));
 $$;
 
+-- What the consumer does when the listed row has vanished: the queue hands the
+-- candidate out, the consumer refreshes it before reading it, the old candidate
+-- id is refused, and the refreshed id is claimed. The send-once marker is spent
+-- only by that last claim.
+CREATE OR REPLACE FUNCTION pg_temp.claim_via_queue(p_post uuid) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  work record;
+  queued integer := 0;
+  refreshed jsonb;
+  stale jsonb;
+  result jsonb;
+BEGIN
+  FOR work IN SELECT * FROM public.claim_post_completion_work(200, interval '3 minutes') LOOP
+    IF work.post_id = p_post THEN
+      queued := queued + 1;
+      refreshed := public.refresh_legacy_notification_candidate(p_post, work.attempt_started_at, pg_temp.content(p_post));
+      ASSERT (refreshed ->> 'refreshed')::boolean IS TRUE,
+        format('the stale candidate is refreshed before it is read: %s', refreshed);
+      ASSERT (public.refresh_legacy_notification_candidate(p_post, work.attempt_started_at, pg_temp.content(p_post)) ->> 'refreshed')::boolean IS NOT TRUE,
+        'a second refresh changes nothing';
+      ASSERT (SELECT metadata ->> 'final_notified_at' FROM public.posts WHERE id = p_post) IS NULL,
+        'the refresh never stamps the send-once marker';
+      stale := public.claim_legacy_notification_candidate(
+        p_post, work.attempt_started_at, pg_temp.content(p_post), work.candidate_id, interval '3 minutes', work.claim_id);
+      ASSERT (stale ->> 'claimed')::boolean IS NOT TRUE AND stale ->> 'reason' = 'candidate_id_mismatch',
+        format('the dispatched candidate id is refused after the refresh: %s', stale);
+      ASSERT (SELECT metadata ->> 'final_notified_at' FROM public.posts WHERE id = p_post) IS NULL,
+        'the refused claim never stamps the send-once marker';
+      result := public.claim_legacy_notification_candidate(
+        p_post, work.attempt_started_at, pg_temp.content(p_post),
+        (pg_temp.candidate(p_post) ->> 'candidate_id')::uuid, interval '3 minutes', work.claim_id);
+    END IF;
+  END LOOP;
+  ASSERT queued = 1, format('the queue handed the post out exactly once (%s)', queued);
+  RETURN result;
+END $$;
+
 CREATE OR REPLACE FUNCTION pg_temp.quiet(p_interval interval) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -440,7 +478,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT 1 FROM public.platform_posts WHERE post_id = p),
       format('R9 %s the frozen row went with the account', outcome);
 
-    claim := pg_temp.claim(p);
+    claim := pg_temp.claim_via_queue(p);
     ASSERT (claim ->> 'claimed')::boolean IS TRUE,
       format('R9 %s the claim succeeds instead of results_not_ready: %s', outcome, claim);
     ASSERT claim ->> 'status' = expected_status, format('R9 %s the claim reports the real status: %s', outcome, claim);
@@ -475,7 +513,7 @@ BEGIN
   ASSERT (result ->> 'ready')::boolean IS TRUE, format('R9b the worker closes the mixed fan-out ready: %s', result);
   DELETE FROM public.social_accounts WHERE id = tt;
 
-  claim := pg_temp.claim(p);
+  claim := pg_temp.claim_via_queue(p);
   ASSERT (claim ->> 'claimed')::boolean IS TRUE AND claim ->> 'status' = 'completed', format('R9b the claim succeeds: %s', claim);
   ASSERT claim -> 'authorized_platform_post_ids' = to_jsonb(ARRAY[fb_row]),
     format('R9b only the live sibling is authorized: %s', claim);
@@ -955,6 +993,7 @@ BEGIN
     'public.tiktok_receipt_evidence(uuid,timestamptz)',
     'public.tiktok_detached_receipt(uuid,timestamptz,uuid[],uuid[])',
     'public.tiktok_detached_results(uuid)',
+    'public.refresh_legacy_notification_candidate(uuid,timestamptz,jsonb)',
     'public.close_post_fanout(uuid,timestamptz,jsonb,uuid[],uuid[])',
     'public.claim_legacy_notification_candidate(uuid,timestamptz,jsonb,uuid,interval,uuid)',
     'public.close_tiktok_attempt_receipt_parent(uuid,text)',
@@ -970,7 +1009,7 @@ BEGIN
   SELECT string_agg(p.proname, ', ') INTO v_bad
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
    WHERE n.nspname = 'public'
-     AND p.proname IN ('tiktok_receipt_evidence', 'tiktok_detached_receipt', 'tiktok_detached_results')
+     AND p.proname IN ('tiktok_receipt_evidence', 'tiktok_detached_receipt', 'tiktok_detached_results', 'refresh_legacy_notification_candidate')
      AND (NOT p.prosecdef OR p.proconfig IS NULL OR NOT (p.proconfig::text LIKE '%search_path=public, pg_temp%'));
   ASSERT v_bad IS NULL, format('G4 the receipt readers are SECURITY DEFINER with a pinned search_path (%s)', v_bad);
   ASSERT EXISTS (
