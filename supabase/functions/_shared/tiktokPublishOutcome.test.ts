@@ -8,6 +8,7 @@ import {
   applyPendingWebhookEvents,
   applyTikTokPublishOutcome,
   firstPublicPostId,
+  MAX_EVENTS_PER_REPLAY,
   type TikTokOutcome,
 } from "./tiktokPublishOutcome.ts";
 
@@ -46,6 +47,10 @@ function createFakeSupabase(handlers: {
         },
         order: (col: string, opts: unknown) => {
           calls.push({ name: `${currentTable}:order`, args: [col, opts] });
+          return builder;
+        },
+        limit: (count: number) => {
+          calls.push({ name: `${currentTable}:limit`, args: [count] });
           return builder;
         },
         update: (values: unknown) => {
@@ -676,4 +681,137 @@ Deno.test("firstPublicPostId takes the first id from TikTok's array and nothing 
   assertEquals(firstPublicPostId("7300"), null);
   assertEquals(firstPublicPostId(null), null);
   assertEquals(firstPublicPostId(undefined), null);
+});
+
+function ownedRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "pp-1",
+    post_id: "post-1",
+    social_account_id: "sa-1",
+    status: "pending",
+    platform_post_id: "pub-ambiguous",
+    platform_post_url: null,
+    social_accounts: {
+      platform_user_id: "open-1",
+      platform_username: "user_a",
+      account_metadata: {},
+    },
+    ...overrides,
+  };
+}
+
+Deno.test("applyTikTokPublishOutcome: two owned rows carrying one publish id are refused, nothing settles", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({ id: "pp-1" }), ownedRow({ id: "pp-2" })],
+        error: null,
+      }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-1",
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(result, "ambiguous");
+  assertEquals(calls.filter((c) => c.name.startsWith("rpc:")).length, 0);
+  assertEquals(calls.filter((c) => c.name === "platform_posts:update").length, 0);
+});
+
+Deno.test("applyTikTokPublishOutcome: a durable attempt row settles through the attempt RPC", async () => {
+  const rpcCalls: { name: string; params: unknown }[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          response_data: { tiktok_publish_id: "pub-ambiguous", tiktok_attempt: { version: 1 } },
+        })],
+        error: null,
+      }),
+    rpc: (name, params) => {
+      rpcCalls.push({ name, params });
+      return Promise.resolve({ data: { settled: true }, error: null });
+    },
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-1",
+    outcome: { kind: "published", providerPostId: "v-9" },
+  });
+
+  assertEquals(result, "applied");
+  assertEquals(rpcCalls.length, 1);
+  assertEquals(rpcCalls[0].name, "settle_tiktok_publish_attempt");
+  assertEquals(rpcCalls[0].params, {
+    p_platform_post_id: "pp-1",
+    p_publish_id: "pub-ambiguous",
+    p_social_account_id: "sa-1",
+    p_status: "success",
+    p_provider_post_id: "v-9",
+    p_provider_post_url: "https://www.tiktok.com/@user_a/video/v-9",
+    p_error_message: null,
+    p_response_data: null,
+  });
+});
+
+Deno.test("applyTikTokPublishOutcome: an already-terminal attempt row reads the stored winner", async () => {
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          status: "success",
+          response_data: { tiktok_publish_id: "pub-ambiguous", tiktok_attempt: { version: 1 } },
+        })],
+        error: null,
+      }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal" }, error: null }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-1",
+    outcome: { kind: "published", providerPostId: "v-9" },
+  });
+
+  assertEquals(result, "already_terminal");
+});
+
+Deno.test("applyPendingWebhookEvents: an ambiguous event is preserved, not marked applied", async () => {
+  const updates: unknown[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({ id: "pp-1" }), ownedRow({ id: "pp-2" })],
+        error: null,
+      }),
+    webhookEventsSelect: () =>
+      Promise.resolve({
+        data: [{ id: 1, event: "post.publish.complete", user_openid: "open-1", provider_post_id: null, reason: null }],
+        error: null,
+      }),
+    webhookEventsUpdate: (values) => {
+      updates.push(values);
+      return Promise.resolve({ data: null, error: null });
+    },
+  });
+
+  const result = await applyPendingWebhookEvents(client, "pub-ambiguous");
+
+  assertEquals(result, "ambiguous");
+  assertEquals(updates.length, 0);
+});
+
+Deno.test("applyPendingWebhookEvents: one replay reads at most MAX_EVENTS_PER_REPLAY events", async () => {
+  const { client, calls } = createFakeSupabase({
+    webhookEventsSelect: () => Promise.resolve({ data: [], error: null }),
+  });
+
+  await applyPendingWebhookEvents(client, "pub-bounded");
+
+  const limit = calls.find((c) => c.name === "tiktok_webhook_events:limit");
+  assert(limit !== undefined);
+  assertEquals(limit?.args, [MAX_EVENTS_PER_REPLAY]);
 });

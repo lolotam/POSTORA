@@ -8,10 +8,20 @@ import {
   readCandidateLessNotificationRetry,
 } from "../_shared/candidateLessNotification.ts";
 import { logToDatabase } from "../_shared/logging.ts";
+import { fetchPublishStatus } from "../_shared/tiktokContentPostingApi.ts";
+import { applyPendingWebhookEvents } from "../_shared/tiktokPublishOutcome.ts";
 import { isWellFormedClaimRow, resumePayload, type ClaimedRow, type ReconcilePorts } from "./run.ts";
+import {
+  type ClaimedAttempt,
+  runTikTokPublishRecovery,
+  type TikTokRecoveryPorts,
+  type TikTokRecoverySummary,
+} from "./tiktokPublishRecovery.ts";
 
 /** Under this function's own 60 s, so a slow resume cannot take the whole run down with it. */
 const RESUME_TIMEOUT_MS = 50_000;
+/** The recovery pass stops taking rows after this long; the leases then expire by themselves. */
+const TIKTOK_RECOVERY_DEADLINE_MS = 40_000;
 /** How long a discovered notification retry is leased to one reconciler pass. */
 export const NOTIFICATION_RETRY_LEASE_MS = 3 * 60 * 1000;
 /**
@@ -671,6 +681,153 @@ export async function discoverCandidateLessNotificationRetries(
   return claimed;
 }
 
+/**
+ * One claimed attempt, refused when the claim answered with anything else.
+ *
+ * The claim is the boundary with the database, so a row that does not have the
+ * shape its contract promises is refused rather than acted on: a row without a
+ * lease token cannot be handed back safely, and a row without a publish id
+ * cannot be matched to saved evidence.
+ */
+function toClaimedAttempt(raw: unknown): ClaimedAttempt {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+  if (
+    !text(row.platform_post_id) || !text(row.post_id) || !text(row.social_account_id) ||
+    !text(row.publish_id) || !text(row.lease_token)
+  ) {
+    throw new Error("claim_tiktok_publish_checks returned malformed work");
+  }
+  return {
+    platformPostId: row.platform_post_id,
+    postId: row.post_id,
+    socialAccountId: row.social_account_id,
+    publishId: row.publish_id,
+    leaseToken: row.lease_token,
+    checks: typeof row.checks === "number" && Number.isFinite(row.checks) ? row.checks : 0,
+    giveUpAt: typeof row.give_up_at === "string" && row.give_up_at !== "" ? row.give_up_at : null,
+  };
+}
+
+/**
+ * The real ports of the TikTok publish-attempt recovery pass.
+ *
+ * Every write goes through the SQL of migration 20261216120000, which holds the
+ * parent lock, validates the exact target and compare-and-sets on the lease.
+ * A failed read throws: a status read that failed must never look like an
+ * empty one, or a pass would report "nothing to do" for a row that is live.
+ */
+export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecoveryPorts {
+  const outcomeAdmin = admin as unknown as Parameters<typeof applyPendingWebhookEvents>[0];
+
+  return {
+    async claim(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_checks", {
+        p_limit: limit,
+        p_lease: "2 minutes",
+      });
+      if (error) throw new Error(`claim_tiktok_publish_checks failed: ${error.message}`);
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_checks returned malformed work");
+      return data.map(toClaimedAttempt);
+    },
+    replayEvents(publishId) {
+      return applyPendingWebhookEvents(outcomeAdmin, publishId);
+    },
+    async isTerminal(platformPostId) {
+      const { data, error } = await admin
+        .from("platform_posts")
+        .select("status")
+        .eq("id", platformPostId)
+        .maybeSingle();
+      if (error) throw new Error(`platform_posts status read failed: ${error.message}`);
+      if (!data) throw new Error(`platform_posts status read found no row ${platformPostId}`);
+      return (data as { status?: unknown }).status !== "pending";
+    },
+    async readAccount(socialAccountId) {
+      const { data, error } = await admin
+        .from("social_accounts")
+        .select("access_token, platform_username, account_metadata")
+        .eq("id", socialAccountId)
+        .maybeSingle();
+      if (error) throw new Error(`social_accounts read failed: ${error.message}`);
+      if (!data) return { token: null, handle: "" };
+      const row = data as {
+        access_token?: unknown;
+        platform_username?: unknown;
+        account_metadata?: unknown;
+      };
+      const metadata = (row.account_metadata ?? null) as Record<string, unknown> | null;
+      const fromMetadata = metadata?.tiktok_username;
+      const raw = typeof fromMetadata === "string" && fromMetadata.length > 0
+        ? fromMetadata
+        : (typeof row.platform_username === "string" ? row.platform_username : "");
+      return {
+        token: typeof row.access_token === "string" && row.access_token.length > 0 ? row.access_token : null,
+        handle: raw.startsWith("@") ? raw.slice(1) : raw,
+      };
+    },
+    async reserveStatusQuery(socialAccountId) {
+      const { data, error } = await admin.rpc("reserve_tiktok_status_query", {
+        p_social_account_id: socialAccountId,
+        p_limit: 30,
+      });
+      if (error) throw new Error(`reserve_tiktok_status_query failed: ${error.message}`);
+      return data === true;
+    },
+    async fetchStatus(token, publishId) {
+      const read = await fetchPublishStatus(fetch, token, publishId);
+      if (read.kind === "failed") return { kind: "failed", reason: read.reason };
+      return read;
+    },
+    async settle(input) {
+      const { data, error } = await admin.rpc("settle_tiktok_publish_attempt", {
+        p_platform_post_id: input.platformPostId,
+        p_publish_id: input.publishId,
+        p_social_account_id: input.socialAccountId,
+        p_status: input.status,
+        p_provider_post_id: input.providerPostId,
+        p_provider_post_url: input.providerPostUrl,
+        p_error_message: input.errorMessage,
+        p_response_data: null,
+      });
+      if (error) throw new Error(`settle_tiktok_publish_attempt failed: ${error.message}`);
+      const answer = (data ?? {}) as { settled?: unknown; reason?: unknown };
+      if (answer.settled === true) return "settled";
+      if (answer.reason === "already_terminal") return "already_terminal";
+      return "refused";
+    },
+    async reschedule(input) {
+      const { data, error } = await admin.rpc("reschedule_tiktok_publish_check", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_next_check_at: input.nextCheckAt,
+        p_observation: input.observation,
+      });
+      if (error) throw new Error(`reschedule_tiktok_publish_check failed: ${error.message}`);
+      return data === true;
+    },
+    async stopPolling(input) {
+      const { data, error } = await admin.rpc("stop_tiktok_publish_polling", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_observation: input.observation,
+      });
+      if (error) throw new Error(`stop_tiktok_publish_polling failed: ${error.message}`);
+      return data === true;
+    },
+    log(level, message, metadata) {
+      return logToDatabase(admin, {
+        level,
+        category: "post",
+        source: "reconcile-deferred-publishes",
+        message,
+        metadata,
+      });
+    },
+    now: () => Date.now(),
+  };
+}
+
 export function createReconcilePorts(
   config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null; retryBackoffMs?: number[] },
 ): ReconcilePorts {
@@ -853,6 +1010,11 @@ export function createReconcilePorts(
       if (error) throw new Error(`sweep_stale_processing_posts failed: ${error.message}`);
       const result = (data ?? {}) as { posts?: number; rows_failed?: number };
       return { posts: result.posts ?? 0, rows_failed: result.rows_failed ?? 0 };
+    },
+    recoverTikTokPublishes(): Promise<TikTokRecoverySummary> {
+      return runTikTokPublishRecovery(createTikTokRecoveryPorts(admin), {
+        deadlineMs: Date.now() + TIKTOK_RECOVERY_DEADLINE_MS,
+      });
     },
     log(level, message, metadata) {
       return logToDatabase(admin, { level, category: "post", source: "reconcile-deferred-publishes", message, metadata });

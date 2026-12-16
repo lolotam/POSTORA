@@ -217,7 +217,21 @@ async function refreshStatus(
   }
   if (fetched.kind === "pending") return true;
   if (!current) {
-    await settleOrphan(deps.admin, { submission, publishId, account, fetched });
+    const settled = await settleOrphan(deps.admin, { submission, publishId, account, fetched });
+    if (!settled) {
+      // The guard refused: a TikTok row for this destination already exists, so
+      // the orphan path must not write a second one. A refusal that wrote no
+      // log row would be invisible.
+      await safeLog(deps, {
+        event: "tiktok_review_orphan_refused",
+        action: "status",
+        code: "TARGET_EXISTS",
+        user_id: userId,
+        draft_id: null,
+        submission_id: submission.id,
+        level: "error",
+      });
+    }
     try {
       await applyPendingWebhookEvents(asServiceRole(deps.admin), publishId);
     } catch {
@@ -240,6 +254,15 @@ async function refreshStatus(
   return true;
 }
 
+/**
+ * Settles a submission that recorded a publish id but never wrote a platform row.
+ *
+ * The SQL of migration 20261216120000 takes the parent lock, checks the account
+ * against the post's owner and refuses when a TikTok row for that destination
+ * already exists, so an orphan can never create a second row and a race with an
+ * attempt registration serialises on the same lock. Reopen behaviour is
+ * unchanged: it still reads the settled row.
+ */
 async function settleOrphan(
   admin: AdminClient,
   input: {
@@ -248,22 +271,21 @@ async function settleOrphan(
     account: OwnedAccount;
     fetched: Extract<PublishFetch, { kind: "complete" | "failed" }>;
   },
-): Promise<void> {
+): Promise<boolean> {
   const { submission, publishId, account, fetched } = input;
   const providerPostId = fetched.providerPostId;
   const handle = (account.platformUsername ?? "").replace(/^@/, "");
-  const { error } = await admin.rpc("partner_settle_platform_post", {
-    p_platform_post_id: null,
+  const { data, error } = await admin.rpc("settle_tiktok_orphan_publish", {
     p_post_id: submission.postId,
     p_social_account_id: submission.socialAccountId,
-    p_platform: "tiktok",
+    p_publish_id: publishId,
     p_status: fetched.kind === "complete" ? "success" : "failed",
     p_provider_post_id: providerPostId,
     p_provider_post_url: providerPostId ? `https://www.tiktok.com/@${handle}/video/${providerPostId}` : null,
     p_error_message: fetched.kind === "failed" ? `TikTok publish failed: ${fetched.reason}` : null,
-    p_response_data: { tiktok_publish_id: publishId, reconciled_by: "tiktok-review" },
   });
   if (error) throw readFailed(error);
+  return isRow(data) && data.settled === true;
 }
 
 /**

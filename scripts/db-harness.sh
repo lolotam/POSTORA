@@ -248,6 +248,7 @@ SUITES=(
   post_quota_reservation.sql
   post_quota_reservation_races.sql
   post_quota_down.sql
+  tiktok_publish_attempts.sql
 )
 # These fixtures build their own focused schema and apply the migration under
 # test. They must never run against the restored production-shaped database.

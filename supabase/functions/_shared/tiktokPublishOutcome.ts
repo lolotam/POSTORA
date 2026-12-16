@@ -11,7 +11,16 @@ export type TikTokOutcome =
   | { kind: "published"; providerPostId: string | null }
   | { kind: "failed"; reason: string };
 
-export type ApplyOutcomeResult = "applied" | "already_terminal" | "unmatched";
+export type ApplyOutcomeResult = "applied" | "already_terminal" | "unmatched" | "ambiguous";
+
+/**
+ * How many saved events one replay reads.
+ *
+ * The replay is bounded so a backlog can never turn one webhook delivery, or
+ * one recovery pass, into unbounded work. Everything beyond the bound stays
+ * unapplied and is replayed by the next delivery or the next pass.
+ */
+export const MAX_EVENTS_PER_REPLAY = 50;
 
 /**
  * TikTok's status endpoint reports `publicaly_available_post_id` (sic) as an array of ids.
@@ -35,6 +44,7 @@ type PlatformPostMatch = {
   status: string;
   platform_post_id: string | null;
   platform_post_url: string | null;
+  response_data?: unknown;
   social_accounts: AccountRow | AccountRow[] | null;
 };
 
@@ -120,31 +130,69 @@ async function settleRow(
   return "applied";
 }
 
-export async function applyTikTokPublishOutcome(
+/** Whether the row carries a durable attempt recorded by migration 20261216120000. */
+function carriesAttempt(row: PlatformPostMatch): boolean {
+  const responseData = row.response_data;
+  if (typeof responseData !== "object" || responseData === null || Array.isArray(responseData)) return false;
+  const attempt = (responseData as Record<string, unknown>).tiktok_attempt;
+  return typeof attempt === "object" && attempt !== null && !Array.isArray(attempt);
+}
+
+/**
+ * Settles a durable attempt through the SQL of migration 20261216120000.
+ *
+ * The database holds the parent lock, validates the exact target, answers with
+ * the stored winner of an already-terminal row, enriches a stored success with
+ * a later public id, and refuses to revive a cancelled or replaced parent.
+ * None of that is decided here.
+ */
+async function settleAttemptRow(
   admin: SupabaseClient,
-  input: {
-    publishId: string;
-    userOpenId: string | null;
-    accountId?: string | null;
-    outcome: TikTokOutcome;
-  },
+  row: PlatformPostMatch,
+  input: { publishId: string; outcome: TikTokOutcome },
+  url: string | null,
 ): Promise<ApplyOutcomeResult> {
-  const { data, error } = await admin
-    .from("platform_posts")
-    .select(
-      "id, post_id, social_account_id, status, platform_post_id, platform_post_url, social_accounts!inner(platform_user_id, platform_username, account_metadata)",
-    )
-    .eq("platform", "tiktok")
-    .eq("response_data->>tiktok_publish_id", input.publishId);
-  if (error) throw new Error("tiktok_outcome_read_failed");
+  const providerPostId = input.outcome.kind === "published" ? input.outcome.providerPostId : null;
+  const { data, error } = await admin.rpc("settle_tiktok_publish_attempt", {
+    p_platform_post_id: row.id,
+    p_publish_id: input.publishId,
+    p_social_account_id: row.social_account_id,
+    p_status: input.outcome.kind === "published" ? "success" : "failed",
+    p_provider_post_id: providerPostId,
+    p_provider_post_url: input.outcome.kind === "published" ? url : null,
+    p_error_message: input.outcome.kind === "failed"
+      ? `TikTok publish failed: ${input.outcome.reason}`
+      : null,
+    p_response_data: null,
+  });
+  if (error) throw new Error("tiktok_outcome_settle_failed");
 
-  const rows = (data ?? []) as PlatformPostMatch[];
-  if (rows.length === 0) return "unmatched";
+  const answer = (data ?? {}) as { settled?: unknown; reason?: unknown };
+  if (answer.settled === true) return "applied";
+  if (answer.reason === "already_terminal" || answer.reason === "already terminal") {
+    return "already_terminal";
+  }
+  console.error(JSON.stringify({
+    event: "tiktok_outcome_settle_refused",
+    publish_id: input.publishId,
+  }));
+  return "unmatched";
+}
 
-  let sawApplied = false;
-  let sawTerminal = false;
-  let sawOwned = false;
+/** A row this call may act on, with the account it belongs to. */
+type OwnedRow = { row: PlatformPostMatch; account: AccountRow };
 
+/**
+ * The rows this call may act on.
+ *
+ * A row of another account, or of another open id, is reported and dropped —
+ * it is never settled through a mismatch.
+ */
+function ownedRows(
+  rows: PlatformPostMatch[],
+  input: { publishId: string; userOpenId: string | null; accountId?: string | null },
+): OwnedRow[] {
+  const owned: OwnedRow[] = [];
   for (const row of rows) {
     const account = accountOf(row);
     if (!account) continue;
@@ -162,48 +210,78 @@ export async function applyTikTokPublishOutcome(
       }));
       continue;
     }
+    owned.push({ row, account });
+  }
+  return owned;
+}
 
-    sawOwned = true;
-    const handle = publicHandle(account);
-    const providerPostId = input.outcome.kind === "published"
-      ? input.outcome.providerPostId
-      : null;
-    const url = providerPostUrl(providerPostId, handle);
+export async function applyTikTokPublishOutcome(
+  admin: SupabaseClient,
+  input: {
+    publishId: string;
+    userOpenId: string | null;
+    accountId?: string | null;
+    outcome: TikTokOutcome;
+  },
+): Promise<ApplyOutcomeResult> {
+  const { data, error } = await admin
+    .from("platform_posts")
+    .select(
+      "id, post_id, social_account_id, status, platform_post_id, platform_post_url, response_data, social_accounts!inner(platform_user_id, platform_username, account_metadata)",
+    )
+    .eq("platform", "tiktok")
+    .eq("response_data->>tiktok_publish_id", input.publishId);
+  if (error) throw new Error("tiktok_outcome_read_failed");
 
-    if (row.status === "pending") {
-      const settled = await settleRow(admin, row, input.outcome, url);
-      if (settled === "applied") sawApplied = true;
-      else sawTerminal = true;
-      continue;
-    }
-
-    if (
-      row.status === "success" &&
-      input.outcome.kind === "published" &&
-      providerPostId &&
-      url &&
-      lacksProviderPostId(row, input.publishId)
-    ) {
-      await fillPublishedPost(admin, row, input.publishId, { providerPostId, url });
-      sawTerminal = true;
-      continue;
-    }
-
-    if (contradicts(row.status, input.outcome)) {
-      console.error(JSON.stringify({
-        event: "tiktok_outcome_conflict",
-        publish_id: input.publishId,
-        status: row.status,
-        outcome: input.outcome.kind,
-      }));
-    }
-    sawTerminal = true;
+  // Exactly one target, or none. Two owned rows carrying the same publish id
+  // is an ambiguity this function refuses to resolve: nothing is settled and
+  // the evidence stays unapplied, so it can be replayed once an operator has
+  // looked at it.
+  const owned = ownedRows((data ?? []) as PlatformPostMatch[], input);
+  if (owned.length === 0) return "unmatched";
+  if (owned.length > 1) {
+    console.error(JSON.stringify({
+      event: "tiktok_outcome_ambiguous",
+      publish_id: input.publishId,
+      rows: owned.length,
+    }));
+    return "ambiguous";
   }
 
-  if (!sawOwned) return "unmatched";
-  if (sawApplied) return "applied";
-  if (sawTerminal) return "already_terminal";
-  return "unmatched";
+  const { row, account } = owned[0];
+  const handle = publicHandle(account);
+  const providerPostId = input.outcome.kind === "published"
+    ? input.outcome.providerPostId
+    : null;
+  const url = providerPostUrl(providerPostId, handle);
+
+  if (carriesAttempt(row)) return settleAttemptRow(admin, row, input, url);
+
+  if (row.status === "pending") {
+    const settled = await settleRow(admin, row, input.outcome, url);
+    return settled === "applied" ? "applied" : "already_terminal";
+  }
+
+  if (
+    row.status === "success" &&
+    input.outcome.kind === "published" &&
+    providerPostId &&
+    url &&
+    lacksProviderPostId(row, input.publishId)
+  ) {
+    await fillPublishedPost(admin, row, input.publishId, { providerPostId, url });
+    return "already_terminal";
+  }
+
+  if (contradicts(row.status, input.outcome)) {
+    console.error(JSON.stringify({
+      event: "tiktok_outcome_conflict",
+      publish_id: input.publishId,
+      status: row.status,
+      outcome: input.outcome.kind,
+    }));
+  }
+  return "already_terminal";
 }
 
 type WebhookEventRow = {
@@ -239,7 +317,8 @@ export async function applyPendingWebhookEvents(
     .select("id, event, user_openid, provider_post_id, reason, create_time")
     .eq("publish_id", publishId)
     .is("applied_at", null)
-    .order("create_time", { ascending: true });
+    .order("create_time", { ascending: true })
+    .limit(MAX_EVENTS_PER_REPLAY);
   if (error) throw new Error("tiktok_webhook_events_read_failed");
 
   const rows = (data ?? []) as WebhookEventRow[];

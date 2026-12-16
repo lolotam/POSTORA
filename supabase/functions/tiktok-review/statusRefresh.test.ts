@@ -148,7 +148,7 @@ function createStatusFixture(options: {
       if (name === "tiktok_review_reopen_allowed") {
         return Promise.resolve({ data: "reopenAllowed" in options ? options.reopenAllowed : false, error: null });
       }
-      if (name === "partner_settle_platform_post") {
+      if (name === "partner_settle_platform_post" || name === "settle_tiktok_orphan_publish") {
         currentPlatformPost = {
           id: (params.p_platform_post_id as string) ?? "pp-settled-1",
           post_id: params.p_post_id,
@@ -156,7 +156,7 @@ function createStatusFixture(options: {
           status: params.p_status,
           platform_post_url: params.p_provider_post_url,
           error_message: params.p_error_message,
-          response_data: params.p_response_data ?? { tiktok_publish_id: testPublishId },
+          response_data: params.p_response_data ?? { tiktok_publish_id: (params.p_publish_id as string) ?? testPublishId },
           created_at: new Date(nowMs - 10 * 60 * 1000).toISOString(),
           posted_at: params.p_status === "success" ? new Date(nowMs).toISOString() : null,
           social_accounts: {
@@ -165,6 +165,9 @@ function createStatusFixture(options: {
             account_metadata: {},
           },
         };
+        if (name === "settle_tiktok_orphan_publish") {
+          return Promise.resolve({ data: { settled: true }, error: null });
+        }
       }
       return Promise.resolve({ data: { success: true }, error: null });
     },
@@ -255,19 +258,17 @@ Deno.test("orphan reconciliation terminal paths settle post to success/failed an
       publish_id: testPublishId,
     });
 
-    // partner_settle_platform_post called with expected arguments
-    const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+    // The guarded orphan settle is called with the exact target
+    const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
     assertEquals(settleCalls.length, 1);
     assertEquals(settleCalls[0].params, {
-      p_platform_post_id: null,
       p_post_id: testPostId,
       p_social_account_id: testAccountId,
-      p_platform: "tiktok",
+      p_publish_id: testPublishId,
       p_status: tc.expectedSettleStatus,
       p_provider_post_id: tc.expectedProviderPostId,
       p_provider_post_url: tc.expectedProviderPostUrl,
       p_error_message: tc.expectedErrorMessage,
-      p_response_data: { tiktok_publish_id: testPublishId, reconciled_by: "tiktok-review" },
     });
 
     // Claim builder assertions: is("last_status_check_at", null) and eq("user_id", testUserId)
@@ -339,7 +340,7 @@ Deno.test("orphan reconciliation: younger than 3 min makes ZERO TikTok calls and
   assertEquals(f.fetchCalls.length, 0);
 
   // ZERO settle RPC calls
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -366,7 +367,7 @@ Deno.test("orphan reconciliation: non-terminal status makes NO settle RPC call",
   assertEquals(f.fetchCalls.length, 1);
 
   // But NO settle RPC call because status is pending
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -387,7 +388,7 @@ Deno.test("orphan reconciliation: claim failure makes ZERO TikTok calls and ZERO
   assertEquals(f.fetchCalls.length, 0);
 
   // ZERO settle RPC calls
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -459,7 +460,7 @@ Deno.test("15-second throttle: fresh last_status_check_at makes ZERO status fetc
   const res = await readStatus(f.deps, testUserId, testSubmissionId);
   assertEquals(res.status, 200);
   assertEquals(f.fetchCalls.length, 0);
-  assertEquals(f.rpcCalls.filter((call) => call.name === "partner_settle_platform_post").length, 0);
+  assertEquals(f.rpcCalls.filter((call) => call.name === "settle_tiktok_orphan_publish").length, 0);
 });
 
 Deno.test("orphan gate: dispatch_state dispatching/pending_dispatch or provider_publish_id null makes ZERO fetch calls", async () => {
@@ -481,7 +482,7 @@ Deno.test("orphan gate: dispatch_state dispatching/pending_dispatch or provider_
     assertEquals(res.status, 200);
     assertEquals(f.fetchCalls.length, 0, `Expected 0 fetch calls for ${tc.name}`);
     assertEquals(
-      f.rpcCalls.filter((call) => call.name === "partner_settle_platform_post").length,
+      f.rpcCalls.filter((call) => call.name === "settle_tiktok_orphan_publish").length,
       0,
       `Expected no settle call for ${tc.name}`,
     );

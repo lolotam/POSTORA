@@ -441,6 +441,10 @@ function createComprehensiveWebhookAdmin(initialState?: {
           return builder;
         },
         order: () => builder,
+        limit: (count: number) => {
+          filters["limit"] = count;
+          return builder;
+        },
         upsert: (values: unknown, _options: unknown) => {
           upsertValues = values;
           return builder;
@@ -472,7 +476,11 @@ function createComprehensiveWebhookAdmin(initialState?: {
               if ("is:applied_at" in filters && filters["is:applied_at"] === null && e.applied_at !== null) return false;
               return true;
             });
-            return resolve({ data: filtered, error: null });
+            // The replay is bounded; the fake honours the bound like PostgREST does.
+            const bounded = typeof filters["limit"] === "number"
+              ? filtered.slice(0, filters["limit"] as number)
+              : filtered;
+            return resolve({ data: bounded, error: null });
           }
 
           if (table === "platform_posts") {

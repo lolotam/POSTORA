@@ -343,6 +343,7 @@ jobs:
           supabase/functions/process-post/instagramPublish.test.ts
           supabase/functions/process-post/postSettlement.test.ts
           supabase/functions/reconcile-deferred-publishes/run.test.ts
+          supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.test.ts
 
       - name: Test Instagram Story sharing through registered MCP and API routes
         # The automation test imports the registered MCP/API routes with fixture-only env.
@@ -394,6 +395,7 @@ jobs:
             "${fn}/_shared/publishTargets.test.ts" \
             "${fn}/_shared/publishSchedule.test.ts" \
             "${fn}/tiktok-review/errors.test.ts" \
+            "${fn}/tiktok-review/statusRefresh.test.ts" \
             "${fn}/n8n-api/postActions.test.ts"
 
       - name: Typecheck and test the outlier module
@@ -545,7 +547,7 @@ jobs:
           map=".github/deno/process-post-import-map.json"
           deno check --node-modules-dir=none --import-map="${map}" supabase/functions/process-post/index.ts
           deno check --node-modules-dir=none --import-map="${map}" supabase/functions/process-scheduled-posts/index.ts supabase/functions/enqueue-post-publish/index.ts
-          deno test --allow-env --node-modules-dir=none --import-map="${map}" supabase/functions/process-post/ supabase/functions/_shared/captionFile.test.ts supabase/functions/_shared/youtubeWriteCounters.test.ts supabase/functions/_shared/composioFiles.test.ts supabase/functions/_shared/metaContainerStatus.test.ts supabase/functions/_shared/postProcessingClaim.test.ts supabase/functions/_shared/publishRequest.test.ts supabase/functions/process-scheduled-posts/ supabase/functions/enqueue-post-publish/
+          deno test --allow-env --node-modules-dir=none --import-map="${map}" supabase/functions/process-post/ supabase/functions/_shared/captionFile.test.ts supabase/functions/_shared/youtubeWriteCounters.test.ts supabase/functions/_shared/composioFiles.test.ts supabase/functions/_shared/metaContainerStatus.test.ts supabase/functions/_shared/postProcessingClaim.test.ts supabase/functions/_shared/publishRequest.test.ts supabase/functions/process-scheduled-posts/ supabase/functions/enqueue-post-publish/ supabase/functions/_shared/tiktokPublishOutcome.test.ts supabase/functions/tiktok-webhook/handler.test.ts
 
       - name: Typecheck and test youtube-oauth
         run: |

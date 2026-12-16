@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-16
 - **Tier:** HEAVY (owner approved, no exceptions). The recommended option contains a migration, so the PR merges only on Waleed's card after every other gate.
-- **Status:** plan only. No production code, no migration, no deploy, no PR. Written for one debate round (Codex Astra) before implementation.
+- **Status:** debated and amended. The one debate round (Codex Astra 6.2) ran on 2026-12-16 and its decisions are **binding** — see §12. Implementation of PR A (settler) follows this document as amended; PR B (producer) follows after PR A is merged and one clean cron run is confirmed.
 - **Base:** `origin/main` at `316aef373`. Every `file:line` below was read at that commit. The implementer re-verifies them first, because `main` moves.
 - **Required reading for the implementer:** `ARCHITECTURE.md` §0, §1 (zero dead modules), §12–§17, §23, §24, §26–§28, §33–§36, §40, §41, §45; `AGENTS.md` "What a reviewer should hold this repo to" (rules 1–4); `docs/runbooks/deploy-edge-function.md`; `supabase/tests/README.md`.
 - **Out of scope:** the correction of the affected production post (the manager handles it separately), and any personal data. This document names no user, account, post or publish id.
@@ -329,3 +329,115 @@ Order matters, and the runbook is explicit: a merge to `main` deploys the edge f
 - `.github/workflows/ci.yml:336-345`, `:542-548`, `:1134`; `docs/runbooks/deploy-edge-function.md:5`, `:125-133`.
 
 Not done, by the brief: no production or provider call, no `mem0` recall, no brainstorming round (the design was already approved), no code change.
+
+## 12. Debate outcome — Codex Astra, one round, 2026-12-16 (binding)
+
+The debate round has run. Every item of §10 is decided, and the decisions below
+override the corresponding paragraphs above wherever they differ. Nothing else
+in this plan changes.
+
+### D1 — Option M is mandatory, whatever the public guard says
+
+The additive migration of §4.2 is not a fallback: it is the design. The
+`posts_guard_public_write` switch (R6) is **not** accepted as the fence,
+because service-role writers bypass it entirely. Concretely:
+
+- the SQL takes the **parent lock first**, then validates, under that lock:
+  the account is an **active owner** of the post, the destination is **TikTok**,
+  the post **content is unchanged** (`md5` of the same content shape
+  `close_post_fanout` builds, stored as a hash — no caption is copied into the
+  row), and the **current processing attempt** is the caller's
+  (`status = 'processing'` and `processing_started_at` equal);
+- registration is **durable before the first upload byte**;
+- a replay with the **same publish id** is idempotent and returns the existing
+  row, and grants **no secondary dispatch authority** (the attempt fence runs
+  first, so a superseded worker never gets the row back);
+- a target that is **successful, pending, or protected** forbids a re-upload:
+  `attempt_open`, `already_published`, `outcome_protected`;
+- a changed claim or an unknown acknowledgement allows **no `PUT` and no extra
+  failed row**.
+
+### D2 — (c): never close; stop polling and alert
+
+§4.6 is replaced. After 24 h without authoritative evidence the row is **not**
+settled as `uncertain`. It stays `pending`, `polling_stopped_at` is recorded in
+`tiktok_attempt`, an operational alert is written, and retry stays blocked
+(`post_retry_block_reason` already answers `publish_in_flight` for a pending
+row). Late authenticated evidence — a signed webhook, a replayed saved event —
+must still settle **the same attempt**.
+
+Bounded saved-event replay runs **independently of the provider polling
+cutoff**: the pass replays stored events first, even for a row whose horizon has
+passed, and only then decides whether to stop polling.
+
+### D3 — review flow: atomic submission id + attempt, guarded orphan
+
+The review submission's provider publish id and the attempt row are recorded
+**atomically** (one SQL function, PR B). The orphan settle of
+`tiktok-review/statusRefresh.ts` must run **under the same parent lock** and
+must refuse when a TikTok row for the post and account already exists, so an
+orphan can never create a second row. Reopen behaviour
+(`tiktok_review_reopen_allowed`) is preserved.
+
+### D4 — no blanket 4xx proof
+
+§4.4 is narrowed. A `4xx` is **not** by itself proof that nothing was sent: a
+`416` on the final chunk, or any ambiguous final-chunk answer, leaves the row
+**pending**. Only a **proven non-send** (a chunk before the last one failed, so
+the remaining bytes never left) or an **authoritative provider failure** (the
+status endpoint answering `FAILED`, or a signed `post.publish.failed`) settles
+the row as a plain failure.
+
+### D5 — one exact target everywhere
+
+Cron, status, review and webhook all settle **exactly one account, one publish
+id and one attempt**. An ambiguous match (more than one owned candidate row) is
+**rejected**, never guessed, and the event stays **unapplied** so it can be
+replayed. On an already-terminal row the **actual stored winner** is read back
+rather than re-derived; a `complete` event with no public id is enough to
+settle, and a later `publicly_available` only **enriches** the stored row.
+Webhook authentication, partner events and the single final notification after
+all destinations are preserved.
+
+### D6 — polling cadence and a shared budget
+
+First recovery poll **≈ 3 min** after registration, then bounded backoff with
+jitter. Status queries are limited to a **shared 30 per minute per token**,
+counting the worker's own polls — the budget is durable in the database, so the
+worker (PR B) and the recovery pass consume the same counter. The existing
+reader `fetchPublishStatus` is reused, and a token that answers invalid is
+**not polled again** until the stored account row changes.
+
+### D7 — atomic SQL settlement; no revival
+
+Settlement is one SQL transaction under the parent lock:
+
+- late evidence may settle an **old target** without **reviving a cancelled or
+  replaced parent** — the row settles, the parent is not rolled up;
+- the **original fan-out scope** is recovered durably (the existing
+  `enroll_post_notification_recovery` candidate) when a worker dies before it
+  closes; **missing sibling outcomes are never guessed and nothing is
+  republished**.
+
+### D8 — isolation, bounds, observability; no new rollout key
+
+The recovery pass is isolated like the sweep: its failure is logged and never
+stops the other steps. Batches and the pass deadline are bounded, every write is
+a **lease-guarded compare-and-set**, logs are sanitized, and **no new rollout
+key** is introduced. Rolling the functions back leaves settlement intact: the
+webhook and the status reader keep matching `response_data->>'tiktok_publish_id'`.
+
+### What this changes in the file list and the tests
+
+- `supabase/migrations/20261216120000_tiktok_publish_attempts.sql` carries
+  `record_tiktok_publish_attempt`, `claim_tiktok_publish_checks`,
+  `reschedule_tiktok_publish_check`, `stop_tiktok_publish_polling`,
+  `settle_tiktok_publish_attempt`, `settle_tiktok_orphan_publish`,
+  `reserve_tiktok_status_query` and its budget table.
+- §4.6's uncertain close and its test T16 are replaced by the stop-polling
+  behaviour; the retry block is proven through `post_retry_block_reason`.
+- New proofs required by the decisions: changed claim, unknown acknowledgement,
+  concurrent registration, cancelled and superseded parent, foreign account,
+  expired lease, orphan race, worker crash before fan-out close, delayed
+  webhook beyond 24 h, duplicate and conflicting ids, late URL, confirmed
+  failure, failed-event replay.

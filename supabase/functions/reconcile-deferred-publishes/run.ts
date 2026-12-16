@@ -8,6 +8,8 @@
  * 2026-10-29-hardening-followups-design.md, Part B2.
  */
 
+import type { TikTokRecoverySummary } from "./tiktokPublishRecovery.ts";
+
 export type ClaimedRow =
   /**
    * A deferred Meta container this reconciler has to resume.
@@ -102,6 +104,14 @@ export interface ReconcilePorts {
   claim(limit: number): Promise<ClaimedRow[]>;
   resume(row: ClaimedRow): Promise<ResumeOutcome>;
   sweep(): Promise<{ posts: number; rows_failed: number }>;
+  /**
+   * The TikTok publish-attempt recovery pass.
+   *
+   * It is a settler, never a producer: it drains the pending attempt rows a
+   * worker left behind and never publishes. Its failure is isolated exactly
+   * like the sweep's, so a broken pass cannot stop the deferred resumes.
+   */
+  recoverTikTokPublishes?(): Promise<TikTokRecoverySummary>;
   log(level: "info" | "warn" | "error", message: string, metadata: Record<string, unknown>): Promise<void>;
 }
 
@@ -112,6 +122,8 @@ export interface ReconcileSummary {
   swept_posts: number;
   swept_rows: number;
   sweep_error: string | null;
+  tiktok_recovery: TikTokRecoverySummary | null;
+  tiktok_recovery_error: string | null;
 }
 
 /** Rows finished per run; each resume can take most of a minute, and they run together. */
@@ -149,6 +161,16 @@ export async function runReconcile(ports: ReconcilePorts, limit = RESUMES_PER_RU
     sweepError = error instanceof Error ? error.message : String(error);
   }
 
+  // Isolated like the sweep: a recovery pass that fails leaves every row as it
+  // was (its leases run out) and never costs the run the work it already did.
+  let tiktokRecovery: TikTokRecoverySummary | null = null;
+  let tiktokRecoveryError: string | null = null;
+  try {
+    tiktokRecovery = await ports.recoverTikTokPublishes?.() ?? null;
+  } catch (error) {
+    tiktokRecoveryError = error instanceof Error ? error.message : String(error);
+  }
+
   const summary: ReconcileSummary = {
     claimed: claimed.length,
     resumed,
@@ -156,12 +178,17 @@ export async function runReconcile(ports: ReconcilePorts, limit = RESUMES_PER_RU
     swept_posts: swept.posts,
     swept_rows: swept.rows_failed,
     sweep_error: sweepError,
+    tiktok_recovery: tiktokRecovery,
+    tiktok_recovery_error: tiktokRecoveryError,
   };
 
+  const recoveryHappened = tiktokRecovery !== null &&
+    (tiktokRecovery.claimed > 0 || tiktokRecovery.errors > 0);
+
   // A quiet minute leaves no row; anything that happened, or went wrong, does.
-  if (failures.length > 0 || sweepError) {
+  if (failures.length > 0 || sweepError || tiktokRecoveryError) {
     await ports.log("error", "Deferred publish reconcile hit errors", { ...summary, failures });
-  } else if (claimed.length > 0 || swept.posts > 0) {
+  } else if (claimed.length > 0 || swept.posts > 0 || recoveryHappened) {
     await ports.log("info", "Deferred publishes reconciled", { ...summary });
   }
   return summary;
