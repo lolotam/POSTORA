@@ -1729,4 +1729,3 @@ GRANT EXECUTE ON FUNCTION public.settle_tiktok_publish_attempt(uuid, text, uuid,
   TO service_role;
 
 NOTIFY pgrst, 'reload schema';
-

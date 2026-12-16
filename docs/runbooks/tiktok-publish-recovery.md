@@ -230,4 +230,3 @@ intact: the webhook and the status reader still match
 Pending TikTok rows written before the producer deployed carry no `tiktok_attempt` and
 are **never** claimed — not by the polling claim, not by the event claim and not by the
 fan-out claim. They still settle from the webhook exactly as before.
-
