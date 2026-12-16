@@ -1,4 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createTikTokRecoveryPorts } from "./deps.ts";
 import {
   type ClaimedAttempt,
   type EventReplayResult,
@@ -124,7 +126,7 @@ function fakePorts(options: FakeOptions = {}) {
     },
     recoverFanout: (input) => {
       calls.fanout.push(input);
-      return options.recoverFanout ? Promise.reject(options.recoverFanout) : Promise.resolve();
+      return options.recoverFanout ? Promise.reject(options.recoverFanout) : Promise.resolve({ recovered: true });
     },
     releaseFanoutClaim: (input) => {
       calls.released.push(input);
@@ -232,19 +234,59 @@ Deno.test("a lost lease writes nothing and the row is counted as skipped", async
   assertEquals(calls.reschedule.length, 1);
 });
 
-Deno.test("past the horizon the pass stops polling, alerts, and never settles", async () => {
+Deno.test("at the horizon replay still runs but no token, budget or status is requested", async () => {
   const { ports, calls, logs } = fakePorts({
-    claimed: [attempt({ giveUpAt: new Date(NOW - 1000).toISOString(), checks: 9 })],
-    status: { kind: "pending" },
+    claimed: [attempt({ giveUpAt: new Date(NOW).toISOString(), checks: 9 })],
+    status: { kind: "complete", providerPostId: "unreachable" },
   });
   const summary = await run(ports);
+  assertEquals(calls.replay, ["publish-1"]);
+  assertEquals(calls.account, []);
+  assertEquals(calls.reserve, []);
+  assertEquals(calls.status, []);
   assertEquals(summary.stopped, 1);
   assertEquals(calls.settle, []);
   assertEquals(calls.reschedule, []);
-  assertEquals(calls.stop[0].observation, "pending");
+  assertEquals(calls.stop[0].observation, "polling_horizon_reached");
   assertEquals(logs.length, 1);
   assertEquals(logs[0].level, "error");
   assertEquals(logs[0].metadata.event, "tiktok_publish_polling_stopped");
+});
+
+for (const boundary of ["account", "budget"]) {
+  Deno.test(`polling stops when the horizon passes during the ${boundary} lookup`, async () => {
+    const { ports, calls } = fakePorts({ claimed: [attempt({ giveUpAt: new Date(NOW + 1).toISOString() })] });
+    const readAccount = ports.readAccount;
+    const reserve = ports.reserveStatusQuery;
+    ports.readAccount = async (id) => {
+      const account = await readAccount(id);
+      if (boundary === "account") ports.now = () => NOW + 1;
+      return account;
+    };
+    ports.reserveStatusQuery = async (id) => {
+      const reserved = await reserve(id);
+      ports.now = () => NOW + 1;
+      return reserved;
+    };
+    const summary = await run(ports);
+    assertEquals(summary.stopped, 1);
+    assertEquals(calls.reserve.length, boundary === "account" ? 0 : 1);
+    assertEquals(calls.status, []);
+  });
+}
+
+Deno.test("a saved result wins over the cutoff on an expired polling claim", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [attempt({ giveUpAt: new Date(NOW - 1).toISOString() })],
+    replay: "applied",
+    replayApplied: 1,
+    terminal: true,
+  });
+  const summary = await run(ports);
+  assertEquals(summary.already_terminal, 1);
+  assertEquals(summary.events_applied, 1);
+  assertEquals(calls.stop, []);
+  assertEquals(calls.account, []);
 });
 
 Deno.test("a stopped row that lost its lease is not counted as stopped", async () => {
@@ -379,6 +421,56 @@ Deno.test("a fan-out row is recovered with no provider call and its claim is han
   assertEquals(calls.account, []);
   assertEquals(calls.fanout, [{ postId: "post-1", platformPostId: "pp-fanout" }]);
   assertEquals(calls.released, [{ platformPostId: "pp-fanout", leaseToken: "lease-1" }]);
+});
+
+function fanoutRpc(answer: unknown) {
+  const client = createClient("https://example.invalid", "fixture", {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: {
+      fetch: (url) => {
+        assert(String(url).endsWith("/rest/v1/rpc/recover_tiktok_publish_fanout"));
+        return Promise.resolve(Response.json(answer));
+      },
+    },
+  });
+  return createTikTokRecoveryPorts(client).recoverFanout;
+}
+
+Deno.test("a refused fan-out releases its lease and reports the SQL reason without claiming success", async () => {
+  const { ports, calls, logs } = fakePorts({
+    claimed: [],
+    fanoutWork: [attempt({ fanoutOnly: true })],
+  });
+  ports.recoverFanout = fanoutRpc({ recovered: false, reason: "active_provider_session", detail: "private" });
+  const summary = await run(ports);
+  assertEquals(summary.fanout_recovered, 0);
+  assertEquals(summary.refused, 1);
+  assertEquals(summary.errors, 0);
+  assertEquals(calls.released, [{ platformPostId: "pp-1", leaseToken: "lease-1" }]);
+  assertEquals(logs[0].metadata, {
+    event: "tiktok_publish_fanout_recovery_refused",
+    post_id: "post-1",
+    platform_post_id: "pp-1",
+    reason: "active_provider_session",
+  });
+});
+
+Deno.test("a fan-out refusal on a polling row is logged without losing the status result", async () => {
+  const { ports, logs } = fakePorts({ status: { kind: "complete", providerPostId: "video-1" } });
+  ports.recoverFanout = fanoutRpc({ recovered: false, reason: "content_changed" });
+  const summary = await run(ports);
+  assertEquals(summary.settled, 1);
+  assertEquals(summary.fanout_recovered, 0);
+  assertEquals(logs[0].metadata.reason, "content_changed");
+});
+
+Deno.test("a malformed fan-out RPC reply is an error and never a successful recovery", async () => {
+  const { ports, calls } = fakePorts({ claimed: [], fanoutWork: [attempt({ fanoutOnly: true })] });
+  ports.recoverFanout = fanoutRpc({ recovered: "false" });
+  const summary = await run(ports);
+  assertEquals(summary.fanout_recovered, 0);
+  assertEquals(summary.errors, 1);
+  assertEquals(calls.released.length, 1);
 });
 
 Deno.test("every drained row asks for the fan-out recovery, and its failure is isolated", async () => {

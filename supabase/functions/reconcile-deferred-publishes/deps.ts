@@ -860,13 +860,17 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       return data === true;
     },
     async recoverFanout(input) {
-      const { error } = await admin.rpc("recover_tiktok_publish_fanout", {
+      const { data, error } = await admin.rpc("recover_tiktok_publish_fanout", {
         p_post_id: input.postId,
         p_platform_post_id: input.platformPostId,
       });
-      // A refusal is an answer, not a failure: the SQL refuses a cancelled,
-      // edited or replaced parent and says so. Only a failed CALL throws.
       if (error) throw new Error(`recover_tiktok_publish_fanout failed: ${error.message}`);
+      if (data?.recovered === true) return { recovered: true };
+      if (data?.recovered !== false) throw new Error("tiktok_fanout_invalid_result");
+      const reason = typeof data.reason === "string" && /^[a-z0-9_]{1,80}$/.test(data.reason)
+        ? data.reason
+        : "unknown_refusal";
+      return { recovered: false, reason };
     },
     log(level, message, metadata) {
       return logToDatabase(admin, {

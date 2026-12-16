@@ -33,7 +33,7 @@
  * A ROW THAT FAILS IS STILL HANDED BACK. A row whose drain throws would
  * otherwise sit at the head of the oldest-first claim and starve every row
  * behind it, and past the horizon it would be polled for ever. It is handed
- * back on the event clock with a bounded backoff, or — past the horizon — the
+ * back on the claim's own clock with a bounded backoff, or — past the horizon — the
  * polling is stopped and an alert is written.
  *
  * A HAND-BACK THAT MADE NO PROVIDER CALL IS NOT A CHECK. An exhausted budget and
@@ -148,7 +148,9 @@ export interface TikTokRecoveryPorts {
    * never republishes; the SQL refuses a cancelled, edited or replaced parent
    * and verifies the result row it answers for.
    */
-  recoverFanout(input: { postId: string; platformPostId: string }): Promise<void>;
+  recoverFanout(input: { postId: string; platformPostId: string }): Promise<
+    { recovered: true } | { recovered: false; reason: string }
+  >;
   /** Hands a fan-out claim back so the row is not claimed again until its lease runs out. */
   releaseFanoutClaim(input: { platformPostId: string; leaseToken: string }): Promise<boolean>;
   log(
@@ -273,8 +275,7 @@ export async function runTikTokPublishRecovery(
     const context = { ports, row, random, counters, checkPerformed: false };
     try {
       const outcome = await drainOne(context);
-      if (outcome === "fanout_recovered") summary.fanout_recovered += 1;
-      else summary[outcome] += 1;
+      summary[outcome] += 1;
     } catch (error) {
       summary.errors += 1;
       await report(ports, "error", "TikTok publish recovery could not drain a row", {
@@ -357,9 +358,9 @@ async function drainOne(context: DrainContext): Promise<RowOutcome> {
   const { ports, row } = context;
 
   if (row.fanoutOnly) {
-    await ports.recoverFanout({ postId: row.postId, platformPostId: row.platformPostId });
+    const result = await recoverFanout(context);
     await releaseFanoutClaim(context);
-    return "fanout_recovered";
+    return result;
   }
 
   const outcome = await drainRow(context);
@@ -367,7 +368,16 @@ async function drainOne(context: DrainContext): Promise<RowOutcome> {
   // touched, whatever the row ended up doing: it makes no provider call, it
   // never republishes, and the SQL refuses a cancelled, edited or replaced
   // parent and verifies the result row it answers for.
-  await recoverFanout(context);
+  try {
+    await recoverFanout(context);
+  } catch (error) {
+    await report(ports, "warn", "TikTok publish fan-out could not be recovered", {
+      event: "tiktok_publish_fanout_recovery_failed",
+      platform_post_id: row.platformPostId,
+      post_id: row.postId,
+      error: safeErrorCode(error),
+    });
+  }
   return outcome;
 }
 
@@ -395,18 +405,22 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
   if (await ports.isTerminal(row.platformPostId)) return "already_terminal";
 
   // 2. The event path: no provider call at all.
-  if (row.eventOnly) return await finishWithoutEvidence(context, "event_work");
+  if (row.eventOnly || row.pollingStoppedAt !== null) return await finishWithoutEvidence(context, "event_work");
+  const expired = () => isPastHorizon(row.giveUpAt, ports.now());
+  if (expired()) return await finishWithoutEvidence(context, "polling_horizon_reached");
 
   // 3. The token. A missing account or token is an observation, never an outcome.
   const account = await ports.readAccount(row.socialAccountId);
   if (!account.token) return await finishWithoutEvidence(context, "no_token");
 
   // 4. The shared budget, before the provider call.
+  if (expired()) return await finishWithoutEvidence(context, "polling_horizon_reached");
   if (!(await ports.reserveStatusQuery(row.socialAccountId))) {
     return await finishWithoutEvidence(context, "budget_exhausted");
   }
 
   // 5. The one status reader. An error envelope is never a failure.
+  if (expired()) return await finishWithoutEvidence(context, "polling_horizon_reached");
   context.checkPerformed = true;
   const read = await ports.fetchStatus(account.token, row.publishId);
   if (read.kind !== "complete" && read.kind !== "failed") {
@@ -416,22 +430,17 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
   return await settleFromEvidence(context, read, account);
 }
 
-/**
- * The fan-out a worker never closed (D7). Its failure is logged and never
- * costs the row the work it already did.
- */
-async function recoverFanout(context: DrainContext): Promise<void> {
+async function recoverFanout(context: DrainContext): Promise<"fanout_recovered" | "refused"> {
   const { ports, row } = context;
-  try {
-    await ports.recoverFanout({ postId: row.postId, platformPostId: row.platformPostId });
-  } catch (error) {
-    await report(ports, "warn", "TikTok publish fan-out could not be recovered", {
-      event: "tiktok_publish_fanout_recovery_failed",
-      platform_post_id: row.platformPostId,
-      post_id: row.postId,
-      error: safeErrorCode(error),
-    });
-  }
+  const result = await ports.recoverFanout({ postId: row.postId, platformPostId: row.platformPostId });
+  if (result.recovered) return "fanout_recovered";
+  await report(ports, "warn", "TikTok publish fan-out recovery was refused", {
+    event: "tiktok_publish_fanout_recovery_refused",
+    post_id: row.postId,
+    platform_post_id: row.platformPostId,
+    reason: result.reason,
+  });
+  return "refused";
 }
 
 async function settleFromEvidence(

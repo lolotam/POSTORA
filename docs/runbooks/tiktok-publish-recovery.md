@@ -32,7 +32,8 @@ For each claimed row it:
    or a **contradiction** with the stored winner ends the row there: nothing is polled,
    nothing is settled, and the event stays unapplied for an operator;
 2. reads the row again — if it is terminal now, it stops, with no provider call;
-3. reads the account token; a missing token is an observation, never an outcome;
+3. checks the polling cutoff before reading the account token. An expired claim
+   stops here. A missing token is an observation, never an outcome;
 4. reserves one slot of the shared per-token budget (`reserve_tiktok_status_query`,
    **30** status queries per minute, capped at 30 whatever the caller asks for, counted
    across the worker, the review refresh and this pass). An exhausted budget and a
@@ -44,9 +45,9 @@ For each claimed row it:
    answers with the **stored winner** whatever the caller's lease says.
 
 Everything else reschedules with a bounded, jittered backoff (1, 2, 5, 15, 30 minutes).
-A row whose drain **throws** is handed back on the event clock, or — past the horizon —
-the polling is stopped and an alert is written: a failing row can neither sit at the
-head of the claim for ever nor be polled for ever.
+If a row fails, the worker moves the next check on the corresponding schedule
+(`next_check_at` for polls or `next_event_check_at` for event work). The worker
+checks the cutoff again before reserving budget and before calling TikTok.
 
 Past the 24-hour horizon the pass does **not** invent a failure: it records
 `polling_stopped_at`, writes an error row to `system_logs` and leaves the row
@@ -81,6 +82,13 @@ settlement and the closure. It:
   delivers one final notice and never a second one. A fan-out that was already closed
   and whose parent was put back into `processing` by a restore of the same attempt is
   closed again from its frozen scope, so a pending notice is neither lost nor reset.
+
+The reconciler counts a dedicated fan-out claim as `fanout_recovered` only when
+the RPC returns `recovered: true`. A refusal increments `refused` for that claim.
+Look for `tiktok_publish_fanout_recovery_refused` in `system_logs` and inspect
+`reason`, `post_id` and `platform_post_id`. A refusal during a regular poll or
+event replay leaves that operation's result intact. A worker cannot reopen
+a terminal post after its final notification has been consumed.
 
 ### The generic sweep never offers a retry for these attempts
 
