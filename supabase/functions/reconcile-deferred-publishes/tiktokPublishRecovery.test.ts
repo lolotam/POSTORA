@@ -56,6 +56,9 @@ interface FakeOptions {
   claimError?: Error;
   claimEventError?: Error;
   claimFanoutError?: Error;
+  claimReceiptError?: Error;
+  /** The publish ids of saved events whose result row went with the account. */
+  receiptPublishIds?: string[];
 }
 
 function fakePorts(options: FakeOptions = {}) {
@@ -89,6 +92,9 @@ function fakePorts(options: FakeOptions = {}) {
     claimFanoutWork: () => options.claimFanoutError
       ? Promise.reject(options.claimFanoutError)
       : Promise.resolve(options.fanoutWork ?? []),
+    claimReceiptEvents: () => options.claimReceiptError
+      ? Promise.reject(options.claimReceiptError)
+      : Promise.resolve(options.receiptPublishIds ?? []),
     replayEvents: (publishId) => {
       calls.replay.push(publishId);
       if (options.replay instanceof Error) return Promise.reject(options.replay);
@@ -173,6 +179,36 @@ Deno.test("a worker that died after the upload is settled from the status endpoi
   });
 });
 
+Deno.test("a saved event of a disconnected attempt is replayed with no row and no token", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    receiptPublishIds: ["pub-receipt"],
+    replay: "applied",
+    replayApplied: 1,
+  });
+  const summary = await run(ports);
+  assertEquals(summary.receipt_events, 1);
+  assertEquals(summary.events_applied, 1);
+  assertEquals(calls.replay, ["pub-receipt"]);
+  assertEquals(calls.status, []);
+  assertEquals(calls.account, []);
+  assertEquals(calls.reserve, []);
+});
+
+Deno.test("a receipt replay that fails is reported and never stops the pass", async () => {
+  const { ports, logs } = fakePorts({
+    claimed: [],
+    receiptPublishIds: ["pub-receipt"],
+    replay: new Error("receipt settle failed"),
+  });
+  const summary = await run(ports);
+  assertEquals(summary.errors, 1);
+  assertEquals(summary.events_applied, 0);
+  assert(
+    logs.some((entry) => entry.metadata.event === "tiktok_publish_recovery_receipt_event_failed"),
+    "the failed replay is reported",
+  );
+});
 Deno.test("a stored complete event settles the row with no status call at all", async () => {
   const { ports, calls } = fakePorts({ replay: "applied", replayApplied: 2, terminal: true });
   const summary = await run(ports);

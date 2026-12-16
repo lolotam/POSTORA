@@ -19,6 +19,7 @@ function createFakeSupabase(handlers: {
   platformPostsSelect?: () => Promise<{ data: unknown; error: unknown }>;
   platformPostsUpdate?: (values: unknown, filters: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }>;
   webhookEventsSelect?: () => Promise<{ data: unknown; error: unknown }>;
+  receiptsSelect?: () => Promise<{ data: unknown; error: unknown }>;
   webhookEventsUpdate?: (values: unknown, filters: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }>;
   rpc?: (name: string, params: unknown) => Promise<{ data: unknown; error: unknown }>;
 }) {
@@ -87,6 +88,10 @@ function createFakeSupabase(handlers: {
                 ? handlers.webhookEventsSelect()
                 : Promise.resolve({ data: [], error: null });
             }
+          } else if (currentTable === "tiktok_publish_attempt_receipts") {
+            promise = handlers.receiptsSelect
+              ? handlers.receiptsSelect()
+              : Promise.resolve({ data: [], error: null });
           } else {
             promise = Promise.resolve({ data: null, error: null });
           }
@@ -1058,6 +1063,226 @@ Deno.test("a legacy row still matches the account's current identity", async () 
 
   assertEquals(result, "applied");
   assertEquals(rpcCalls.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// The limited attempt receipt, when the result row is gone with the account.
+// ---------------------------------------------------------------------------
+
+const receiptEvent = (overrides: Record<string, unknown> = {}) => ({
+  id: 1,
+  event: "post.publish.complete",
+  user_openid: "open-original",
+  provider_post_id: null,
+  reason: null,
+  create_time: "2026-12-16T00:00:00Z",
+  ...overrides,
+});
+
+const receiptRow = (overrides: Record<string, unknown> = {}) => ({
+  post_id: "post-9",
+  publish_id: "pub-receipt",
+  outcome: "pending",
+  ...overrides,
+});
+
+Deno.test("a late event settles the RECEIPT when the result row is gone", async () => {
+  const rpcCalls: { name: string; params: unknown }[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow()], error: null }),
+    rpc: (name, params) => {
+      rpcCalls.push({ name, params });
+      return Promise.resolve({
+        data: { settled: true, outcome: "success", parent: { closed: true, reason: "closed" } },
+        error: null,
+      });
+    },
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-receipt",
+    userOpenId: "open-original",
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(result, "applied");
+  assertEquals(rpcCalls.length, 1);
+  assertEquals(rpcCalls[0].name, "settle_tiktok_attempt_receipt");
+  assertEquals(rpcCalls[0].params, {
+    p_post_id: "post-9",
+    p_publish_id: "pub-receipt",
+    p_platform_user_id: "open-original",
+    p_status: "success",
+  });
+});
+
+Deno.test("a receipt of another identity is refused and the event stays unapplied", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow()], error: null }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "fingerprint_mismatch" }, error: null }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-receipt",
+    userOpenId: "open-somebody-else",
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(result, "unmatched");
+  assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, 0);
+});
+
+Deno.test("two receipts carrying one publish id are an ambiguity, not a guess", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () =>
+      Promise.resolve({
+        data: [receiptRow(), receiptRow({ post_id: "post-10" })],
+        error: null,
+      }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-receipt",
+    userOpenId: "open-original",
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(result, "ambiguous");
+  assertEquals(calls.filter((c) => c.name.startsWith("rpc:")).length, 0);
+});
+
+Deno.test("a receipt is never consulted while the result row still exists", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [ownedRow({ status: "pending" })], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow({ post_id: "post-1" })], error: null }),
+    rpc: () => Promise.resolve({ data: { settled: true }, error: null }),
+  });
+
+  await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-1",
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(calls.filter((c) => c.name === "from:tiktok_publish_attempt_receipts").length, 0);
+});
+
+Deno.test("an event with no identity never reaches a receipt", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow()], error: null }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-receipt",
+    userOpenId: null,
+    outcome: { kind: "published", providerPostId: "v-1" },
+  });
+
+  assertEquals(result, "unmatched");
+  assertEquals(calls.filter((c) => c.name.startsWith("rpc:")).length, 0);
+});
+
+Deno.test("an agreeing proof on a terminal receipt reads its stored winner", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow({ outcome: "success" })], error: null }),
+    webhookEventsSelect: () => Promise.resolve({ data: [receiptEvent()], error: null }),
+    rpc: () =>
+      Promise.resolve({
+        data: {
+          settled: false,
+          reason: "already_terminal",
+          outcome: "success",
+          parent: { closed: true, reason: "closed" },
+        },
+        error: null,
+      }),
+  });
+
+  const replay = await replayPendingWebhookEvents(client, "pub-receipt");
+
+  assertEquals(replay.outcome, "already_terminal");
+  assertEquals(replay.applied, 1);
+  assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, 1);
+});
+
+Deno.test("a failed event against a successful receipt is a contradiction, never applied", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow({ outcome: "success" })], error: null }),
+    webhookEventsSelect: () =>
+      Promise.resolve({
+        data: [receiptEvent({ event: "post.publish.failed", reason: "late failure" })],
+        error: null,
+      }),
+    rpc: () =>
+      Promise.resolve({
+        data: {
+          settled: false,
+          reason: "already_terminal",
+          outcome: "success",
+          parent: { closed: true, reason: "closed" },
+        },
+        error: null,
+      }),
+  });
+
+  const replay = await replayPendingWebhookEvents(client, "pub-receipt");
+
+  assertEquals(replay.outcome, "conflict");
+  assertEquals(replay.applied, 0);
+  assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, 0);
+});
+
+Deno.test("a published event against a failed receipt is a contradiction, never applied", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow({ outcome: "failed" })], error: null }),
+    webhookEventsSelect: () => Promise.resolve({ data: [receiptEvent()], error: null }),
+    rpc: () =>
+      Promise.resolve({
+        data: {
+          settled: false,
+          reason: "already_terminal",
+          outcome: "failed",
+          parent: { closed: true, reason: "closed" },
+        },
+        error: null,
+      }),
+  });
+
+  const replay = await replayPendingWebhookEvents(client, "pub-receipt");
+
+  assertEquals(replay.outcome, "conflict");
+  assertEquals(replay.applied, 0);
+  assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, 0);
+});
+
+Deno.test("a parent close a later pass can resolve keeps the evidence unapplied", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [], error: null }),
+    receiptsSelect: () => Promise.resolve({ data: [receiptRow()], error: null }),
+    webhookEventsSelect: () => Promise.resolve({ data: [receiptEvent()], error: null }),
+    rpc: () =>
+      Promise.resolve({
+        data: {
+          settled: true,
+          outcome: "success",
+          parent: { closed: false, reason: "foreign_attempt_pending", retryable: true },
+        },
+        error: null,
+      }),
+  });
+
+  const replay = await replayPendingWebhookEvents(client, "pub-receipt");
+
+  assertEquals(replay.outcome, "unmatched");
+  assertEquals(replay.applied, 0);
+  assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, 0);
 });
 
 Deno.test("replayPendingWebhookEvents reports how many events it applied", async () => {

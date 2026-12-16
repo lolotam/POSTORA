@@ -1196,6 +1196,82 @@ BEGIN
 END $g$;
 
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- I. The settlement and the account deletion race.
+--
+-- The settlement moves the receipt with the row; the deletion removes the row
+-- with the account. Whichever wins, the receipt has to end up with the
+-- settled outcome and the retry fence has to survive.
+-- ---------------------------------------------------------------------------
+DO $i_pre$
+DECLARE
+  v_post uuid := '8c000010-0000-4000-8000-000000000010';
+  v_acct uuid := '8a8a8a8a-ffff-4111-8111-8a8a8a8a8a8a';
+  v_started timestamptz;
+BEGIN
+  INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+  VALUES (v_acct, '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', 'tiktok', 'tt-race-i', 'race_i', 'fixture-token', true);
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
+  VALUES (v_post, '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing',
+          now() - interval '20 minutes', 'race i',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct)));
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  PERFORM public.record_tiktok_publish_attempt(
+    v_post, v_acct, v_started, 'publish-race-i', '{}'::jsonb,
+    public.tiktok_race_content(v_post), NULL, ARRAY[v_acct],
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = v_acct));
+END $i_pre$;
+
+SELECT public.tiktok_race_baseline('public.tiktok_race_hold'::regclass) AS hold_base \gset
+
+-- Session A settles the attempt and holds the parent.
+SELECT extensions.dblink_send_query('tiktok_race_a', format(
+  'SELECT public.tiktok_race_settle_hold(%L, %L, %L, %L, %L, %L, %L, %L)',
+  'i-settle',
+  (SELECT id FROM public.platform_posts WHERE post_id = '8c000010-0000-4000-8000-000000000010'),
+  'publish-race-i', '8a8a8a8a-ffff-4111-8111-8a8a8a8a8a8a', 'success', 'video-race-i', NULL, NULL));
+SELECT public.tiktok_race_wait('public.tiktok_race_hold'::regclass, :'hold_base');
+
+-- Session B disconnects the account while the settlement is open.
+SELECT extensions.dblink_send_query('tiktok_race_b',
+  'DELETE FROM public.social_accounts WHERE id = ''8a8a8a8a-ffff-4111-8111-8a8a8a8a8a8a''');
+SELECT public.tiktok_race_wait_lock(:'tiktok_race_sess1_app', :'tiktok_race_sess2_app');
+SELECT nextval('public.tiktok_race_release');
+
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(deleted text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(deleted text);
+
+DO $i$
+DECLARE
+  v_receipts integer;
+  v_outcome text;
+  v_reason text;
+BEGIN
+  v_receipts := (SELECT count(*) FROM public.tiktok_publish_attempt_receipts
+                  WHERE post_id = '8c000010-0000-4000-8000-000000000010');
+  ASSERT v_receipts = 1,
+    format('I1 the receipt survives the deletion (got %s)', v_receipts);
+  v_outcome := (SELECT outcome FROM public.tiktok_publish_attempt_receipts
+                 WHERE post_id = '8c000010-0000-4000-8000-000000000010');
+  ASSERT v_outcome = 'success',
+    format('I2 the receipt carries the settled outcome (got %s)', v_outcome);
+  ASSERT (SELECT count(*) FROM public.platform_posts
+           WHERE post_id = '8c000010-0000-4000-8000-000000000010') = 0,
+    'I3 the result row went with the account';
+
+  -- The retry fence survives the deletion.
+  INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+  VALUES ('8a8a8a8a-ffff-4111-8111-8a8a8a8a8a8b', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a',
+          'tiktok', 'tt-race-i', 'race_i', 'fixture-token', true);
+  v_reason := public.post_retry_block_reason('8c000010-0000-4000-8000-000000000010',
+                                             '8a8a8a8a-ffff-4111-8111-8a8a8a8a8a8b');
+  ASSERT v_reason = 'publish_outcome_protected',
+    format('I4 a reconnect with the same identity is still refused (got %s)', v_reason);
+END $i$;
+
+
 -- The teardown
 -- ---------------------------------------------------------------------------
 SELECT extensions.dblink_disconnect('tiktok_race_a');

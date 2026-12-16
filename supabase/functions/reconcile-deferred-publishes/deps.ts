@@ -759,6 +759,18 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_fanout_work returned malformed work");
       return data.map((row) => toClaimedAttempt(row, "fanout"));
     },
+    async claimReceiptEvents(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_receipt_events", {
+        p_limit: limit,
+      });
+      if (error) throw new Error(`claim_tiktok_publish_receipt_events failed: ${error.message}`);
+      // A failed read must never look like an empty one: a malformed answer
+      // stops the pass instead of silently skipping the saved events.
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_receipt_events returned malformed work");
+      return data
+        .map((row) => (row as { publish_id?: unknown }).publish_id)
+        .filter((publishId): publishId is string => typeof publishId === "string" && publishId.length > 0);
+    },
     replayEvents(publishId) {
       return replayPendingWebhookEvents(outcomeAdmin, publishId);
     },
@@ -773,14 +785,21 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       return (data as { status?: unknown }).status !== "pending";
     },
     async readAccount(input) {
+      // A claim that carries no owner or no frozen identity proves nothing, so
+      // it must not fall through to a token or to a budget reservation.
+      if (!input.expectedUserId || !input.expectedPlatformUserId) {
+        return { token: null, handle: "", refused: "claim_identity_missing" };
+      }
       // ONE read carries the token AND everything that decides whether this
       // account may still be polled for this claim: the owner, the native
-      // platform, the active flag and the identity the attempt froze. An
-      // account that was re-bound, disconnected or handed to another owner
-      // between the claim and this read is never queried.
+      // platform AND the native auth provider, the active flag and the identity
+      // the attempt froze. An account that was re-bound, disconnected or handed
+      // to another owner between the claim and this read is never queried.
       const { data, error } = await admin
         .from("social_accounts")
-        .select("access_token, platform_username, account_metadata, user_id, platform, is_active, platform_user_id")
+        .select(
+          "access_token, platform_username, account_metadata, user_id, platform, is_active, platform_user_id, auth_provider",
+        )
         .eq("id", input.socialAccountId)
         .maybeSingle();
       if (error) throw new Error(`social_accounts read failed: ${error.message}`);
@@ -793,6 +812,7 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
         platform?: unknown;
         is_active?: unknown;
         platform_user_id?: unknown;
+        auth_provider?: unknown;
       };
       const metadata = (row.account_metadata ?? null) as Record<string, unknown> | null;
       const fromMetadata = metadata?.tiktok_username;
@@ -802,16 +822,17 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       const handle = raw.startsWith("@") ? raw.slice(1) : raw;
 
       let refused: string | null = null;
-      if (input.expectedUserId !== null && row.user_id !== input.expectedUserId) {
+      if (row.user_id !== input.expectedUserId) {
         refused = "account_foreign";
       } else if (row.platform !== "tiktok") {
         refused = "account_not_native";
+      } else if (row.auth_provider !== "native") {
+        // A connector-managed account is not a native TikTok identity the
+        // frozen fingerprint was taken for.
+        refused = "account_not_native_provider";
       } else if (row.is_active !== true) {
         refused = "account_disconnected";
-      } else if (
-        input.expectedPlatformUserId !== null &&
-        row.platform_user_id !== input.expectedPlatformUserId
-      ) {
+      } else if (row.platform_user_id !== input.expectedPlatformUserId) {
         refused = "account_rebound";
       }
 

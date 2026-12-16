@@ -34,6 +34,38 @@ export type Database = {
   }
   public: {
     Tables: {
+      tiktok_publish_attempt_receipts: {
+        Row: {
+          post_id: string
+          publish_id: string
+          account_fingerprint: string
+          attempt_started_at: string
+          outcome: string
+        }
+        Insert: {
+          post_id: string
+          publish_id: string
+          account_fingerprint: string
+          attempt_started_at: string
+          outcome?: string
+        }
+        Update: {
+          post_id?: string
+          publish_id?: string
+          account_fingerprint?: string
+          attempt_started_at?: string
+          outcome?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "tiktok_publish_attempt_receipts_post_id_fkey"
+            columns: ["post_id"]
+            isOneToOne: false
+            referencedRelation: "posts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       tiktok_status_query_budget: {
         Row: {
           social_account_id: string
@@ -11951,6 +11983,33 @@ export type Database = {
           p_expected_account_platform_user_id?: string
         }
         Returns: Json
+      }
+      tiktok_attempt_account_fingerprint: {
+        Args: { p_platform_user_id: string; p_post_id: string }
+        Returns: string
+      }
+      tiktok_attempt_receipt_blocks: {
+        Args: { p_post_id: string; p_platform_user_id: string }
+        Returns: boolean
+      }
+      settle_tiktok_attempt_receipt: {
+        Args: {
+          p_post_id: string
+          p_publish_id: string
+          p_platform_user_id: string
+          p_status: string
+        }
+        Returns: Json
+      }
+      close_tiktok_attempt_receipt_parent: {
+        Args: { p_post_id: string; p_publish_id: string }
+        Returns: Json
+      }
+      claim_tiktok_publish_receipt_events: {
+        Args: { p_limit?: number }
+        Returns: {
+          publish_id: string
+        }[]
       }
       claim_tiktok_publish_checks: {
         Args: { p_limit?: number; p_lease?: string }

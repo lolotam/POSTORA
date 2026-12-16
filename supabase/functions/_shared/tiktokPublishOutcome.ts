@@ -269,6 +269,119 @@ function ownedRows(
   return owned;
 }
 
+/** One limited attempt receipt, as the settlement reads it. */
+type ReceiptRow = {
+  post_id: string;
+  publish_id: string;
+  outcome: string;
+};
+
+/**
+ * Whether the stored winner of a receipt agrees with the evidence.
+ *
+ * Only agreeing proof reads as `already_terminal`. A receipt that says the
+ * attempt succeeded and an event that says it failed - or the other way round -
+ * is a contradiction nobody may paper over, and the event stays unapplied.
+ */
+function receiptWinnerAgrees(stored: unknown, outcome: TikTokOutcome): boolean {
+  return (outcome.kind === "published" && stored === "success") ||
+    (outcome.kind === "failed" && stored === "failed");
+}
+
+/** Whether the close of the parent was refused for a reason a later pass can resolve. */
+function parentCloseRetryable(parent: unknown): boolean {
+  if (typeof parent !== "object" || parent === null) return false;
+  return (parent as { retryable?: unknown }).retryable === true;
+}
+
+/**
+ * Settles the limited attempt receipt of a publish whose result row is gone.
+ *
+ * The receipt carries no token, no content and no identity - only the publish
+ * id, a one-way fingerprint scoped to its post, the attempt identity and the
+ * outcome. The SQL compares the fingerprint with the identity the EVENT
+ * carries, so a late signed webhook still matches the identity the attempt was
+ * admitted with, and an event of another identity is refused without being
+ * marked applied. It makes no provider call.
+ *
+ * The same call closes the parent the evidence would otherwise strand. A close
+ * that a state change can resolve keeps the evidence unapplied, so the next
+ * pass tries again; a contradiction never marks the event applied.
+ */
+async function settleReceipt(
+  admin: SupabaseClient,
+  input: { publishId: string; userOpenId: string | null; outcome: TikTokOutcome },
+): Promise<ApplyOutcomeResult> {
+  if (input.userOpenId === null || input.userOpenId.length === 0) return "unmatched";
+
+  const { data, error } = await admin
+    .from("tiktok_publish_attempt_receipts")
+    .select("post_id, publish_id, outcome")
+    .eq("publish_id", input.publishId);
+  if (error) throw new Error("tiktok_outcome_receipt_read_failed");
+
+  const receipts = (data ?? []) as ReceiptRow[];
+  if (receipts.length === 0) return "unmatched";
+  if (receipts.length > 1) {
+    console.error(JSON.stringify({
+      event: "tiktok_outcome_ambiguous",
+      publish_id: input.publishId,
+      rows: receipts.length,
+    }));
+    return "ambiguous";
+  }
+
+  const { data: settled, error: settleError } = await admin.rpc("settle_tiktok_attempt_receipt", {
+    p_post_id: receipts[0].post_id,
+    p_publish_id: input.publishId,
+    p_platform_user_id: input.userOpenId,
+    p_status: input.outcome.kind === "published" ? "success" : "failed",
+  });
+  if (settleError) throw new Error("tiktok_outcome_receipt_settle_failed");
+
+  const answer = (settled ?? {}) as {
+    settled?: unknown;
+    reason?: unknown;
+    outcome?: unknown;
+    parent?: unknown;
+  };
+
+  if (parentCloseRetryable(answer.parent)) {
+    // The receipt is settled, but the parent it belongs to is still waiting on
+    // something a later pass can resolve. The evidence stays unapplied.
+    console.error(JSON.stringify({
+      event: "tiktok_outcome_receipt_parent_blocked",
+      publish_id: input.publishId,
+    }));
+    return "unmatched";
+  }
+
+  if (answer.settled === true) return "applied";
+
+  if (answer.reason === "already_terminal") {
+    if (!receiptWinnerAgrees(answer.outcome, input.outcome)) {
+      console.error(JSON.stringify({
+        event: "tiktok_outcome_conflict",
+        publish_id: input.publishId,
+        status: typeof answer.outcome === "string" ? answer.outcome : null,
+        outcome: input.outcome.kind,
+      }));
+      return "conflict";
+    }
+    return "already_terminal";
+  }
+
+  if (answer.reason === "ambiguous") return "ambiguous";
+
+  // A fingerprint mismatch is a mismatch: the evidence stays unapplied.
+  console.error(JSON.stringify({
+    event: "tiktok_outcome_receipt_refused",
+    publish_id: input.publishId,
+    reason: typeof answer.reason === "string" ? answer.reason : "unknown",
+  }));
+  return "unmatched";
+}
+
 export async function applyTikTokPublishOutcome(
   admin: SupabaseClient,
   input: {
@@ -286,6 +399,14 @@ export async function applyTikTokPublishOutcome(
     .eq("platform", "tiktok")
     .eq("response_data->>tiktok_publish_id", input.publishId);
   if (error) throw new Error("tiktok_outcome_read_failed");
+
+  // The live row is gone with the account it belonged to. The limited attempt
+  // receipt still answers for it: the same publish id, matched against the
+  // FROZEN fingerprint of the identity the event carries - never against
+  // whatever identity a reconnected account holds now.
+  if (((data ?? []) as PlatformPostMatch[]).length === 0) {
+    return await settleReceipt(admin, input);
+  }
 
   // Exactly one target, or none. Two owned rows carrying the same publish id
   // is an ambiguity this function refuses to resolve: nothing is settled and

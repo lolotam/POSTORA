@@ -130,6 +130,12 @@ export interface TikTokRecoveryPorts {
   claimEventWork(limit: number): Promise<ClaimedAttempt[]>;
   /** The posts whose fan-out a dead worker never closed. */
   claimFanoutWork(limit: number): Promise<ClaimedAttempt[]>;
+  /**
+   * The publish ids of saved, unapplied events whose result row went with the
+   * account. There is no row to claim and no token to read: the receipt is the
+   * only thing that still answers for them.
+   */
+  claimReceiptEvents(limit: number): Promise<string[]>;
   /** Bounded replay of the saved events; independent of the polling cutoff. */
   replayEvents(publishId: string): Promise<{ outcome: EventReplayResult; applied: number }>;
   /** Whether the row is terminal right now. A failed read throws. */
@@ -192,6 +198,7 @@ export interface TikTokRecoverySummary {
   claimed: number;
   event_work: number;
   fanout_work: number;
+  receipt_events: number;
   settled: number;
   already_terminal: number;
   rescheduled: number;
@@ -272,6 +279,7 @@ export async function runTikTokPublishRecovery(
     claimed: 0,
     event_work: 0,
     fanout_work: 0,
+    receipt_events: 0,
     settled: 0,
     already_terminal: 0,
     rescheduled: 0,
@@ -318,6 +326,30 @@ export async function runTikTokPublishRecovery(
       // A row that threw must not stay at the head of the next claim, and past
       // the horizon it must not be polled for ever.
       await handBackAfterFailure(context);
+    }
+  }
+
+  // THE SAVED EVENTS OF AN ATTEMPT WHOSE ROW WENT WITH THE ACCOUNT. There is
+  // no row to claim, no token to read and no provider call to make: the replay
+  // settles the receipt and closes the parent it would otherwise strand. An
+  // event whose application failed stays unapplied and comes back here.
+  const receiptPublishIds = await ports.claimReceiptEvents(limit);
+  summary.receipt_events = receiptPublishIds.length;
+  for (const publishId of receiptPublishIds) {
+    if (options.deadlineMs !== undefined && ports.now() >= options.deadlineMs) {
+      summary.skipped += 1;
+      continue;
+    }
+    try {
+      const replay = await ports.replayEvents(publishId);
+      counters.eventsApplied += replay.applied;
+    } catch (error) {
+      summary.errors += 1;
+      await report(ports, "error", "TikTok receipt event replay failed", {
+        event: "tiktok_publish_recovery_receipt_event_failed",
+        publish_id: publishId,
+        error: safeErrorCode(error),
+      });
     }
   }
 

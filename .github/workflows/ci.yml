@@ -344,6 +344,7 @@ jobs:
           supabase/functions/process-post/postSettlement.test.ts
           supabase/functions/reconcile-deferred-publishes/run.test.ts
           supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.test.ts
+          supabase/functions/reconcile-deferred-publishes/tiktokRecoveryPorts.test.ts
 
       - name: Test Instagram Story sharing through registered MCP and API routes
         # The automation test imports the registered MCP/API routes with fixture-only env.

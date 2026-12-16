@@ -506,3 +506,88 @@ STABLE), kept a hand-back that made no provider call from counting a check,
 made a terminal row answer with its stored winner whatever the caller's lease
 says, refused to let a failing row starve the claim, and made the review reader
 log the reason an orphan was refused and every outcome it could not act on.
+
+### Implementation note — PR A, third pass, 2026-12-16 (owner decision, no debate item changed)
+
+The owner decided the retention question the runbook used to record as open: a
+**limited attempt receipt** outlives a social-account deletion and dies with the
+post. The fifth additive migration (`20261216160000_tiktok_attempt_receipts.sql`)
+implements it. Like the rest of PR A it is inert until the producer deploys,
+because only a row carrying `tiktok_attempt` gets a receipt.
+
+- **Strict minimality.** The table is `post_id` (FK to `posts`, `ON DELETE
+  CASCADE`), `publish_id`, `account_fingerprint`, `attempt_started_at` and
+  `outcome` — nothing else: no surrogate id, no timestamps, and the composite
+  key `(post_id, publish_id)`. The fingerprint is
+  `encode(sha256(convert_to(platform_user_id || '|' || post_id::text,
+  'UTF8')), 'hex')`: post-scoped, one-way, and never described as anonymous. It
+  is unkeyed, so it does not hide an identity from a party who already holds it
+  together with the post id. No token, caption, media, handle, creator id,
+  account metadata, provider payload, reason text or owner data is stored.
+- **Isolation.** RLS on with no policy, privileges revoked from `anon` and
+  `authenticated`, every function `SECURITY DEFINER` with a pinned
+  `search_path` and taking the receipt's own post.
+- **Written from the verified frozen identity, never afterwards.** An
+  `AFTER INSERT` trigger writes the receipt inside the registration transaction,
+  from `tiktok_attempt.account_platform_user_id`, and only for a row whose
+  account belongs to the post's owner, is a TikTok account and matches the
+  post's current attempt. There is **no `ON CONFLICT DO NOTHING`**: a second row
+  for the same post and publish id fails the registration instead of granting a
+  second dispatch.
+- **Monotonic outcome.** The `AFTER UPDATE` sync writes only while the receipt
+  is `pending`; a terminal winner is never rewritten by a generic write, and the
+  settlement reads it back instead of re-deriving it.
+- **The gate is one identity.** `tiktok_attempt_receipt_blocks` matches the
+  fingerprint and nothing else, and `post_retry_block_reason` answers only for a
+  TikTok account of the post's own owner: a Facebook sibling and another TikTok
+  identity of the same post are never blocked.
+- **A late confirmed result closes the parent it would strand.**
+  `close_tiktok_attempt_receipt_parent` runs under the parent lock, requires the
+  parent to still be processing, the receipt to belong to the CURRENT attempt,
+  and the enrolled candidate's attempt identity and content digest to still
+  match; it classifies the whole frozen scope before it writes, refuses on a
+  foreign pending row or an open provider session, marks an unknown sibling with
+  the non-retryable ambiguous marker, refuses when the receipt's destination
+  cannot be identified, and counts the receipt's outcome in the roll-up. It
+  revives nothing and invents no sibling outcome.
+- **The sweep owns nothing.** A post whose CURRENT attempt has receipts belongs
+  to the receipt path and is never swept, so no destination of an unknown
+  outcome is labelled safe to retry; a receipt of an older attempt never freezes
+  the post that superseded it.
+- **The cron path after a disconnect.** `claim_tiktok_publish_receipt_events`
+  hands out the publish ids of saved, unapplied events whose row is gone and
+  whose receipt still answers; the recovery pass replays them with no live row,
+  no token and no provider call, and a failed application stays unapplied for
+  the next pass.
+- **Contradictions stay unapplied.** `settleReceipt` returns `already_terminal`
+  only for agreeing proof; a failed event against a successful receipt (or the
+  reverse) is a `conflict` with a sanitized log and no `applied_at`, and a
+  parent close that a state change can resolve keeps the evidence unapplied.
+- **Claim-bound account read (unchanged from the previous pass).**
+  `readAccount` refuses with `claim_identity_missing` **before any read** when
+  the claim carries no expected owner or no frozen identity, and its single
+  statement also requires `auth_provider = 'native'`.
+
+Files: the migration; `supabase/tests/tiktok_publish_attempts.sql` (K1–K18) and
+`supabase/tests/tiktok_publish_attempts_races.sql` (case I, two sessions);
+`supabase/functions/_shared/tiktokPublishOutcome.ts` and its test;
+`supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.ts`,
+`deps.ts`, their tests and the new `tiktokRecoveryPorts.test.ts`;
+`src/integrations/supabase/types.ts`; `.github/workflows/ci.yml`;
+`docs/runbooks/tiktok-publish-recovery.md`. The owner's privacy disclosure
+files are not touched by this pass.
+
+**Reported, not built:** the receipt stores no account id, so its destination is
+only identifiable when exactly one destination of the frozen scope lost its
+account or still carries the identity the receipt was taken for; two such
+destinations, or an account re-bound to another identity, make the close refuse
+instead of guess. A closed parent also has no result row for the receipt's
+destination, so its final notification carries no URL. Both would need extra
+retention the owner has not approved.
+
+Gates: the full isolated harness (`scripts/db-harness.sh`, including
+`supabase/manual-sql`), the exact CI Deno suites, `deno check`, `npm run
+typecheck`, the three Heavy guard skills. `npm run lint` still reports the
+pre-existing `no-explicit-any` findings inherited from `996d3350` in
+`_shared/tiktokPublishOutcome.test.ts` and `tiktok-webhook/handler.test.ts`; they
+are not suppressed.
