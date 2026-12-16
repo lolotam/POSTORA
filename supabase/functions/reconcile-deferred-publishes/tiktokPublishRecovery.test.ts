@@ -411,8 +411,9 @@ Deno.test("an ambiguous replay is refused: nothing is polled and nothing is sett
   assertEquals(calls.reserve, []);
   assertEquals(calls.settle, []);
   assertEquals(logs[0].metadata.event, "tiktok_publish_recovery_ambiguous_events");
-  assertEquals(calls.rescheduleEvent.length, 1);
-  assertEquals(calls.rescheduleEvent[0].observation, "events:ambiguous");
+  assertEquals(calls.rescheduleEvent, []);
+  assertEquals(calls.reschedule[0].observation, "events:ambiguous");
+  assertEquals(calls.reschedule[0].checkPerformed, false);
 });
 
 Deno.test("a saved event that contradicts the stored winner is refused too", async () => {
@@ -424,25 +425,57 @@ Deno.test("a saved event that contradicts the stored winner is refused too", asy
 });
 
 Deno.test("a refused settlement is an error, never a silent success", async () => {
-  const { ports, logs } = fakePorts({ status: { kind: "complete", providerPostId: "v" }, settle: "refused" });
+  const { ports, logs, calls } = fakePorts({ status: { kind: "complete", providerPostId: "v" }, settle: "refused" });
   const summary = await run(ports);
   assertEquals(summary.settled, 0);
   assertEquals(summary.errors, 1);
   assertEquals(logs[0].metadata.event, "tiktok_publish_recovery_settle_refused");
+  assertEquals(calls.reschedule[0].observation, "settlement_refused");
+  assertEquals(calls.reschedule[0].checkPerformed, true);
 });
 
 // ---------------------------------------------------------------------------
 // A row that fails must not starve the rows behind it.
 // ---------------------------------------------------------------------------
 
-Deno.test("a row whose drain throws is handed back instead of starving the claim", async () => {
+Deno.test("a replay error delays the next poll without counting a status request", async () => {
   const { ports, calls } = fakePorts({
-    claimed: [attempt({ platformPostId: "pp-bad", publishId: "publish-bad" })],
+    claimed: [attempt({ checks: 2, eventChecks: 0 })],
     replay: new Error("tiktok_webhook_events_read_failed"),
   });
   const summary = await run(ports);
   assertEquals(summary.errors, 1);
+  assertEquals(calls.rescheduleEvent, []);
+  assertEquals(calls.reschedule, [{
+    platformPostId: "pp-1",
+    leaseToken: "lease-1",
+    observation: "row_failed",
+    nextCheckAt: new Date(NOW + 5 * 60_000).toISOString(),
+    checkPerformed: false,
+  }]);
+});
+
+Deno.test("a settlement exception delays the next poll and counts the completed status request", async () => {
+  const { ports, calls } = fakePorts({
+    status: { kind: "complete", providerPostId: "video-1" },
+    settle: new Error("settlement failed"),
+  });
+  const summary = await run(ports);
+  assertEquals(summary.errors, 1);
+  assertEquals(calls.rescheduleEvent, []);
+  assertEquals(calls.reschedule[0].checkPerformed, true);
+  assertEquals(Date.parse(calls.reschedule[0].nextCheckAt), NOW + 60_000);
+});
+
+Deno.test("an event-only replay error delays events without reopening polling", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({ eventOnly: true, eventChecks: 1, pollingStoppedAt: new Date(NOW).toISOString() })],
+    replay: new Error("tiktok_webhook_events_read_failed"),
+  });
+  await run(ports);
   assertEquals(calls.rescheduleEvent.length, 1);
+  assertEquals(Date.parse(calls.rescheduleEvent[0].nextEventCheckAt), NOW + 2 * 60_000);
   assertEquals(calls.rescheduleEvent[0].observation, "row_failed");
   assertEquals(calls.reschedule, []);
 });

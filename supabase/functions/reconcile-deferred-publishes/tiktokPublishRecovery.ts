@@ -270,8 +270,9 @@ export async function runTikTokPublishRecovery(
       summary.skipped += 1;
       continue;
     }
+    const context = { ports, row, random, counters, checkPerformed: false };
     try {
-      const outcome = await drainOne({ ports, row, random, counters });
+      const outcome = await drainOne(context);
       if (outcome === "fanout_recovered") summary.fanout_recovered += 1;
       else summary[outcome] += 1;
     } catch (error) {
@@ -284,7 +285,7 @@ export async function runTikTokPublishRecovery(
       });
       // A row that threw must not stay at the head of the next claim, and past
       // the horizon it must not be polled for ever.
-      await handBackAfterFailure({ ports, row, random, counters, error });
+      await handBackAfterFailure(context);
     }
   }
 
@@ -304,6 +305,7 @@ type RowOutcome =
   | "errors";
 
 interface DrainContext {
+  checkPerformed: boolean;
   ports: TikTokRecoveryPorts;
   row: ClaimedAttempt;
   random: () => number;
@@ -330,44 +332,15 @@ async function report(
  * it. Past the horizon the polling is stopped and an alert is written instead:
  * a row that keeps failing must not be polled for ever.
  */
-async function handBackAfterFailure(context: DrainContext & { error: unknown }): Promise<void> {
-  const { ports, row, random } = context;
-  if (row.fanoutOnly) {
+async function handBackAfterFailure(context: DrainContext): Promise<void> {
+  if (context.row.fanoutOnly) {
     await releaseFanoutClaim(context);
     return;
   }
-  const pastHorizon = isPastHorizon(row.giveUpAt, ports.now());
-  if (pastHorizon && row.pollingStoppedAt === null) {
-    try {
-      const stopped = await ports.stopPolling({
-        platformPostId: row.platformPostId,
-        leaseToken: row.leaseToken,
-        observation: "row_failed",
-      });
-      if (stopped) {
-        await report(ports, "error", "TikTok publish recovery kept failing on this row; polling stopped", {
-          event: "tiktok_publish_polling_stopped",
-          platform_post_id: row.platformPostId,
-          post_id: row.postId,
-          publish_id: row.publishId,
-          checks: row.checks,
-          last_observation: "row_failed",
-        });
-      }
-    } catch {
-      // The lease runs out by itself; the next pass sees the row again.
-    }
-    return;
-  }
   try {
-    await ports.rescheduleEventCheck({
-      platformPostId: row.platformPostId,
-      leaseToken: row.leaseToken,
-      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.eventChecks, random())).toISOString(),
-      observation: "row_failed",
-    });
+    await finishWithoutEvidence(context, "row_failed");
   } catch {
-    // Best effort: the lease runs out by itself.
+    // If the hand-back itself fails, the lease expires automatically.
   }
 }
 
@@ -415,35 +388,29 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
       platform_post_id: row.platformPostId,
       publish_id: row.publishId,
     });
-    const rescheduled = await ports.rescheduleEventCheck({
-      platformPostId: row.platformPostId,
-      leaseToken: row.leaseToken,
-      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.eventChecks, context.random())).toISOString(),
-      observation: `events:${replay.outcome}`,
-    });
-    return rescheduled ? "refused" : "skipped";
+    const result = await finishWithoutEvidence(context, `events:${replay.outcome}`);
+    return result === "rescheduled" ? "refused" : result;
   }
 
   if (await ports.isTerminal(row.platformPostId)) return "already_terminal";
 
-  const pastHorizon = isPastHorizon(row.giveUpAt, ports.now());
-
   // 2. The event path: no provider call at all.
-  if (row.eventOnly) return await finishWithoutEvidence(context, "event_work", pastHorizon, true);
+  if (row.eventOnly) return await finishWithoutEvidence(context, "event_work");
 
   // 3. The token. A missing account or token is an observation, never an outcome.
   const account = await ports.readAccount(row.socialAccountId);
-  if (!account.token) return await finishWithoutEvidence(context, "no_token", pastHorizon, false);
+  if (!account.token) return await finishWithoutEvidence(context, "no_token");
 
   // 4. The shared budget, before the provider call.
   if (!(await ports.reserveStatusQuery(row.socialAccountId))) {
-    return await finishWithoutEvidence(context, "budget_exhausted", pastHorizon, false);
+    return await finishWithoutEvidence(context, "budget_exhausted");
   }
 
   // 5. The one status reader. An error envelope is never a failure.
+  context.checkPerformed = true;
   const read = await ports.fetchStatus(account.token, row.publishId);
   if (read.kind !== "complete" && read.kind !== "failed") {
-    return await finishWithoutEvidence(context, observationOf(read), pastHorizon, true);
+    return await finishWithoutEvidence(context, observationOf(read));
   }
 
   return await settleFromEvidence(context, read, account);
@@ -494,6 +461,7 @@ async function settleFromEvidence(
     platform_post_id: row.platformPostId,
     publish_id: row.publishId,
   });
+  await finishWithoutEvidence(context, "settlement_refused");
   return "errors";
 }
 
@@ -508,11 +476,9 @@ async function settleFromEvidence(
 async function finishWithoutEvidence(
   context: DrainContext,
   observation: string,
-  pastHorizon: boolean,
-  checkPerformed: boolean,
 ): Promise<RowOutcome> {
   const { ports, row, random } = context;
-  if (pastHorizon && row.pollingStoppedAt === null) {
+  if (isPastHorizon(row.giveUpAt, ports.now()) && row.pollingStoppedAt === null) {
     const stopped = await ports.stopPolling({
       platformPostId: row.platformPostId,
       leaseToken: row.leaseToken,
@@ -530,7 +496,6 @@ async function finishWithoutEvidence(
     return "stopped";
   }
 
-  const nextCheckAt = new Date(ports.now() + nextCheckDelayMs(row.checks, random())).toISOString();
   if (row.eventOnly || row.pollingStoppedAt !== null) {
     const rescheduled = await ports.rescheduleEventCheck({
       platformPostId: row.platformPostId,
@@ -544,9 +509,9 @@ async function finishWithoutEvidence(
   const rescheduled = await ports.reschedule({
     platformPostId: row.platformPostId,
     leaseToken: row.leaseToken,
-    nextCheckAt,
+    nextCheckAt: new Date(ports.now() + nextCheckDelayMs(row.checks, random())).toISOString(),
     observation,
-    checkPerformed,
+    checkPerformed: context.checkPerformed,
   });
   return rescheduled ? "rescheduled" : "skipped";
 }

@@ -522,6 +522,17 @@ BEGIN
   ASSERT NOT public.reschedule_tiktok_publish_check(
     v_row_id, gen_random_uuid(), now() + interval '5 minutes', 'pending'),
     'C4 a stale lease token writes nothing';
+  -- A replay exception before the provider read moves this row out of the
+  -- due batch without charging a check. Make it due again for the next poll.
+  ASSERT public.reschedule_tiktok_publish_check(
+    v_row_id, v_token, now() + interval '1 minute', 'row_failed', false),
+    'C4 replay failure releases the lease';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.claim_tiktok_publish_checks(10)),
+    'C4 a row in backoff cannot occupy the next polling batch';
+  UPDATE public.platform_posts
+     SET response_data = jsonb_set(response_data, '{tiktok_attempt,next_check_at}', to_jsonb(now()))
+   WHERE id = v_row_id;
+  SELECT lease_token INTO STRICT v_token FROM public.claim_tiktok_publish_checks(10);
   ASSERT public.reschedule_tiktok_publish_check(
     v_row_id, v_token, now() + interval '5 minutes', 'pending'),
     'C4 the holder hands the row back';
@@ -1146,35 +1157,44 @@ BEGIN
     'F9 the restore wrote no row';
 END $$;
 
--- F10: a restore of a post whose notice was ALREADY delivered must not reset it.
+-- F10: a late worker must preserve both final outcomes after delivery.
 DO $$
 DECLARE
-  v_post uuid := '7c000011-0000-4000-8000-000000000011';
+  v_post uuid;
+  v_status text;
   v_started timestamptz;
   v_row_id uuid;
   v_restored jsonb;
   v_recovery jsonb;
   v_claim jsonb;
 BEGIN
-  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
-  SELECT id INTO v_row_id FROM public.platform_posts
-   WHERE post_id = v_post AND platform = 'tiktok';
+  FOR v_post, v_status IN VALUES
+    ('7c000011-0000-4000-8000-000000000011'::uuid, 'failed'),
+    ('7c000012-0000-4000-8000-000000000012'::uuid, 'completed')
+  LOOP
+    SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+    SELECT id INTO v_row_id FROM public.platform_posts
+     WHERE post_id = v_post AND platform = 'tiktok';
 
-  v_restored := public.restore_legacy_pending_post(
-    v_post, v_started, pg_temp.tiktok_expected_content(v_post), false);
-  ASSERT (v_restored ->> 'restored') = 'true',
-    format('F10 the consumed post is restored (got %s)', v_restored);
-  ASSERT coalesce((SELECT metadata #>> '{legacy_notification_candidate,consumed}' FROM public.posts WHERE id = v_post), 'false') = 'true',
-    'F10 the consumed marker survives the restore';
+    v_restored := public.restore_legacy_pending_post(
+      v_post, v_started, pg_temp.tiktok_expected_content(v_post), v_status = 'completed');
+    ASSERT (SELECT status FROM public.posts WHERE id = v_post) = v_status,
+      format('F10 the delivered %s post must stay terminal', v_status);
+    ASSERT v_restored @> jsonb_build_object('restored', false, 'reason', 'candidate_already_consumed',
+                                           'current_status', v_status),
+      format('F10 the worker receives the terminal status (got %s)', v_restored);
+    ASSERT (SELECT metadata #>> '{legacy_notification_candidate,consumed}' FROM public.posts WHERE id = v_post) = 'true',
+      'F10 the consumed marker survives the restore';
 
-  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
-  ASSERT (v_recovery ->> 'reason') = 'candidate_already_consumed',
-    format('F10 a consumed candidate is refused (got %s)', v_recovery);
+    v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
+    ASSERT (v_recovery ->> 'reason') = 'parent_not_processing',
+      format('F10 fan-out recovery leaves the terminal parent alone (got %s)', v_recovery);
 
-  v_claim := public.claim_legacy_notification_candidate(
-    v_post, v_started, pg_temp.tiktok_expected_content(v_post));
-  ASSERT (v_claim ->> 'claimed') = 'false',
-    'F10 the restore never resets an already delivered notice';
+    v_claim := public.claim_legacy_notification_candidate(
+      v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+    ASSERT (v_claim ->> 'claimed') = 'false',
+      'F10 the restore never resets an already delivered notice';
+  END LOOP;
 END $$;
 
 DO $$

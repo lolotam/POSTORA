@@ -973,9 +973,8 @@ GRANT EXECUTE ON FUNCTION public.sweep_stale_processing_posts(interval) TO servi
 -- restore_legacy_pending_post puts a rolled-up parent back into `processing`,
 -- and the cancellation trigger strips the candidate whose status no longer
 -- matches - which loses a PENDING notice and RESETS an already consumed one.
--- For a post that owns a durable TikTok attempt of the same attempt the
--- candidate is written back, so the fan-out recovery can close the scope
--- again and the one final notification is neither lost nor duplicated.
+-- For a durable TikTok attempt, preserve the pending candidate so recovery
+-- can close its scope again. A delivered final notice ends that attempt.
 --
 -- Every other post keeps the behaviour of 20261117120000 exactly.
 -- ---------------------------------------------------------------------------
@@ -1060,15 +1059,19 @@ BEGIN
     );
   END IF;
 
+  IF v_keep AND v_candidate ->> 'consumed' = 'true'
+     AND public.youtube_upload_safe_timestamptz(v_candidate ->> 'attempt_started_at') = p_expected_processing_started_at THEN
+    RETURN jsonb_build_object('restored', false, 'reason', 'candidate_already_consumed',
+                              'current_status', v_post.status);
+  END IF;
+
   UPDATE public.posts
      SET status = 'processing',
          posted_at = CASE WHEN p_has_success THEN coalesce(v_post.posted_at, now()) ELSE v_post.posted_at END
    WHERE id = p_post_id;
 
   IF v_keep THEN
-    -- The candidate keeps its own status, its ready flag and its consumed
-    -- flag: the fan-out recovery re-closes the scope, and a notice that was
-    -- already delivered stays delivered.
+    -- Keep the pending notice for fan-out recovery.
     UPDATE public.posts
        SET metadata = jsonb_set(coalesce(metadata, '{}'::jsonb), '{legacy_notification_candidate}', v_candidate, true)
      WHERE id = p_post_id
