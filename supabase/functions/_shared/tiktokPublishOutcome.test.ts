@@ -276,7 +276,7 @@ Deno.test("applyTikTokPublishOutcome: pending row + failed settles with formatte
   });
 });
 
-Deno.test("applyTikTokPublishOutcome: success row + later failed outcome causes no regression and returns already_terminal", async () => {
+Deno.test("applyTikTokPublishOutcome: success row + later failed outcome is a conflict, never a regression", async () => {
   const { client, calls } = createFakeSupabase({
     platformPostsSelect: () =>
       Promise.resolve({
@@ -304,7 +304,7 @@ Deno.test("applyTikTokPublishOutcome: success row + later failed outcome causes 
     outcome: { kind: "failed", reason: "late failure event" },
   });
 
-  assertEquals(result, "already_terminal");
+  assertEquals(result, "conflict");
   const rpcCalls = calls.filter((c) => c.name.startsWith("rpc:"));
   assertEquals(rpcCalls.length, 0);
 });
@@ -767,7 +767,7 @@ Deno.test("applyTikTokPublishOutcome: an already-terminal attempt row reads the 
         })],
         error: null,
       }),
-    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal" }, error: null }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal", status: "success" }, error: null }),
   });
 
   const result = await applyTikTokPublishOutcome(client, {
@@ -777,6 +777,96 @@ Deno.test("applyTikTokPublishOutcome: an already-terminal attempt row reads the 
   });
 
   assertEquals(result, "already_terminal");
+});
+
+Deno.test("applyTikTokPublishOutcome: an attempt row whose stored winner contradicts the evidence is a conflict", async () => {
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          status: "failed",
+          response_data: { tiktok_publish_id: "pub-ambiguous", tiktok_attempt: { version: 1 } },
+        })],
+        error: null,
+      }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal", status: "failed" }, error: null }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-1",
+    outcome: { kind: "published", providerPostId: "v-9" },
+  });
+
+  assertEquals(result, "conflict");
+});
+
+Deno.test("applyPendingWebhookEvents: a repeated complete and a late publicly_available are both applied", async () => {
+  const markedAppliedIds: unknown[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          status: "success",
+          platform_post_id: "pub-ambiguous",
+          platform_post_url: null,
+          response_data: { tiktok_publish_id: "pub-ambiguous", tiktok_attempt: { version: 1 } },
+        })],
+        error: null,
+      }),
+    webhookEventsSelect: () =>
+      Promise.resolve({
+        data: [
+          { id: 1, event: "post.publish.complete", user_openid: "open-1", provider_post_id: null, reason: null, create_time: 1000 },
+          { id: 2, event: "post.publish.complete", user_openid: "open-1", provider_post_id: null, reason: null, create_time: 1100 },
+          { id: 3, event: "post.publish.publicly_available", user_openid: "open-1", provider_post_id: "video-late", reason: null, create_time: 1200 },
+        ],
+        error: null,
+      }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal", status: "success" }, error: null }),
+    platformPostsUpdate: () => Promise.resolve({ data: null, error: null }),
+    webhookEventsUpdate: (_values, filters) => {
+      if (filters["id"] !== undefined) markedAppliedIds.push(filters["id"]);
+      return Promise.resolve({ data: null, error: null });
+    },
+  });
+
+  const result = await applyPendingWebhookEvents(client, "pub-ambiguous");
+
+  assertEquals(result, "already_terminal");
+  assertEquals(markedAppliedIds, [1, 2, 3]);
+});
+
+Deno.test("applyPendingWebhookEvents: a contradicting event is preserved and ends the replay", async () => {
+  const markedAppliedIds: unknown[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          status: "failed",
+          response_data: { tiktok_publish_id: "pub-ambiguous", tiktok_attempt: { version: 1 } },
+        })],
+        error: null,
+      }),
+    webhookEventsSelect: () =>
+      Promise.resolve({
+        data: [
+          { id: 11, event: "post.publish.complete", user_openid: "open-1", provider_post_id: null, reason: null, create_time: 1000 },
+          { id: 12, event: "post.publish.publicly_available", user_openid: "open-1", provider_post_id: "v", reason: null, create_time: 1100 },
+        ],
+        error: null,
+      }),
+    rpc: () => Promise.resolve({ data: { settled: false, reason: "already_terminal", status: "failed" }, error: null }),
+    webhookEventsUpdate: (_values, filters) => {
+      if (filters["id"] !== undefined) markedAppliedIds.push(filters["id"]);
+      return Promise.resolve({ data: null, error: null });
+    },
+  });
+
+  const result = await applyPendingWebhookEvents(client, "pub-ambiguous");
+
+  assertEquals(result, "conflict");
+  assertEquals(markedAppliedIds, []);
 });
 
 Deno.test("applyPendingWebhookEvents: an ambiguous event is preserved, not marked applied", async () => {

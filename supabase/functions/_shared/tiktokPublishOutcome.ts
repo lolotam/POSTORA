@@ -11,7 +11,17 @@ export type TikTokOutcome =
   | { kind: "published"; providerPostId: string | null }
   | { kind: "failed"; reason: string };
 
-export type ApplyOutcomeResult = "applied" | "already_terminal" | "unmatched" | "ambiguous";
+export type ApplyOutcomeResult =
+  | "applied"
+  | "already_terminal"
+  | "unmatched"
+  | "ambiguous"
+  /**
+   * The row is already terminal and the stored winner CONTRADICTS this
+   * evidence. Nothing changes and the evidence stays unapplied: an operator
+   * decides, and a replay must never paper over a contradiction.
+   */
+  | "conflict";
 
 /**
  * How many saved events one replay reads.
@@ -167,9 +177,21 @@ async function settleAttemptRow(
   });
   if (error) throw new Error("tiktok_outcome_settle_failed");
 
-  const answer = (data ?? {}) as { settled?: unknown; reason?: unknown };
+  const answer = (data ?? {}) as { settled?: unknown; reason?: unknown; status?: unknown };
   if (answer.settled === true) return "applied";
   if (answer.reason === "already_terminal" || answer.reason === "already terminal") {
+    // THE STORED WINNER IS READ BACK, NOT RE-DERIVED. A saved event that
+    // contradicts it changes nothing and stays unapplied.
+    const stored = typeof answer.status === "string" ? answer.status : null;
+    if (stored !== null && contradicts(stored, input.outcome)) {
+      console.error(JSON.stringify({
+        event: "tiktok_outcome_conflict",
+        publish_id: input.publishId,
+        status: stored,
+        outcome: input.outcome.kind,
+      }));
+      return "conflict";
+    }
     return "already_terminal";
   }
   console.error(JSON.stringify({
@@ -280,6 +302,7 @@ export async function applyTikTokPublishOutcome(
       status: row.status,
       outcome: input.outcome.kind,
     }));
+    return "conflict";
   }
   return "already_terminal";
 }
@@ -340,7 +363,12 @@ export async function applyPendingWebhookEvents(
         .update({ applied_at: new Date().toISOString() })
         .eq("id", row.id);
       if (markError) throw new Error("tiktok_webhook_events_mark_failed");
+      continue;
     }
+    // An ambiguous match or a contradiction ends the replay: nothing after it
+    // may be applied over a state nobody has resolved, and every event that
+    // was not applied stays unapplied so it can be replayed later.
+    if (last === "ambiguous" || last === "conflict") break;
   }
 
   return last ?? "none";

@@ -441,3 +441,34 @@ webhook and the status reader keep matching `response_data->>'tiktok_publish_id'
   expired lease, orphan race, worker crash before fan-out close, delayed
   webhook beyond 24 h, duplicate and conflicting ids, late URL, confirmed
   failure, failed-event replay.
+
+### Implementation note — PR A, 2026-12-16 (no decision changed)
+
+The decisions above were implemented across **two** additive migrations. The
+first (`20261216120000`) creates the objects; the second
+(`20261216130000_tiktok_publish_attempt_contract.sql`) replaces their bodies and
+signatures, because a plpgsql function cannot change its argument list in place
+and nothing depends on the first definitions yet:
+
+- **D1:** `record_tiktok_publish_attempt` now requires the snapshot or the
+  canonical digest the worker read **before** `video/init`, compares it under
+  the parent lock (ordered media, caption, normalised platform settings, target
+  scope), and refuses an inactive or re-bound account. `record_tiktok_review_publish_attempt`
+  writes the review submission's publish id and the attempt row in one
+  transaction.
+- **D2c:** `claim_tiktok_publish_event_work` makes the saved-event replay and the
+  horizon reachable for the rows the polling claim cannot take, with no provider
+  call; `reschedule_tiktok_publish_event_check` keeps that work bounded.
+- **D3:** `settle_tiktok_orphan_publish` takes the submission id and verifies the
+  submission, its publish id and that it is still the current one.
+- **D5:** an ambiguous or contradicting replay is refused instead of falling
+  through to polling; an already-terminal row answers with the stored winner.
+- **D6:** the budget ceiling is thirty whatever the caller passes, and the review
+  refresh of a durable row draws from it.
+- **D7:** `recover_tiktok_publish_fanout` closes the fan-out a dead worker never
+  closed, under the parent lock, from the original scope, without republishing
+  and without guessing a missing sibling's outcome.
+- **D8:** every hand-back compares against a **live** lease, and the settlement
+  accepts the caller's lease token.
+
+The two-session proof is `supabase/tests/tiktok_publish_attempts_races.sql`.

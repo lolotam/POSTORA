@@ -11930,6 +11930,25 @@ export type Database = {
           p_expected_processing_started_at: string
           p_publish_id: string
           p_response_data?: Json
+          p_expected_content?: Json
+          p_expected_content_hash?: string
+          p_expected_target_account_ids?: string[]
+          p_expected_account_platform_user_id?: string
+        }
+        Returns: Json
+      }
+      record_tiktok_review_publish_attempt: {
+        Args: {
+          p_submission_id: string
+          p_post_id: string
+          p_social_account_id: string
+          p_expected_processing_started_at: string
+          p_publish_id: string
+          p_response_data?: Json
+          p_expected_content?: Json
+          p_expected_content_hash?: string
+          p_expected_target_account_ids?: string[]
+          p_expected_account_platform_user_id?: string
         }
         Returns: Json
       }
@@ -11946,11 +11965,35 @@ export type Database = {
           attempt_started_at: string | null
         }[]
       }
+      claim_tiktok_publish_event_work: {
+        Args: { p_limit?: number; p_lease?: string }
+        Returns: {
+          platform_post_id: string
+          post_id: string
+          social_account_id: string
+          publish_id: string
+          lease_token: string
+          checks: number
+          give_up_at: string | null
+          attempt_started_at: string | null
+          has_events: boolean
+          polling_stopped_at: string | null
+        }[]
+      }
       reschedule_tiktok_publish_check: {
         Args: {
           p_platform_post_id: string
           p_lease_token: string
           p_next_check_at: string
+          p_observation: string
+        }
+        Returns: boolean
+      }
+      reschedule_tiktok_publish_event_check: {
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_next_event_check_at: string
           p_observation: string
         }
         Returns: boolean
@@ -11973,11 +12016,13 @@ export type Database = {
           p_provider_post_url?: string
           p_error_message?: string
           p_response_data?: Json
+          p_lease_token?: string
         }
         Returns: Json
       }
       settle_tiktok_orphan_publish: {
         Args: {
+          p_submission_id: string
           p_post_id: string
           p_social_account_id: string
           p_publish_id: string
@@ -11987,6 +12032,14 @@ export type Database = {
           p_error_message?: string
         }
         Returns: Json
+      }
+      recover_tiktok_publish_fanout: {
+        Args: { p_post_id: string; p_platform_post_id?: string }
+        Returns: Json
+      }
+      tiktok_publish_attempt_quiet_after: {
+        Args: Record<PropertyKey, never>
+        Returns: string
       }
       reserve_tiktok_status_query: {
         Args: { p_social_account_id: string; p_limit?: number }

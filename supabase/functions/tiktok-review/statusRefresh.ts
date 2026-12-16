@@ -137,6 +137,34 @@ function publishIdOf(platform: PlatformRow | null, submission: StoredSubmission)
   return null;
 }
 
+/** Whether the row carries the durable attempt of migration 20261216120000. */
+function carriesDurableAttempt(platform: PlatformRow | null): boolean {
+  if (!platform || !isRow(platform.responseData)) return false;
+  const attempt = platform.responseData.tiktok_attempt;
+  return isRow(attempt);
+}
+
+/**
+ * One slot of the shared per-token status budget (D6).
+ *
+ * `unavailable` is a failed read, never an exhausted budget: the caller must
+ * not call the provider when it cannot prove it has a slot, and it must not
+ * report a budget it could not read as exhausted either.
+ */
+async function reserveStatusQuery(
+  admin: AdminClient,
+  socialAccountId: string,
+): Promise<"reserved" | "exhausted" | "unavailable"> {
+  const result = await admin.rpc("reserve_tiktok_status_query", {
+    p_social_account_id: socialAccountId,
+    p_limit: 30,
+  });
+  if (result.error) return "unavailable";
+  if (result.data === true) return "reserved";
+  if (result.data === false) return "exhausted";
+  return "unavailable";
+}
+
 function checkIsStale(lastStatusCheckAt: string | null, nowMs: number): boolean {
   if (lastStatusCheckAt === null) return true;
   const checkedMs = Date.parse(lastStatusCheckAt);
@@ -210,6 +238,21 @@ async function refreshStatus(
     await logProvider(account ? "TOKEN_INVALID" : "ACCOUNT_NOT_FOUND");
     return true;
   }
+  // D6: a durable attempt row shares the per-token status budget with the
+  // publishing worker and the recovery pass, so the three cannot together
+  // exceed what the provider allows. A failed read of the budget is not an
+  // exhausted budget: the provider is not called and the reason is logged.
+  if (carriesDurableAttempt(current)) {
+    const budget = await reserveStatusQuery(deps.admin, submission.socialAccountId);
+    if (budget === "unavailable") {
+      await logProvider("BUDGET_UNAVAILABLE");
+      return true;
+    }
+    if (budget === "exhausted") {
+      await logProvider("BUDGET_EXHAUSTED");
+      return true;
+    }
+  }
   const fetched = await fetchPublishStatus(deps.fetch, account.accessToken, publishId);
   if (fetched.kind === "unavailable") {
     await logProvider(fetched.code);
@@ -276,6 +319,7 @@ async function settleOrphan(
   const providerPostId = fetched.providerPostId;
   const handle = (account.platformUsername ?? "").replace(/^@/, "");
   const { data, error } = await admin.rpc("settle_tiktok_orphan_publish", {
+    p_submission_id: submission.id,
     p_post_id: submission.postId,
     p_social_account_id: submission.socialAccountId,
     p_publish_id: publishId,

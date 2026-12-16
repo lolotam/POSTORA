@@ -7,6 +7,7 @@ import {
   observationOf,
   type PublishStatusRead,
   runTikTokPublishRecovery,
+  safeErrorCode,
   type SettleInput,
   type TikTokRecoveryPorts,
 } from "./tiktokPublishRecovery.ts";
@@ -22,12 +23,15 @@ function attempt(overrides: Partial<ClaimedAttempt> = {}): ClaimedAttempt {
     leaseToken: "lease-1",
     checks: 0,
     giveUpAt: new Date(NOW + 60 * 60 * 1000).toISOString(),
+    eventOnly: false,
+    pollingStoppedAt: null,
     ...overrides,
   };
 }
 
 interface FakeOptions {
   claimed?: ClaimedAttempt[];
+  eventWork?: ClaimedAttempt[];
   replay?: EventReplayResult | Error;
   terminal?: boolean | Error;
   token?: string | null;
@@ -35,8 +39,11 @@ interface FakeOptions {
   status?: PublishStatusRead | Error;
   settle?: "settled" | "already_terminal" | "refused" | Error;
   reschedule?: boolean;
+  rescheduleEvent?: boolean;
   stopPolling?: boolean;
+  recoverFanout?: Error;
   claimError?: Error;
+  claimEventError?: Error;
 }
 
 function fakePorts(options: FakeOptions = {}) {
@@ -44,9 +51,12 @@ function fakePorts(options: FakeOptions = {}) {
     replay: [] as string[],
     status: [] as string[],
     reserve: [] as string[],
+    account: [] as string[],
     settle: [] as SettleInput[],
     reschedule: [] as { platformPostId: string; leaseToken: string; nextCheckAt: string; observation: string }[],
+    rescheduleEvent: [] as { platformPostId: string; leaseToken: string; nextEventCheckAt: string; observation: string }[],
     stop: [] as { platformPostId: string; leaseToken: string; observation: string }[],
+    fanout: [] as { postId: string; platformPostId: string }[],
   };
   const logs: { level: string; message: string; metadata: Record<string, unknown> }[] = [];
 
@@ -54,6 +64,9 @@ function fakePorts(options: FakeOptions = {}) {
     claim: () => options.claimError
       ? Promise.reject(options.claimError)
       : Promise.resolve(options.claimed ?? [attempt()]),
+    claimEventWork: () => options.claimEventError
+      ? Promise.reject(options.claimEventError)
+      : Promise.resolve(options.eventWork ?? []),
     replayEvents: (publishId) => {
       calls.replay.push(publishId);
       return options.replay instanceof Error
@@ -63,7 +76,10 @@ function fakePorts(options: FakeOptions = {}) {
     isTerminal: () => options.terminal instanceof Error
       ? Promise.reject(options.terminal)
       : Promise.resolve(options.terminal ?? false),
-    readAccount: () => Promise.resolve({ token: options.token === undefined ? "tok" : options.token, handle: "tt_a" }),
+    readAccount: (accountId) => {
+      calls.account.push(accountId);
+      return Promise.resolve({ token: options.token === undefined ? "tok" : options.token, handle: "tt_a" });
+    },
     reserveStatusQuery: (accountId) => {
       calls.reserve.push(accountId);
       return Promise.resolve(options.budget ?? true);
@@ -84,9 +100,17 @@ function fakePorts(options: FakeOptions = {}) {
       calls.reschedule.push(input);
       return Promise.resolve(options.reschedule ?? true);
     },
+    rescheduleEventCheck: (input) => {
+      calls.rescheduleEvent.push(input);
+      return Promise.resolve(options.rescheduleEvent ?? true);
+    },
     stopPolling: (input) => {
       calls.stop.push(input);
       return Promise.resolve(options.stopPolling ?? true);
+    },
+    recoverFanout: (input) => {
+      calls.fanout.push(input);
+      return options.recoverFanout ? Promise.reject(options.recoverFanout) : Promise.resolve();
     },
     log: (level, message, metadata) => {
       logs.push({ level, message, metadata });
@@ -115,6 +139,7 @@ Deno.test("a worker that died after the upload is settled from the status endpoi
     providerPostId: "video-1",
     providerPostUrl: "https://www.tiktok.com/@tt_a/video/video-1",
     errorMessage: null,
+    leaseToken: "lease-1",
   });
 });
 
@@ -161,6 +186,9 @@ Deno.test("a missing token and an exhausted budget make no provider call", async
   const noBudget = fakePorts({ budget: false });
   const noBudgetSummary = await run(noBudget.ports);
   assertEquals(noBudget.calls.status, []);
+  // The budget is consulted BEFORE the provider call, and an exhausted one
+  // stops the row there.
+  assertEquals(noBudget.calls.reserve, ["acct-1"]);
   assertEquals(noBudgetSummary.rescheduled, 1);
   assertEquals(noBudget.calls.reschedule[0].observation, "budget_exhausted");
 });
@@ -208,15 +236,119 @@ Deno.test("a stopped row that lost its lease is not counted as stopped", async (
   assertEquals(summary.skipped, 1);
 });
 
-Deno.test("ambiguous saved events are reported and the exact row is still read", async () => {
+// ---------------------------------------------------------------------------
+// The saved-event work (D2c).
+// ---------------------------------------------------------------------------
+
+Deno.test("an event-only row is drained with NO provider call at all", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({ platformPostId: "pp-event", publishId: "publish-event", eventOnly: true })],
+    replay: "none",
+  });
+  const summary = await run(ports);
+  assertEquals(summary.event_work, 1);
+  assertEquals(summary.rescheduled, 1);
+  assertEquals(calls.account, []);
+  assertEquals(calls.reserve, []);
+  assertEquals(calls.status, []);
+  assertEquals(calls.settle, []);
+  assertEquals(calls.reschedule, []);
+  assertEquals(calls.rescheduleEvent.length, 1);
+  assertEquals(calls.rescheduleEvent[0].observation, "event_work");
+});
+
+Deno.test("an event-only row past the horizon stops the polling and alerts, even with an invalid token", async () => {
+  const { ports, calls, logs } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({
+      eventOnly: true,
+      giveUpAt: new Date(NOW - 1000).toISOString(),
+      pollingStoppedAt: null,
+    })],
+    replay: "none",
+  });
+  const summary = await run(ports);
+  assertEquals(summary.stopped, 1);
+  assertEquals(calls.status, []);
+  assertEquals(calls.stop.length, 1);
+  assertEquals(logs[0].metadata.event, "tiktok_publish_polling_stopped");
+});
+
+Deno.test("a delayed event beyond 24 hours still settles the row, with no provider call", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({
+      eventOnly: true,
+      giveUpAt: new Date(NOW - 60 * 60 * 1000).toISOString(),
+      pollingStoppedAt: new Date(NOW - 30 * 60 * 1000).toISOString(),
+    })],
+    replay: "applied",
+    terminal: true,
+  });
+  const summary = await run(ports);
+  assertEquals(summary.already_terminal, 1);
+  assertEquals(calls.status, []);
+  assertEquals(calls.stop, []);
+  assertEquals(calls.rescheduleEvent, []);
+});
+
+Deno.test("a stopped row that is still pending is only rescheduled on the event clock", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({
+      eventOnly: true,
+      giveUpAt: new Date(NOW - 1000).toISOString(),
+      pollingStoppedAt: new Date(NOW - 1000).toISOString(),
+    })],
+    replay: "none",
+  });
+  const summary = await run(ports);
+  assertEquals(summary.rescheduled, 1);
+  assertEquals(calls.stop, []);
+  assertEquals(calls.rescheduleEvent.length, 1);
+});
+
+Deno.test("a failed apply is replayed again after the polling stopped", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({
+      eventOnly: true,
+      pollingStoppedAt: new Date(NOW - 1000).toISOString(),
+    })],
+    replay: "unmatched",
+  });
+  const summary = await run(ports);
+  assertEquals(summary.rescheduled, 1);
+  assertEquals(calls.replay, ["publish-1"]);
+  assertEquals(calls.status, []);
+});
+
+// ---------------------------------------------------------------------------
+// The refusals.
+// ---------------------------------------------------------------------------
+
+Deno.test("an ambiguous replay is refused: nothing is polled and nothing is settled", async () => {
   const { ports, calls, logs } = fakePorts({
     replay: "ambiguous",
     status: { kind: "complete", providerPostId: "video-2" },
   });
   const summary = await run(ports);
+  assertEquals(summary.refused, 1);
+  assertEquals(calls.status, []);
+  assertEquals(calls.reserve, []);
+  assertEquals(calls.settle, []);
   assertEquals(logs[0].metadata.event, "tiktok_publish_recovery_ambiguous_events");
-  assertEquals(calls.status, ["publish-1"]);
-  assertEquals(summary.settled, 1);
+  assertEquals(calls.rescheduleEvent.length, 1);
+  assertEquals(calls.rescheduleEvent[0].observation, "events:ambiguous");
+});
+
+Deno.test("a saved event that contradicts the stored winner is refused too", async () => {
+  const { ports, calls, logs } = fakePorts({ replay: "conflict", terminal: true });
+  const summary = await run(ports);
+  assertEquals(summary.refused, 1);
+  assertEquals(calls.settle, []);
+  assertEquals(logs[0].metadata.event, "tiktok_publish_recovery_conflicting_events");
 });
 
 Deno.test("a refused settlement is an error, never a silent success", async () => {
@@ -226,6 +358,29 @@ Deno.test("a refused settlement is an error, never a silent success", async () =
   assertEquals(summary.errors, 1);
   assertEquals(logs[0].metadata.event, "tiktok_publish_recovery_settle_refused");
 });
+
+// ---------------------------------------------------------------------------
+// The fan-out a worker never closed (D7).
+// ---------------------------------------------------------------------------
+
+Deno.test("every row asks for the fan-out recovery, and its failure is isolated", async () => {
+  const { ports, calls } = fakePorts({ status: { kind: "pending" } });
+  await run(ports);
+  assertEquals(calls.fanout, [{ postId: "post-1", platformPostId: "pp-1" }]);
+
+  const failing = fakePorts({
+    status: { kind: "pending" },
+    recoverFanout: new Error("recover_tiktok_publish_fanout failed"),
+  });
+  const summary = await run(failing.ports);
+  assertEquals(summary.rescheduled, 1);
+  assertEquals(summary.errors, 0);
+  assertEquals(failing.logs.some((log) => log.metadata.event === "tiktok_publish_fanout_recovery_failed"), true);
+});
+
+// ---------------------------------------------------------------------------
+// The pass as a whole.
+// ---------------------------------------------------------------------------
 
 Deno.test("one failing row does not cost the pass the others", async () => {
   const { ports, calls } = fakePorts({
@@ -262,6 +417,18 @@ Deno.test("a failed claim is not reported as nothing due", async () => {
   assertEquals((thrown as Error).message, "claim_tiktok_publish_checks failed");
 });
 
+Deno.test("a failed event claim is not reported as nothing due either", async () => {
+  const { ports } = fakePorts({ claimEventError: new Error("claim_tiktok_publish_event_work failed") });
+  let thrown: unknown = null;
+  try {
+    await run(ports);
+  } catch (error) {
+    thrown = error;
+  }
+  assert(thrown instanceof Error);
+  assertEquals((thrown as Error).message, "claim_tiktok_publish_event_work failed");
+});
+
 Deno.test("a passed deadline leaves the remaining rows to the next pass", async () => {
   const { ports, calls } = fakePorts({
     claimed: [attempt({ platformPostId: "pp-1" }), attempt({ platformPostId: "pp-2" })],
@@ -278,4 +445,15 @@ Deno.test("the horizon comparison is total", () => {
   assertEquals(isPastHorizon("not a date", NOW), false);
   assertEquals(isPastHorizon(new Date(NOW - 1).toISOString(), NOW), true);
   assertEquals(isPastHorizon(new Date(NOW + 1).toISOString(), NOW), false);
+});
+
+Deno.test("a log row never carries a provider body", () => {
+  assertEquals(safeErrorCode(new Error("tiktok_webhook_events_read_failed")), "tiktok_webhook_events_read_failed");
+  assertEquals(
+    safeErrorCode(new Error('{"error":{"code":"internal_error","message":"raw provider body"}}')),
+    "tiktok_publish_recovery_unexpected_error",
+  );
+  assertEquals(safeErrorCode(new Error("https://open.tiktokapis.com/v2/post/publish/status/fetch/")), "tiktok_publish_recovery_unexpected_error");
+  assertEquals(safeErrorCode("not an error"), "tiktok_publish_recovery_unexpected_error");
+  assertEquals(safeErrorCode(null), "tiktok_publish_recovery_unexpected_error");
 });

@@ -689,7 +689,7 @@ export async function discoverCandidateLessNotificationRetries(
  * lease token cannot be handed back safely, and a row without a publish id
  * cannot be matched to saved evidence.
  */
-function toClaimedAttempt(raw: unknown): ClaimedAttempt {
+function toClaimedAttempt(raw: unknown, eventOnly: boolean): ClaimedAttempt {
   const row = (raw ?? {}) as Record<string, unknown>;
   const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
   if (
@@ -706,6 +706,10 @@ function toClaimedAttempt(raw: unknown): ClaimedAttempt {
     leaseToken: row.lease_token,
     checks: typeof row.checks === "number" && Number.isFinite(row.checks) ? row.checks : 0,
     giveUpAt: typeof row.give_up_at === "string" && row.give_up_at !== "" ? row.give_up_at : null,
+    eventOnly,
+    pollingStoppedAt: typeof row.polling_stopped_at === "string" && row.polling_stopped_at !== ""
+      ? row.polling_stopped_at
+      : null,
   };
 }
 
@@ -728,7 +732,16 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       });
       if (error) throw new Error(`claim_tiktok_publish_checks failed: ${error.message}`);
       if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_checks returned malformed work");
-      return data.map(toClaimedAttempt);
+      return data.map((row) => toClaimedAttempt(row, false));
+    },
+    async claimEventWork(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_event_work", {
+        p_limit: limit,
+        p_lease: "2 minutes",
+      });
+      if (error) throw new Error(`claim_tiktok_publish_event_work failed: ${error.message}`);
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_event_work returned malformed work");
+      return data.map((row) => toClaimedAttempt(row, true));
     },
     replayEvents(publishId) {
       return applyPendingWebhookEvents(outcomeAdmin, publishId);
@@ -789,6 +802,7 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
         p_provider_post_url: input.providerPostUrl,
         p_error_message: input.errorMessage,
         p_response_data: null,
+        p_lease_token: input.leaseToken,
       });
       if (error) throw new Error(`settle_tiktok_publish_attempt failed: ${error.message}`);
       const answer = (data ?? {}) as { settled?: unknown; reason?: unknown };
@@ -806,6 +820,16 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       if (error) throw new Error(`reschedule_tiktok_publish_check failed: ${error.message}`);
       return data === true;
     },
+    async rescheduleEventCheck(input) {
+      const { data, error } = await admin.rpc("reschedule_tiktok_publish_event_check", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_next_event_check_at: input.nextEventCheckAt,
+        p_observation: input.observation,
+      });
+      if (error) throw new Error(`reschedule_tiktok_publish_event_check failed: ${error.message}`);
+      return data === true;
+    },
     async stopPolling(input) {
       const { data, error } = await admin.rpc("stop_tiktok_publish_polling", {
         p_platform_post_id: input.platformPostId,
@@ -814,6 +838,15 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       });
       if (error) throw new Error(`stop_tiktok_publish_polling failed: ${error.message}`);
       return data === true;
+    },
+    async recoverFanout(input) {
+      const { error } = await admin.rpc("recover_tiktok_publish_fanout", {
+        p_post_id: input.postId,
+        p_platform_post_id: input.platformPostId,
+      });
+      // A refusal is an answer, not a failure: the SQL refuses a cancelled,
+      // edited or replaced parent and says so. Only a failed CALL throws.
+      if (error) throw new Error(`recover_tiktok_publish_fanout failed: ${error.message}`);
     },
     log(level, message, metadata) {
       return logToDatabase(admin, {
