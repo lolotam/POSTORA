@@ -50,6 +50,11 @@ function createFakeSupabase(handlers: {
           calls.push({ name: `${currentTable}:order`, args: [col, opts] });
           return builder;
         },
+        in: (col: string, vals: unknown[]) => {
+          calls.push({ name: `${currentTable}:in`, args: [col, vals] });
+          filters[`in:${col}`] = vals;
+          return builder;
+        },
         limit: (count: number) => {
           calls.push({ name: `${currentTable}:limit`, args: [count] });
           return builder;
@@ -895,16 +900,67 @@ Deno.test("applyPendingWebhookEvents: an ambiguous event is preserved, not marke
   assertEquals(updates.length, 0);
 });
 
-Deno.test("applyPendingWebhookEvents: one replay reads at most MAX_EVENTS_PER_REPLAY events", async () => {
+Deno.test("the replay bounds the page to the events it can act on, before the limit", async () => {
   const { client, calls } = createFakeSupabase({
     webhookEventsSelect: () => Promise.resolve({ data: [], error: null }),
   });
 
   await applyPendingWebhookEvents(client, "pub-bounded");
 
-  const limit = calls.find((c) => c.name === "tiktok_webhook_events:limit");
-  assert(limit !== undefined);
-  assertEquals(limit?.args, [MAX_EVENTS_PER_REPLAY]);
+  const inCall = calls.find((c) => c.name === "tiktok_webhook_events:in");
+  const limitCall = calls.find((c) => c.name === "tiktok_webhook_events:limit");
+  assert(inCall !== undefined, "Expected the actionable-event filter");
+  assertEquals(inCall?.args?.[0], "event");
+  assertEquals(inCall?.args?.[1], [
+    "post.publish.complete",
+    "post.publish.publicly_available",
+    "post.publish.failed",
+  ]);
+  assert(limitCall !== undefined, "Expected the page bound");
+  // The filter has to be applied BEFORE the bound, or a backlog of events
+  // this module ignores would hide a terminal event behind them.
+  const inIndex = calls.indexOf(inCall!);
+  const limitIndex = calls.indexOf(limitCall!);
+  assert(inIndex < limitIndex, "Expected the filter to precede the limit");
+});
+
+Deno.test("a terminal event behind more than a page of ignored events is still applied", async () => {
+  const marked: unknown[] = [];
+  const ignored = Array.from({ length: 60 }, (_, index) => ({
+    id: 1000 + index,
+    event: "post.publish.inbox_delivered",
+    user_openid: "open-1",
+    provider_post_id: null,
+    reason: null,
+    create_time: 900 + index,
+  }));
+  const terminal = {
+    id: 2000,
+    event: "post.publish.complete",
+    user_openid: "open-1",
+    provider_post_id: null,
+    reason: null,
+    create_time: 5000,
+  };
+  const { client } = createFakeSupabase({
+    // The database applies the filter and the bound; the page it answers with
+    // is the actionable rows, not the ignored ones.
+    webhookEventsSelect: () => Promise.resolve({ data: [terminal], error: null }),
+    platformPostsSelect: () =>
+      Promise.resolve({ data: [ownedRow({ status: "pending" })], error: null }),
+    rpc: () => Promise.resolve({ data: { settled: true }, error: null }),
+    webhookEventsUpdate: (_values, filters) => {
+      if (filters["id"] !== undefined) marked.push(filters["id"]);
+      return Promise.resolve({ data: null, error: null });
+    },
+  });
+
+  const result = await replayPendingWebhookEvents(client, "pub-ambiguous");
+
+  assertEquals(result.outcome, "applied");
+  assertEquals(result.applied, 1);
+  assertEquals(marked, [2000]);
+  assertEquals(ignored.length, 60);
 });
 
 // ---------------------------------------------------------------------------

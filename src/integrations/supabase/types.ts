@@ -11963,6 +11963,9 @@ export type Database = {
           checks: number
           give_up_at: string | null
           attempt_started_at: string | null
+          post_user_id: string
+          frozen_identity: string | null
+          event_checks: number
         }[]
       }
       claim_tiktok_publish_event_work: {
@@ -11978,6 +11981,9 @@ export type Database = {
           attempt_started_at: string | null
           has_events: boolean
           polling_stopped_at: string | null
+          post_user_id: string
+          frozen_identity: string | null
+          event_checks: number
         }[]
       }
       claim_tiktok_publish_fanout_work: {
@@ -11990,10 +11996,16 @@ export type Database = {
           lease_token: string
           attempt_started_at: string | null
           row_status: string
+          fanout_checks: number
         }[]
       }
       release_tiktok_publish_fanout_claim: {
-        Args: { p_platform_post_id: string; p_lease_token: string }
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_next_check_at?: string
+          p_reason?: string
+        }
         Returns: boolean
       }
       reschedule_tiktok_publish_check: {

@@ -85,6 +85,7 @@ BEGIN
   DROP FUNCTION IF EXISTS public.tiktok_race_settle_try(text, uuid, text, uuid, text, text, text, text);
   DROP FUNCTION IF EXISTS public.tiktok_race_replace_attempt_hold(text, uuid);
   DROP FUNCTION IF EXISTS public.tiktok_race_close_fanout_hold(text, uuid, timestamptz, jsonb, uuid[]);
+  DROP FUNCTION IF EXISTS public.tiktok_race_observe_mode(text);
   DROP FUNCTION IF EXISTS public.tiktok_race_reschedule_after_release(text, uuid, uuid, timestamptz, text);
 
   DROP TABLE IF EXISTS public.tiktok_race_outcomes;
@@ -482,6 +483,20 @@ BEGIN
 END;
 $$;
 
+-- A session reports the rollout mode it actually READ, so a case cannot pass
+-- by measuring the mode of the transaction that drove it.
+CREATE FUNCTION public.tiktok_race_observe_mode(p_label text)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_enabled boolean;
+BEGIN
+  v_enabled := public.post_public_guard_enabled();
+  INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES (p_label, v_enabled::text);
+  RETURN v_enabled::text;
+END;
+$$;
 -- A new claim replaces the attempt of a post while a superseded worker waits.
 CREATE FUNCTION public.tiktok_race_replace_attempt_hold(p_label text, p_post uuid)
 RETURNS text
@@ -553,6 +568,7 @@ REVOKE ALL ON FUNCTION public.tiktok_race_baseline(regclass), public.tiktok_race
   public.tiktok_race_settle_try(text, uuid, text, uuid, text, text, text, text),
   public.tiktok_race_replace_attempt_hold(text, uuid),
   public.tiktok_race_close_fanout_hold(text, uuid, timestamptz, jsonb, uuid[]),
+  public.tiktok_race_observe_mode(text),
   public.tiktok_race_reschedule_after_release(text, uuid, uuid, timestamptz, text)
   FROM PUBLIC, anon, authenticated, service_role;
 
@@ -786,8 +802,14 @@ UPDATE public.platform_posts
 SELECT extensions.dblink_send_query('tiktok_race_a',
   'SELECT platform_post_id, lease_token FROM public.claim_tiktok_publish_checks(10)');
 SELECT * FROM extensions.dblink_get_result('tiktok_race_a')
-  AS t(platform_post_id uuid, lease_token uuid);
+  AS t(platform_post_id uuid, lease_token uuid) \gset a_
 SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(platform_post_id uuid, lease_token uuid);
+
+-- The schedule BEFORE session B takes the row over.
+INSERT INTO public.tiktok_race_outcomes (label, outcome)
+SELECT 'd-schedule-before', response_data #>> '{tiktok_attempt,next_check_at}'
+  FROM public.platform_posts WHERE id = :'a_platform_post_id'::uuid;
+INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES ('d-a-token', :'a_lease_token');
 
 DO $d_pre$
 DECLARE
@@ -819,8 +841,16 @@ UPDATE public.platform_posts
 SELECT extensions.dblink_send_query('tiktok_race_b',
   'SELECT platform_post_id, lease_token FROM public.claim_tiktok_publish_checks(10)');
 SELECT * FROM extensions.dblink_get_result('tiktok_race_b')
-  AS t(platform_post_id uuid, lease_token uuid);
+  AS t(platform_post_id uuid, lease_token uuid) \gset b_
 SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(platform_post_id uuid, lease_token uuid);
+
+INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES ('d-b-token', :'b_lease_token');
+INSERT INTO public.tiktok_race_outcomes (label, outcome)
+SELECT 'd-schedule-after', response_data #>> '{tiktok_attempt,next_check_at}'
+  FROM public.platform_posts WHERE id = :'a_platform_post_id'::uuid;
+INSERT INTO public.tiktok_race_outcomes (label, outcome)
+SELECT 'd-stored-token', response_data #>> '{tiktok_attempt,lease_token}'
+  FROM public.platform_posts WHERE id = :'a_platform_post_id'::uuid;
 
 SELECT nextval('public.tiktok_race_release');
 SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
@@ -829,6 +859,11 @@ SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome t
 DO $d$
 DECLARE
   v_stale text;
+  v_a text;
+  v_b text;
+  v_stored text;
+  v_before text;
+  v_after text;
 BEGIN
   v_stale := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-stale-writer');
   ASSERT v_stale = 'false',
@@ -836,6 +871,21 @@ BEGIN
   ASSERT (SELECT (response_data #>> '{tiktok_attempt,checks}')::integer = 0
             FROM public.platform_posts WHERE post_id = '8c000004-0000-4000-8000-000000000004'),
     'D3 the replaced lease left the schedule untouched';
+
+  -- Session B really took the row over, with a token of its own.
+  v_a := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-a-token');
+  v_b := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-b-token');
+  v_stored := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-stored-token');
+  ASSERT v_b IS NOT NULL AND v_b <> v_a,
+    format('D4 session B holds a DISTINCT token (a=%s b=%s)', v_a, v_b);
+  ASSERT v_stored = v_b,
+    format('D5 the stored lease is the live one (stored=%s b=%s)', v_stored, v_b);
+
+  -- Taking a lease must not move the schedule.
+  v_before := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-schedule-before');
+  v_after := (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'd-schedule-after');
+  ASSERT v_before IS NOT DISTINCT FROM v_after,
+    format('D6 the takeover left the schedule untouched (%s -> %s)', v_before, v_after);
 END $d$;
 
 -- ---------------------------------------------------------------------------
@@ -899,60 +949,176 @@ END $e$;
 --
 -- The fence is the SQL, not the rollout switch: whatever the public guard
 -- says, a worker whose claim was replaced cannot record.
+--
+-- The mode is COMMITTED before the sessions look at it - a setting written
+-- inside the transaction that drives the race is invisible to the other
+-- backends, so the case would measure the previous mode - and each session
+-- reports the mode it actually read.
 -- ---------------------------------------------------------------------------
-DO $f_loop$
-DECLARE
-  v_mode text;
-  v_post uuid;
-  v_started timestamptz;
-  v_app text := coalesce(current_setting('application_name', true), '');
-  v_hold_base bigint;
-  v_s1 text;
-  v_s2 text;
+
+-- Mode OFF, committed.
+UPDATE public.app_settings
+   SET value = jsonb_build_object('mode', 'creation_date', 'public_guard', false)
+ WHERE key = 'post_quota_rollout';
+
+SELECT extensions.dblink_send_query('tiktok_race_a', 'SELECT public.tiktok_race_observe_mode(''f-mode-a-off'')');
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT extensions.dblink_send_query('tiktok_race_b', 'SELECT public.tiktok_race_observe_mode(''f-mode-b-off'')');
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
+
+SELECT public.tiktok_race_baseline('public.tiktok_race_hold'::regclass) AS hold_base \gset
+
+SELECT extensions.dblink_send_query('tiktok_race_a', format(
+  'SELECT public.tiktok_race_replace_attempt_hold(%L, %L)',
+  'f-holder-off', '8c000005-0000-4000-8000-000000000005'));
+SELECT public.tiktok_race_wait('public.tiktok_race_hold'::regclass, :'hold_base');
+
+SELECT extensions.dblink_send_query('tiktok_race_b', format(
+  'SELECT public.tiktok_race_record_try(%L, %L, %L, %L, %L, public.tiktok_race_content(%L), ARRAY[%L]::uuid[])',
+  'f-contender-off', '8c000005-0000-4000-8000-000000000005',
+  '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a',
+  (SELECT processing_started_at FROM public.posts WHERE id = '8c000005-0000-4000-8000-000000000005'),
+  'publish-race-f-off', '8c000005-0000-4000-8000-000000000005',
+  '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'));
+SELECT public.tiktok_race_wait_lock(:'tiktok_race_sess1_app', :'tiktok_race_sess2_app');
+SELECT nextval('public.tiktok_race_release');
+
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
+
+DO $f_off$
 BEGIN
-  -- The same names the dblink sessions were opened with: a psql variable is
-  -- not interpolated inside a dollar-quoted block, so they are recomputed.
-  v_s1 := CASE WHEN starts_with(v_app, 'dbh_') THEN left(v_app, 58) || '_s1' ELSE 'postora_tiktok_race_s1' END;
-  v_s2 := CASE WHEN starts_with(v_app, 'dbh_') THEN left(v_app, 58) || '_s2' ELSE 'postora_tiktok_race_s2' END;
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-contender-off') = 'attempt_changed',
+    'F1 the superseded worker is refused with the public guard off';
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = '8c000005-0000-4000-8000-000000000005') = 0,
+    'F2 the superseded worker wrote no row with the public guard off';
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-mode-a-off') = 'false',
+    'F3 session A read the guard as off';
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-mode-b-off') = 'false',
+    'F3 session B read the guard as off';
+END $f_off$;
 
-  FOREACH v_mode IN ARRAY ARRAY['off', 'on'] LOOP
-    v_post := CASE WHEN v_mode = 'off'
-                   THEN '8c000005-0000-4000-8000-000000000005'::uuid
-                   ELSE '8c000006-0000-4000-8000-000000000006'::uuid END;
+-- Mode ON, committed.
+UPDATE public.app_settings
+   SET value = jsonb_build_object('mode', 'creation_date', 'public_guard', true)
+ WHERE key = 'post_quota_rollout';
 
-    UPDATE public.app_settings
-       SET value = jsonb_build_object('mode', 'creation_date', 'public_guard', v_mode = 'on')
-     WHERE key = 'post_quota_rollout';
+SELECT extensions.dblink_send_query('tiktok_race_a', 'SELECT public.tiktok_race_observe_mode(''f-mode-a-on'')');
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT extensions.dblink_send_query('tiktok_race_b', 'SELECT public.tiktok_race_observe_mode(''f-mode-b-on'')');
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
 
-    SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+SELECT public.tiktok_race_baseline('public.tiktok_race_hold'::regclass) AS hold_base \gset
 
-    v_hold_base := public.tiktok_race_baseline('public.tiktok_race_hold'::regclass);
+SELECT extensions.dblink_send_query('tiktok_race_a', format(
+  'SELECT public.tiktok_race_replace_attempt_hold(%L, %L)',
+  'f-holder-on', '8c000006-0000-4000-8000-000000000006'));
+SELECT public.tiktok_race_wait('public.tiktok_race_hold'::regclass, :'hold_base');
 
-    -- Session A replaces the claim and holds the parent lock.
-    PERFORM extensions.dblink_send_query('tiktok_race_a', format(
-      'SELECT public.tiktok_race_replace_attempt_hold(%L, %L)', 'f-holder-' || v_mode, v_post));
-    PERFORM public.tiktok_race_wait('public.tiktok_race_hold'::regclass, v_hold_base);
+SELECT extensions.dblink_send_query('tiktok_race_b', format(
+  'SELECT public.tiktok_race_record_try(%L, %L, %L, %L, %L, public.tiktok_race_content(%L), ARRAY[%L]::uuid[])',
+  'f-contender-on', '8c000006-0000-4000-8000-000000000006',
+  '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a',
+  (SELECT processing_started_at FROM public.posts WHERE id = '8c000006-0000-4000-8000-000000000006'),
+  'publish-race-f-on', '8c000006-0000-4000-8000-000000000006',
+  '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'));
+SELECT public.tiktok_race_wait_lock(:'tiktok_race_sess1_app', :'tiktok_race_sess2_app');
+SELECT nextval('public.tiktok_race_release');
 
-    -- Session B is the superseded worker of the OLD attempt.
-    PERFORM extensions.dblink_send_query('tiktok_race_b', format(
-      'SELECT public.tiktok_race_record_try(%L, %L, %L, %L, %L, public.tiktok_race_content(%L), ARRAY[%L]::uuid[])',
-      'f-contender-' || v_mode, v_post, '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a', v_started,
-      'publish-race-f-' || v_mode, v_post, '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'));
-    PERFORM public.tiktok_race_wait_lock(v_s1, v_s2);
-    PERFORM nextval('public.tiktok_race_release');
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
 
-    PERFORM * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
-    PERFORM * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
-    PERFORM * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
-    PERFORM * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
+DO $f_on$
+BEGIN
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-contender-on') = 'attempt_changed',
+    'F4 the superseded worker is refused with the public guard on';
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = '8c000006-0000-4000-8000-000000000006') = 0,
+    'F5 the superseded worker wrote no row with the public guard on';
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-mode-a-on') = 'true',
+    'F6 session A read the guard as on';
+  ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-mode-b-on') = 'true',
+    'F6 session B read the guard as on';
+END $f_on$;
 
-    ASSERT (SELECT outcome FROM public.tiktok_race_outcomes WHERE label = 'f-contender-' || v_mode)
-             = 'attempt_changed',
-      format('F1 the superseded worker is refused with the public guard %s', v_mode);
-    ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 0,
-      format('F2 the superseded worker wrote no row with the public guard %s', v_mode);
-  END LOOP;
-END $f_loop$;
+-- The setting goes back to what the migration ships, committed.
+UPDATE public.app_settings
+   SET value = jsonb_build_object('mode', 'creation_date', 'public_guard', false)
+ WHERE key = 'post_quota_rollout';
+
+-- ---------------------------------------------------------------------------
+-- H. The two claims share one lease.
+--
+-- A row the event claim holds is not handed to the polling claim, even when the
+-- account is reactivated while that lease is live - and it becomes pollable
+-- again as soon as the lease is handed back.
+-- ---------------------------------------------------------------------------
+DO $h_pre$
+DECLARE
+  v_post uuid := '8c000009-0000-4000-8000-000000000009';
+  v_acct uuid := '8a8a8a8a-bbbb-4111-8111-8a8a8a8a8a8a';
+  v_started timestamptz;
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
+  VALUES (v_post, '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing',
+          now() - interval '20 minutes', 'shared lease',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct)));
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  PERFORM public.record_tiktok_publish_attempt(
+    v_post, v_acct, v_started, 'publish-race-h', '{}'::jsonb,
+    public.tiktok_race_content(v_post), NULL, ARRAY[v_acct],
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = v_acct));
+  -- An inactive account makes the row event work, not polling work.
+  UPDATE public.social_accounts SET is_active = false WHERE id = v_acct;
+  UPDATE public.platform_posts
+     SET response_data = jsonb_set(response_data, '{tiktok_attempt,next_event_check_at}',
+         to_jsonb(now() - interval '1 minute'), true)
+   WHERE post_id = v_post;
+  INSERT INTO public.tiktok_webhook_events (event, user_openid, publish_id, create_time)
+  VALUES ('post.publish.complete', 'tt-race-a2', 'publish-race-h', 1000);
+END $h_pre$;
+
+DO $h$
+DECLARE
+  v_claimed uuid[];
+  v_row uuid;
+  v_token uuid;
+BEGIN
+  v_row := (SELECT id FROM public.platform_posts WHERE post_id = '8c000009-0000-4000-8000-000000000009');
+  SELECT array_agg(platform_post_id) INTO v_claimed FROM public.claim_tiktok_publish_event_work(10);
+  ASSERT v_claimed @> ARRAY[v_row],
+    format('H1 the event claim takes the inactive-account row (got %s)', v_claimed);
+
+  -- The account comes back while the event claim holds the lease.
+  UPDATE public.social_accounts SET is_active = true
+   WHERE id = '8a8a8a8a-bbbb-4111-8111-8a8a8a8a8a8a';
+  UPDATE public.platform_posts
+     SET response_data = jsonb_set(response_data, '{tiktok_attempt,next_check_at}',
+         to_jsonb(now() - interval '1 minute'), true)
+   WHERE id = v_row;
+
+  ASSERT (SELECT count(*) FROM public.claim_tiktok_publish_checks(10) c
+            JOIN public.platform_posts pp ON pp.id = c.platform_post_id
+           WHERE pp.id = v_row) = 0,
+    'H2 the polling claim does not take a row the event claim holds';
+
+  -- The hand-back makes it pollable again.
+  SELECT (response_data #>> '{tiktok_attempt,lease_token}')::uuid INTO v_token
+    FROM public.platform_posts WHERE id = v_row;
+  ASSERT public.reschedule_tiktok_publish_event_check(v_row, v_token, now() + interval '1 minute', 'none'),
+    'H3 the event hand-back releases the shared lease';
+  ASSERT (SELECT count(*) FROM public.claim_tiktok_publish_checks(10) c
+            JOIN public.platform_posts pp ON pp.id = c.platform_post_id
+           WHERE pp.id = v_row) = 1,
+    'H4 the row is pollable once the shared lease is back';
+END $h$;
 
 -- ---------------------------------------------------------------------------
 -- G. The worker's closure and the webhook settlement compete for one attempt.

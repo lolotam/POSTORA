@@ -78,6 +78,12 @@ export interface ClaimedAttempt {
   fanoutOnly: boolean;
   /** How many saved-event looks this row has already had. */
   eventChecks: number;
+  /** The owner of the post the claim was issued for. */
+  postUserId: string | null;
+  /** The TikTok identity the attempt froze when it was admitted. */
+  frozenIdentity: string | null;
+  /** How many fan-out looks this row has already had. */
+  fanoutChecks: number;
 }
 
 /** What a bounded replay of the saved events answered. */
@@ -95,6 +101,15 @@ export interface AccountForStatus {
   token: string | null;
   /** The public handle without its leading `@`. */
   handle: string;
+  /**
+   * Why this account may not be polled, or null when it may.
+   *
+   * The read enforces the owner, the native platform, the active flag and
+   * the frozen identity in the SAME statement as the token, so an account
+   * that was re-bound, disconnected or handed to another owner between the
+   * claim and the read is never queried.
+   */
+  refused: string | null;
 }
 
 export interface SettleInput {
@@ -119,7 +134,11 @@ export interface TikTokRecoveryPorts {
   replayEvents(publishId: string): Promise<{ outcome: EventReplayResult; applied: number }>;
   /** Whether the row is terminal right now. A failed read throws. */
   isTerminal(platformPostId: string): Promise<boolean>;
-  readAccount(socialAccountId: string): Promise<AccountForStatus>;
+  readAccount(input: {
+    socialAccountId: string;
+    expectedUserId: string | null;
+    expectedPlatformUserId: string | null;
+  }): Promise<AccountForStatus>;
   /** The shared per-token status-query budget (D6). */
   reserveStatusQuery(socialAccountId: string): Promise<boolean>;
   fetchStatus(token: string, publishId: string): Promise<PublishStatusRead>;
@@ -151,8 +170,16 @@ export interface TikTokRecoveryPorts {
   recoverFanout(input: { postId: string; platformPostId: string }): Promise<
     { recovered: true } | { recovered: false; reason: string }
   >;
-  /** Hands a fan-out claim back so the row is not claimed again until its lease runs out. */
-  releaseFanoutClaim(input: { platformPostId: string; leaseToken: string }): Promise<boolean>;
+  /**
+   * Hands a fan-out claim back WITH a next clock, so a refused row rotates
+   * instead of occupying the head of the queue for ever.
+   */
+  releaseFanoutClaim(input: {
+    platformPostId: string;
+    leaseToken: string;
+    nextCheckAt: string;
+    reason: string;
+  }): Promise<boolean>;
   log(
     level: "info" | "warn" | "error",
     message: string,
@@ -265,7 +292,11 @@ export async function runTikTokPublishRecovery(
 
   const counters = { eventsApplied: 0 };
 
-  for (const row of [...claimed, ...eventWork, ...fanoutWork]) {
+  // PROVIDER-INDEPENDENT WORK FIRST. A pass that drains the polling rows first
+  // can spend its whole deadline on status calls and never reach the saved
+  // evidence or the fan-out a dead worker left open - both of which need no
+  // provider at all. The deadline and the batch bounds still apply.
+  for (const row of [...eventWork, ...fanoutWork, ...claimed]) {
     if (options.deadlineMs !== undefined && ports.now() >= options.deadlineMs) {
       // Everything still leased is released by the lease running out; nothing
       // is lost and the next minute picks the rows up again.
@@ -335,7 +366,7 @@ async function report(
  */
 async function handBackAfterFailure(context: DrainContext): Promise<void> {
   if (context.row.fanoutOnly) {
-    await releaseFanoutClaim(context);
+    await releaseFanoutClaim(context, "row_failed");
     return;
   }
   try {
@@ -345,10 +376,17 @@ async function handBackAfterFailure(context: DrainContext): Promise<void> {
   }
 }
 
-async function releaseFanoutClaim(context: DrainContext): Promise<void> {
-  const { ports, row } = context;
+async function releaseFanoutClaim(context: DrainContext, reason: string): Promise<void> {
+  const { ports, row, random } = context;
   try {
-    await ports.releaseFanoutClaim({ platformPostId: row.platformPostId, leaseToken: row.leaseToken });
+    // A release moves a bounded next clock forward, so a refused row rotates
+    // instead of coming back at the head of every batch.
+    await ports.releaseFanoutClaim({
+      platformPostId: row.platformPostId,
+      leaseToken: row.leaseToken,
+      nextCheckAt: new Date(ports.now() + nextCheckDelayMs(row.fanoutChecks, random())).toISOString(),
+      reason,
+    });
   } catch {
     // The lease runs out by itself; the next pass sees the row again.
   }
@@ -359,7 +397,7 @@ async function drainOne(context: DrainContext): Promise<RowOutcome> {
 
   if (row.fanoutOnly) {
     const result = await recoverFanout(context);
-    await releaseFanoutClaim(context);
+    await releaseFanoutClaim(context, result === "fanout_recovered" ? "recovered" : "refused");
     return result;
   }
 
@@ -409,8 +447,23 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
   const expired = () => isPastHorizon(row.giveUpAt, ports.now());
   if (expired()) return await finishWithoutEvidence(context, "polling_horizon_reached");
 
-  // 3. The token. A missing account or token is an observation, never an outcome.
-  const account = await ports.readAccount(row.socialAccountId);
+  // 3. The token, read under the identity the claim was issued for. A missing
+  // token, a re-bound account, a disconnected one and a foreign owner are all
+  // observations - and none of them is a reason to query the provider.
+  const account = await ports.readAccount({
+    socialAccountId: row.socialAccountId,
+    expectedUserId: row.postUserId,
+    expectedPlatformUserId: row.frozenIdentity,
+  });
+  if (account.refused) {
+    await report(ports, "warn", "TikTok publish recovery refused the account of this claim", {
+      event: "tiktok_publish_recovery_account_refused",
+      platform_post_id: row.platformPostId,
+      post_id: row.postId,
+      reason: account.refused,
+    });
+    return await finishWithoutEvidence(context, account.refused);
+  }
   if (!account.token) return await finishWithoutEvidence(context, "no_token");
 
   // 4. The shared budget, before the provider call.

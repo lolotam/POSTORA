@@ -191,14 +191,16 @@ Before any operator decision about draining the legacy rows, these aggregates ar
 **read-only** and change nothing. Run them against a read replica if one exists.
 
 ```sql
--- 1. how many legacy pending TikTok rows exist at all, and how old they are
+-- 1. how many legacy pending TikTok rows exist at all, and how old they are.
+--    coalesce() matters: a row whose response_data is NULL would otherwise
+--    drop out of the count and make the inventory look smaller than it is.
 SELECT count(*) AS legacy_pending_rows,
        count(*) FILTER (WHERE created_at < now() - interval '24 hours') AS older_than_24h,
        min(created_at) AS oldest
   FROM public.platform_posts
  WHERE platform = 'tiktok'
    AND status = 'pending'
-   AND NOT (response_data ? 'tiktok_attempt');
+   AND NOT (coalesce(response_data, '{}'::jsonb) ? 'tiktok_attempt');
 
 -- 2. how many of them carry a saved, unapplied webhook event
 SELECT count(DISTINCT pp.id) AS legacy_rows_with_saved_events
@@ -208,7 +210,7 @@ SELECT count(DISTINCT pp.id) AS legacy_rows_with_saved_events
    AND e.applied_at IS NULL
  WHERE pp.platform = 'tiktok'
    AND pp.status = 'pending'
-   AND NOT (pp.response_data ? 'tiktok_attempt');
+   AND NOT (coalesce(pp.response_data, '{}'::jsonb) ? 'tiktok_attempt');
 
 -- 3. how many posts would be touched, by status
 SELECT p.status, count(DISTINCT p.id) AS posts
@@ -216,25 +218,69 @@ SELECT p.status, count(DISTINCT p.id) AS posts
   JOIN public.platform_posts pp ON pp.post_id = p.id
  WHERE pp.platform = 'tiktok'
    AND pp.status = 'pending'
-   AND NOT (pp.response_data ? 'tiktok_attempt')
+   AND NOT (coalesce(pp.response_data, '{}'::jsonb) ? 'tiktok_attempt')
  GROUP BY p.status
  ORDER BY p.status;
 ```
 
 Draining those rows is a separate, operator-run decision. Nothing in PR A adopts them.
 
-## Pausing it
+## Rolling back
 
-There is no rollout key by design. To stop the pass without a deploy, remove the
-`recoverTikTokPublishes` port from `createReconcilePorts` and redeploy
-`reconcile-deferred-publishes`; the leases then expire by themselves and the rows stay
-pending. The sweep keeps delegating to the SQL recovery, which is why the pause is a
-decision and not a safety mechanism. Rolling the functions back keeps settlement
-intact: the webhook and the status reader still match
-`response_data->>'tiktok_publish_id'`.
+**Revert the producer only.** PR B is the producer; PR A is the settler. Reverting PR B
+puts new posts back to today's behaviour and changes nothing about the attempts that
+already exist.
+
+While any attempt row still exists (`response_data ? 'tiktok_attempt'`), **keep**:
+
+- the attempt-aware settlement (`settle_tiktok_publish_attempt`),
+- the webhook path and the saved-event replay,
+- the recovery pass and the fan-out recovery.
+
+They are what turns the evidence that is already stored into a terminal row. Removing
+them leaves rows that only authoritative evidence may close, and no one to close them.
+
+**Do not settle such a row by hand through `partner_settle_platform_post`.** That
+function does not know the attempt, the frozen identity or the fan-out scope, so a
+manual call can roll a cancelled parent up, write a second row for a destination whose
+outcome is unknown, or skip the notification candidate. The recovery is the only
+supported way to close an attempt row.
+
+**Delivery is one notification claim, not exactly-once delivery.** The notification
+path is the existing consumer: it claims the ready candidate once. The recovery readies
+that candidate exactly once and refuses a consumed one, which is what this design
+promises — it is not a delivery guarantee of the consumer itself.
+
+To stop the pass without a deploy, remove the `recoverTikTokPublishes` port from
+`createReconcilePorts` and redeploy `reconcile-deferred-publishes`; the leases then
+expire by themselves and the rows stay pending. The sweep keeps delegating to the SQL
+recovery, which is why the pause is a decision and not a safety mechanism.
 
 ## Legacy rows
 
 Pending TikTok rows written before the producer deployed carry no `tiktok_attempt` and
 are **never** claimed — not by the polling claim, not by the event claim and not by the
 fan-out claim. They still settle from the webhook exactly as before.
+
+## What an account deletion does to a pending attempt (evidence, not a change)
+
+Verified on the disposable harness database: `platform_posts.social_account_id` is a
+foreign key with `ON DELETE CASCADE`, so deleting a social account deletes its attempt
+rows with it. A pending durable attempt therefore disappears with the account, and with
+it the pre-upload receipt and the retry fence that would have refused a second upload.
+The owner is never blocked from disconnecting, and that stays true.
+
+This is a **retention decision, not a bug in this change**, so it is recorded here
+rather than fixed here. The minimal additive shape, if the owner wants it:
+
+- a service-role-only table that keeps, per deleted account, the post id, the publish
+  id, the attempt identity and the attempt's own outcome markers — **no token, no
+  caption, no media, no account metadata**;
+- a `BEFORE DELETE ON social_accounts` trigger that copies the pending durable TikTok
+  attempt rows of that account into it and does nothing else, so the disconnect is
+  never refused and no other foreign key or product flow changes;
+- the retry gate reads that table before it admits a new attempt for the same post, so
+  a destination whose outcome was unknown stays refused.
+
+It would keep a small, non-personal record after a disconnect. That is a privacy
+decision the owner has to take, and nothing in PR A creates it.

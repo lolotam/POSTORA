@@ -286,8 +286,10 @@ Order matters, and the runbook is explicit: a merge to `main` deploys the edge f
 
 ## 8. Rollback
 
-- **Producer only.** Revert PR B. New posts go back to today's behaviour. The settler stays, so rows the producer already created keep draining through the recovery pass and the webhook. This is the default rollback.
-- **Everything.** Revert PR B, then PR A's function files (not its migration). Rows already created still settle from the webhook, because the reverted code matches on `tiktok_publish_id` too. Rows whose webhook is lost stay pending, and their posts stay in `processing`; the operator lists them by `response_data ? 'tiktok_attempt'` and closes them by hand through `partner_settle_platform_post`.
+- **Producer only — the supported rollback.** Revert PR B. New posts go back to today's behaviour. The settler stays, so the rows the producer already created keep draining through the recovery pass, the fan-out recovery and the webhook. This is the default rollback.
+- **While an attempt row exists, keep the attempt-aware settlement, the webhook and the recovery.** They are what turns stored evidence into a terminal row; removing them leaves rows that only authoritative evidence may close and nobody to close them.
+- **No generic manual settlement.** An attempt row is NOT closed by hand through `partner_settle_platform_post`: that function does not know the attempt, the frozen identity or the fan-out scope, so a manual call can roll a cancelled parent up, write a second row for a destination whose outcome is unknown, or skip the notification candidate. The recovery is the only supported way to close it.
+- **What the design promises.** The recovery readies the notification candidate exactly once and refuses a consumed one. That is ONE NOTIFICATION CLAIM — the existing consumer owns the delivery, and this design does not promise exactly-once delivery.
 - **Migration.** Leave it in place. Unused functions do nothing. Dropping them is a later, separate migration, only once no pending row carries `tiktok_attempt`.
 - **Pause the recovery pass without a deploy.** Not available in this design. If the debate wants a switch, it is an `app_settings` key read by the port (debate item D8).
 

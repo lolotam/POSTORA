@@ -369,6 +369,20 @@ function terminalOutcome(row: WebhookEventRow): TikTokOutcome | null {
  * `applied` counts the events whose `applied_at` this call wrote, so a caller
  * can report real work instead of a row count.
  */
+/**
+ * The events this module can act on.
+ *
+ * The replay is bounded, and the bound has to apply to the rows that CAN be
+ * applied: a backlog of events this module ignores (inbox deliveries, future
+ * event types) would otherwise fill the page and hide a terminal event behind
+ * them. The filter is therefore part of the query, before the limit.
+ */
+export const ACTIONABLE_EVENTS = [
+  "post.publish.complete",
+  "post.publish.publicly_available",
+  "post.publish.failed",
+] as const;
+
 export async function replayPendingWebhookEvents(
   admin: SupabaseClient,
   publishId: string,
@@ -378,6 +392,7 @@ export async function replayPendingWebhookEvents(
     .select("id, event, user_openid, provider_post_id, reason, create_time")
     .eq("publish_id", publishId)
     .is("applied_at", null)
+    .in("event", ACTIONABLE_EVENTS as unknown as string[])
     .order("create_time", { ascending: true })
     .limit(MAX_EVENTS_PER_REPLAY);
   if (error) throw new Error("tiktok_webhook_events_read_failed");

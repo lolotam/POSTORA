@@ -29,6 +29,9 @@ function attempt(overrides: Partial<ClaimedAttempt> = {}): ClaimedAttempt {
     fanoutOnly: false,
     pollingStoppedAt: null,
     eventChecks: 0,
+    fanoutChecks: 0,
+    postUserId: "user-1",
+    frozenIdentity: "open-1",
     ...overrides,
   };
 }
@@ -41,6 +44,8 @@ interface FakeOptions {
   replayApplied?: number;
   terminal?: boolean | Error;
   token?: string | null;
+  /** The stable reason the account read refused with. */
+  accountRefused?: string | null;
   budget?: boolean;
   status?: PublishStatusRead | Error;
   settle?: "settled" | "already_terminal" | "refused" | Error;
@@ -58,7 +63,7 @@ function fakePorts(options: FakeOptions = {}) {
     replay: [] as string[],
     status: [] as string[],
     reserve: [] as string[],
-    account: [] as string[],
+    account: [] as { socialAccountId: string; expectedUserId: string | null; expectedPlatformUserId: string | null }[],
     settle: [] as SettleInput[],
     reschedule: [] as {
       platformPostId: string;
@@ -70,7 +75,7 @@ function fakePorts(options: FakeOptions = {}) {
     rescheduleEvent: [] as { platformPostId: string; leaseToken: string; nextEventCheckAt: string; observation: string }[],
     stop: [] as { platformPostId: string; leaseToken: string; observation: string }[],
     fanout: [] as { postId: string; platformPostId: string }[],
-    released: [] as { platformPostId: string; leaseToken: string }[],
+    released: [] as { platformPostId: string; leaseToken: string; nextCheckAt: string; reason: string }[],
   };
   const logs: { level: string; message: string; metadata: Record<string, unknown> }[] = [];
 
@@ -92,9 +97,14 @@ function fakePorts(options: FakeOptions = {}) {
     isTerminal: () => options.terminal instanceof Error
       ? Promise.reject(options.terminal)
       : Promise.resolve(options.terminal ?? false),
-    readAccount: (accountId) => {
-      calls.account.push(accountId);
-      return Promise.resolve({ token: options.token === undefined ? "tok" : options.token, handle: "tt_a" });
+    readAccount: (input) => {
+      calls.account.push(input);
+      const refused = options.accountRefused ?? null;
+      return Promise.resolve({
+        token: refused !== null ? null : (options.token === undefined ? "tok" : options.token),
+        handle: "tt_a",
+        refused,
+      });
     },
     reserveStatusQuery: (accountId) => {
       calls.reserve.push(accountId);
@@ -420,7 +430,11 @@ Deno.test("a fan-out row is recovered with no provider call and its claim is han
   assertEquals(calls.status, []);
   assertEquals(calls.account, []);
   assertEquals(calls.fanout, [{ postId: "post-1", platformPostId: "pp-fanout" }]);
-  assertEquals(calls.released, [{ platformPostId: "pp-fanout", leaseToken: "lease-1" }]);
+  assertEquals(calls.released.length, 1);
+  assertEquals(calls.released[0].platformPostId, "pp-fanout");
+  assertEquals(calls.released[0].leaseToken, "lease-1");
+  assertEquals(calls.released[0].nextCheckAt, "2026-12-16T12:01:00.000Z");
+  assertEquals(calls.released[0].reason, "recovered");
 });
 
 function fanoutRpc(answer: unknown) {
@@ -446,7 +460,9 @@ Deno.test("a refused fan-out releases its lease and reports the SQL reason witho
   assertEquals(summary.fanout_recovered, 0);
   assertEquals(summary.refused, 1);
   assertEquals(summary.errors, 0);
-  assertEquals(calls.released, [{ platformPostId: "pp-1", leaseToken: "lease-1" }]);
+  assertEquals(calls.released.length, 1);
+  assertEquals(calls.released[0].platformPostId, "pp-1");
+  assertEquals(calls.released[0].reason, "refused");
   assertEquals(logs[0].metadata, {
     event: "tiktok_publish_fanout_recovery_refused",
     post_id: "post-1",
@@ -593,7 +609,11 @@ Deno.test("a fan-out row whose recovery throws releases its claim", async () => 
   });
   const summary = await run(ports);
   assertEquals(summary.errors, 1);
-  assertEquals(calls.released, [{ platformPostId: "pp-fanout", leaseToken: "lease-1" }]);
+  assertEquals(calls.released.length, 1);
+  assertEquals(calls.released[0].platformPostId, "pp-fanout");
+  assertEquals(calls.released[0].leaseToken, "lease-1");
+  assertEquals(calls.released[0].nextCheckAt, "2026-12-16T12:01:00.000Z");
+  assertEquals(calls.released[0].reason, "row_failed");
 });
 
 // ---------------------------------------------------------------------------
@@ -675,6 +695,86 @@ Deno.test("the horizon comparison is total", () => {
   assertEquals(isPastHorizon("not a date", NOW), false);
   assertEquals(isPastHorizon(new Date(NOW - 1).toISOString(), NOW), true);
   assertEquals(isPastHorizon(new Date(NOW + 1).toISOString(), NOW), false);
+});
+
+// ---------------------------------------------------------------------------
+// The identity a poll may use, and the order of the work.
+// ---------------------------------------------------------------------------
+
+Deno.test("the poll read is bound to the owner and identity of its claim", async () => {
+  const { ports, calls } = fakePorts({ status: { kind: "pending" } });
+  await run(ports);
+  assertEquals(calls.account, [{
+    socialAccountId: "acct-1",
+    expectedUserId: "user-1",
+    expectedPlatformUserId: "open-1",
+  }]);
+});
+
+Deno.test("an account that was re-bound between the claim and the read is never queried", async () => {
+  const { ports, calls, logs } = fakePorts({ accountRefused: "account_rebound" });
+  const summary = await run(ports);
+  assertEquals(calls.status, []);
+  assertEquals(calls.reserve, []);
+  assertEquals(calls.settle, []);
+  assertEquals(summary.rescheduled, 1);
+  assertEquals(calls.reschedule[0].observation, "account_rebound");
+  assertEquals(calls.reschedule[0].checkPerformed, false);
+  assertEquals(logs.some((log) => log.metadata.event === "tiktok_publish_recovery_account_refused"), true);
+});
+
+Deno.test("provider-independent work is drained before any status call", async () => {
+  const order: string[] = [];
+  const { ports } = fakePorts({
+    claimed: [attempt({ platformPostId: "pp-poll", publishId: "publish-poll" })],
+    eventWork: [attempt({ platformPostId: "pp-event", publishId: "publish-event", eventOnly: true })],
+    fanoutWork: [attempt({ platformPostId: "pp-fanout", publishId: "publish-fanout", fanoutOnly: true })],
+    status: { kind: "pending" },
+  });
+  const replay = ports.replayEvents;
+  ports.replayEvents = (publishId) => {
+    order.push(`replay:${publishId}`);
+    return replay(publishId);
+  };
+  const fanout = ports.recoverFanout;
+  ports.recoverFanout = (input) => {
+    order.push(`fanout:${input.platformPostId}`);
+    return fanout(input);
+  };
+  const status = ports.fetchStatus;
+  ports.fetchStatus = (token, publishId) => {
+    order.push(`status:${publishId}`);
+    return status(token, publishId);
+  };
+
+  await run(ports);
+
+  const firstStatus = order.indexOf("status:publish-poll");
+  assert(firstStatus >= 0, "Expected the polling row to be drained");
+  const before = order.slice(0, firstStatus);
+  assertEquals(before.includes("replay:publish-event"), true);
+  assertEquals(before.includes("fanout:pp-fanout"), true);
+});
+
+Deno.test("a stopped row with saved evidence is drained without any provider request", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [],
+    eventWork: [attempt({
+      platformPostId: "pp-stopped",
+      publishId: "publish-stopped",
+      eventOnly: true,
+      pollingStoppedAt: new Date(NOW - 1000).toISOString(),
+    })],
+    replay: "applied",
+    replayApplied: 1,
+    terminal: true,
+  });
+  const summary = await run(ports);
+  assertEquals(summary.already_terminal, 1);
+  assertEquals(summary.events_applied, 1);
+  assertEquals(calls.account, []);
+  assertEquals(calls.reserve, []);
+  assertEquals(calls.status, []);
 });
 
 Deno.test("a log row never carries a provider body", () => {

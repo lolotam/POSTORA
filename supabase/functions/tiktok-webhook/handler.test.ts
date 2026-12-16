@@ -440,6 +440,10 @@ function createComprehensiveWebhookAdmin(initialState?: {
           filters[`is:${col}`] = val;
           return builder;
         },
+        in: (col: string, vals: unknown[]) => {
+          filters[`in:${col}`] = vals;
+          return builder;
+        },
         order: () => builder,
         limit: (count: number) => {
           filters["limit"] = count;
@@ -474,6 +478,9 @@ function createComprehensiveWebhookAdmin(initialState?: {
             const filtered = events.filter((e) => {
               if ("publish_id" in filters && e.publish_id !== filters["publish_id"]) return false;
               if ("is:applied_at" in filters && filters["is:applied_at"] === null && e.applied_at !== null) return false;
+              // The replay bounds its page to the events it can act on, exactly
+              // as PostgREST applies an `in` filter before the limit.
+              if ("in:event" in filters && !(filters["in:event"] as unknown[]).includes(e.event)) return false;
               return true;
             });
             // The replay is bounded; the fake honours the bound like PostgREST does.

@@ -698,20 +698,25 @@ function toClaimedAttempt(raw: unknown, kind: "poll" | "event" | "fanout"): Clai
   ) {
     throw new Error("claim_tiktok_publish_checks returned malformed work");
   }
+  const integer = (value: unknown): number =>
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
   return {
     platformPostId: row.platform_post_id,
     postId: row.post_id,
     socialAccountId: row.social_account_id,
     publishId: row.publish_id,
     leaseToken: row.lease_token,
-    checks: typeof row.checks === "number" && Number.isFinite(row.checks) ? row.checks : 0,
+    checks: integer(row.checks),
     giveUpAt: typeof row.give_up_at === "string" && row.give_up_at !== "" ? row.give_up_at : null,
     eventOnly: kind === "event",
     fanoutOnly: kind === "fanout",
     pollingStoppedAt: typeof row.polling_stopped_at === "string" && row.polling_stopped_at !== ""
       ? row.polling_stopped_at
       : null,
-    eventChecks: typeof row.event_checks === "number" && Number.isFinite(row.event_checks) ? row.event_checks : 0,
+    eventChecks: integer(row.event_checks),
+    fanoutChecks: integer(row.fanout_checks),
+    postUserId: text(row.post_user_id) ? row.post_user_id : null,
+    frozenIdentity: text(row.frozen_identity) ? row.frozen_identity : null,
   };
 }
 
@@ -767,27 +772,55 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       if (!data) throw new Error(`platform_posts status read found no row ${platformPostId}`);
       return (data as { status?: unknown }).status !== "pending";
     },
-    async readAccount(socialAccountId) {
+    async readAccount(input) {
+      // ONE read carries the token AND everything that decides whether this
+      // account may still be polled for this claim: the owner, the native
+      // platform, the active flag and the identity the attempt froze. An
+      // account that was re-bound, disconnected or handed to another owner
+      // between the claim and this read is never queried.
       const { data, error } = await admin
         .from("social_accounts")
-        .select("access_token, platform_username, account_metadata")
-        .eq("id", socialAccountId)
+        .select("access_token, platform_username, account_metadata, user_id, platform, is_active, platform_user_id")
+        .eq("id", input.socialAccountId)
         .maybeSingle();
       if (error) throw new Error(`social_accounts read failed: ${error.message}`);
-      if (!data) return { token: null, handle: "" };
+      if (!data) return { token: null, handle: "", refused: "account_missing" };
       const row = data as {
         access_token?: unknown;
         platform_username?: unknown;
         account_metadata?: unknown;
+        user_id?: unknown;
+        platform?: unknown;
+        is_active?: unknown;
+        platform_user_id?: unknown;
       };
       const metadata = (row.account_metadata ?? null) as Record<string, unknown> | null;
       const fromMetadata = metadata?.tiktok_username;
       const raw = typeof fromMetadata === "string" && fromMetadata.length > 0
         ? fromMetadata
         : (typeof row.platform_username === "string" ? row.platform_username : "");
+      const handle = raw.startsWith("@") ? raw.slice(1) : raw;
+
+      let refused: string | null = null;
+      if (input.expectedUserId !== null && row.user_id !== input.expectedUserId) {
+        refused = "account_foreign";
+      } else if (row.platform !== "tiktok") {
+        refused = "account_not_native";
+      } else if (row.is_active !== true) {
+        refused = "account_disconnected";
+      } else if (
+        input.expectedPlatformUserId !== null &&
+        row.platform_user_id !== input.expectedPlatformUserId
+      ) {
+        refused = "account_rebound";
+      }
+
       return {
-        token: typeof row.access_token === "string" && row.access_token.length > 0 ? row.access_token : null,
-        handle: raw.startsWith("@") ? raw.slice(1) : raw,
+        token: refused === null && typeof row.access_token === "string" && row.access_token.length > 0
+          ? row.access_token
+          : null,
+        handle,
+        refused,
       };
     },
     async reserveStatusQuery(socialAccountId) {
@@ -855,6 +888,8 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
       const { data, error } = await admin.rpc("release_tiktok_publish_fanout_claim", {
         p_platform_post_id: input.platformPostId,
         p_lease_token: input.leaseToken,
+        p_next_check_at: input.nextCheckAt,
+        p_reason: input.reason,
       });
       if (error) throw new Error(`release_tiktok_publish_fanout_claim failed: ${error.message}`);
       return data === true;
