@@ -304,6 +304,10 @@ import {
   parentStatusForDestinations,
   readPostOutcome,
   summarizeRows,
+  detachedOnlyOutcome,
+  parseDetachedResults,
+  sameDetachedResults,
+  withDetachedResults,
   unreadableOutcomeLog,
   storyRecordedOnReelRowLog,
   liveReelUnrecordedStoryLog,
@@ -3159,6 +3163,27 @@ async function finishDeferredPost(
 }
 
 /**
+ * The destination of a post whose result row went with a disconnected TikTok
+ * account, as the database's receipt snapshot states it. `null` means the
+ * snapshot could not be read: the caller must not claim and retries later,
+ * because an unreadable answer is never "none". Only a database that predates
+ * the function (PostgREST PGRST202 / Postgres 42883) answers "none", which
+ * agrees with the claim that same database makes.
+ */
+async function readDetachedResults(
+  supabase: SupabaseClient,
+  post: { id: string; user_id: string },
+): Promise<PlatformResultSummary[] | null> {
+  const { data, error } = await supabase.rpc("tiktok_detached_results", { p_post_id: post.id });
+  if (error?.code === "PGRST202" || error?.code === "42883") return [];
+  const parsed = error ? null : parseDetachedResults(data);
+  if (parsed === null) {
+    await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery could not read its detached TikTok result", metadata: { event: "legacy_notification_detached_unavailable", post_id: post.id, reason: error ? "read_failed" : "malformed" } });
+  }
+  return parsed;
+}
+
+/**
  * Handle notification_only requests: strictly validate claim and enrollment,
  * atomically claim legacy notification candidate, read exact authorized results,
  * dispatch notifications, and return immediately.
@@ -3190,17 +3215,30 @@ async function handleNotificationOnly(
   const expectedContent = threadsImageContentFence(post as PostData);
   const candidate = post.metadata?.legacy_notification_candidate;
   const authorizedIds = candidate?.authorized_platform_post_ids;
+  const idsReadable = Array.isArray(authorizedIds) && authorizedIds.every((id: unknown) => typeof id === "string");
+
+  // Every post with a readable scope asks, whatever posts.platforms lists: a
+  // request-level override can add a TikTok target, and a claim that reports a
+  // destination this read missed would spend the send-once marker on a notice
+  // that cannot be sent.
+  const detached = idsReadable ? await readDetachedResults(supabase, post) : [];
+  if (detached === null) {
+    return createErrorResponse("Notification detached results unavailable", 503);
+  }
+
   if (!candidate || typeof candidate.candidate_id !== "string" || !candidate.candidate_id ||
-      !Array.isArray(authorizedIds) || authorizedIds.length === 0 ||
-      !authorizedIds.every((id: unknown) => typeof id === "string")) {
+      !idsReadable || (authorizedIds.length === 0 && detached.length === 0)) {
     await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery has no proven complete result scope", metadata: { event: "legacy_notification_scope_unavailable", post_id: postId } });
     return createErrorResponse("Notification scope unavailable", 503);
   }
   // Read before consuming the send-once marker. Database outages remain pre-claim work.
   // The locked claim refreshes stale status snapshots and refuses their old candidate ID.
-  const outcome = await readPostOutcome(postReaderFor(supabase, authorizedIds, undefined, {
-    processingStartedAt: attemptStartedAt, content: expectedContent,
-  }), postId, { results: [], hasSuccess: false, hasFailed: false });
+  // A scope with no result row at all is answered by the receipt snapshot alone.
+  const outcome = authorizedIds.length === 0
+    ? detachedOnlyOutcome(post.status, detached)
+    : withDetachedResults(await readPostOutcome(postReaderFor(supabase, authorizedIds, undefined, {
+      processingStartedAt: attemptStartedAt, content: expectedContent,
+    }), postId, { results: [], hasSuccess: false, hasFailed: false }), detached);
   if (outcome.kind !== "terminal" || outcome.degraded) {
     await writeLogRow(supabase, { level: "warn", category: "post", source: "process-post", user_id: post.user_id, message: "Notification recovery withheld an incomplete result read", metadata: { event: "legacy_notification_results_unavailable", post_id: postId } });
     return createErrorResponse("Notification results unavailable", 503);
@@ -3218,6 +3256,7 @@ async function handleNotificationOnly(
     claim_id?: string;
     status?: string;
     authorized_platform_post_ids?: string[];
+    detached_results?: unknown;
     reason?: string;
   } | null;
 
@@ -3234,9 +3273,14 @@ async function handleNotificationOnly(
     });
   }
 
+  // The claim describes the detached destination under its own lock. A database
+  // that predates the snapshot answers without the key, which only agrees with
+  // a post that has no detached destination.
+  const claimedDetached = claimRes.detached_results === undefined ? [] : parseDetachedResults(claimRes.detached_results);
   if (claimRes.status !== outcome.status || !Array.isArray(claimRes.authorized_platform_post_ids) ||
       claimRes.authorized_platform_post_ids.length !== authorizedIds.length ||
-      !authorizedIds.every((id: string) => claimRes.authorized_platform_post_ids!.includes(id))) {
+      !authorizedIds.every((id: string) => claimRes.authorized_platform_post_ids!.includes(id)) ||
+      claimedDetached === null || !sameDetachedResults(claimedDetached, detached)) {
     await writeLogRow(supabase, { level: "error", category: "post", source: "process-post", user_id: post.user_id, message: "Notification claim returned an inconsistent snapshot", metadata: { event: "legacy_notification_claim_snapshot_invalid", post_id: postId } });
     return createErrorResponse("Notification claim snapshot invalid", 503);
   }

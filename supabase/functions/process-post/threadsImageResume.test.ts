@@ -208,6 +208,12 @@ Deno.test("registered process-post durably completes single-image Threads contai
   let recoveryRowReadFailure = false;
   let recoveryClaims = 0;
   let refreshCandidateOnClaim = false;
+  // The database's receipt snapshot of a destination whose result row is gone.
+  let detachedSnapshot: unknown = [];
+  let detachedReadFails: boolean | "missing" = false;
+  let detachedReads = 0;
+  // What the claim itself reports; `undefined` follows the snapshot, `omit` is a database that predates it.
+  let detachedClaimReport: unknown = undefined;
   let instagramFeedFailureMode: "none" | "error" | "missing" | "ok" = "none";
   let instagramStoryPublishes = 0;
   let enrollmentFailure: "none" | "error" | "lost" = "none";
@@ -308,6 +314,10 @@ Deno.test("registered process-post durably completes single-image Threads contai
     recoveryRowReadFailure = false;
     recoveryClaims = 0;
     refreshCandidateOnClaim = false;
+    detachedSnapshot = [];
+    detachedReadFails = false;
+    detachedReads = 0;
+    detachedClaimReport = undefined;
     instagramFeedFailureMode = "none";
     instagramStoryPublishes = 0;
     enrollmentFailure = "none";
@@ -1119,7 +1129,18 @@ Deno.test("registered process-post durably completes single-image Threads contai
       }
       cand.consumed = true;
       meta.final_notified_at = new Date(BASE_CLOCK + clock).toISOString();
-      return Response.json({ claimed: true, status: post.status, authorized_platform_post_ids: cand.authorized_platform_post_ids });
+      return Response.json({
+        claimed: true,
+        status: post.status,
+        authorized_platform_post_ids: cand.authorized_platform_post_ids,
+        ...(detachedClaimReport === "omit" ? {} : { detached_results: detachedClaimReport === undefined ? detachedSnapshot : detachedClaimReport }),
+      });
+    }
+    if (table === "rpc/tiktok_detached_results") {
+      detachedReads++;
+      if (detachedReadFails === "missing") return Response.json({ code: "PGRST202", message: "Could not find the function public.tiktok_detached_results" }, { status: 404 });
+      if (detachedReadFails) return Response.json({ message: "snapshot unavailable" }, { status: 500 });
+      return Response.json(detachedSnapshot);
     }
     if (table === "rpc/stamp_pinterest_post_type") {
       const payload = await request.json() as Record<string, unknown>;
@@ -2711,6 +2732,107 @@ Deno.test("registered process-post durably completes single-image Threads contai
           });
         }
       }
+    }
+    // A TikTok destination whose account was disconnected has no result row: the
+    // database's receipt snapshot is the only thing that can name it, and
+    // posts.metadata - which the browser can write - is never believed.
+    for (const mode of [
+      "sole_success", "sole_failed", "mixed", "no_snapshot", "forged_metadata", "read_error", "malformed",
+      "claim_disagrees", "old_database", "not_terminal", "platforms_override", "old_function",
+    ] as const) {
+      await test.step(`notification-only recovery of a detached TikTok destination: ${mode}`, async () => {
+        reset();
+        // platforms_override: the TikTok target came from a request-level override,
+        // so posts.platforms does not list it; the read must not depend on that list.
+        const mixed = mode === "mixed" || mode === "platforms_override" || mode === "old_function";
+        if (mixed) {
+          addFailedRow("facebook");
+          rows[0].status = "failed";
+        }
+        const ids = mixed ? [rows[0].id] : [];
+        if (!mixed) rows = [];
+        post.platforms = mode === "platforms_override" || mode === "old_function" ? ["facebook"]
+          : mixed ? ["facebook", "tiktok"] : ["tiktok"];
+        post.status = mode === "not_terminal" ? "processing" : mode === "sole_failed" ? "failed" : "completed";
+        post.processing_started_at = new Date(BASE_CLOCK).toISOString();
+        const candidateId = "78000000-0000-4000-8000-000000000001";
+        post.metadata = { ...post.metadata as Record<string, unknown>, legacy_notification_candidate: {
+          candidate_id: candidateId, authorized_platform_post_ids: ids, ready: true,
+          authorized_platform_post_statuses: Object.fromEntries(ids.map(id => [id, "failed"])),
+          ...(mode === "forged_metadata" ? { detached_results: [{ platform: "tiktok", status: "success" }] } : {}),
+        } };
+        detachedSnapshot = mode === "no_snapshot" || mode === "forged_metadata" || mode === "old_function" ? []
+          : mode === "malformed" ? [{ platform: "tiktok", status: "published" }]
+          : [{ platform: "tiktok", status: mode === "sole_failed" ? "failed" : "success" }];
+        detachedReadFails = mode === "read_error" ? true : mode === "old_function" ? "missing" : false;
+        if (mode === "claim_disagrees") detachedClaimReport = [];
+        if (mode === "old_database" || mode === "old_function") detachedClaimReport = "omit";
+        const background: Promise<unknown>[] = [];
+        const runtime = globalThis as Record<string, unknown>;
+        const previous = runtime.EdgeRuntime;
+        runtime.EdgeRuntime = { waitUntil: (promise: Promise<unknown>) => { background.push(promise); } };
+        try {
+          const response = await handler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
+            body: JSON.stringify({ post_id: POST, notification_only: true, attempt_started_at: post.processing_started_at,
+              candidate_id: candidateId, notification_claim_id: "78000000-0000-4000-8000-000000000002" }),
+          }));
+          await Promise.all(background);
+          const noPublishing = { creates, statusReads, publishes, settlements, inlineClaims };
+          assertEquals(noPublishing, { creates: 0, statusReads: 0, publishes: 0, settlements: 0, inlineClaims: 0 });
+          const event = (name: string) => logs.some(entry => (entry.metadata as Record<string, unknown>)?.event === name);
+          if (mode === "old_function") {
+            // A database that predates the function answers "none" on both sides: the post notifies as before.
+            assertEquals(response.status, 200, await response.clone().text());
+            assertEquals(recoveryClaims, 1);
+            const list = (deliveredNotifications.filter(entry => entry.event === "post.completed")[0].body as {
+              data: { platform_results_list: Array<{ platform: string; status: string }> } }).data.platform_results_list;
+            assertEquals(list.map(row => `${row.platform}:${row.status}`), ["facebook:failed"]);
+            return;
+          }
+          if (mode === "sole_success" || mode === "sole_failed" || mode === "mixed" || mode === "platforms_override" || mode === "old_database") {
+            const expectOldDatabaseRefusal = mode === "old_database";
+            // An old database answers without the key: that only agrees with a post that has no detached destination.
+            assertEquals(response.status, expectOldDatabaseRefusal ? 503 : 200, await response.clone().text());
+            if (expectOldDatabaseRefusal) {
+              assert(event("legacy_notification_claim_snapshot_invalid"));
+              return;
+            }
+            assertEquals(recoveryClaims, 1);
+            const finalEvent = mode === "sole_failed" ? "post.failed" : "post.completed";
+            const notices = deliveredNotifications.filter(entry => entry.event === finalEvent);
+            assertEquals(notices.length, 1);
+            const list = (notices[0].body as { data: { platform_results_list: Array<{ platform: string; status: string; post_url: string | null }> } }).data.platform_results_list;
+            assertEquals(
+              list.map(row => `${row.platform}:${row.status}`),
+              mixed ? ["facebook:failed", "tiktok:success"] : [`tiktok:${mode === "sole_failed" ? "failed" : "success"}`],
+            );
+            // The receipt holds no URL, and none is invented.
+            assertEquals(list.find(row => row.platform === "tiktok")!.post_url, null);
+            return;
+          }
+          if (mode === "claim_disagrees") {
+            assertEquals(response.status, 503);
+            assertEquals(recoveryClaims, 1);
+            assert(event("legacy_notification_claim_snapshot_invalid"));
+            assertEquals(deliveredNotifications.length, 0);
+            return;
+          }
+          // Every other mode is refused BEFORE the send-once marker is spent.
+          assertEquals(response.status, 503, await response.clone().text());
+          assertEquals(recoveryClaims, 0);
+          assertEquals((post.metadata as Record<string, unknown>).final_notified_at, undefined);
+          assertEquals(deliveredNotifications.length, 0);
+          assert(event(
+            mode === "read_error" || mode === "malformed" ? "legacy_notification_detached_unavailable"
+              : mode === "not_terminal" ? "legacy_notification_results_unavailable"
+              : "legacy_notification_scope_unavailable",
+          ));
+        } finally {
+          if (previous === undefined) delete runtime.EdgeRuntime;
+          else runtime.EdgeRuntime = previous;
+        }
+      });
     }
     for (const mode of ["ok", "read_error", "missing_row", "refreshed", "changed_status"] as const) {
       await test.step(`notification-only recovery ${mode} never enters publishing and retains pre-claim work on degraded reads`, async () => {

@@ -75,6 +75,65 @@ export function summarizeRows(rows: PlatformRow[]): ResultsSummary {
 }
 
 /**
+ * The destinations whose result row is gone with a disconnected account, read
+ * from the database's receipt snapshot (`tiktok_detached_results`).
+ *
+ * Strict by design: anything that is not exactly `[{platform: "tiktok",
+ * status: "success" | "failed"}]` entries is `null`, and a `null` is never read
+ * as "none" - the caller refuses and retries instead of announcing a post
+ * without a destination that exists. Only platform and status survive: the
+ * receipt holds no URL and none is ever invented.
+ */
+export function parseDetachedResults(value: unknown): PlatformResultSummary[] | null {
+  if (!Array.isArray(value)) return null;
+  const results: PlatformResultSummary[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) return null;
+    const { platform, status } = entry as { platform?: unknown; status?: unknown };
+    if (platform !== "tiktok" || (status !== "success" && status !== "failed")) return null;
+    results.push({ platform, status });
+  }
+  return results;
+}
+
+/** Whether two detached snapshots describe the same destinations. */
+export function sameDetachedResults(a: PlatformResultSummary[], b: PlatformResultSummary[]): boolean {
+  const key = (rows: PlatformResultSummary[]) => rows.map((row) => `${row.platform}:${row.status}`).sort().join("|");
+  return key(a) === key(b);
+}
+
+function resultFlags(results: PlatformResultSummary[]): { hasSuccess: boolean; hasFailed: boolean } {
+  return {
+    hasSuccess: results.some((result) => result.status === "success"),
+    hasFailed: results.some((result) => result.status === "failed"),
+  };
+}
+
+/**
+ * The outcome of a post whose ONLY destination is a detached receipt: there is
+ * no result row to read, so the status is the parent's own, and the summary is
+ * the receipt's. A parent that is not terminal yet is still in progress.
+ */
+export function detachedOnlyOutcome(status: string | null | undefined, detached: PlatformResultSummary[]): PostOutcome {
+  if (status !== "completed" && status !== "failed") return { kind: "in_progress" };
+  return {
+    kind: "terminal",
+    status,
+    degraded: null,
+    usedFallbackResults: false,
+    results: detached,
+    ...resultFlags(detached),
+  };
+}
+
+/** A terminal outcome that also tells the user about the destinations their rows no longer show. */
+export function withDetachedResults(outcome: PostOutcome, detached: PlatformResultSummary[]): PostOutcome {
+  if (outcome.kind !== "terminal" || detached.length === 0) return outcome;
+  const results = [...outcome.results, ...detached];
+  return { ...outcome, results, ...resultFlags(results) };
+}
+
+/**
  * The status of a post, from the destinations it has.
  *
  * A destination that left its row open is neither a success nor a failure: the

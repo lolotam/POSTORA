@@ -12011,6 +12011,31 @@ export type Database = {
           publish_id: string
         }[]
       }
+      tiktok_receipt_rotation_bucket: {
+        Args: Record<PropertyKey, never>
+        Returns: number
+      }
+      tiktok_receipt_evidence: {
+        Args: { p_post_id: string; p_attempt: string }
+        Returns: {
+          publish_id: string
+          outcome: string
+          account_fingerprint: string
+        }[]
+      }
+      tiktok_detached_receipt: {
+        Args: {
+          p_post_id: string
+          p_attempt: string
+          p_target_ids: string[]
+          p_exact_ids: string[]
+        }
+        Returns: Json
+      }
+      tiktok_detached_results: {
+        Args: { p_post_id: string }
+        Returns: Json
+      }
       claim_tiktok_publish_checks: {
         Args: { p_limit?: number; p_lease?: string }
         Returns: {

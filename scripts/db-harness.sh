@@ -249,6 +249,7 @@ SUITES=(
   post_quota_reservation_races.sql
   post_quota_down.sql
   tiktok_publish_attempts.sql
+  tiktok_receipt_revalidation.sql
   tiktok_publish_attempts_races.sql
 )
 # These fixtures build their own focused schema and apply the migration under

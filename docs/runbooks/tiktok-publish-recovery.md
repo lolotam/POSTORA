@@ -6,6 +6,9 @@ The migrations `supabase/migrations/20261216120000_tiktok_publish_attempts.sql`,
 `20261216160000_tiktok_attempt_receipts.sql` add the durable publish attempt,
 its admission contract, the settlement of that attempt, the fan-out a dead worker
 leaves behind, and the limited attempt receipt that outlives an account deletion.
+`20261216170000_tiktok_receipt_revalidation.sql` makes the rest of the system read
+that receipt: the fan-out readiness decision, the notification claim, the stale sweep
+and the receipt event claim (see "What reads the receipt after a disconnect").
 PR A ships the **settler**: the SQL, the recovery pass in
 `reconcile-deferred-publishes`, and the settlement consumers. Nothing writes a
 `tiktok_attempt` until the producer (PR B) deploys, so the pass — and the receipt
@@ -350,7 +353,7 @@ the post, and with the Postora account through the post.
 |---|---|
 | Registration (`BEFORE INSERT` fence on `platform_posts`) | raises `tiktok_attempt_receipt_protected` (SQLSTATE `serialization_failure`) when a protected receipt covers the **frozen identity of the row being inserted** |
 | `post_retry_block_reason` | answers `publish_outcome_protected` only for a TikTok account of the post's own owner whose identity a protected receipt was taken for |
-| `sweep_stale_processing_posts` | skips a post whose **current** attempt has receipts; a receipt of an older attempt never freezes the post that superseded it |
+| `sweep_stale_processing_posts` | never writes a retry offer for a post whose **current** attempt has a receipt: its main batch leaves such a post out (unless the post also owns durable TikTok fan-out work), and a receipt of an older attempt never freezes the post that superseded it. A post whose receipt is **terminal** and has no live row is closed by the receipt pass below instead |
 
 A receipt **protects** while its outcome is `pending`, `success` or `uncertain`; a
 plain retryable `failed` does not. The match is the fingerprint and nothing else: a
@@ -411,6 +414,88 @@ answers for them. The recovery pass replays each one through the receipt settlem
 needs no live row, no token and no provider call, and an event whose application failed
 stays unapplied and comes back on the next pass.
 
+### What reads the receipt after a disconnect
+
+Migration `20261216170000_tiktok_receipt_revalidation.sql` closes five defects found at
+`fb34be4d2`. It adds **no column**, **no table** and **no retention**: the five-column
+receipt above is the only evidence.
+
+| Defect | What happens now |
+|---|---|
+| The worker closed the fan-out while the TikTok row was still pending (`fanout_closed=true`, `ready=false`), then the account was deleted | `close_tiktok_attempt_receipt_parent` accepts that waiting scope. It never rewrites the frozen scope and never prunes the removed account from `target_account_ids`. A live row of the attempt outside the frozen `exact_platform_post_ids`, or a writable sibling that would need a new row, refuses `fanout_scope_widened` (non-retryable) |
+| A terminal receipt was never retried: an early webhook settled it inside the quiet window, or a live settlement won before the disconnect | the sweep has a **receipt pass**, below |
+| A single-target TikTok post with no result row got `results_not_ready` from the claim | `close_post_fanout` counts the one detached receipt for the one destination that has no row, and `claim_legacy_notification_candidate` returns `detached_results` |
+| A completed post with an unknown sibling was reversed to failed by the claim's revalidation | the claim revalidates through the same function, so the receipt's success keeps the post `completed`; the unknown sibling stays `uncertain` |
+| A failed outcome lost its notification candidate | the closure used one `UPDATE` that named `status`, so `trg_posts_invalidate_rollup` stripped `legacy_notification_candidate`. The candidate is now written by a second `UPDATE` that does not name `status` |
+
+**The detached receipt.** `tiktok_detached_receipt(post_id, attempt, target_ids,
+exact_ids)` answers only when exactly one terminal receipt of the current attempt has no
+live row **and** exactly one target of the frozen scope has no exact row **and** that
+target's account is gone, or is the post owner's own account under the identity the
+receipt was taken for. An account id that exists but belongs to another owner is never
+"gone" (the scope lives in `posts.metadata`, which the browser can write). Anything
+else answers `NULL`: the scope is refused, never guessed. A frozen exact row that
+vanished with its account (the `ON DELETE CASCADE`) is excused only by that same receipt
+and at most once; while the candidate is unconsumed, `close_post_fanout` drops that id
+from `exact_platform_post_ids` (a consumed candidate is never rewritten). Without a
+terminal receipt the vanished row still refuses with `results_not_ready`. `tiktok_detached_results(post_id)` summarises it for the
+notification as `[{"platform":"tiktok","status":"success"|"failed"}]`: platform and
+status only, **never a URL**, and `[]` for every post that has no such destination. Every
+non-success outcome is reported as `failed`.
+
+**The receipt pass of `sweep_stale_processing_posts`.** Runs first, over processing posts
+with a terminal receipt of the current attempt and no live row. A rotating window of 20
+posts per pass (by `tiktok_receipt_rotation_bucket()`, the minute) visits every such
+post within `ceil(total / 20)` passes, so a post that keeps refusing cannot hide the
+ones behind it. Each visit calls `close_tiktok_attempt_receipt_parent` inside its own
+exception block and makes no provider call. The return value gains `receipts_closed` and
+`receipts_refused`; `posts` and `rows_failed` are unchanged, and `reconcile-deferred-publishes`
+reads only those two.
+
+A refusal is written to `system_logs` (`source = 'sweep_stale_processing_posts'`,
+`category = 'post'`, `level = 'warn'`, metadata `post_id`, `reason`, `retryable`), at most
+once a day per post and reason. The reasons that resolve themselves are not logged:
+`attempt_may_still_be_running`, `post_row_pending` and `parent_not_processing`. To list
+the posts that need an operator:
+
+```sql
+SELECT created_at, metadata ->> 'post_id' AS post_id, metadata ->> 'reason' AS reason
+  FROM public.system_logs
+ WHERE source = 'sweep_stale_processing_posts' AND level = 'warn'
+ ORDER BY created_at DESC LIMIT 50;
+```
+
+**The receipt event claim.** `claim_tiktok_publish_receipt_events(limit)` returns an event
+only when it carries an identity (`user_openid`), the receipt's fingerprint matches that
+identity, exactly one receipt exists for the publish id, no live row exists, and the
+receipt is not already terminal with a different outcome than the event implies
+(`post.publish.failed` implies `failed`, every other type `success`). Evidence that can
+never apply is excluded instead of being returned first, and the window rotates by the
+same bucket, so five wrong-identity events can no longer starve a valid sixth.
+
+**The consumer.** `process-post`'s notification-only path (`handleNotificationOnly`) reads
+`tiktok_detached_results` for every post with a readable scope before it claims, so a
+TikTok target added by a request-level override is covered too. A read error or a
+malformed answer is a 503 before the send-once marker is spent; only a database that
+answers `PGRST202`/`42883` (the function does not exist yet) is read as "none". After the
+claim it compares `claim.detached_results` with that read and answers 503 on a
+disagreement. A post with no result row and no snapshot is refused
+(`legacy_notification_scope_unavailable`). `posts.metadata` is browser-writable and is
+never believed for this.
+
+#### Deployment order
+
+1. Apply the migration **first**. It is additive: `CREATE OR REPLACE` of existing functions
+   plus new ones, nothing dropped.
+2. Then redeploy `process-post` (the consumer changed) through the runbook in
+   `docs/runbooks/deploy-edge-function.md`.
+
+Between the two steps the old consumer still answers 503 for a sole-detached post and
+announces a mixed post **without** the TikTok line; nothing is lost, the marker is not
+spent. Deploying the consumer first is safe for posts with a result row (a database
+without the function answers `PGRST202`, read as "none") but a detached destination
+cannot be notified until the migration lands.
+
 ### Limitations
 
 - A receipt records what the system knew about one attempt. It is not proof that a
@@ -419,20 +504,26 @@ stays unapplied and comes back on the next pass.
 exactly one destination of the frozen scope either lost its account or still carries
 the identity the receipt was taken for. Two such destinations, or an account that was
 re-bound to another identity, cannot be resolved: the close refuses
-(eceipt_destination_ambiguous) instead of guessing, and resolving it would need extra
+(receipt_destination_ambiguous) instead of guessing, and resolving it would need extra
 retention the owner has not approved.
 - A closed parent has **no result row** for the receipt's destination, so the final
-  notification cannot show a URL for it.
-- The sweep skips a post whose current attempt has receipts. If its close keeps being
-  refused for a reason no state change can resolve, the post stays `processing` until an
-  operator intervenes.
+  notification names it by platform and status only and cannot show a URL.
+- A receipt that stays `pending` with no live row and no webhook event ever arriving is
+  not terminal evidence, so nothing closes the post: it stays `processing` until an event
+  arrives or an operator intervenes. This is deliberate; a pending receipt does not prove
+  the video was or was not published.
+- If a close keeps being refused for a reason no state change can resolve (for example
+  `receipt_destination_ambiguous`), the post stays `processing` and the daily
+  `system_logs` warning above names it for an operator.
 - Only rows that carry both a verified frozen identity and an attempt identity get a
   receipt, so pending TikTok rows written before the producer deployed are unaffected.
 
 ### Proofs
 
-`supabase/tests/tiktok_publish_attempts.sql` (K1–K18) and case I of
-`supabase/tests/tiktok_publish_attempts_races.sql`. The Deno side is
+`supabase/tests/tiktok_publish_attempts.sql` (K1–K18), case I of
+`supabase/tests/tiktok_publish_attempts_races.sql` and
+`supabase/tests/tiktok_receipt_revalidation.sql` (R1–R9, E1–E4, F1, G; registered in
+`scripts/db-harness.sh`). The Deno side is
 `supabase/functions/_shared/tiktokPublishOutcome.test.ts`,
 `supabase/functions/reconcile-deferred-publishes/tiktokPublishRecovery.test.ts` and
 `supabase/functions/reconcile-deferred-publishes/tiktokRecoveryPorts.test.ts`, all
