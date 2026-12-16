@@ -30,6 +30,12 @@ function createStatusFixture(options: {
   reopenAllowed?: unknown;
   /** The shared status budget: true, false, or a failed read. */
   budget?: true | false | "error";
+  /** The reason settle_tiktok_orphan_publish refuses with. */
+  orphanRefusal?: string;
+  /** The outcome applyTikTokPublishOutcome / the replay answers with. */
+  outcome?: string;
+  /** The outcome the saved-event replay answers with. */
+  replayOutcome?: string;
 } = {}) {
   const calls: Call[] = [];
   const rpcCalls: { name: string; params: Row }[] = [];
@@ -174,8 +180,20 @@ function createStatusFixture(options: {
           },
         };
         if (name === "settle_tiktok_orphan_publish") {
+          if (options.orphanRefusal) {
+            return Promise.resolve({ data: { settled: false, reason: options.orphanRefusal }, error: null });
+          }
           return Promise.resolve({ data: { settled: true }, error: null });
         }
+      }
+      if (name === "settle_tiktok_publish_attempt" && options.outcome) {
+        if (options.outcome === "applied") {
+          return Promise.resolve({ data: { settled: true }, error: null });
+        }
+        return Promise.resolve({
+          data: { settled: false, reason: "already_terminal", status: options.outcome === "conflict" ? "failed" : "success" },
+          error: null,
+        });
       }
       return Promise.resolve({ data: { success: true }, error: null });
     },
@@ -618,4 +636,82 @@ Deno.test("a failed budget read is not an exhausted budget and makes no status c
   const logged = f.logs.find((log) => (log as Record<string, unknown>).code === "BUDGET_UNAVAILABLE");
   assert(logged, "Expected a BUDGET_UNAVAILABLE log entry");
   assertEquals(f.logs.some((log) => (log as Record<string, unknown>).code === "BUDGET_EXHAUSTED"), false);
+});
+
+// ---------------------------------------------------------------------------
+// The reasons this reader must be able to see.
+// ---------------------------------------------------------------------------
+
+Deno.test("an orphan refusal logs the reason the SQL gave, not a single code", async () => {
+  const f = createStatusFixture({
+    platformPost: null,
+    submissionState: "publishing",
+    providerPublishId: testPublishId,
+    submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
+    claimSucceeds: true,
+    orphanRefusal: "submission_superseded",
+  });
+
+  await readStatus(f.deps, testUserId, testSubmissionId);
+
+  const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
+  assert(refused, "Expected an orphan refusal log entry");
+  assertEquals((refused as Record<string, unknown>).code, "SUBMISSION_SUPERSEDED");
+});
+
+Deno.test("an orphan refusal with an unknown reason is still logged under a stable code", async () => {
+  const f = createStatusFixture({
+    platformPost: null,
+    submissionState: "publishing",
+    providerPublishId: testPublishId,
+    submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
+    claimSucceeds: true,
+    orphanRefusal: "something nobody expected",
+  });
+
+  await readStatus(f.deps, testUserId, testSubmissionId);
+
+  const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
+  assert(refused, "Expected an orphan refusal log entry");
+  assertEquals((refused as Record<string, unknown>).code, "ORPHAN_REFUSED");
+});
+
+Deno.test("a contradicting settlement is logged instead of ignored", async () => {
+  const f = createStatusFixture({
+    platformPost: durablePlatformPost(),
+    submissionState: "publishing",
+    claimSucceeds: true,
+    outcome: "conflict",
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  const ignored = f.logs.find((log) => log.event === "tiktok_review_outcome_ignored");
+  assert(ignored, "Expected an ignored-outcome log entry");
+  assertEquals((ignored as Record<string, unknown>).code, "OUTCOME:CONFLICT");
+});
+
+Deno.test("a re-bound account is never polled under its fresh identity", async () => {
+  const platform = durablePlatformPost();
+  platform.response_data = {
+    tiktok_publish_id: testPublishId,
+    tiktok_attempt: {
+      version: 3,
+      account_platform_user_id: "tiktok-open-id-original",
+      attempt_started_at: new Date(nowMs - 60_000).toISOString(),
+    },
+  };
+  const f = createStatusFixture({
+    platformPost: platform,
+    submissionState: "publishing",
+    claimSucceeds: true,
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  assertEquals(f.fetchCalls.length, 0);
+  const logged = f.logs.find((log) => (log as Record<string, unknown>).code === "IDENTITY_CHANGED");
+  assert(logged, "Expected an IDENTITY_CHANGED log entry");
 });

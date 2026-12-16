@@ -9,6 +9,7 @@ import {
   applyTikTokPublishOutcome,
   firstPublicPostId,
   MAX_EVENTS_PER_REPLAY,
+  replayPendingWebhookEvents,
   type TikTokOutcome,
 } from "./tiktokPublishOutcome.ts";
 
@@ -904,4 +905,131 @@ Deno.test("applyPendingWebhookEvents: one replay reads at most MAX_EVENTS_PER_RE
   const limit = calls.find((c) => c.name === "tiktok_webhook_events:limit");
   assert(limit !== undefined);
   assertEquals(limit?.args, [MAX_EVENTS_PER_REPLAY]);
+});
+
+// ---------------------------------------------------------------------------
+// A re-bound account: the attempt froze the identity it was admitted with.
+// ---------------------------------------------------------------------------
+
+function attemptRow(overrides: Record<string, unknown> = {}) {
+  return ownedRow({
+    status: "pending",
+    response_data: {
+      tiktok_publish_id: "pub-frozen",
+      tiktok_attempt: {
+        version: 3,
+        account_platform_user_id: "open-original",
+        account_platform_username: "@original_handle",
+      },
+    },
+    social_accounts: {
+      // The account has been re-bound to another TikTok identity since.
+      platform_user_id: "open-rebound",
+      platform_username: "new_handle",
+      account_metadata: {},
+    },
+    ...overrides,
+  });
+}
+
+Deno.test("a saved event of a re-bound account matches the FROZEN identity only", async () => {
+  const rpcCalls: { name: string; params: unknown }[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [attemptRow()], error: null }),
+    rpc: (name, params) => {
+      rpcCalls.push({ name, params });
+      return Promise.resolve({ data: { settled: true }, error: null });
+    },
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-frozen",
+    userOpenId: "open-original",
+    outcome: { kind: "published", providerPostId: "v-frozen" },
+  });
+
+  assertEquals(result, "applied");
+  assertEquals(rpcCalls.length, 1);
+  // The URL is built from the handle the attempt froze, never from the
+  // identity the account carries now.
+  assertEquals(
+    (rpcCalls[0].params as Record<string, unknown>).p_provider_post_url,
+    "https://www.tiktok.com/@original_handle/video/v-frozen",
+  );
+});
+
+Deno.test("the newly bound identity never matches a historical attempt", async () => {
+  const { client, calls } = createFakeSupabase({
+    platformPostsSelect: () => Promise.resolve({ data: [attemptRow()], error: null }),
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-frozen",
+    userOpenId: "open-rebound",
+    outcome: { kind: "published", providerPostId: "v-frozen" },
+  });
+
+  assertEquals(result, "unmatched");
+  assertEquals(calls.filter((c) => c.name.startsWith("rpc:")).length, 0);
+});
+
+Deno.test("a legacy row still matches the account's current identity", async () => {
+  const rpcCalls: { name: string; params: unknown }[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({
+          status: "pending",
+          social_accounts: {
+            platform_user_id: "open-current",
+            platform_username: "current_handle",
+            account_metadata: {},
+          },
+        })],
+        error: null,
+      }),
+    rpc: (name, params) => {
+      rpcCalls.push({ name, params });
+      return Promise.resolve({ data: { settled: true }, error: null });
+    },
+  });
+
+  const result = await applyTikTokPublishOutcome(client, {
+    publishId: "pub-ambiguous",
+    userOpenId: "open-current",
+    outcome: { kind: "published", providerPostId: "v-legacy" },
+  });
+
+  assertEquals(result, "applied");
+  assertEquals(rpcCalls.length, 1);
+});
+
+Deno.test("replayPendingWebhookEvents reports how many events it applied", async () => {
+  const marked: unknown[] = [];
+  const { client } = createFakeSupabase({
+    platformPostsSelect: () =>
+      Promise.resolve({
+        data: [ownedRow({ status: "success", platform_post_url: "https://www.tiktok.com/@user_a/video/1" })],
+        error: null,
+      }),
+    webhookEventsSelect: () =>
+      Promise.resolve({
+        data: [
+          { id: 21, event: "post.publish.complete", user_openid: "open-1", provider_post_id: null, reason: null, create_time: 1000 },
+          { id: 22, event: "post.publish.publicly_available", user_openid: "open-1", provider_post_id: "v", reason: null, create_time: 1100 },
+          { id: 23, event: "post.publish.inbox_delivered", user_openid: "open-1", provider_post_id: null, reason: null, create_time: 1200 },
+        ],
+        error: null,
+      }),
+    webhookEventsUpdate: (_values, filters) => {
+      if (filters["id"] !== undefined) marked.push(filters["id"]);
+      return Promise.resolve({ data: null, error: null });
+    },
+  });
+
+  const result = await replayPendingWebhookEvents(client, "pub-ambiguous");
+
+  assertEquals(result.outcome, "already_terminal");
+  assertEquals(result.applied, 2);
+  assertEquals(marked, [21, 22]);
 });

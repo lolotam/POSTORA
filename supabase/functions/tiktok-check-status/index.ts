@@ -222,22 +222,38 @@ serve(async (req) => {
 
     console.log(`[TikTok Status] Status: ${status}, FailReason: ${failReason ?? ""}`);
 
+    /**
+     * An outcome this reader cannot act on is never silent: an unmatched row,
+     * an ambiguous match and a contradiction are states an operator has to see.
+     */
+    const logIgnoredOutcome = (stage: string, outcome: string) => {
+      if (outcome === "applied" || outcome === "already_terminal") return;
+      console.error(JSON.stringify({
+        event: "tiktok_status_outcome_ignored",
+        stage,
+        outcome,
+        publish_id,
+      }));
+    };
+
     if (postId && status === "PUBLISH_COMPLETE") {
-      await applyTikTokPublishOutcome(supabase, {
+      const outcome = await applyTikTokPublishOutcome(supabase, {
         publishId: publish_id,
         userOpenId: match.userOpenId,
         accountId: match.accountId,
         outcome: { kind: "published", providerPostId: postId },
       });
+      logIgnoredOutcome("published", outcome);
     }
 
     if (status === "FAILED") {
-      await applyTikTokPublishOutcome(supabase, {
+      const outcome = await applyTikTokPublishOutcome(supabase, {
         publishId: publish_id,
         userOpenId: match.userOpenId,
         accountId: match.accountId,
         outcome: { kind: "failed", reason: failReason || "Unknown error" },
       });
+      logIgnoredOutcome("failed", outcome);
     }
 
     return json({

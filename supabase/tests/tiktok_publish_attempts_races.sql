@@ -84,6 +84,7 @@ BEGIN
   DROP FUNCTION IF EXISTS public.tiktok_race_settle_hold(text, uuid, text, uuid, text, text, text, text);
   DROP FUNCTION IF EXISTS public.tiktok_race_settle_try(text, uuid, text, uuid, text, text, text, text);
   DROP FUNCTION IF EXISTS public.tiktok_race_replace_attempt_hold(text, uuid);
+  DROP FUNCTION IF EXISTS public.tiktok_race_close_fanout_hold(text, uuid, timestamptz, jsonb, uuid[]);
   DROP FUNCTION IF EXISTS public.tiktok_race_reschedule_after_release(text, uuid, uuid, timestamptz, text);
 
   DROP TABLE IF EXISTS public.tiktok_race_outcomes;
@@ -108,7 +109,8 @@ BEGIN
     '8c000004-0000-4000-8000-000000000004',
     '8c000005-0000-4000-8000-000000000005',
     '8c000006-0000-4000-8000-000000000006',
-    '8c000007-0000-4000-8000-000000000007');
+    '8c000007-0000-4000-8000-000000000007',
+    '8c000008-0000-4000-8000-000000000008');
 
   DELETE FROM public.tiktok_webhook_events WHERE publish_id LIKE 'publish-race-%';
 
@@ -176,14 +178,15 @@ VALUES
   ('8a8a8a8a-bbbb-4111-8111-8a8a8a8a8a8a', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', 'tiktok', 'tt-race-a2', 'race_a2', 'fixture-token', true),
   ('8b8b8b8b-aaaa-4111-8111-8b8b8b8b8b8b', '8b8b8b8b-2222-4222-8222-8b8b8b8b8b8b', 'tiktok', 'tt-race-b', 'race_b', 'fixture-token', true);
 
-INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption) VALUES
-  ('8c000001-0000-4000-8000-000000000001', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race one'),
-  ('8c000002-0000-4000-8000-000000000002', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race two'),
-  ('8c000003-0000-4000-8000-000000000003', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race three'),
-  ('8c000004-0000-4000-8000-000000000004', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race four'),
-  ('8c000005-0000-4000-8000-000000000005', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race five'),
-  ('8c000006-0000-4000-8000-000000000006', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race six'),
-  ('8c000007-0000-4000-8000-000000000007', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race seven');
+INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata) VALUES
+  ('8c000001-0000-4000-8000-000000000001', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race one', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000002-0000-4000-8000-000000000002', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race two', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000003-0000-4000-8000-000000000003', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race three', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000004-0000-4000-8000-000000000004', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race four', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000005-0000-4000-8000-000000000005', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race five', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000006-0000-4000-8000-000000000006', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race six', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000007-0000-4000-8000-000000000007', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race seven', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid))),
+  ('8c000008-0000-4000-8000-000000000008', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a', ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'race eight', jsonb_build_object('selected_account_ids', jsonb_build_array('8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'::uuid)));
 
 INSERT INTO public.tiktok_review_drafts (id, user_id, social_account_id, state, caption)
 VALUES ('8e000001-0000-4000-8000-000000000001', '8a8a8a8a-1111-4111-8111-8a8a8a8a8a8a',
@@ -328,7 +331,8 @@ DECLARE
   v_release_base bigint := public.tiktok_race_baseline('public.tiktok_race_release'::regclass);
 BEGIN
   v_result := public.record_tiktok_publish_attempt(
-    p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, p_targets);
+    p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, p_targets,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
   v_outcome := coalesce(v_result ->> 'reason', 'recorded');
   PERFORM nextval('public.tiktok_race_hold');
   PERFORM public.tiktok_race_wait('public.tiktok_race_release'::regclass, v_release_base);
@@ -349,7 +353,8 @@ DECLARE
   v_outcome text;
 BEGIN
   v_result := public.record_tiktok_publish_attempt(
-    p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, p_targets);
+    p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, p_targets,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
   v_outcome := coalesce(v_result ->> 'reason', 'recorded');
   INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES (p_label, v_outcome);
   RETURN v_outcome;
@@ -368,7 +373,8 @@ DECLARE
   v_outcome text;
 BEGIN
   v_result := public.record_tiktok_review_publish_attempt(
-    p_submission, p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content);
+    p_submission, p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, NULL,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
   v_outcome := coalesce(v_result ->> 'reason', 'recorded');
   INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES (p_label, v_outcome);
   RETURN v_outcome;
@@ -388,7 +394,8 @@ DECLARE
   v_release_base bigint := public.tiktok_race_baseline('public.tiktok_race_release'::regclass);
 BEGIN
   v_result := public.record_tiktok_review_publish_attempt(
-    p_submission, p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content);
+    p_submission, p_post, p_acct, p_started, p_publish, '{}'::jsonb, p_content, NULL, NULL,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
   v_outcome := coalesce(v_result ->> 'reason', 'recorded');
   PERFORM nextval('public.tiktok_race_hold');
   PERFORM public.tiktok_race_wait('public.tiktok_race_release'::regclass, v_release_base);
@@ -511,6 +518,28 @@ BEGIN
 END;
 $$;
 
+-- The WORKER's closure of the fan-out, held open so the webhook settlement of
+-- the same attempt has to wait for it.
+CREATE FUNCTION public.tiktok_race_close_fanout_hold(
+  p_label text, p_post uuid, p_started timestamptz, p_content jsonb, p_rows uuid[]
+)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_closed jsonb;
+  v_outcome text;
+  v_release_base bigint := public.tiktok_race_baseline('public.tiktok_race_release'::regclass);
+BEGIN
+  v_closed := public.close_post_fanout(p_post, p_started, p_content, p_rows, ARRAY[]::uuid[]);
+  v_outcome := coalesce(v_closed ->> 'error', 'closed') || ':' || coalesce(v_closed ->> 'ready', '?');
+  PERFORM nextval('public.tiktok_race_hold');
+  PERFORM public.tiktok_race_wait('public.tiktok_race_release'::regclass, v_release_base);
+  INSERT INTO public.tiktok_race_outcomes (label, outcome) VALUES (p_label, v_outcome);
+  RETURN v_outcome;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.tiktok_race_baseline(regclass), public.tiktok_race_wait(regclass, bigint),
   public.tiktok_race_wait_lock(text, text),
   public.tiktok_race_content(uuid),
@@ -523,6 +552,7 @@ REVOKE ALL ON FUNCTION public.tiktok_race_baseline(regclass), public.tiktok_race
   public.tiktok_race_settle_hold(text, uuid, text, uuid, text, text, text, text),
   public.tiktok_race_settle_try(text, uuid, text, uuid, text, text, text, text),
   public.tiktok_race_replace_attempt_hold(text, uuid),
+  public.tiktok_race_close_fanout_hold(text, uuid, timestamptz, jsonb, uuid[]),
   public.tiktok_race_reschedule_after_release(text, uuid, uuid, timestamptz, text)
   FROM PUBLIC, anon, authenticated, service_role;
 
@@ -744,7 +774,8 @@ SELECT public.record_tiktok_publish_attempt(
   '8c000004-0000-4000-8000-000000000004', '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a',
   (SELECT processing_started_at FROM public.posts WHERE id = '8c000004-0000-4000-8000-000000000004'),
   'publish-race-d', '{}'::jsonb, public.tiktok_race_content('8c000004-0000-4000-8000-000000000004'),
-  NULL, ARRAY['8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a']::uuid[]);
+  NULL, ARRAY['8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a']::uuid[],
+  (SELECT platform_user_id FROM public.social_accounts WHERE id = '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a'));
 
 UPDATE public.platform_posts
    SET response_data = jsonb_set(response_data, '{tiktok_attempt,next_check_at}',
@@ -922,6 +953,81 @@ BEGIN
       format('F2 the superseded worker wrote no row with the public guard %s', v_mode);
   END LOOP;
 END $f_loop$;
+
+-- ---------------------------------------------------------------------------
+-- G. The worker's closure and the webhook settlement compete for one attempt.
+--
+-- The worker closes the fan-out while the row is still pending, and the signed
+-- webhook settles that row in the same instant. Both take the parent lock, so
+-- one waits for the other: the closure must not lose the settlement, and the
+-- settlement must not close a second fan-out.
+-- ---------------------------------------------------------------------------
+DO $g_pre$
+DECLARE
+  v_post uuid := '8c000008-0000-4000-8000-000000000008';
+  v_acct uuid := '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a';
+  v_started timestamptz;
+BEGIN
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  PERFORM public.enroll_post_notification_recovery(
+    v_post, v_started, public.tiktok_race_content(v_post), ARRAY[v_acct], ARRAY[]::uuid[]);
+  PERFORM public.record_tiktok_publish_attempt(
+    v_post, v_acct, v_started, 'publish-race-g', '{}'::jsonb,
+    public.tiktok_race_content(v_post), NULL, ARRAY[v_acct],
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = v_acct));
+END $g_pre$;
+
+SELECT public.tiktok_race_baseline('public.tiktok_race_hold'::regclass) AS hold_base \gset
+
+SELECT extensions.dblink_send_query('tiktok_race_a', format(
+  'SELECT public.tiktok_race_close_fanout_hold(%L, %L, %L, public.tiktok_race_content(%L), ARRAY[%L]::uuid[])',
+  'g-worker', '8c000008-0000-4000-8000-000000000008',
+  (SELECT processing_started_at FROM public.posts WHERE id = '8c000008-0000-4000-8000-000000000008'),
+  '8c000008-0000-4000-8000-000000000008',
+  (SELECT id FROM public.platform_posts WHERE post_id = '8c000008-0000-4000-8000-000000000008')));
+SELECT public.tiktok_race_wait('public.tiktok_race_hold'::regclass, :'hold_base');
+
+SELECT extensions.dblink_send_query('tiktok_race_b', format(
+  'SELECT public.tiktok_race_settle_try(%L, %L, %L, %L, %L, %L, %L, %L)',
+  'g-webhook',
+  (SELECT id FROM public.platform_posts WHERE post_id = '8c000008-0000-4000-8000-000000000008'),
+  'publish-race-g', '8a8a8a8a-aaaa-4111-8111-8a8a8a8a8a8a', 'success', 'video-race-g', NULL, NULL));
+SELECT public.tiktok_race_wait_lock(:'tiktok_race_sess1_app', :'tiktok_race_sess2_app');
+SELECT nextval('public.tiktok_race_release');
+
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('tiktok_race_b') AS drained(outcome text);
+
+DO $g$
+DECLARE
+  v_rows integer;
+  v_claim jsonb;
+BEGIN
+  v_rows := (SELECT count(*) FROM public.platform_posts
+              WHERE post_id = '8c000008-0000-4000-8000-000000000008');
+  ASSERT v_rows = 1,
+    format('G1 the closure and the settlement write exactly one row (got %s)', v_rows);
+  ASSERT (SELECT status FROM public.platform_posts
+           WHERE post_id = '8c000008-0000-4000-8000-000000000008') = 'success',
+    'G2 the settlement is not lost behind the closure';
+  ASSERT (SELECT status FROM public.posts WHERE id = '8c000008-0000-4000-8000-000000000008') = 'completed',
+    'G3 the parent rolls up once the row is terminal';
+  ASSERT (SELECT metadata #>> '{legacy_notification_candidate,ready}'
+            FROM public.posts WHERE id = '8c000008-0000-4000-8000-000000000008') = 'true',
+    'G4 exactly one final notification is readied';
+  v_claim := public.claim_legacy_notification_candidate(
+    '8c000008-0000-4000-8000-000000000008',
+    (SELECT processing_started_at FROM public.posts WHERE id = '8c000008-0000-4000-8000-000000000008'),
+    public.tiktok_race_content('8c000008-0000-4000-8000-000000000008'));
+  ASSERT (v_claim ->> 'claimed') = 'true', 'G5 the notification is claimable';
+  v_claim := public.claim_legacy_notification_candidate(
+    '8c000008-0000-4000-8000-000000000008',
+    (SELECT processing_started_at FROM public.posts WHERE id = '8c000008-0000-4000-8000-000000000008'),
+    public.tiktok_race_content('8c000008-0000-4000-8000-000000000008'));
+  ASSERT (v_claim ->> 'claimed') = 'false', 'G5 the notification is delivered once';
+END $g$;
 
 -- ---------------------------------------------------------------------------
 -- The teardown

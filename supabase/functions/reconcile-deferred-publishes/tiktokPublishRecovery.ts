@@ -1,9 +1,10 @@
 /**
  * The TikTok publish-attempt recovery pass.
  *
- * A worker that recorded a durable attempt (migrations 20261216120000 and
- * 20261216130000) and then died, or whose acknowledgement was lost, leaves a
- * pending platform_posts row that only authoritative evidence may close:
+ * A worker that recorded a durable attempt (migrations 20261216120000,
+ * 20261216130000 and 20261216140000) and then died, or whose acknowledgement was
+ * lost, leaves a pending platform_posts row that only authoritative evidence may
+ * close:
  *
  *   1. a saved, not-yet-applied webhook event for the publish id;
  *   2. the status endpoint answering PUBLISH_COMPLETE or FAILED.
@@ -13,17 +14,31 @@
  * pending and only schedules the next check. Past the horizon the pass stops
  * polling, records that, alerts, and never invents a failure (D2c).
  *
- * TWO CLAIMS, ONE PASS. The polling claim hands out the rows a status query
- * may be spent on. The event claim hands out the rows the polling claim cannot
- * take — a row whose horizon has passed, a row whose token answered invalid, a
- * row whose account was re-bound — so the saved-event replay and the horizon
- * stay reachable WITHOUT a provider call. Without it, a late saved event could
- * never settle exactly the rows that need it most.
+ * THREE CLAIMS, ONE PASS.
+ *   * the polling claim hands out the rows a status query may be spent on;
+ *   * the event claim hands out the rows the polling claim cannot take — a row
+ *     whose horizon has passed, a row whose token answered invalid, a row whose
+ *     account was re-bound — so the saved-event replay and the horizon stay
+ *     reachable WITHOUT a provider call;
+ *   * the fan-out claim hands out the posts whose fan-out a dead worker never
+ *     closed, INCLUDING a row an early webhook already settled: that row is
+ *     invisible to both other claims, and without this one the post waits for a
+ *     closure that died with the worker.
  *
  * AN AMBIGUOUS OR CONTRADICTING REPLAY IS REFUSED. Two owned rows carrying one
  * publish id, or a saved event that contradicts the stored winner, are not
  * resolved by polling: the row is left exactly as it is and the event stays
  * unapplied for an operator.
+ *
+ * A ROW THAT FAILS IS STILL HANDED BACK. A row whose drain throws would
+ * otherwise sit at the head of the oldest-first claim and starve every row
+ * behind it, and past the horizon it would be polled for ever. It is handed
+ * back on the event clock with a bounded backoff, or — past the horizon — the
+ * polling is stopped and an alert is written.
+ *
+ * A HAND-BACK THAT MADE NO PROVIDER CALL IS NOT A CHECK. An exhausted budget and
+ * a missing token stop the row before the provider is called, so they must not
+ * move the check count, the last check time or the stored observation.
  *
  * The pass never calls process-post, never uploads and never calls video/init:
  * it is a settler, not a producer. Every write is lease-guarded by the SQL
@@ -59,6 +74,10 @@ export interface ClaimedAttempt {
   eventOnly: boolean;
   /** The stored stop marker, or null while the polling is still open. */
   pollingStoppedAt: string | null;
+  /** A row whose only work is the fan-out a dead worker never closed. */
+  fanoutOnly: boolean;
+  /** How many saved-event looks this row has already had. */
+  eventChecks: number;
 }
 
 /** What a bounded replay of the saved events answered. */
@@ -94,8 +113,10 @@ export interface TikTokRecoveryPorts {
   claim(limit: number): Promise<ClaimedAttempt[]>;
   /** The rows whose only work is the saved-event replay and the horizon. */
   claimEventWork(limit: number): Promise<ClaimedAttempt[]>;
+  /** The posts whose fan-out a dead worker never closed. */
+  claimFanoutWork(limit: number): Promise<ClaimedAttempt[]>;
   /** Bounded replay of the saved events; independent of the polling cutoff. */
-  replayEvents(publishId: string): Promise<EventReplayResult>;
+  replayEvents(publishId: string): Promise<{ outcome: EventReplayResult; applied: number }>;
   /** Whether the row is terminal right now. A failed read throws. */
   isTerminal(platformPostId: string): Promise<boolean>;
   readAccount(socialAccountId: string): Promise<AccountForStatus>;
@@ -108,6 +129,8 @@ export interface TikTokRecoveryPorts {
     leaseToken: string;
     nextCheckAt: string;
     observation: string;
+    /** False when no provider call was made: the row must not count a check. */
+    checkPerformed: boolean;
   }): Promise<boolean>;
   rescheduleEventCheck(input: {
     platformPostId: string;
@@ -122,9 +145,12 @@ export interface TikTokRecoveryPorts {
   }): Promise<boolean>;
   /**
    * The fan-out a worker never closed (D7). It makes no provider call and
-   * never republishes; the SQL refuses a cancelled, edited or replaced parent.
+   * never republishes; the SQL refuses a cancelled, edited or replaced parent
+   * and verifies the result row it answers for.
    */
   recoverFanout(input: { postId: string; platformPostId: string }): Promise<void>;
+  /** Hands a fan-out claim back so the row is not claimed again until its lease runs out. */
+  releaseFanoutClaim(input: { platformPostId: string; leaseToken: string }): Promise<boolean>;
   log(
     level: "info" | "warn" | "error",
     message: string,
@@ -136,12 +162,15 @@ export interface TikTokRecoveryPorts {
 export interface TikTokRecoverySummary {
   claimed: number;
   event_work: number;
+  fanout_work: number;
   settled: number;
   already_terminal: number;
   rescheduled: number;
   stopped: number;
   skipped: number;
   refused: number;
+  fanout_recovered: number;
+  events_applied: number;
   errors: number;
 }
 
@@ -198,10 +227,11 @@ export function safeErrorCode(error: unknown): string {
 /**
  * One pass.
  *
- * A row that fails on its own is logged and skipped: one bad row must not cost
- * the pass the rows it already drained. The pass stops taking new rows once
- * the deadline has passed, so a slow provider can never turn a one-minute cron
- * into a pile of overlapping passes.
+ * A row that fails on its own is logged, handed back and skipped: one bad row
+ * must not cost the pass the rows it already drained, and it must not sit at
+ * the head of the next claim either. The pass stops taking new rows once the
+ * deadline has passed, so a slow provider can never turn a one-minute cron into
+ * a pile of overlapping passes.
  */
 export async function runTikTokPublishRecovery(
   ports: TikTokRecoveryPorts,
@@ -212,21 +242,28 @@ export async function runTikTokPublishRecovery(
   const summary: TikTokRecoverySummary = {
     claimed: 0,
     event_work: 0,
+    fanout_work: 0,
     settled: 0,
     already_terminal: 0,
     rescheduled: 0,
     stopped: 0,
     skipped: 0,
     refused: 0,
+    fanout_recovered: 0,
+    events_applied: 0,
     errors: 0,
   };
 
   const claimed = await ports.claim(limit);
   const eventWork = await ports.claimEventWork(limit);
+  const fanoutWork = await ports.claimFanoutWork(limit);
   summary.claimed = claimed.length;
   summary.event_work = eventWork.length;
+  summary.fanout_work = fanoutWork.length;
 
-  for (const row of [...claimed, ...eventWork]) {
+  const counters = { eventsApplied: 0 };
+
+  for (const row of [...claimed, ...eventWork, ...fanoutWork]) {
     if (options.deadlineMs !== undefined && ports.now() >= options.deadlineMs) {
       // Everything still leased is released by the lease running out; nothing
       // is lost and the next minute picks the rows up again.
@@ -234,8 +271,9 @@ export async function runTikTokPublishRecovery(
       continue;
     }
     try {
-      const outcome = await drainOne({ ports, row, random });
-      summary[outcome] += 1;
+      const outcome = await drainOne({ ports, row, random, counters });
+      if (outcome === "fanout_recovered") summary.fanout_recovered += 1;
+      else summary[outcome] += 1;
     } catch (error) {
       summary.errors += 1;
       await report(ports, "error", "TikTok publish recovery could not drain a row", {
@@ -244,9 +282,13 @@ export async function runTikTokPublishRecovery(
         post_id: row.postId,
         error: safeErrorCode(error),
       });
+      // A row that threw must not stay at the head of the next claim, and past
+      // the horizon it must not be polled for ever.
+      await handBackAfterFailure({ ports, row, random, counters, error });
     }
   }
 
+  summary.events_applied = counters.eventsApplied;
   return summary;
 }
 
@@ -258,12 +300,15 @@ type RowOutcome =
   | "stopped"
   | "skipped"
   | "refused"
+  | "fanout_recovered"
   | "errors";
 
 interface DrainContext {
   ports: TikTokRecoveryPorts;
   row: ClaimedAttempt;
   random: () => number;
+  /** What the row's replay actually applied, accumulated into the summary. */
+  counters: { eventsApplied: number };
 }
 
 async function report(
@@ -280,12 +325,75 @@ async function report(
   }
 }
 
+/**
+ * A row whose drain threw is handed back so it cannot starve the rows behind
+ * it. Past the horizon the polling is stopped and an alert is written instead:
+ * a row that keeps failing must not be polled for ever.
+ */
+async function handBackAfterFailure(context: DrainContext & { error: unknown }): Promise<void> {
+  const { ports, row, random } = context;
+  if (row.fanoutOnly) {
+    await releaseFanoutClaim(context);
+    return;
+  }
+  const pastHorizon = isPastHorizon(row.giveUpAt, ports.now());
+  if (pastHorizon && row.pollingStoppedAt === null) {
+    try {
+      const stopped = await ports.stopPolling({
+        platformPostId: row.platformPostId,
+        leaseToken: row.leaseToken,
+        observation: "row_failed",
+      });
+      if (stopped) {
+        await report(ports, "error", "TikTok publish recovery kept failing on this row; polling stopped", {
+          event: "tiktok_publish_polling_stopped",
+          platform_post_id: row.platformPostId,
+          post_id: row.postId,
+          publish_id: row.publishId,
+          checks: row.checks,
+          last_observation: "row_failed",
+        });
+      }
+    } catch {
+      // The lease runs out by itself; the next pass sees the row again.
+    }
+    return;
+  }
+  try {
+    await ports.rescheduleEventCheck({
+      platformPostId: row.platformPostId,
+      leaseToken: row.leaseToken,
+      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.eventChecks, random())).toISOString(),
+      observation: "row_failed",
+    });
+  } catch {
+    // Best effort: the lease runs out by itself.
+  }
+}
+
+async function releaseFanoutClaim(context: DrainContext): Promise<void> {
+  const { ports, row } = context;
+  try {
+    await ports.releaseFanoutClaim({ platformPostId: row.platformPostId, leaseToken: row.leaseToken });
+  } catch {
+    // The lease runs out by itself; the next pass sees the row again.
+  }
+}
+
 async function drainOne(context: DrainContext): Promise<RowOutcome> {
+  const { ports, row } = context;
+
+  if (row.fanoutOnly) {
+    await ports.recoverFanout({ postId: row.postId, platformPostId: row.platformPostId });
+    await releaseFanoutClaim(context);
+    return "fanout_recovered";
+  }
+
   const outcome = await drainRow(context);
   // The fan-out a worker never closed is recovered for EVERY row this pass
   // touched, whatever the row ended up doing: it makes no provider call, it
   // never republishes, and the SQL refuses a cancelled, edited or replaced
-  // parent.
+  // parent and verifies the result row it answers for.
   await recoverFanout(context);
   return outcome;
 }
@@ -295,12 +403,13 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
 
   // 1. Saved evidence first, whatever the polling cutoff says.
   const replay = await ports.replayEvents(row.publishId);
-  if (replay === "ambiguous" || replay === "conflict") {
+  context.counters.eventsApplied += replay.applied;
+  if (replay.outcome === "ambiguous" || replay.outcome === "conflict") {
     // Nothing is guessed and nothing is polled: the row keeps its state and
     // the event stays unapplied for an operator. The event work is scheduled
     // again so the replay is retried once somebody has looked at it.
     await report(ports, "error", "Saved TikTok events could not be applied to one exact row", {
-      event: replay === "ambiguous"
+      event: replay.outcome === "ambiguous"
         ? "tiktok_publish_recovery_ambiguous_events"
         : "tiktok_publish_recovery_conflicting_events",
       platform_post_id: row.platformPostId,
@@ -309,8 +418,8 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
     const rescheduled = await ports.rescheduleEventCheck({
       platformPostId: row.platformPostId,
       leaseToken: row.leaseToken,
-      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.checks, context.random())).toISOString(),
-      observation: `events:${replay}`,
+      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.eventChecks, context.random())).toISOString(),
+      observation: `events:${replay.outcome}`,
     });
     return rescheduled ? "refused" : "skipped";
   }
@@ -320,21 +429,21 @@ async function drainRow(context: DrainContext): Promise<RowOutcome> {
   const pastHorizon = isPastHorizon(row.giveUpAt, ports.now());
 
   // 2. The event path: no provider call at all.
-  if (row.eventOnly) return await finishWithoutEvidence(context, "event_work", pastHorizon);
+  if (row.eventOnly) return await finishWithoutEvidence(context, "event_work", pastHorizon, true);
 
   // 3. The token. A missing account or token is an observation, never an outcome.
   const account = await ports.readAccount(row.socialAccountId);
-  if (!account.token) return await finishWithoutEvidence(context, "no_token", pastHorizon);
+  if (!account.token) return await finishWithoutEvidence(context, "no_token", pastHorizon, false);
 
   // 4. The shared budget, before the provider call.
   if (!(await ports.reserveStatusQuery(row.socialAccountId))) {
-    return await finishWithoutEvidence(context, "budget_exhausted", pastHorizon);
+    return await finishWithoutEvidence(context, "budget_exhausted", pastHorizon, false);
   }
 
   // 5. The one status reader. An error envelope is never a failure.
   const read = await ports.fetchStatus(account.token, row.publishId);
   if (read.kind !== "complete" && read.kind !== "failed") {
-    return await finishWithoutEvidence(context, observationOf(read), pastHorizon);
+    return await finishWithoutEvidence(context, observationOf(read), pastHorizon, true);
   }
 
   return await settleFromEvidence(context, read, account);
@@ -393,12 +502,14 @@ async function settleFromEvidence(
  * horizon — stop polling, record it, alert, and leave the row pending.
  *
  * An event-only row never reopens the polling: its next look is scheduled on
- * the event clock, and the stop marker is untouched.
+ * the event clock, and the stop marker is untouched. A hand-back that made no
+ * provider call does not count as a check.
  */
 async function finishWithoutEvidence(
   context: DrainContext,
   observation: string,
   pastHorizon: boolean,
+  checkPerformed: boolean,
 ): Promise<RowOutcome> {
   const { ports, row, random } = context;
   if (pastHorizon && row.pollingStoppedAt === null) {
@@ -424,7 +535,7 @@ async function finishWithoutEvidence(
     const rescheduled = await ports.rescheduleEventCheck({
       platformPostId: row.platformPostId,
       leaseToken: row.leaseToken,
-      nextEventCheckAt: nextCheckAt,
+      nextEventCheckAt: new Date(ports.now() + nextCheckDelayMs(row.eventChecks, random())).toISOString(),
       observation,
     });
     return rescheduled ? "rescheduled" : "skipped";
@@ -435,6 +546,7 @@ async function finishWithoutEvidence(
     leaseToken: row.leaseToken,
     nextCheckAt,
     observation,
+    checkPerformed,
   });
   return rescheduled ? "rescheduled" : "skipped";
 }

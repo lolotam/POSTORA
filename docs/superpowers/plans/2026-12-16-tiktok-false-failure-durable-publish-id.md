@@ -472,3 +472,35 @@ and nothing depends on the first definitions yet:
   accepts the caller's lease token.
 
 The two-session proof is `supabase/tests/tiktok_publish_attempts_races.sql`.
+
+### Implementation note — PR A, second pass, 2026-12-16 (no decision changed)
+
+Three defects survived the first pass and were reproduced against the real
+migrations. A third additive migration
+(`20261216140000_tiktok_publish_fanout_recovery.sql`) closes them:
+
+- **an early success and a dead worker left the post to the generic sweep.** A
+  signed webhook settles the row while the worker is alive, the worker dies
+  before it closes the fan-out, and neither publish claim ever returns the
+  terminal row again — so `sweep_stale_processing_posts` wrote "Safe to retry"
+  for the unknown sibling and closed the parent without a ready candidate. The
+  sweep now hands such a post to the fan-out recovery and writes nothing, and
+  `claim_tiktok_publish_fanout_work` makes the recovery claimable on its own
+  (terminal and pending rows, past the quiet boundary, no provider call).
+  `restore_legacy_pending_post` keeps the notification candidate of a
+  same-attempt restore, and the recovery re-closes a frozen scope instead of
+  losing the pending notice or resetting a consumed one.
+- **the recovery echoed its row argument without verifying it.** It now requires
+  a durable TikTok result of the same post, live owner, attempt, content and
+  target scope, and refuses an absent, foreign, stale or out-of-scope result
+  before anything is written.
+- **the admission fell back to the caller's scope.** The intended scope is read
+  from the database (the durable attempt scope, otherwise the post's own
+  selection), a caller-supplied scope may only agree with it, and the TikTok
+  identity is required on both sides.
+
+The same pass also made the digest timezone-stable (`TimeZone=UTC`, honestly
+STABLE), kept a hand-back that made no provider call from counting a check,
+made a terminal row answer with its stored winner whatever the caller's lease
+says, refused to let a failing row starve the claim, and made the review reader
+log the reason an orphan was refused and every outcome it could not act on.

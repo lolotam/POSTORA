@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
-import { applyPendingWebhookEvents, applyTikTokPublishOutcome } from "../_shared/tiktokPublishOutcome.ts";
+import { applyTikTokPublishOutcome, replayPendingWebhookEvents } from "../_shared/tiktokPublishOutcome.ts";
 import { fetchPublishStatus, type PublishFetch } from "../_shared/tiktokContentPostingApi.ts";
 import {
   type AdminClient,
@@ -145,6 +145,20 @@ function carriesDurableAttempt(platform: PlatformRow | null): boolean {
 }
 
 /**
+ * Whether the account has been re-bound to another TikTok identity since the
+ * attempt was recorded. The token this reader holds answers for the CURRENT
+ * identity, so polling it would read a publish id that belongs to the old one.
+ */
+function identityChanged(platform: PlatformRow | null, account: OwnedAccount): boolean {
+  if (!platform || !isRow(platform.responseData)) return false;
+  const attempt = platform.responseData.tiktok_attempt;
+  if (!isRow(attempt)) return false;
+  const frozen = attempt.account_platform_user_id;
+  if (typeof frozen !== "string" || frozen.length === 0) return false;
+  return frozen !== account.platformUserId;
+}
+
+/**
  * One slot of the shared per-token status budget (D6).
  *
  * `unavailable` is a failed read, never an exhausted budget: the caller must
@@ -222,9 +236,28 @@ async function refreshStatus(
       level: "error",
     });
 
+  /**
+   * An outcome this reader cannot act on is never silent: an unmatched event,
+   * an ambiguous match and a contradiction are all states an operator has to
+   * see, and each is logged under its own stable code.
+   */
+  const logIgnoredOutcome = (stage: string, outcome: string) => {
+    if (outcome === "applied" || outcome === "already_terminal" || outcome === "none") return;
+    return safeLog(deps, {
+      event: "tiktok_review_outcome_ignored",
+      action: "status",
+      code: `${stage}:${outcome}`.toUpperCase(),
+      user_id: userId,
+      draft_id: null,
+      submission_id: submission.id,
+      level: "error",
+    });
+  };
+
   if (platform) {
     try {
-      await applyPendingWebhookEvents(asServiceRole(deps.admin), publishId);
+      const replay = await replayPendingWebhookEvents(asServiceRole(deps.admin), publishId);
+      await logIgnoredOutcome("replay", replay.outcome);
     } catch {
       await logProvider("PROVIDER_UNAVAILABLE");
     }
@@ -236,6 +269,13 @@ async function refreshStatus(
   const account = await findAccount(deps.admin, userId, submission.socialAccountId);
   if (!account?.accessToken) {
     await logProvider(account ? "TOKEN_INVALID" : "ACCOUNT_NOT_FOUND");
+    return true;
+  }
+  // A durable attempt froze the TikTok identity it was admitted with. When the
+  // account has been re-bound to another identity since, this token answers for
+  // a different account: polling it would read a publish id that is not its.
+  if (identityChanged(current, account)) {
+    await logProvider("IDENTITY_CHANGED");
     return true;
   }
   // D6: a durable attempt row shares the per-token status budget with the
@@ -260,15 +300,15 @@ async function refreshStatus(
   }
   if (fetched.kind === "pending") return true;
   if (!current) {
-    const settled = await settleOrphan(deps.admin, { submission, publishId, account, fetched });
-    if (!settled) {
-      // The guard refused: a TikTok row for this destination already exists, so
-      // the orphan path must not write a second one. A refusal that wrote no
-      // log row would be invisible.
+    const orphan = await settleOrphan(deps.admin, { submission, publishId, account, fetched });
+    if (!orphan.settled) {
+      // The guard refused. The reason it gave is the one an operator needs -
+      // a destination that already has a row, a submission that was superseded
+      // or re-pointed - so it is logged as it is, never as a single code.
       await safeLog(deps, {
         event: "tiktok_review_orphan_refused",
         action: "status",
-        code: "TARGET_EXISTS",
+        code: orphan.reason,
         user_id: userId,
         draft_id: null,
         submission_id: submission.id,
@@ -276,7 +316,8 @@ async function refreshStatus(
       });
     }
     try {
-      await applyPendingWebhookEvents(asServiceRole(deps.admin), publishId);
+      const replay = await replayPendingWebhookEvents(asServiceRole(deps.admin), publishId);
+      await logIgnoredOutcome("replay", replay.outcome);
     } catch {
       await logProvider("WEBHOOK_REPLAY_FAILED");
     }
@@ -286,11 +327,12 @@ async function refreshStatus(
     const outcome = fetched.kind === "complete"
       ? { kind: "published" as const, providerPostId: fetched.providerPostId }
       : { kind: "failed" as const, reason: fetched.reason };
-    await applyTikTokPublishOutcome(asServiceRole(deps.admin), {
+    const applied = await applyTikTokPublishOutcome(asServiceRole(deps.admin), {
       publishId,
       userOpenId: account.platformUserId,
       outcome,
     });
+    await logIgnoredOutcome("outcome", applied);
   } catch {
     await logProvider("PROVIDER_UNAVAILABLE");
   }
@@ -314,7 +356,7 @@ async function settleOrphan(
     account: OwnedAccount;
     fetched: Extract<PublishFetch, { kind: "complete" | "failed" }>;
   },
-): Promise<boolean> {
+): Promise<{ settled: boolean; reason: string }> {
   const { submission, publishId, account, fetched } = input;
   const providerPostId = fetched.providerPostId;
   const handle = (account.platformUsername ?? "").replace(/^@/, "");
@@ -329,8 +371,21 @@ async function settleOrphan(
     p_error_message: fetched.kind === "failed" ? `TikTok publish failed: ${fetched.reason}` : null,
   });
   if (error) throw readFailed(error);
-  return isRow(data) && data.settled === true;
+  if (isRow(data) && data.settled === true) return { settled: true, reason: "SETTLED" };
+  // The reason is read from the answer and narrowed to the codes the SQL can
+  // return, so a log row can never carry anything else.
+  const raw = isRow(data) && typeof data.reason === "string" ? data.reason : "";
+  const reason = ORPHAN_REFUSAL_REASONS.has(raw) ? raw.toUpperCase() : "ORPHAN_REFUSED";
+  return { settled: false, reason };
 }
+
+/** The stable reasons settle_tiktok_orphan_publish can refuse with. */
+const ORPHAN_REFUSAL_REASONS = new Set([
+  "target_exists",
+  "submission_not_found",
+  "submission_superseded",
+  "submission_publish_id_mismatch",
+]);
 
 /**
  * Asked of the database rather than derived from the publish state: a failed attempt

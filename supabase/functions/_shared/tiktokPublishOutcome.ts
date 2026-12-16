@@ -148,6 +148,38 @@ function carriesAttempt(row: PlatformPostMatch): boolean {
   return typeof attempt === "object" && attempt !== null && !Array.isArray(attempt);
 }
 
+function attemptDocument(row: PlatformPostMatch): Record<string, unknown> | null {
+  const responseData = row.response_data;
+  if (typeof responseData !== "object" || responseData === null || Array.isArray(responseData)) return null;
+  const attempt = (responseData as Record<string, unknown>).tiktok_attempt;
+  if (typeof attempt !== "object" || attempt === null || Array.isArray(attempt)) return null;
+  return attempt as Record<string, unknown>;
+}
+
+/**
+ * The identity a row's evidence is matched against.
+ *
+ * A durable attempt froze the TikTok identity it was admitted with. After the
+ * account is re-bound to another identity the ORIGINAL open id is still the
+ * one the publish id belongs to, so a saved event of that attempt matches the
+ * frozen identity and only that historical result - never the freshly bound
+ * one. A legacy row keeps matching the account's current identity.
+ */
+function identityOf(row: PlatformPostMatch, account: AccountRow): string | null {
+  const frozen = attemptDocument(row)?.account_platform_user_id;
+  if (typeof frozen === "string" && frozen.length > 0) return frozen;
+  return account.platform_user_id;
+}
+
+/** The public handle a URL is built from: the frozen one of an attempt row. */
+function handleOf(row: PlatformPostMatch, account: AccountRow): string {
+  const frozen = attemptDocument(row)?.account_platform_username;
+  if (typeof frozen === "string" && frozen.length > 0) {
+    return frozen.startsWith("@") ? frozen.slice(1) : frozen;
+  }
+  return publicHandle(account);
+}
+
 /**
  * Settles a durable attempt through the SQL of migration 20261216120000.
  *
@@ -225,7 +257,7 @@ function ownedRows(
       }));
       continue;
     }
-    if (input.userOpenId !== null && input.userOpenId !== account.platform_user_id) {
+    if (input.userOpenId !== null && input.userOpenId !== identityOf(row, account)) {
       console.error(JSON.stringify({
         event: "tiktok_openid_mismatch",
         publish_id: input.publishId,
@@ -271,7 +303,7 @@ export async function applyTikTokPublishOutcome(
   }
 
   const { row, account } = owned[0];
-  const handle = publicHandle(account);
+  const handle = handleOf(row, account);
   const providerPostId = input.outcome.kind === "published"
     ? input.outcome.providerPostId
     : null;
@@ -331,10 +363,16 @@ function terminalOutcome(row: WebhookEventRow): TikTokOutcome | null {
   return null;
 }
 
-export async function applyPendingWebhookEvents(
+/**
+ * The bounded replay, with the number of events it actually applied.
+ *
+ * `applied` counts the events whose `applied_at` this call wrote, so a caller
+ * can report real work instead of a row count.
+ */
+export async function replayPendingWebhookEvents(
   admin: SupabaseClient,
   publishId: string,
-): Promise<ApplyOutcomeResult | "none"> {
+): Promise<{ outcome: ApplyOutcomeResult | "none"; applied: number }> {
   const { data, error } = await admin
     .from("tiktok_webhook_events")
     .select("id, event, user_openid, provider_post_id, reason, create_time")
@@ -345,9 +383,10 @@ export async function applyPendingWebhookEvents(
   if (error) throw new Error("tiktok_webhook_events_read_failed");
 
   const rows = (data ?? []) as WebhookEventRow[];
-  if (rows.length === 0) return "none";
+  if (rows.length === 0) return { outcome: "none", applied: 0 };
 
   let last: ApplyOutcomeResult | null = null;
+  let applied = 0;
   for (const row of rows) {
     const outcome = terminalOutcome(row);
     if (!outcome) continue;
@@ -363,6 +402,7 @@ export async function applyPendingWebhookEvents(
         .update({ applied_at: new Date().toISOString() })
         .eq("id", row.id);
       if (markError) throw new Error("tiktok_webhook_events_mark_failed");
+      applied += 1;
       continue;
     }
     // An ambiguous match or a contradiction ends the replay: nothing after it
@@ -371,5 +411,12 @@ export async function applyPendingWebhookEvents(
     if (last === "ambiguous" || last === "conflict") break;
   }
 
-  return last ?? "none";
+  return { outcome: last ?? "none", applied };
+}
+
+export async function applyPendingWebhookEvents(
+  admin: SupabaseClient,
+  publishId: string,
+): Promise<ApplyOutcomeResult | "none"> {
+  return (await replayPendingWebhookEvents(admin, publishId)).outcome;
 }

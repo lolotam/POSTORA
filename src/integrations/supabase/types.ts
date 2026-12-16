@@ -11980,12 +11980,29 @@ export type Database = {
           polling_stopped_at: string | null
         }[]
       }
+      claim_tiktok_publish_fanout_work: {
+        Args: { p_limit?: number; p_lease?: string }
+        Returns: {
+          platform_post_id: string
+          post_id: string
+          social_account_id: string
+          publish_id: string
+          lease_token: string
+          attempt_started_at: string | null
+          row_status: string
+        }[]
+      }
+      release_tiktok_publish_fanout_claim: {
+        Args: { p_platform_post_id: string; p_lease_token: string }
+        Returns: boolean
+      }
       reschedule_tiktok_publish_check: {
         Args: {
           p_platform_post_id: string
           p_lease_token: string
           p_next_check_at: string
           p_observation: string
+          p_check_performed?: boolean
         }
         Returns: boolean
       }

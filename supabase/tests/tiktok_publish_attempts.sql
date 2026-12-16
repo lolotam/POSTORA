@@ -56,26 +56,29 @@ BEGIN
 
   -- One processing post per case, each with its own attempt clock. The fan-out
   -- cases use an attempt that is already past the quiescence boundary, so the
-  -- recovery may close the scope.
-  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, media_file_ids) VALUES
-    ('7c000001-0000-4000-8000-000000000001', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt one', ARRAY['7d000001-0000-4000-8000-000000000001'::uuid, '7d000002-0000-4000-8000-000000000002'::uuid]),
-    ('7c000002-0000-4000-8000-000000000002', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt two', NULL),
-    ('7c000003-0000-4000-8000-000000000003', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt three', NULL),
-    ('7c000004-0000-4000-8000-000000000004', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt four', NULL),
-    ('7c000005-0000-4000-8000-000000000005', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt five', NULL),
-    ('7c000006-0000-4000-8000-000000000006', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt six', NULL),
-    ('7c000007-0000-4000-8000-000000000007', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt seven', NULL),
-    ('7c000008-0000-4000-8000-000000000008', u_b, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'foreign', NULL),
-    ('7c000009-0000-4000-8000-000000000009', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt nine', NULL),
-    ('7c000010-0000-4000-8000-000000000010', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt ten', NULL),
-    ('7c000011-0000-4000-8000-000000000011', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout one', NULL),
-    ('7c000012-0000-4000-8000-000000000012', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout two', NULL),
-    ('7c000013-0000-4000-8000-000000000013', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout three', NULL),
-    ('7c000014-0000-4000-8000-000000000014', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout four', NULL),
-    ('7c000015-0000-4000-8000-000000000015', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout five', NULL),
-    ('7c000016-0000-4000-8000-000000000016', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review one', NULL),
-    ('7c000017-0000-4000-8000-000000000017', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review two', NULL),
-    ('7c000018-0000-4000-8000-000000000018', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review three', NULL);
+  -- recovery may close the scope. Every post carries the selection the
+  -- composer wrote: the admission reads the intended scope from the database,
+  -- never from the caller alone.
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, media_file_ids, metadata) VALUES
+    ('7c000001-0000-4000-8000-000000000001', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt one', ARRAY['7d000001-0000-4000-8000-000000000001'::uuid, '7d000002-0000-4000-8000-000000000002'::uuid], jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000002-0000-4000-8000-000000000002', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt two', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000003-0000-4000-8000-000000000003', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt three', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000004-0000-4000-8000-000000000004', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt four', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000005-0000-4000-8000-000000000005', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt five', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000006-0000-4000-8000-000000000006', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt six', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000007-0000-4000-8000-000000000007', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt seven', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000008-0000-4000-8000-000000000008', u_b, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'foreign', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7b7b7b7b-aaaa-4111-8111-7b7b7b7b7b7b'::uuid))),
+    ('7c000009-0000-4000-8000-000000000009', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt nine', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000010-0000-4000-8000-000000000010', u_a, ARRAY['tiktok'], 'processing', now() - interval '1 minute', 'attempt ten', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000011-0000-4000-8000-000000000011', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout one', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000012-0000-4000-8000-000000000012', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout two', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000013-0000-4000-8000-000000000013', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout three', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000014-0000-4000-8000-000000000014', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout four', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000015-0000-4000-8000-000000000015', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'fanout five', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000016-0000-4000-8000-000000000016', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review one', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000017-0000-4000-8000-000000000017', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review two', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000018-0000-4000-8000-000000000018', u_a, ARRAY['tiktok'], 'processing', now() - interval '20 minutes', 'review three', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid))),
+    ('7c000019-0000-4000-8000-000000000019', u_a, ARRAY['tiktok','facebook'], 'processing', now() - interval '20 minutes', 'worker death', NULL, jsonb_build_object('selected_account_ids', jsonb_build_array('7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a'::uuid, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid)));
 END $$;
 
 -- The canonical content the worker reads BEFORE video/init, and its digest.
@@ -84,16 +87,7 @@ RETURNS jsonb
 LANGUAGE sql
 STABLE
 AS $$
-  SELECT jsonb_build_object(
-    'user_id', p.user_id,
-    'caption', p.caption,
-    'media_file_ids', p.media_file_ids,
-    'metadata', public.normalize_threads_internal_metadata(p.metadata),
-    'platforms', p.platforms,
-    'scheduled_at', p.scheduled_at,
-    'publish_requested_at', p.publish_requested_at,
-    'source', p.source
-  )
+  SELECT public.tiktok_publish_canonical_content(p)
   FROM public.posts p
  WHERE p.id = p_post_id;
 $$;
@@ -104,6 +98,43 @@ LANGUAGE sql
 STABLE
 AS $$
   SELECT md5(pg_temp.tiktok_expected_content(p_post_id)::text);
+$$;
+
+-- The worker passes the identity it validated before video/init. The helper
+-- reads it from the account row, exactly as the worker would have read it.
+CREATE OR REPLACE FUNCTION pg_temp.tiktok_record(
+  p_post uuid,
+  p_acct uuid,
+  p_started timestamptz,
+  p_publish text,
+  p_response jsonb DEFAULT '{}'::jsonb,
+  p_content jsonb DEFAULT NULL,
+  p_hash text DEFAULT NULL,
+  p_targets uuid[] DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE sql
+AS $$
+  SELECT public.record_tiktok_publish_attempt(
+    p_post, p_acct, p_started, p_publish, p_response, p_content, p_hash, p_targets,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
+$$;
+
+CREATE OR REPLACE FUNCTION pg_temp.tiktok_review_record(
+  p_submission uuid,
+  p_post uuid,
+  p_acct uuid,
+  p_started timestamptz,
+  p_publish text,
+  p_response jsonb DEFAULT '{}'::jsonb,
+  p_content jsonb DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE sql
+AS $$
+  SELECT public.record_tiktok_review_publish_attempt(
+    p_submission, p_post, p_acct, p_started, p_publish, p_response, p_content, NULL, NULL,
+    (SELECT platform_user_id FROM public.social_accounts WHERE id = p_acct));
 $$;
 
 -- R1-R3: a valid registration writes exactly one pending attempt row.
@@ -117,7 +148,7 @@ DECLARE
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
 
-  v_result := public.record_tiktok_publish_attempt(
+  v_result := pg_temp.tiktok_record(
     v_post, v_acct, v_started, 'publish-one',
     jsonb_build_object('account_username', 'tt_a', 'deferred', jsonb_build_object('next_check_at', now())),
     pg_temp.tiktok_expected_content(v_post)
@@ -171,35 +202,35 @@ BEGIN
 
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_publish_attempt(v_post, v_foreign_acct, v_started, 'publish-x',
+    PERFORM pg_temp.tiktok_record(v_post, v_foreign_acct, v_started, 'publish-x',
                                                  '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   EXCEPTION WHEN foreign_key_violation THEN v_refused := true; END;
   ASSERT v_refused, 'R4 a foreign account is refused';
 
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_publish_attempt(v_post, v_ig_acct, v_started, 'publish-x',
+    PERFORM pg_temp.tiktok_record(v_post, v_ig_acct, v_started, 'publish-x',
                                                  '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   EXCEPTION WHEN foreign_key_violation THEN v_refused := true; END;
   ASSERT v_refused, 'R4 a non-TikTok account is refused';
 
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_publish_attempt(v_foreign_post, v_acct, v_started, 'publish-x',
+    PERFORM pg_temp.tiktok_record(v_foreign_post, v_acct, v_started, 'publish-x',
                                                  '{}'::jsonb, pg_temp.tiktok_expected_content(v_foreign_post));
   EXCEPTION WHEN foreign_key_violation THEN v_refused := true; END;
   ASSERT v_refused, 'R4 a foreign post is refused';
 
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_publish_attempt(v_post, v_acct, v_started, '',
+    PERFORM pg_temp.tiktok_record(v_post, v_acct, v_started, '',
                                                  '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   EXCEPTION WHEN invalid_parameter_value THEN v_refused := true; END;
   ASSERT v_refused, 'R5 an empty publish id is refused';
 
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_publish_attempt(v_post, v_acct, v_started, repeat('p', 257),
+    PERFORM pg_temp.tiktok_record(v_post, v_acct, v_started, repeat('p', 257),
                                                  '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   EXCEPTION WHEN invalid_parameter_value THEN v_refused := true; END;
   ASSERT v_refused, 'R5 an over-long publish id is refused';
@@ -208,7 +239,7 @@ BEGIN
     'R4-R5 every refusal wrote nothing';
 
   -- An account that is no longer connected is refused before any byte.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_off_acct, v_started, 'publish-off',
+  v_result := pg_temp.tiktok_record(v_post, v_off_acct, v_started, 'publish-off',
                                                    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'account_inactive',
     'R5 an inactive account is refused';
@@ -222,13 +253,13 @@ BEGIN
 
   -- The attempt fence: a changed claim refuses, and a replay under a changed
   -- claim grants no second dispatch.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started - interval '5 minutes', 'publish-one',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started - interval '5 minutes', 'publish-one',
                                                    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'attempt_changed',
     'R6 a changed attempt refuses even the replay of its own publish id';
 
   UPDATE public.posts SET status = 'pending' WHERE id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-two',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-two',
                                                    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'attempt_changed',
     'R6 a parent that left processing refuses the registration';
@@ -254,25 +285,25 @@ BEGIN
 
   -- M1: no expected content at all is refused. A row whose hash was computed
   -- from whatever the post holds now proves nothing.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-unverified');
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-unverified');
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'content_unverified',
     'M1 a registration without an expected snapshot or digest is refused';
 
   -- M2: the canonical digest alone is accepted.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-hash',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-hash',
                                                    '{}'::jsonb, NULL, pg_temp.tiktok_expected_hash(v_post));
   ASSERT (v_result ->> 'recorded') = 'true',
     'M2 the canonical digest is an accepted expected content';
   DELETE FROM public.platform_posts WHERE post_id = v_post;
 
   -- M3: a wrong digest is refused.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-badhash',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-badhash',
                                                    '{}'::jsonb, NULL, md5('something else'));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'content_changed',
     'M3 a digest that does not match the post is refused';
 
   -- M4: a changed caption is refused.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-caption',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-caption',
     '{}'::jsonb, jsonb_set(v_expected, '{caption}', '"a different caption"'::jsonb, true));
   ASSERT (v_result ->> 'reason') = 'content_changed',
     'M4 a changed caption is refused';
@@ -282,7 +313,7 @@ BEGIN
                                                  '7d000002-0000-4000-8000-000000000002'::uuid]
    WHERE id = v_post;
   v_expected := pg_temp.tiktok_expected_content(v_post);
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-order',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-order',
     '{}'::jsonb, jsonb_set(v_expected, '{media_file_ids}',
       to_jsonb(ARRAY['7d000002-0000-4000-8000-000000000002'::uuid,
                      '7d000001-0000-4000-8000-000000000001'::uuid]), true));
@@ -290,9 +321,9 @@ BEGIN
     'M5 reordered media is refused: the digest is order sensitive';
 
   -- M6: a changed platform setting is refused.
-  UPDATE public.posts SET metadata = jsonb_build_object('tiktok_privacy_level', 'SELF_ONLY') WHERE id = v_post;
+  UPDATE public.posts SET metadata = metadata || jsonb_build_object('tiktok_privacy_level', 'SELF_ONLY') WHERE id = v_post;
   v_expected := pg_temp.tiktok_expected_content(v_post);
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-settings',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-settings',
     '{}'::jsonb, jsonb_set(v_expected, '{metadata}',
       jsonb_build_object('tiktok_privacy_level', 'PUBLIC_TO_EVERYONE'), true));
   ASSERT (v_result ->> 'reason') = 'content_changed',
@@ -307,21 +338,21 @@ BEGIN
            'attempt_started_at', v_started,
            'attempt_target_account_ids', jsonb_build_array(v_acct))
    WHERE id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-normalised',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-normalised',
     '{}'::jsonb, v_expected);
   ASSERT (v_result ->> 'recorded') = 'true',
     'M7 internal attempt metadata is normalised on both sides';
   DELETE FROM public.platform_posts WHERE post_id = v_post;
 
   -- M8: the intended target scope.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-scope',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-scope',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL,
     ARRAY['7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a']::uuid[]);
   ASSERT (v_result ->> 'reason') = 'target_scope_mismatch',
     'M8 an account outside the intended target scope is refused';
 
   -- M9: the durable attempt scope of the post wins over a wider one.
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-scope2',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-scope2',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL,
     ARRAY[v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a']::uuid[]);
   ASSERT (v_result ->> 'reason') = 'target_scope_mismatch',
@@ -332,7 +363,7 @@ BEGIN
 
   -- A post that does not target TikTok at all.
   UPDATE public.posts SET platforms = ARRAY['facebook'] WHERE id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-notintended',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-notintended',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'target_not_intended',
     'M10 a post that does not target TikTok is refused';
@@ -352,7 +383,7 @@ BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   SELECT id INTO v_first FROM public.platform_posts WHERE post_id = v_post;
 
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-one',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-one',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'replay'
          AND (v_result ->> 'platform_post_id')::uuid = v_first,
@@ -360,7 +391,7 @@ BEGIN
   ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 1,
     'R7 the replay wrote no second row';
 
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-other',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-other',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'attempt_open',
     'R8 a pending destination forbids a second attempt';
@@ -371,7 +402,7 @@ BEGIN
   INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, response_data)
   VALUES (v_post, v_acct, 'tiktok', 'failed', 'publish-one',
           jsonb_build_object('tiktok_publish_id', 'publish-one'));
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-one',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-one',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'ambiguous_attempt',
     'R10 two rows carrying one publish id are refused, never guessed';
@@ -390,7 +421,7 @@ BEGIN
   INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id)
   VALUES (v_post, v_acct, 'tiktok', 'success', 'video-already-live');
 
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-dup',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-dup',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'already_published',
     'R9 a successful destination forbids a re-upload';
@@ -408,7 +439,7 @@ BEGIN
   INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, response_data)
   VALUES (v_post, v_acct, 'tiktok', 'failed', jsonb_build_object('publish_outcome', 'uncertain'));
 
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-protected',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-protected',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'outcome_protected',
     'R9 an uncertain destination forbids a re-upload';
@@ -431,7 +462,7 @@ DECLARE
   v_row_id uuid;
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post_open;
-  v_result := public.record_tiktok_publish_attempt(v_post_open, v_acct, v_started, 'publish-open',
+  v_result := pg_temp.tiktok_record(v_post_open, v_acct, v_started, 'publish-open',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post_open));
   -- Make it due now.
   UPDATE public.platform_posts
@@ -445,7 +476,7 @@ BEGIN
   -- An attempt row that was corrupted with a deferred key: this claim never
   -- takes it, so a poisoned row cannot be drained as a TikTok attempt.
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post_deferred;
-  v_result := public.record_tiktok_publish_attempt(v_post_deferred, v_acct, v_started, 'publish-deferred',
+  v_result := pg_temp.tiktok_record(v_post_deferred, v_acct, v_started, 'publish-deferred',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post_deferred));
   UPDATE public.platform_posts
      SET response_data = jsonb_set(
@@ -455,7 +486,7 @@ BEGIN
 
   -- A stopped row: the polling claim never takes it again, the event claim does.
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post_stopped;
-  v_result := public.record_tiktok_publish_attempt(v_post_stopped, v_acct, v_started, 'publish-stopped',
+  v_result := pg_temp.tiktok_record(v_post_stopped, v_acct, v_started, 'publish-stopped',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post_stopped));
   UPDATE public.platform_posts
      SET response_data = jsonb_set(response_data, '{tiktok_attempt}', (response_data -> 'tiktok_attempt')
@@ -464,7 +495,7 @@ BEGIN
 
   -- A row whose account was re-bound to another TikTok identity is not polled.
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post_off;
-  v_result := public.record_tiktok_publish_attempt(v_post_off, v_acct, v_started, 'publish-rebound-row',
+  v_result := pg_temp.tiktok_record(v_post_off, v_acct, v_started, 'publish-rebound-row',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post_off));
   UPDATE public.platform_posts
      SET response_data = jsonb_set(response_data, '{tiktok_attempt}', (response_data -> 'tiktok_attempt')
@@ -763,7 +794,7 @@ BEGIN
   -- The legacy row of C1 becomes an attempt row for this case.
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   DELETE FROM public.platform_posts WHERE post_id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-settle',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-settle',
     jsonb_build_object('account_username', 'tt_a'), pg_temp.tiktok_expected_content(v_post));
   v_row_id := (v_result ->> 'platform_post_id')::uuid;
 
@@ -837,7 +868,7 @@ DECLARE
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   DELETE FROM public.platform_posts WHERE post_id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-late',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-late',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   v_row_id := (v_result ->> 'platform_post_id')::uuid;
 
@@ -863,7 +894,7 @@ DECLARE
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   DELETE FROM public.platform_posts WHERE post_id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-edited',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-edited',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   v_row_id := (v_result ->> 'platform_post_id')::uuid;
 
@@ -891,7 +922,7 @@ BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   DELETE FROM public.platform_posts WHERE post_id = v_post;
   UPDATE public.posts SET caption = 'failed parent' WHERE id = v_post;
-  v_result := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-failed-parent',
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-failed-parent',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   v_row_id := (v_result ->> 'platform_post_id')::uuid;
 
@@ -967,7 +998,7 @@ BEGIN
     'F1 the attempt scope is enrolled before the provider call';
 
   -- The worker registers the TikTok attempt and dies before the first byte.
-  v_recorded := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-fanout',
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-fanout',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
   ASSERT (v_recorded ->> 'recorded') = 'true', 'F1 the attempt row is recorded';
   v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
@@ -1048,7 +1079,7 @@ BEGIN
   VALUES (v_post, v_fb, 'facebook', 'success', 'fb-1')
   RETURNING id INTO v_fb_row;
 
-  v_recorded := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-fanout2',
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-fanout2',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
   v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
 
@@ -1067,9 +1098,8 @@ BEGIN
     'F7 exactly one final notification is readied';
 END $$;
 
--- F9: the RESTORE the worker performs at the end of its run. A restored
--- parent is back in `processing` and its candidate is gone, so the recovery
--- refuses it and no second notification can ever be readied.
+-- F9: the RESTORE the worker performs at the end of its run. A restore of the
+-- SAME attempt must neither lose a pending notice nor reset a consumed one.
 DO $$
 DECLARE
   v_post uuid := '7c000012-0000-4000-8000-000000000012';
@@ -1091,21 +1121,60 @@ BEGIN
     format('F9 the worker restores the rolled-up parent (got %s)', v_restored);
   ASSERT (SELECT status FROM public.posts WHERE id = v_post) = 'processing',
     'F9 the parent is processing again';
+  ASSERT (SELECT metadata ? 'legacy_notification_candidate' FROM public.posts WHERE id = v_post),
+    'F9 the restore of the same attempt keeps the pending notice';
 
   v_settled := public.settle_tiktok_publish_attempt(v_row_id, 'publish-fanout2', v_acct, 'success');
   ASSERT (v_settled ->> 'reason') = 'already_terminal',
     'F9 the restored parent never settles the same row twice';
 
   v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
-  ASSERT (v_recovery ->> 'reason') = 'no_candidate',
-    format('F9 a restored parent without a candidate is refused (got %s)', v_recovery);
+  ASSERT (v_recovery ->> 'reason') = 'reclosed',
+    format('F9 the frozen scope is closed again (got %s)', v_recovery);
+  ASSERT (SELECT status FROM public.posts WHERE id = v_post) = 'completed',
+    'F9 the parent reaches its finite outcome again';
+
+  v_claim := public.claim_legacy_notification_candidate(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT (v_claim ->> 'claimed') = 'true',
+    'F9 the pending notice survived the restore and is claimable';
+  v_claim := public.claim_legacy_notification_candidate(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT (v_claim ->> 'claimed') = 'false',
+    'F9 the notice is delivered exactly once';
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 2,
+    'F9 the restore wrote no row';
+END $$;
+
+-- F10: a restore of a post whose notice was ALREADY delivered must not reset it.
+DO $$
+DECLARE
+  v_post uuid := '7c000011-0000-4000-8000-000000000011';
+  v_started timestamptz;
+  v_row_id uuid;
+  v_restored jsonb;
+  v_recovery jsonb;
+  v_claim jsonb;
+BEGIN
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  SELECT id INTO v_row_id FROM public.platform_posts
+   WHERE post_id = v_post AND platform = 'tiktok';
+
+  v_restored := public.restore_legacy_pending_post(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post), false);
+  ASSERT (v_restored ->> 'restored') = 'true',
+    format('F10 the consumed post is restored (got %s)', v_restored);
+  ASSERT coalesce((SELECT metadata #>> '{legacy_notification_candidate,consumed}' FROM public.posts WHERE id = v_post), 'false') = 'true',
+    'F10 the consumed marker survives the restore';
+
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
+  ASSERT (v_recovery ->> 'reason') = 'candidate_already_consumed',
+    format('F10 a consumed candidate is refused (got %s)', v_recovery);
 
   v_claim := public.claim_legacy_notification_candidate(
     v_post, v_started, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_claim ->> 'claimed') = 'false',
-    'F9 no second final notification can be claimed';
-  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 2,
-    'F9 the restore wrote no row';
+    'F10 the restore never resets an already delivered notice';
 END $$;
 
 DO $$
@@ -1116,17 +1185,19 @@ DECLARE
   v_started timestamptz;
   v_recorded jsonb;
   v_recovery jsonb;
+  v_row_id uuid;
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   PERFORM public.enroll_post_notification_recovery(
     v_post, v_started, pg_temp.tiktok_expected_content(v_post),
     ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
-  v_recorded := public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-fanout3',
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-fanout3',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
 
   -- The parent is CANCELLED: the owner stopped the post.
   UPDATE public.posts SET status = 'failed' WHERE id = v_post;
-  v_recovery := public.recover_tiktok_publish_fanout(v_post);
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
   ASSERT (v_recovery ->> 'reason') = 'parent_not_processing',
     'F8 a cancelled parent is never recovered';
   ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 1,
@@ -1140,23 +1211,26 @@ DECLARE
   v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
   v_started timestamptz;
   v_recovery jsonb;
+  v_recorded jsonb;
+  v_row_id uuid;
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   PERFORM public.enroll_post_notification_recovery(
     v_post, v_started, pg_temp.tiktok_expected_content(v_post),
     ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
-  PERFORM public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-fanout4',
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-fanout4',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
 
   -- The owner EDITS the post: the content fence refuses the recovery.
   UPDATE public.posts SET caption = 'edited while the worker was dead' WHERE id = v_post;
-  v_recovery := public.recover_tiktok_publish_fanout(v_post);
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
   ASSERT (v_recovery ->> 'reason') = 'content_changed',
     'F8 an edited parent is never recovered';
 
   -- A REPLACED attempt owns the parent now.
   UPDATE public.posts SET caption = 'fanout four', processing_started_at = now() WHERE id = v_post;
-  v_recovery := public.recover_tiktok_publish_fanout(v_post);
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
   ASSERT (v_recovery ->> 'reason') = 'stale_attempt',
     'F8 a replaced parent is never recovered';
 END $$;
@@ -1168,13 +1242,16 @@ DECLARE
   v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
   v_started timestamptz;
   v_recovery jsonb;
+  v_recorded jsonb;
+  v_row_id uuid;
 BEGIN
   SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
   PERFORM public.enroll_post_notification_recovery(
     v_post, v_started, pg_temp.tiktok_expected_content(v_post),
     ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
-  PERFORM public.record_tiktok_publish_attempt(v_post, v_acct, v_started, 'publish-fanout5',
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-fanout5',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
 
   -- A destination that still holds a PENDING row of ANOTHER attempt is not
   -- this attempt's business: the scope is refused, not frozen. The row is
@@ -1182,7 +1259,7 @@ BEGIN
   INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, created_at)
   VALUES (v_post, v_fb, 'facebook', 'pending', 'fb-foreign', now() - interval '2 hours');
 
-  v_recovery := public.recover_tiktok_publish_fanout(v_post);
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
   ASSERT (v_recovery ->> 'reason') = 'foreign_attempt_pending',
     'F8 a destination that another attempt still owns is refused';
   ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 2,
@@ -1212,7 +1289,7 @@ BEGIN
      '7f100001-0000-4000-8000-000000000001', v_post, 'now', 'UTC',
      jsonb_build_object('caption', 'review one'), now(), 'publishing');
 
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     v_submission, v_post, v_acct, v_started, 'publish-review',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
 
@@ -1225,7 +1302,7 @@ BEGIN
     'V1 the attempt row carries the same publish id';
 
   -- V2: a lost acknowledgement replays onto the same row and the same submission.
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     v_submission, v_post, v_acct, v_started, 'publish-review',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'replay' AND (v_result ->> 'platform_post_id')::uuid = v_row_id,
@@ -1234,7 +1311,7 @@ BEGIN
     'V2 the replay wrote no second row';
 
   -- V3: a DIFFERENT publish id for the same submission is refused.
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     v_submission, v_post, v_acct, v_started, 'publish-review-other',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'submission_publish_id_conflict',
@@ -1245,7 +1322,7 @@ BEGIN
   -- V4: a submission that names ANOTHER post is an identity fact and raises.
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_review_publish_attempt(
+    PERFORM pg_temp.tiktok_review_record(
       v_submission, '7c000017-0000-4000-8000-000000000017', v_acct, v_started, 'publish-review',
       '{}'::jsonb, pg_temp.tiktok_expected_content('7c000017-0000-4000-8000-000000000017'));
   EXCEPTION WHEN foreign_key_violation THEN v_refused := true; END;
@@ -1277,7 +1354,7 @@ BEGIN
      jsonb_build_object('caption', 'review two'), now(), 'publishing');
 
   -- V5: the SUPERSEDED submission of a reopened draft is refused.
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     v_old, v_post, v_acct, v_started, 'publish-stale',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'submission_superseded',
@@ -1289,7 +1366,7 @@ BEGIN
 
   -- V6: a submission that is not dispatching is refused.
   UPDATE public.tiktok_review_submissions SET dispatch_state = 'dispatched' WHERE id = v_new;
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     v_new, v_post, v_acct, v_started, 'publish-not-dispatching',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'submission_not_dispatching',
@@ -1318,7 +1395,7 @@ BEGIN
      jsonb_build_object('caption', 'review three'), now(), 'unknown', 'publish-orphan');
 
   -- V7: a missing submission is a refusal, not an exception.
-  v_result := public.record_tiktok_review_publish_attempt(
+  v_result := pg_temp.tiktok_review_record(
     '7f000009-0000-4000-8000-000000000009', v_post, v_acct, v_started, 'publish-missing',
     '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   ASSERT (v_result ->> 'reason') = 'submission_not_found',
@@ -1327,7 +1404,7 @@ BEGIN
   -- V8: the pairing is an identity fact and raises.
   v_refused := false;
   BEGIN
-    PERFORM public.record_tiktok_review_publish_attempt(
+    PERFORM pg_temp.tiktok_review_record(
       v_submission, v_post, '7b7b7b7b-aaaa-4111-8111-7b7b7b7b7b7b', v_started, 'publish-orphan',
       '{}'::jsonb, pg_temp.tiktok_expected_content(v_post));
   EXCEPTION WHEN foreign_key_violation THEN v_refused := true; END;
@@ -1397,6 +1474,286 @@ BEGIN
     'O5 the orphan of a recorded attempt never writes a second row';
 END $$;
 
+-- W1-W7: an early webhook settles the row, the worker dies before it closes
+-- the fan-out, and the generic sweep runs BEFORE the TikTok cron.
+DO $$
+DECLARE
+  v_post uuid := '7c000019-0000-4000-8000-000000000019';
+  v_acct uuid := '7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a';
+  v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
+  v_started timestamptz;
+  v_recorded jsonb;
+  v_settled jsonb;
+  v_sweep jsonb;
+  v_recovery jsonb;
+  v_claim jsonb;
+  v_row_id uuid;
+BEGIN
+  -- The attempt is 20 minutes old and the worker is treated as still alive.
+  CREATE OR REPLACE FUNCTION public.tiktok_publish_attempt_quiet_after()
+  RETURNS interval LANGUAGE sql IMMUTABLE SET search_path = public, pg_temp
+  AS $quiet$ SELECT interval '1 hour'; $quiet$;
+
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  PERFORM public.enroll_post_notification_recovery(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post),
+    ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-worker-death',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
+
+  -- The early webhook settles the row BEFORE the worker closes the fan-out.
+  v_settled := public.settle_tiktok_publish_attempt(
+    v_row_id, 'publish-worker-death', v_acct, 'success', 'video-worker-death');
+  ASSERT (v_settled ->> 'settled') = 'true', 'W1 the early webhook settles the row';
+  ASSERT (v_settled #>> '{fanout_recovery,reason}') = 'attempt_may_still_be_running',
+    'W1 the fan-out is not closed while the worker may still be writing';
+
+  -- The worker dies. Neither publish claim returns the terminal row.
+  ASSERT (SELECT count(*) FROM public.claim_tiktok_publish_checks(10) c
+            JOIN public.platform_posts pp ON pp.id = c.platform_post_id
+           WHERE pp.post_id = v_post) = 0,
+    'W2 the polling claim does not return a settled row';
+  ASSERT (SELECT count(*) FROM public.claim_tiktok_publish_event_work(10) c
+            JOIN public.platform_posts pp ON pp.id = c.platform_post_id
+           WHERE pp.post_id = v_post) = 0,
+    'W2 the event claim does not return a settled row';
+
+  -- The generic sweep runs BEFORE the TikTok cron.
+  v_sweep := public.sweep_stale_processing_posts(interval '10 seconds');
+  ASSERT (SELECT count(*) FROM public.platform_posts
+           WHERE post_id = v_post AND platform = 'facebook') = 0,
+    'W3 no retryable row is written for the unknown sibling';
+  ASSERT (SELECT status FROM public.posts WHERE id = v_post) = 'processing',
+    'W3 the parent is not closed without its candidate';
+  ASSERT (SELECT metadata ? 'legacy_notification_candidate' FROM public.posts WHERE id = v_post),
+    'W3 the notification candidate survives';
+
+  -- The first cron arrives after twenty minutes: the quiet boundary has passed.
+  CREATE OR REPLACE FUNCTION public.tiktok_publish_attempt_quiet_after()
+  RETURNS interval LANGUAGE sql IMMUTABLE SET search_path = public, pg_temp
+  AS $quiet$ SELECT interval '150 seconds'; $quiet$;
+
+  ASSERT (SELECT count(*) FROM public.claim_tiktok_publish_fanout_work(10) c
+            JOIN public.platform_posts pp ON pp.id = c.platform_post_id
+           WHERE pp.post_id = v_post) = 1,
+    'W4 the fan-out claim hands out the settled row on its own';
+
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
+  ASSERT (v_recovery ->> 'recovered') = 'true',
+    format('W5 the fan-out is recovered (got %s)', v_recovery);
+  ASSERT (SELECT count(*) FROM public.platform_posts
+           WHERE post_id = v_post AND platform = 'facebook'
+             AND status = 'failed'
+             AND response_data ->> 'publish_outcome' = 'uncertain') = 1,
+    'W5 the unknown sibling is closed as non-retryable, never republished';
+  ASSERT (SELECT status FROM public.posts WHERE id = v_post) = 'completed',
+    'W5 the parent rolls up through the closure';
+  ASSERT (SELECT metadata #>> '{legacy_notification_candidate,ready}' FROM public.posts WHERE id = v_post) = 'true',
+    'W5 exactly one final notification is readied';
+
+  v_claim := public.claim_legacy_notification_candidate(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT (v_claim ->> 'claimed') = 'true', 'W6 the notification is claimable';
+  v_claim := public.claim_legacy_notification_candidate(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT (v_claim ->> 'claimed') = 'false', 'W6 the notification is delivered once';
+
+  v_sweep := public.sweep_stale_processing_posts(interval '10 seconds');
+  ASSERT (v_sweep ->> 'rows_failed') = '0', 'W7 the sweep has nothing left to do';
+END $$;
+
+-- W8: a post WITHOUT a durable TikTok attempt keeps today's sweep behaviour.
+DO $$
+DECLARE
+  v_post uuid := '7c000024-0000-4000-8000-000000000024';
+  v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
+  v_sweep jsonb;
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
+  VALUES (v_post, '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['facebook'], 'processing',
+          now() - interval '30 minutes', 'no attempt',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(v_fb)));
+
+  v_sweep := public.sweep_stale_processing_posts(interval '10 seconds');
+  ASSERT (v_sweep ->> 'rows_failed') = '1',
+    format('W8 a post without a durable attempt is swept as before (got %s)', v_sweep);
+  ASSERT (SELECT error_message FROM public.platform_posts WHERE post_id = v_post)
+           = 'Publishing was interrupted before it finished. Safe to retry.',
+    'W8 the retryable message is unchanged for a non-TikTok post';
+END $$;
+
+-- X1-X7: the recovery answers for ONE verified result row.
+DO $$
+DECLARE
+  v_post uuid := '7c000025-0000-4000-8000-000000000025';
+  v_acct uuid := '7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a';
+  v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
+  v_other_acct uuid := '7a7a7a7a-cccc-4111-8111-7a7a7a7a7a7a';
+  v_foreign_acct uuid := '7b7b7b7b-aaaa-4111-8111-7b7b7b7b7b7b';
+  v_started timestamptz;
+  v_recorded jsonb;
+  v_recovery jsonb;
+  v_row_id uuid;
+  v_rows integer;
+BEGIN
+  -- A post of its own, enrolled and recorded exactly as the worker does.
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
+  VALUES (v_post, '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok','facebook'], 'processing',
+          now() - interval '20 minutes', 'result verification',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct, v_fb)));
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  PERFORM public.enroll_post_notification_recovery(
+    v_post, v_started, pg_temp.tiktok_expected_content(v_post), ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
+  v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-verified',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  v_row_id := (v_recorded ->> 'platform_post_id')::uuid;
+  v_rows := (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post);
+
+  -- X1: no result at all.
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, '00000000-0000-4000-8000-000000000099');
+  ASSERT (v_recovery ->> 'reason') = 'result_not_found',
+    format('X1 an absent result is refused (got %s)', v_recovery);
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = v_rows,
+    'X1 the refusal wrote nothing';
+
+  -- X2: no result named at all.
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, NULL);
+  ASSERT (v_recovery ->> 'reason') = 'result_required',
+    'X2 a missing result is refused';
+
+  -- X3: a result of ANOTHER post.
+  v_recovery := public.recover_tiktok_publish_fanout(v_post,
+    (SELECT id FROM public.platform_posts WHERE post_id = '7c000012-0000-4000-8000-000000000012' AND platform = 'tiktok'));
+  ASSERT (v_recovery ->> 'reason') = 'result_not_found',
+    'X3 a result of another post is refused';
+
+  -- X4: a result of ANOTHER owner.
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, response_data)
+  VALUES (v_post, v_foreign_acct, 'tiktok', 'pending', 'publish-foreign-owner',
+          jsonb_build_object('tiktok_publish_id', 'publish-foreign-owner',
+                             'tiktok_attempt', jsonb_build_object('version', 3)));
+  v_recovery := public.recover_tiktok_publish_fanout(v_post,
+    (SELECT id FROM public.platform_posts WHERE post_id = v_post AND platform_post_id = 'publish-foreign-owner'));
+  ASSERT (v_recovery ->> 'reason') = 'result_foreign',
+    format('X4 a result of another owner is refused (got %s)', v_recovery);
+
+  -- X5: a result of ANOTHER attempt.
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, response_data)
+  VALUES (v_post, v_acct, 'tiktok', 'pending', 'publish-stale',
+          jsonb_build_object('tiktok_publish_id', 'publish-stale',
+                             'tiktok_attempt', jsonb_build_object(
+                               'version', 3,
+                               'attempt_started_at', now() - interval '3 hours')));
+  v_recovery := public.recover_tiktok_publish_fanout(v_post,
+    (SELECT id FROM public.platform_posts WHERE post_id = v_post AND platform_post_id = 'publish-stale'));
+  ASSERT (v_recovery ->> 'reason') = 'result_stale',
+    format('X5 a result of another attempt is refused (got %s)', v_recovery);
+
+  -- X6: a result whose account is outside the enrolled scope.
+  INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, response_data)
+  VALUES (v_post, v_other_acct, 'tiktok', 'pending', 'publish-out-of-scope',
+          jsonb_build_object('tiktok_publish_id', 'publish-out-of-scope',
+                             'tiktok_attempt', jsonb_build_object(
+                               'version', 3,
+                               'attempt_started_at', v_started,
+                               'content_hash', (SELECT response_data #>> '{tiktok_attempt,content_hash}'
+                                                  FROM public.platform_posts WHERE id = v_row_id))));
+  v_recovery := public.recover_tiktok_publish_fanout(v_post,
+    (SELECT id FROM public.platform_posts WHERE post_id = v_post AND platform_post_id = 'publish-out-of-scope'));
+  ASSERT (v_recovery ->> 'reason') = 'result_out_of_scope',
+    format('X6 a result outside the enrolled scope is refused (got %s)', v_recovery);
+
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post AND platform = 'facebook') = 0,
+    'X1-X6 no refusal terminalised the unknown sibling';
+
+  -- X7: the verified result still recovers.
+  v_recovery := public.recover_tiktok_publish_fanout(v_post, v_row_id);
+  ASSERT (v_recovery ->> 'recovered') = 'true',
+    format('X7 the verified result still recovers (got %s)', v_recovery);
+END $$;
+
+-- S1-S6: the intended scope comes from the database.
+DO $$
+DECLARE
+  v_acct uuid := '7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a';
+  v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
+  v_post uuid;
+  v_started timestamptz;
+  v_result jsonb;
+BEGIN
+  -- The posts of this block are created HERE, after the sweep cases above: a
+  -- sweep that ran while they existed would settle them before their own case.
+  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata) VALUES
+    ('7c000020-0000-4000-8000-000000000020', '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok'], 'processing',
+     now() - interval '1 minute', 'scope one',
+     jsonb_build_object('selected_account_ids', jsonb_build_array(v_fb))),
+    ('7c000021-0000-4000-8000-000000000021', '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok'], 'processing',
+     now() - interval '1 minute', 'scope two', '{}'::jsonb),
+    ('7c000022-0000-4000-8000-000000000022', '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok'], 'processing',
+     now() - interval '1 minute', 'scope three',
+     jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct))),
+    ('7c000023-0000-4000-8000-000000000023', '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok'], 'processing',
+     now() - interval '1 minute', 'scope four',
+     jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct)));
+
+  -- S1: the post selects ONLY the Facebook account and no enrolment exists.
+  v_post := '7c000020-0000-4000-8000-000000000020';
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-not-selected',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+  ASSERT (v_result ->> 'recorded') = 'false' AND (v_result ->> 'reason') = 'target_scope_mismatch',
+    format('S1 an account the post never selected is refused (got %s)', v_result);
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 0,
+    'S1 the refusal wrote nothing';
+
+  -- S2: no selection and no enrolment - the caller is not an authority.
+  v_post := '7c000021-0000-4000-8000-000000000021';
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-unverifiable',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct]);
+  ASSERT (v_result ->> 'reason') = 'target_scope_unverifiable',
+    format('S2 an unverifiable scope is refused (got %s)', v_result);
+
+  -- S3: a selection that holds NULL or a value that is not a uuid.
+  v_post := '7c000022-0000-4000-8000-000000000022';
+  UPDATE public.posts
+     SET metadata = jsonb_build_object('selected_account_ids',
+           jsonb_build_array(v_acct::text, jsonb_typeof('null'::jsonb)))
+   WHERE id = v_post;
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-invalid-scope',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct]);
+  ASSERT (v_result ->> 'reason') = 'target_scope_invalid',
+    format('S3 a malformed selection is refused (got %s)', v_result);
+
+  -- S4: the caller names no identity.
+  v_post := '7c000023-0000-4000-8000-000000000023';
+  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
+  v_result := public.record_tiktok_publish_attempt(
+    v_post, v_acct, v_started, 'publish-no-identity', '{}'::jsonb,
+    pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct], NULL);
+  ASSERT (v_result ->> 'reason') = 'account_identity_unverified',
+    format('S4 a caller that names no identity is refused (got %s)', v_result);
+
+  -- S5: the account carries no TikTok identity.
+  UPDATE public.social_accounts SET platform_user_id = '', is_active = true
+   WHERE id = '7a7a7a7a-cccc-4111-8111-7a7a7a7a7a7a';
+  v_result := public.record_tiktok_publish_attempt(
+    v_post, '7a7a7a7a-cccc-4111-8111-7a7a7a7a7a7a', v_started, 'publish-no-account-identity',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct], 'tt-a');
+  ASSERT (v_result ->> 'reason') = 'account_identity_missing',
+    format('S5 an account without a TikTok identity is refused (got %s)', v_result);
+  UPDATE public.social_accounts SET platform_user_id = 'tt-a-off', is_active = false
+   WHERE id = '7a7a7a7a-cccc-4111-8111-7a7a7a7a7a7a';
+
+  -- S6: the legitimate flow still records.
+  v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-legitimate',
+    '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct]);
+  ASSERT (v_result ->> 'recorded') = 'true',
+    format('S6 a selected account still records (got %s)', v_result);
+END $$;
+
 -- G1-G4: the grant surface and the function shape.
 DO $$
 DECLARE
@@ -1405,7 +1762,9 @@ DECLARE
     'public.record_tiktok_review_publish_attempt(uuid, uuid, uuid, timestamptz, text, jsonb, jsonb, text, uuid[], text)',
     'public.claim_tiktok_publish_checks(integer, interval)',
     'public.claim_tiktok_publish_event_work(integer, interval)',
-    'public.reschedule_tiktok_publish_check(uuid, uuid, timestamptz, text)',
+    'public.claim_tiktok_publish_fanout_work(integer, interval)',
+    'public.release_tiktok_publish_fanout_claim(uuid, uuid)',
+    'public.reschedule_tiktok_publish_check(uuid, uuid, timestamptz, text, boolean)',
     'public.reschedule_tiktok_publish_event_check(uuid, uuid, timestamptz, text)',
     'public.stop_tiktok_publish_polling(uuid, uuid, text)',
     'public.settle_tiktok_publish_attempt(uuid, text, uuid, text, text, text, text, jsonb, uuid)',
@@ -1441,7 +1800,9 @@ BEGIN
              'public.record_tiktok_review_publish_attempt(uuid, uuid, uuid, timestamptz, text, jsonb, jsonb, text, uuid[], text)'::regprocedure,
              'public.claim_tiktok_publish_checks(integer, interval)'::regprocedure,
              'public.claim_tiktok_publish_event_work(integer, interval)'::regprocedure,
-             'public.reschedule_tiktok_publish_check(uuid, uuid, timestamptz, text)'::regprocedure,
+             'public.claim_tiktok_publish_fanout_work(integer, interval)'::regprocedure,
+             'public.release_tiktok_publish_fanout_claim(uuid, uuid)'::regprocedure,
+             'public.reschedule_tiktok_publish_check(uuid, uuid, timestamptz, text, boolean)'::regprocedure,
              'public.reschedule_tiktok_publish_event_check(uuid, uuid, timestamptz, text)'::regprocedure,
              'public.stop_tiktok_publish_polling(uuid, uuid, text)'::regprocedure,
              'public.settle_tiktok_publish_attempt(uuid, text, uuid, text, text, text, text, jsonb, uuid)'::regprocedure,

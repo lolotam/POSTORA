@@ -1,24 +1,29 @@
 # TikTok publish-attempt recovery (PR A settler)
 
-The migrations `supabase/migrations/20261216120000_tiktok_publish_attempts.sql` and
-`supabase/migrations/20261216130000_tiktok_publish_attempt_contract.sql` add the
-durable publish attempt, its admission contract and the settlement of that attempt.
-PR A ships the **settler**: the SQL, the recovery pass in
+The migrations `supabase/migrations/20261216120000_tiktok_publish_attempts.sql`,
+`20261216130000_tiktok_publish_attempt_contract.sql` and
+`20261216140000_tiktok_publish_fanout_recovery.sql` add the durable publish attempt,
+its admission contract, the settlement of that attempt and the fan-out a dead worker
+leaves behind. PR A ships the **settler**: the SQL, the recovery pass in
 `reconcile-deferred-publishes`, and the settlement consumers. Nothing writes a
 `tiktok_attempt` until the producer (PR B) deploys, so the pass is dormant until then.
 
 ## What the pass does, every minute
 
 `reconcile-deferred-publishes` runs the pass after its deferred resumes and its sweep.
-It claims **two** kinds of work, both bounded and both lease-guarded:
+It claims **three** kinds of work, all bounded and all lease-guarded:
 
 - the **polling claim** (`claim_tiktok_publish_checks`): the rows a status query may
   be spent on;
 - the **event claim** (`claim_tiktok_publish_event_work`): the rows the polling claim
   cannot take — a row whose horizon has passed, a row whose token answered invalid, a
-  row whose account was re-bound to another TikTok identity. Those rows are drained
-  with **no provider call at all**, so a late saved event and the horizon stay
-  reachable exactly where polling is not.
+  row whose account was re-bound. Those rows are drained with **no provider call at
+  all**, so a late saved event and the horizon stay reachable exactly where polling is
+  not;
+- the **fan-out claim** (`claim_tiktok_publish_fanout_work`): the posts whose fan-out a
+  dead worker never closed, **including a row an early webhook already settled** —
+  that row is invisible to both other claims. It makes no provider call and needs no
+  token, so a failing or unreachable provider cannot starve it.
 
 For each claimed row it:
 
@@ -30,21 +35,24 @@ For each claimed row it:
 3. reads the account token; a missing token is an observation, never an outcome;
 4. reserves one slot of the shared per-token budget (`reserve_tiktok_status_query`,
    **30** status queries per minute, capped at 30 whatever the caller asks for, counted
-   across the worker, the review refresh and this pass);
+   across the worker, the review refresh and this pass). An exhausted budget and a
+   missing token stop the row **before** the provider call and are handed back without
+   counting a check, so they can never reopen a token that answered invalid;
 5. reads the status endpoint through the existing `fetchPublishStatus`;
 6. settles **only** on `PUBLISH_COMPLETE` or `FAILED`, through
-   `settle_tiktok_publish_attempt`, under its own lease.
+   `settle_tiktok_publish_attempt`, under its own lease. An already-terminal row
+   answers with the **stored winner** whatever the caller's lease says.
 
 Everything else reschedules with a bounded, jittered backoff (1, 2, 5, 15, 30 minutes).
+A row whose drain **throws** is handed back on the event clock, or — past the horizon —
+the polling is stopped and an alert is written: a failing row can neither sit at the
+head of the claim for ever nor be polled for ever.
 
 Past the 24-hour horizon the pass does **not** invent a failure: it records
 `polling_stopped_at`, writes an error row to `system_logs` and leaves the row
 `pending`, which keeps the destination retry-blocked
 (`post_retry_block_reason` → `publish_in_flight`). A late signed webhook still settles
 the same attempt.
-
-Every row the pass touches also asks for the fan-out recovery below; that call makes
-no provider call and never republishes.
 
 ## The fan-out a worker never closed (D7)
 
@@ -55,6 +63,11 @@ settlement and the closure. It:
 
 - takes the **parent lock first** and refuses a cancelled, edited or replaced parent
   (`parent_not_processing`, `content_changed`, `stale_attempt`);
+- **verifies the result row it answers for**: the row has to be a durable TikTok result
+  of the same post, of the live owner, of the attempt the candidate enrolled and of the
+  same content and target scope (`result_not_found`, `result_not_durable`,
+  `result_foreign`, `result_stale`, `result_content_mismatch`, `result_out_of_scope`).
+  A row it cannot verify closes nothing;
 - waits until the worker of the attempt cannot write any more
   (`tiktok_publish_attempt_quiet_after()`, 150 s, mirroring `WORKER_LIFETIME_MS`);
 - reads the **original scope** from the enrolled candidate and the rows the attempt
@@ -62,9 +75,21 @@ settlement and the closure. It:
   stable non-retryable marker of `partner_close_ambiguous_destination` — nothing is
   republished and nothing is guessed;
 - refuses a destination that still holds a pending row of **another** attempt
-  (`foreign_attempt_pending`);
+  (`foreign_attempt_pending`) or an **existing provider session**
+  (`active_provider_session`);
 - readies the enrolled candidate **exactly once**, so the existing notification claim
-  delivers one final notice and never a second one.
+  delivers one final notice and never a second one. A fan-out that was already closed
+  and whose parent was put back into `processing` by a restore of the same attempt is
+  closed again from its frozen scope, so a pending notice is neither lost nor reset.
+
+### The generic sweep never offers a retry for these attempts
+
+`sweep_stale_processing_posts` hands a post that owns a durable TikTok attempt of its
+**current** attempt to the recovery above and leaves it alone. It writes no "Safe to
+retry" row for a destination whose outcome is unknown, and it does not close the parent
+without the notification candidate. The sweep runs **before** the TikTok cron, so this
+is the path that has to be right when the cron is late, backed up, failing or racing.
+Every other post keeps today's behaviour exactly.
 
 ## The admission contract (what PR B must send)
 
@@ -76,21 +101,42 @@ it under the parent lock:
 |---|---|
 | `p_expected_content` | the canonical snapshot (same shape `close_post_fanout` builds) |
 | `p_expected_content_hash` | or its md5 digest — at least one of the two is required |
-| `p_expected_target_account_ids` | the intended target scope of this attempt |
-| `p_expected_account_platform_user_id` | the TikTok identity validated before init |
+| `p_expected_target_account_ids` | the scope the worker believed it had; it may only AGREE with the database |
+| `p_expected_account_platform_user_id` | the TikTok identity validated before init — **required** |
+
+The **intended scope is read from the database**: the durable scope the enrolment wrote
+for this attempt, otherwise `posts.metadata.selected_account_ids`, otherwise the attempt
+is refused (`target_scope_unverifiable`). An array that holds NULL or a value that is
+not a uuid is refused (`target_scope_invalid`), an account outside the scope is refused
+(`target_scope_mismatch`), and a caller that names no identity is refused
+(`account_identity_unverified`).
 
 Refusals, all of which write nothing and allow no upload: `attempt_changed`,
 `content_unverified`, `content_changed` (caption, ordered media, normalised platform
-settings), `target_not_intended`, `target_scope_mismatch`, `account_inactive`,
-`account_binding_changed`, `ambiguous_attempt`, `attempt_open`, `already_published`,
-`outcome_protected`. A pairing refusal (foreign account, non-TikTok account) raises
-`foreign_key_violation`.
+settings), `target_not_intended`, `target_scope_unverifiable`, `target_scope_invalid`,
+`target_scope_mismatch`, `account_inactive`, `account_identity_missing`,
+`account_identity_unverified`, `account_binding_changed`, `ambiguous_attempt`,
+`attempt_open`, `already_published`, `outcome_protected`. A pairing refusal (foreign
+account, non-TikTok account) raises `foreign_key_violation`.
 
 For a **review post** PR B calls `record_tiktok_review_publish_attempt` instead: the
 submission's `provider_publish_id` and the attempt row are written in one transaction
 under the parent lock. `recorded: false` means neither was written; a stale or
 superseded submission is refused (`submission_superseded`,
 `submission_publish_id_conflict`, `submission_not_dispatching`).
+
+## A re-bound account
+
+The attempt freezes the TikTok identity it was admitted with
+(`tiktok_attempt.account_platform_user_id`) and the handle its URL is built from. After
+the account is re-bound:
+
+- a saved webhook event matches the **frozen** open id and settles only that historical
+  result — the newly bound identity never matches it;
+- the claim does not poll the row (`account_platform_user_id` fence) and the review
+  refresh refuses to poll it (`IDENTITY_CHANGED`);
+- the URL of the historical result is built from the frozen handle, never from the
+  identity the account carries now.
 
 ## Reading `tiktok_attempt`
 
@@ -99,12 +145,14 @@ superseded submission is refused (`submission_superseded`,
 | Key | Meaning |
 |---|---|
 | `attempt_started_at` | the `posts.processing_started_at` of the claim that recorded it |
-| `content_hash` | md5 of the canonical content; no caption is stored |
-| `target_account_ids`, `account_platform_user_id` | the binding the attempt was admitted with |
+| `content_hash` | md5 of the canonical content (TimeZone=UTC); no caption is stored |
+| `target_account_ids`, `scope_source` | the scope it was admitted with, and where it came from |
+| `account_platform_user_id`, `account_platform_username` | the frozen identity and handle |
 | `next_check_at` / `give_up_at` | the polling schedule and the 24-hour horizon |
-| `claimed_until` / `lease_token` | the lease; every write is a compare-and-set on a **live** lease |
+| `claimed_until` / `lease_token` | the polling lease; every write is a compare-and-set on a **live** lease |
 | `checks`, `last_check_at`, `last_observation` | what the polling saw, e.g. `unavailable:TOKEN_INVALID` |
 | `next_event_check_at`, `event_checks`, `last_event_check_at`, `last_event_observation` | the event clock |
+| `fanout_claimed_until`, `fanout_lease_token` | the fan-out lease, separate from the polling one |
 | `polling_stopped_at` | set when the horizon passed; the row stays pending |
 | `settled_at`, `settled_status`, `settled_parent_current` | written by the settlement |
 
@@ -129,17 +177,57 @@ SELECT id, metadata #>> '{legacy_notification_candidate,fanout_state}' AS fanout
    AND metadata #>> '{legacy_notification_candidate,fanout_closed}' IS DISTINCT FROM 'true';
 ```
 
+## Read-only preflight: legacy ambiguous pending rows
+
+Before any operator decision about draining the legacy rows, these aggregates are
+**read-only** and change nothing. Run them against a read replica if one exists.
+
+```sql
+-- 1. how many legacy pending TikTok rows exist at all, and how old they are
+SELECT count(*) AS legacy_pending_rows,
+       count(*) FILTER (WHERE created_at < now() - interval '24 hours') AS older_than_24h,
+       min(created_at) AS oldest
+  FROM public.platform_posts
+ WHERE platform = 'tiktok'
+   AND status = 'pending'
+   AND NOT (response_data ? 'tiktok_attempt');
+
+-- 2. how many of them carry a saved, unapplied webhook event
+SELECT count(DISTINCT pp.id) AS legacy_rows_with_saved_events
+  FROM public.platform_posts pp
+  JOIN public.tiktok_webhook_events e
+    ON e.publish_id = pp.response_data ->> 'tiktok_publish_id'
+   AND e.applied_at IS NULL
+ WHERE pp.platform = 'tiktok'
+   AND pp.status = 'pending'
+   AND NOT (pp.response_data ? 'tiktok_attempt');
+
+-- 3. how many posts would be touched, by status
+SELECT p.status, count(DISTINCT p.id) AS posts
+  FROM public.posts p
+  JOIN public.platform_posts pp ON pp.post_id = p.id
+ WHERE pp.platform = 'tiktok'
+   AND pp.status = 'pending'
+   AND NOT (pp.response_data ? 'tiktok_attempt')
+ GROUP BY p.status
+ ORDER BY p.status;
+```
+
+Draining those rows is a separate, operator-run decision. Nothing in PR A adopts them.
+
 ## Pausing it
 
 There is no rollout key by design. To stop the pass without a deploy, remove the
 `recoverTikTokPublishes` port from `createReconcilePorts` and redeploy
 `reconcile-deferred-publishes`; the leases then expire by themselves and the rows stay
-pending. Rolling the functions back keeps settlement intact: the webhook and the status
-reader still match `response_data->>'tiktok_publish_id'`.
+pending. The sweep keeps delegating to the SQL recovery, which is why the pause is a
+decision and not a safety mechanism. Rolling the functions back keeps settlement
+intact: the webhook and the status reader still match
+`response_data->>'tiktok_publish_id'`.
 
 ## Legacy rows
 
 Pending TikTok rows written before the producer deployed carry no `tiktok_attempt` and
-are **never** claimed — not by the polling claim and not by the event claim. They still
-settle from the webhook exactly as before. Draining them is a separate, operator-run
-decision.
+are **never** claimed — not by the polling claim, not by the event claim and not by the
+fan-out claim. They still settle from the webhook exactly as before.
+

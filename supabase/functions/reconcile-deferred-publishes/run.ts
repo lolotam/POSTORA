@@ -183,10 +183,12 @@ export async function runReconcile(ports: ReconcilePorts, limit = RESUMES_PER_RU
   };
 
   // A quiet minute leaves no row; anything that happened, or went wrong, does.
-  // Event work counts: a pass that only replayed a saved event or stopped a
-  // polling still did something an operator has to be able to see.
+  // Event work and fan-out work count: a pass that only replayed a saved event,
+  // recovered a fan-out or stopped a polling still did something an operator
+  // has to be able to see.
   const recoveryHappened = tiktokRecovery !== null &&
     (tiktokRecovery.claimed > 0 || tiktokRecovery.event_work > 0 ||
+      tiktokRecovery.fanout_work > 0 || tiktokRecovery.fanout_recovered > 0 ||
       tiktokRecovery.refused > 0 || tiktokRecovery.errors > 0);
 
   // A quiet minute leaves no row; anything that happened, or went wrong, does.
