@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { createElement, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 
 /** IntersectionObserver-driven fade+lift on scroll (no JS animation libs). */
 export function Reveal({
@@ -13,10 +14,14 @@ export function Reveal({
   className?: string;
   as?: keyof JSX.IntrinsicElements;
 }) {
+  const instant = useShellInstantMotion();
   const ref = useRef<HTMLElement | null>(null);
   const [inView, setInView] = useState(false);
 
   useEffect(() => {
+    // Inside the Dashboard shell nothing waits for an observer callback or a stagger delay,
+    // so no observer is created at all.
+    if (instant) return;
     const el = ref.current;
     if (!el) return;
     if (typeof IntersectionObserver === "undefined") {
@@ -37,22 +42,17 @@ export function Reveal({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, []);
+  }, [instant]);
 
-  const Comp = Tag as any;
-  return (
-    <Comp
-      ref={ref as any}
-      style={{ transitionDelay: `${delay}ms` }}
-      className={cn(
-        "transition-all duration-700 ease-out will-change-transform",
-        inView ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6",
-        className,
-      )}
-    >
-      {children}
-    </Comp>
-  );
+  return createElement(Tag, {
+    ref,
+    style: instant ? undefined : { transitionDelay: `${delay}ms` },
+    className: cn(
+      !instant && "transition-all duration-700 ease-out will-change-transform motion-reduce:transition-none motion-reduce:opacity-100 motion-reduce:translate-y-0",
+      instant || inView ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6",
+      className,
+    ),
+  }, children);
 }
 
 export default Reveal;

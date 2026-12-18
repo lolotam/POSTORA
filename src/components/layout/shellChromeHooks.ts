@@ -201,7 +201,12 @@ export function useRegisterShellNavigationGuard(
   }, [setNavigationGuard, navigationGuardRef, pathname, isDirty, requestDiscard]);
 }
 
-function isModifiedClick(event: MouseEvent): boolean {
+/**
+ * A click the router must not treat as an in-app navigation: already cancelled, middle
+ * button, or a new-tab/window modifier. Callers that show optimistic UI use it to skip
+ * clicks the browser will handle itself.
+ */
+export function isModifiedClick(event: MouseEvent): boolean {
   return (
     event.defaultPrevented ||
     event.button !== 0 ||

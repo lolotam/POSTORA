@@ -7,6 +7,7 @@ import { PageLoader } from "@/components/PageLoader";
 import { PageTransition } from "@/components/PageTransition";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
+import { routeImportLoaders } from "@/components/layout/routePrefetch";
 import { lazyWithRetry } from "@/lib/lazyWithRetry";
 import { Sentry } from "@/lib/sentry";
 
@@ -23,16 +24,18 @@ const Landing = lazyWithRetry(() => import("@/pages/Landing"), "Landing");
 const Auth = lazyWithRetry(() => import("@/pages/Auth"), "Auth");
 const WorkspaceInvite = lazyWithRetry(() => import("@/pages/WorkspaceInvite"), "WorkspaceInvite");
 const ResetPassword = lazyWithRetry(() => import("@/pages/ResetPassword"), "ResetPassword");
-const Dashboard = lazyWithRetry(() => import("@/pages/Dashboard"), "Dashboard");
+// Allowlisted sidebar pages share their loaders with the hover/focus prefetch, so a warmed
+// chunk is the module this route renders.
+const Dashboard = lazyWithRetry(routeImportLoaders["/dashboard"], "Dashboard");
 const Profiles = lazyWithRetry(() => import("@/pages/Profiles"), "Profiles");
 const CreatePost = lazyWithRetry(() => import("@/pages/CreatePost"), "CreatePost");
-const History = lazyWithRetry(() => import("@/pages/History"), "History");
+const History = lazyWithRetry(routeImportLoaders["/history"], "History");
 const Settings = lazyWithRetry(() => import("@/pages/Settings"), "Settings");
 const PinterestCallback = lazyWithRetry(() => import("@/pages/PinterestCallback"), "PinterestCallback");
 const TikTokCallback = lazyWithRetry(() => import("@/pages/TikTokCallback"), "TikTokCallback");
 const MediaLibrary = lazyWithRetry(() => import("@/pages/MediaLibrary"), "MediaLibrary");
-const Analytics = lazyWithRetry(() => import("@/pages/Analytics"), "Analytics");
-const Calendar = lazyWithRetry(() => import("@/pages/Calendar"), "Calendar");
+const Analytics = lazyWithRetry(routeImportLoaders["/analytics"], "Analytics");
+const Calendar = lazyWithRetry(routeImportLoaders["/calendar"], "Calendar");
 const Templates = lazyWithRetry(() => import("@/pages/Templates"), "Templates");
 const Documentation = lazyWithRetry(() => import("@/pages/Documentation"), "Documentation");
 const ApiPlayground = lazyWithRetry(() => import("@/pages/ApiPlayground"), "ApiPlayground");
@@ -69,7 +72,7 @@ const ConnectionHealth = lazyWithRetry(() => import("@/pages/ConnectionHealth"),
 const ApiKeys = lazyWithRetry(() => import("@/pages/ApiKeys"), "ApiKeys");
 const Pricing = lazyWithRetry(() => import("@/pages/Pricing"), "Pricing");
 const Contact = lazyWithRetry(() => import("@/pages/Contact"), "Contact");
-const ScheduledPosts = lazyWithRetry(() => import("@/pages/ScheduledPosts"), "ScheduledPosts");
+const ScheduledPosts = lazyWithRetry(routeImportLoaders["/scheduled"], "ScheduledPosts");
 const WhatsNew = lazyWithRetry(() => import("@/pages/WhatsNew"), "WhatsNew");
 const BlogPostDetail = lazyWithRetry(() => import("@/pages/BlogPostDetail"), "BlogPostDetail");
 const SubscriptionSuccess = lazyWithRetry(() => import("@/pages/SubscriptionSuccess"), "SubscriptionSuccess");

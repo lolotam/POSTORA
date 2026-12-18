@@ -1,6 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { Reveal } from "../Reveal";
+import { ShellInstantMotionProvider } from "../shellMotion";
 
 type Callback = (entries: Array<Partial<IntersectionObserverEntry>>) => void;
 
@@ -42,5 +43,34 @@ describe("Reveal", () => {
     act(() => captured.callback?.([{ isIntersecting: true, intersectionRatio: 0.05 }]));
 
     expect(block.className).toContain("opacity-100");
+  });
+
+  it("keeps the stagger delay and the hidden start state outside the Dashboard shell", () => {
+    const captured = captureObserver();
+    render(<Reveal delay={240}>content</Reveal>);
+    const block = screen.getByText("content");
+
+    expect(captured.callback).toBeDefined();
+    expect(block).toHaveStyle({ transitionDelay: "240ms" });
+    expect(block.className).toContain("opacity-0");
+    // Reduced motion keeps the reveal without the 700ms transition or the hidden start state.
+    expect(block.className).toContain("motion-reduce:transition-none");
+    expect(block.className).toContain("motion-reduce:opacity-100");
+  });
+
+  it("renders revealed with no observer and no delay inside the Dashboard shell", () => {
+    const captured = captureObserver();
+    render(
+      <ShellInstantMotionProvider value>
+        <Reveal delay={240}>content</Reveal>
+      </ShellInstantMotionProvider>,
+    );
+    const block = screen.getByText("content");
+
+    expect(captured.callback).toBeUndefined();
+    expect(block.className).toContain("opacity-100");
+    expect(block.className).not.toContain("opacity-0");
+    expect(block.className).not.toContain("duration-700");
+    expect(block).not.toHaveAttribute("style");
   });
 });

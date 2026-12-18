@@ -30,6 +30,7 @@ import { AppFooter } from "@/components/layout/AppFooter";
 import { BrandSelector } from "@/components/layout/BrandSelector";
 import { RailShell } from "@/components/layout/RailShell";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
+import { ShellInstantMotionProvider } from "@/components/fx/shellMotion";
 import { useShellChromeOptions, useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 import {
   activePlatformOverviewWorkspaceId,
@@ -278,7 +279,11 @@ function DashboardLayoutInner({
 export function DashboardLayout(props: DashboardLayoutProps) {
   return (
     <ShellChromeProvider>
-      <DashboardLayoutInner {...props} />
+      {/* Everything under the shell — panel, rail, and the routed page — renders without
+          the marketing fade/stagger, so a route change paints on commit. */}
+      <ShellInstantMotionProvider value>
+        <DashboardLayoutInner {...props} />
+      </ShellInstantMotionProvider>
     </ShellChromeProvider>
   );
 }
