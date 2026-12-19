@@ -27,7 +27,7 @@ interface StoredPost {
   metadata: Record<string, unknown>;
 }
 
-Deno.test("process-post enrolls full fanout before settling allowlist-dropped TikTok targets and preserves guard-off expectations", async () => {
+Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out closure", async (test) => {
   const previousFetch = globalThis.fetch;
   const previousServe = Deno.serve;
   const environment = new Map(
@@ -83,10 +83,72 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
     post = makePost(overrides);
   }
 
+  const attemptId = "c2000000-0000-4000-8000-000000000041";
+  type VideoScenario = "readFailed" | "lostPut" | "lostAck" | "unknown" | "confirmedDuringRestore" | "success" | "failed";
+  let videoScenario: VideoScenario | undefined;
+
+  async function registerAttempt(request: Request) {
+    const input = await request.json();
+    if (input.p_social_account_id !== TT_ALLOWED || input.p_post_id !== POST ||
+      input.p_expected_processing_started_at !== post.processing_started_at ||
+      input.p_expected_account_platform_user_id !== "tt-allowed" || input.p_publish_id !== "publish-fixture") {
+      return Response.json({ recorded: false, reason: "attempt_changed" });
+    }
+    events.push("register");
+    if (videoScenario === "unknown") throw new TypeError("registration unavailable");
+    if (rows.length) {
+      return Response.json({ recorded: false, reason: "replay", platform_post_id: attemptId, status: "pending" });
+    }
+    rows.push({
+      id: attemptId, post_id: POST, social_account_id: TT_ALLOWED, platform: "tiktok", status: "pending",
+      response_data: { tiktok_publish_id: "publish-fixture", tiktok_attempt: {} },
+    });
+    if (videoScenario === "lostAck") throw new TypeError("response lost after commit");
+    return Response.json({ recorded: true, platform_post_id: attemptId });
+  }
+
+  async function videoRequest(url: URL, request: Request) {
+    const { method } = request;
+    if (url.hostname === "media-fixture.invalid") {
+      return new Response(new Uint8Array(10000), { headers: { "content-type": "video/mp4", "content-length": "10000" } });
+    }
+    if (url.hostname === "upload.invalid") {
+      events.push(method);
+      if (videoScenario === "lostPut") throw new TypeError("final upload response lost");
+      return new Response(null, { status: 201 });
+    }
+    if (url.pathname.endsWith("/creator_info/query/")) {
+      return Response.json({ error: { code: "ok" }, data: {
+        privacy_level_options: ["SELF_ONLY", "PUBLIC_TO_EVERYONE"], creator_username: "fixture", creator_nickname: "Fixture",
+        max_video_post_duration_sec: 600, comment_disabled: false, duet_disabled: false, stitch_disabled: false,
+      } });
+    }
+    if (url.pathname.endsWith("/video/init/")) {
+      const { post_info } = await request.json();
+      if (post_info.privacy_level !== post.metadata.tiktok_privacy_level) {
+        throw new Error("Unexpected TikTok visibility");
+      }
+      events.push("init");
+      return Response.json({ error: { code: "ok" }, data: {
+        publish_id: "publish-fixture", upload_url: "https://upload.invalid/video",
+      } });
+    }
+    if (url.pathname.endsWith("/status/fetch/")) {
+      events.push("poll");
+      if (videoScenario === "success" || videoScenario === "failed") {
+        const data = videoScenario === "success" ? { status: "PUBLISH_COMPLETE" } : { status: "FAILED", fail_reason: "media_check_failed" };
+        return Response.json({ error: { code: "ok" }, data });
+      }
+      return Response.json({ error: { code: "internal_error" } });
+    }
+    throw new Error(`Unexpected video request: ${method} ${url.pathname}`);
+  }
+
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
 
+    if (videoScenario && url.origin !== ORIGIN) return videoRequest(url, request);
     if (url.hostname === "graph.facebook.com") {
       providerCalls++;
       events.push("provider:facebook");
@@ -95,6 +157,45 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
 
     assertEquals(url.origin, ORIGIN, `Unexpected fetch origin ${url.origin}`);
     const table = url.pathname.replace("/rest/v1/", "");
+
+    if (videoScenario) {
+      if (table === "social_accounts") {
+        return Response.json([{
+          id: TT_ALLOWED, user_id: OWNER, platform: "tiktok", platform_user_id: "tt-allowed",
+          platform_username: "fixture", access_token: "fixture-token", is_active: true,
+          auth_provider: "native", account_metadata: {},
+        }]);
+      }
+      if (table === "media_files") {
+        return Response.json([{
+          id: post.media_file_ids[0], user_id: OWNER, file_type: "video", storage_bucket: "openinary",
+          file_path: "https://media-fixture.invalid/test.mp4", mime_type: "video/mp4",
+        }]);
+      }
+      if (table === "media_file_providers" || table === "tiktok_webhook_events") return Response.json([]);
+      if (table === "app_settings" && url.searchParams.get("key") === "eq.cdn_storage") {
+        return Response.json({ value: { read_preference: "openinary", openinary: { serverUrl: "https://media-fixture.invalid" } } });
+      }
+      if (table === "rpc/record_tiktok_publish_attempt") return registerAttempt(request);
+      if (table === "rpc/settle_tiktok_publish_attempt") {
+        const payload = await request.json();
+        events.push(`settle:${payload.p_status}`);
+        if (payload.p_platform_post_id !== attemptId || payload.p_social_account_id !== TT_ALLOWED ||
+          payload.p_publish_id !== "publish-fixture") {
+          return Response.json({ settled: false, reason: "attempt_changed" });
+        }
+        rows[0].status = payload.p_status;
+        rows[0].error_message = payload.p_error_message;
+        return Response.json({ settled: true, status: payload.p_status });
+      }
+      if (table === "rpc/reserve_tiktok_status_query") return Response.json(!events.includes("poll"));
+      if (table === "rpc/restore_legacy_pending_post") {
+        events.push("restore");
+        // Model the webhook committing after the first close and before restore returns.
+        if (videoScenario === "confirmedDuringRestore") rows[0].status = "success";
+        return Response.json({ restored: true, already_processing: true });
+      }
+    }
 
     if (table === "rpc/claim_post_processing") {
       rpcClaimCalls++;
@@ -176,6 +277,10 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
 
     if (table === "platform_posts") {
       if (request.method === "GET") {
+        if (videoScenario === "readFailed" && url.searchParams.get("select") === "id,status,response_data") {
+          events.push("attemptReadTimeout");
+          return Response.json({ code: "57014", message: "statement timeout" }, { status: 500 });
+        }
         const statusFilter = url.searchParams.get("status")?.replace(/^eq\./, "");
         return Response.json(statusFilter ? rows.filter((r) => r.status === statusFilter) : rows);
       }
@@ -236,11 +341,12 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
       cand.authorized_platform_post_ids = closedExactIds;
       const scoped = rows.filter((r) => closedExactIds.includes(String(r.id)));
       const finalStatus = scoped.some((r) => r.status === "success") ? "completed" : "failed";
-      cand.ready = scoped.length === closedExactIds.length && enrolledTargets.every((tid) =>
+      const pending = scoped.some((r) => r.status === "pending");
+      cand.ready = !pending && scoped.length === closedExactIds.length && enrolledTargets.every((tid) =>
         scoped.some((r) => r.social_account_id === tid)
       );
       if (cand.ready) post.status = finalStatus;
-      return Response.json({ closed: cand.ready, ready: cand.ready, status: post.status, authorized_platform_post_ids: closedExactIds });
+      return Response.json({ closed: cand.ready || pending, ready: cand.ready, status: post.status, authorized_platform_post_ids: closedExactIds });
     }
 
     if (table === "rpc/tiktok_detached_results") return Response.json([]);
@@ -352,6 +458,101 @@ Deno.test("process-post enrolls full fanout before settling allowlist-dropped Ti
       ),
       true,
     );
+
+    const invoke = handler;
+    async function publishVideo(scenario: VideoScenario) {
+      videoScenario = scenario;
+      resetPost({
+        platforms: ["tiktok"],
+        media_file_ids: ["d1000000-0000-4000-8000-000000000001"],
+        metadata: {
+          selected_account_ids: [TT_ALLOWED],
+          tiktok_privacy_level: scenario === "success" ? "PUBLIC_TO_EVERYONE" : "SELF_ONLY",
+        },
+      });
+      return invoke(new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
+        body: JSON.stringify({ post_id: POST, expected_scheduled_at: "2026-12-09T12:00:00Z" }),
+      }));
+    }
+
+    for (const outcome of ["success", "failed"] as const) {
+      await test.step(`TikTok ${outcome} settles only the registered row`, async () => {
+        const response = await publishVideo(outcome);
+        const body = await response.json();
+        assertEquals(response.status, 200);
+        assertEquals(events.filter((event) => ["init", "register", "PUT", "poll"].includes(event) || event.startsWith("settle:")),
+          ["init", "register", "PUT", "poll", `settle:${outcome}`]);
+        assertEquals(rows.map((r) => [r.id, r.status]), [[attemptId, outcome]]);
+        assertEquals(closedExactIds, [attemptId]);
+        assertEquals(post.status, outcome === "success" ? "completed" : "failed");
+        assertEquals(body.status, post.status);
+        assertEquals(body.hasFailed, outcome === "failed");
+        assertEquals(body.platform_results[0].status, outcome);
+      });
+    }
+
+    await test.step("an unreadable attempt never creates a new result or a failure notice", async () => {
+      const response = await publishVideo("readFailed");
+      assert(events.includes("attemptReadTimeout"));
+      assert(logs.some((log) => (log.metadata as Record<string, unknown>)?.event === "tiktok_attempt_read_failed"));
+      assert(!events.includes("init"));
+      assert(!events.includes("PUT"));
+      assertEquals(rows, []);
+      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+      assertEquals(post.status, "processing");
+      assertEquals(response.status, 503);
+    });
+
+    await test.step("a lost final PUT response leaves one pending attempt for reconciliation", async () => {
+      const response = await publishVideo("lostPut");
+      const body = await response.json();
+      assertEquals(response.status, 200);
+      assertEquals(events.filter((event) => ["init", "register", "PUT"].includes(event)), ["init", "register", "PUT"]);
+      assertEquals(rows.map((r) => [r.id, r.status]), [[attemptId, "pending"]]);
+      assertEquals(closedExactIds, [attemptId]);
+      assertEquals(post.status, "processing");
+      assertEquals(body.hasFailed, false);
+      assertEquals(body.platform_results[0].status, "pending");
+      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+    });
+
+    await test.step("a lost registration acknowledgement never authorizes an upload on replay", async () => {
+      const response = await publishVideo("lostAck");
+      assertEquals(response.status, 200);
+      assertEquals((await response.json()).hasFailed, false);
+      assertEquals(events.filter((event) => ["init", "register", "PUT", "poll"].includes(event)),
+        ["init", "register", "register"]);
+      assertEquals(rows.map((r) => r.status), ["pending"]);
+      assertEquals(closedExactIds, [attemptId]);
+      assertEquals(post.status, "processing");
+      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+    });
+
+    await test.step("two missing registration responses cannot report a failed publication", async () => {
+      const response = await publishVideo("unknown");
+      const body = await response.json();
+      assertEquals(events.filter((event) => ["init", "register", "PUT", "poll"].includes(event)),
+        ["init", "register", "register"]);
+      assertEquals(rows, []);
+      assertEquals(post.status, "processing");
+      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+      assertEquals(response.status, 503);
+      assert(String(body.error).includes("reconciliation"));
+      assert(body.hasFailed !== true);
+    });
+
+    await test.step("confirmation during restore closes the same TikTok target without another upload", async () => {
+      const response = await publishVideo("confirmedDuringRestore");
+      assertEquals(response.status, 200);
+      assertEquals(events.filter((event) => ["init", "register", "PUT", "poll"].includes(event)),
+        ["init", "register", "PUT", "poll"]);
+      assertEquals(rows.map((r) => r.status), ["success"]);
+      assertEquals(closedExactIds, [attemptId]);
+      assertEquals(post.status, "completed");
+      assertEquals((await response.json()).status, "completed");
+    });
   } finally {
     globalThis.fetch = previousFetch;
     Deno.serve = previousServe;
