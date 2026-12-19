@@ -22,7 +22,7 @@
 --   snapshot, so a waiter that blocked for the lock always counts the day
 --   again and always refuses.
 --
---   Three transition cases were added, because a fixed limit was never the
+--   Four transition cases were added, because a fixed limit was never the
 --   failure that mattered: the rule that decides is the rule in force when the
 --   lock is GRANTED, and the cases below change the rule while the waiter is
 --   blocked.
@@ -114,6 +114,10 @@ END $pqr_suite_lock$;
 -- SCOPE: only rows THIS suite owns.
 --   * the users of the fixtures, their quota rows, their account and their
 --     posts;
+--   * the system_logs rows the suite's own refusals wrote: exactly the
+--     post_admit_retry_targets refusal of the E5 fixture post, matched by
+--     the fixture user and the fixture post id, never by reason or date
+--     alone;
 --   * the helper functions, the sequences and the outcome table;
 --   * the two settings the cases drive are put back to the values the
 --     migration ships, never left in the state of a case.
@@ -153,6 +157,22 @@ BEGIN
 
   DELETE FROM public.social_accounts WHERE id IN (
     'e2000000-0000-4000-8000-000000000001');
+
+  -- The refusal logs the suite's OWN calls wrote. The E5 retry is the only
+  -- call of this suite that can be refused with a log row (case E is
+  -- accepted, and no case calls the claim), so the match carries the fixture
+  -- user, the source and the fixture post id of both retry fixtures: a log
+  -- of a real post, or of a run nobody owns, is never touched.
+  DELETE FROM public.system_logs
+   WHERE source = 'post_admit_retry_targets'
+     AND user_id IN (
+       'e1000000-0000-4000-8000-000000000001',
+       'e1000000-0000-4000-8000-000000000002',
+       'e1000000-0000-4000-8000-000000000003',
+       'e1000000-0000-4000-8000-000000000004')
+     AND (metadata ->> 'post_id') IN (
+       'e3000000-0000-4000-8000-000000000034',
+       'e3000000-0000-4000-8000-000000000036');
 
   DELETE FROM auth.users WHERE id IN (
     'e1000000-0000-4000-8000-000000000001',
@@ -1091,6 +1111,20 @@ VALUES ('e3000000-0000-4000-8000-000000000036',
 ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
 ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
 
+-- The preflight cleanup and case E must have left NO refusal log of this
+-- fixture behind: case E is accepted and writes no refusal, and every run
+-- before this one had its own logs removed. A count above zero here means
+-- the cleanup missed, and the exactly-one assertion of E5g would then
+-- prove nothing.
+DO $pqr_e5_pre$
+BEGIN
+  ASSERT NOT EXISTS (SELECT 1 FROM public.system_logs l
+                      WHERE l.source = 'post_admit_retry_targets'
+                        AND l.metadata ->> 'post_id' = 'e3000000-0000-4000-8000-000000000036'
+                        AND l.metadata ->> 'reason' = 'tiktok_daily_cap'),
+    'E5pre the preflight left no refusal log of the E5 fixture behind';
+END $pqr_e5_pre$;
+
 SELECT extensions.dblink_send_query('quota_race_a',
   'SELECT public.post_quota_race_hold_tiktok_enable_cap(''e5-held'', ''e3000000-0000-4000-8000-000000000037'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_today_noon'::timestamptz) || ')');
 SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
@@ -1135,11 +1169,11 @@ DO $e5$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; v_used integer
     'E5e the refused retry recorded NOTHING, and not ' || v_additions || ' additions';
   ASSERT v_used = 1,
     'E5f the committed day holds exactly the holder''s one reservation, and not ' || v_used;
-  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
-                  WHERE l.source = 'post_admit_retry_targets'
-                    AND l.metadata ->> 'post_id' = 'e3000000-0000-4000-8000-000000000036'
-                    AND l.metadata ->> 'reason' = 'tiktok_daily_cap'),
-    'E5g the refusal of the raised cap is written down';
+  ASSERT (SELECT count(*) = 1 FROM public.system_logs l
+                   WHERE l.source = 'post_admit_retry_targets'
+                     AND l.metadata ->> 'post_id' = 'e3000000-0000-4000-8000-000000000036'
+                     AND l.metadata ->> 'reason' = 'tiktok_daily_cap'),
+    'E5g the refusal of the raised cap is written down EXACTLY ONCE, this run';
 END; $e5$;
 
 -- ---------------------------------------------------------------------------
@@ -1219,6 +1253,25 @@ SELECT extensions.dblink_disconnect('quota_race_b');
 -- THE SHARED CLEANUP, the SAME function the preflight used, so the two can
 -- never drift apart.
 SELECT pg_temp.pqr_cleanup_fixtures();
+
+-- The suite leaves NOTHING behind, its refusal logs included (GR2-002): a
+-- log row left here would accumulate over repeated runs and would make the
+-- exactly-one assertion of E5g lie on the next one.
+DO $pqr_aftercheck$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.system_logs l
+              WHERE l.source = 'post_admit_retry_targets'
+                AND l.user_id IN (
+                  'e1000000-0000-4000-8000-000000000001',
+                  'e1000000-0000-4000-8000-000000000002',
+                  'e1000000-0000-4000-8000-000000000003',
+                  'e1000000-0000-4000-8000-000000000004')
+                AND (l.metadata ->> 'post_id') IN (
+                  'e3000000-0000-4000-8000-000000000034',
+                  'e3000000-0000-4000-8000-000000000036')) THEN
+    RAISE EXCEPTION 'FAIL: the cleanup left a fixture refusal log behind';
+  END IF;
+END $pqr_aftercheck$;
 
 -- RELEASE THE SUITE LOCK (and prove it was held).
 DO $pqr_suite_unlock$

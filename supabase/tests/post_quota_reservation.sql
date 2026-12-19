@@ -2683,7 +2683,10 @@ RESET ROLE;
 --     refused in SQL, with the row untouched and the refusal written down;
 --   * the privileged reassignment: a transfer into a full day of the
 --     destination is refused in SQL with the typed daily error, and the row
---     keeps its owner (GR-002).
+--     keeps its owner (GR-002);
+--   * a quota row that cannot be locked: three misses refuse BOTH functions
+--     with the typed 40001 and leave nothing behind, and the proof is reset
+--     for every user of a multi-owner statement (GR2-001).
 -- ---------------------------------------------------------------------------
 DO $pr11$
 DECLARE
@@ -2698,6 +2701,10 @@ DECLARE
   p_claim uuid := 'd9000000-0000-4000-8000-000000000008';
   p_full  uuid;
   p_move  uuid;
+  u_nl       uuid;
+  acct_nl    uuid;
+  p_nl_admit uuid;
+  p_nl_retry uuid;
   v_result jsonb;
   v_expected timestamptz;
   v_stamp timestamptz;
@@ -2932,6 +2939,133 @@ BEGIN
     'R41 the refused reassignment preserved the owner of the row';
   ASSERT (SELECT user_id = u_rx FROM public.posts WHERE id = p_full),
     'R42 the destination kept the row that filled its day';
+
+  -- -------------------------------------------------------------------------
+  -- A quota row that cannot be locked fails closed (GR2-001).
+  --
+  -- Before the round 2 fix the lock loop proved the lock with FOUND, and a
+  -- FOR loop that exhausts its three attempts ends with FOUND TRUE: true for
+  -- having iterated, not for a row held. Three misses therefore passed the
+  -- check, and BOTH functions admitted on an unlocked read (reproduced: a
+  -- post insert and a retry both accepted with zero quota rows in the
+  -- database). The fix captures the PERFORM's result in v_locked, a flag
+  -- reset for every user and every loop, and refuses with the typed 40001.
+  --
+  -- The miss is simulated WITHOUT concurrency, deterministically: a fixture
+  -- trigger of THIS transaction cancels the quota-row INSERT of one absent
+  -- user, so no row ever materialises and every attempt of every loop
+  -- misses. The trigger is scoped to the fixture's user id alone, and the
+  -- ROLLBACK of the suite removes it with everything else, so nothing
+  -- leaks into the database or into any other statement.
+  -- -------------------------------------------------------------------------
+  u_nl := 'd1000000-0000-4000-8000-000000000011';
+  acct_nl := 'd2000000-0000-4000-8000-000000000014';
+  p_nl_admit := 'd9000000-0000-4000-8000-00000000000d';
+  p_nl_retry := 'd9000000-0000-4000-8000-00000000000e';
+
+  INSERT INTO auth.users (id, email)
+  VALUES (u_nl, 'post-quota-pr11-nolock@example.invalid');
+
+  -- The signup trigger of auth.users creates a quota row of its own. The
+  -- scenario needs an ABSENT row, so it is deleted before the suppressor is
+  -- armed: from then on no path can materialise the row again.
+  DELETE FROM public.user_quotas WHERE user_id = u_nl;
+
+  INSERT INTO public.social_accounts
+    (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+  VALUES (acct_nl, u_nl, 'tiktok', 'tt-pr11b', 'pr11_two', 'fixture-token', true);
+
+  -- The user has NO quota row, so the INSERT of the lock loop is the path a
+  -- concurrent creator of the row loses. The trigger makes it lose forever.
+  EXECUTE 'CREATE FUNCTION pg_temp.pr11_miss_quota_row() RETURNS trigger LANGUAGE plpgsql AS $t$ BEGIN RETURN NULL; END $t$';
+  EXECUTE 'CREATE TRIGGER pr11_miss_quota_row BEFORE INSERT ON public.user_quotas FOR EACH ROW WHEN (new.user_id = ' ||
+          quote_literal(u_nl::text) || '::uuid) EXECUTE FUNCTION pg_temp.pr11_miss_quota_row()';
+
+  -- 1. The ADMISSION of a post: three misses must refuse, never admit.
+  BEGIN
+    INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+    VALUES (p_nl_admit, u_nl, ARRAY['facebook'], 'pending', now());
+    RAISE EXCEPTION 'R43 an un-lockable quota row admitted a post';
+  EXCEPTION
+    WHEN serialization_failure THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
+                              v_message  = MESSAGE_TEXT;
+      ASSERT v_sqlstate = '40001',
+        'R44 the admission refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
+        'R45 the admission refusal names the unavailable lock: ' || v_message;
+  END;
+
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts WHERE id = p_nl_admit),
+    'R46 the refused admission left no post behind';
+
+  -- 2. The RETRY of a failed post: the same three misses, the same refusal,
+  --    and no side effect of the retry at all.
+  --    A failed post never counts, so its own insert above needs no lock.
+  --    The post carries NO TikTok platform and NO reserved account, so the
+  --    classification cannot freeze the retry's account as an ORIGINAL
+  --    destination: the account of the retry is then a NEW candidate, and
+  --    the candidate set is what forces the lock.
+  INSERT INTO public.posts (id, user_id, platforms, status)
+  VALUES (p_nl_retry, u_nl, ARRAY['facebook'], 'failed');
+
+  BEGIN
+    v_result := public.post_admit_retry_targets(p_nl_retry, u_nl, ARRAY[acct_nl]);
+    RAISE EXCEPTION 'R47 an un-lockable quota row admitted a retry: %', v_result;
+  EXCEPTION
+    WHEN serialization_failure THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
+                              v_message  = MESSAGE_TEXT;
+      ASSERT v_sqlstate = '40001',
+        'R48 the retry refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
+        'R49 the retry refusal names the unavailable lock: ' || v_message;
+  END;
+
+  ASSERT (SELECT count(*) = 0 FROM public.post_tiktok_retry_additions
+           WHERE post_id = p_nl_retry),
+    'R50 the refused retry recorded no addition';
+
+  -- 3. The flag is reset for EVERY user. One multi-owner INSERT touches two
+  --    owners: the first (unlimited) takes its lock and passes, the second
+  --    is the un-lockable user. A proof carried over from the first user
+  --    would let the second admit with no lock at all; the fix refuses the
+  --    whole statement instead.
+  BEGIN
+    INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+    SELECT x.id, x.owner, ARRAY['facebook'], 'pending', now()
+      FROM (VALUES
+              ('d9000000-0000-4000-8000-00000000000f'::uuid,
+               'd1000000-0000-4000-8000-000000000002'::uuid),
+              ('d9000000-0000-4000-8000-000000000010'::uuid,
+               u_nl)) AS x(id, owner);
+    RAISE EXCEPTION 'R51 an un-lockable second owner admitted a multi-owner insert';
+  EXCEPTION
+    WHEN serialization_failure THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
+                              v_message  = MESSAGE_TEXT;
+      ASSERT v_sqlstate = '40001',
+        'R52 the multi-owner refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
+        'R53 the multi-owner refusal names the unavailable lock: ' || v_message;
+  END;
+
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts
+                      WHERE id IN ('d9000000-0000-4000-8000-00000000000f',
+                                   'd9000000-0000-4000-8000-000000000010')),
+    'R54 the refused multi-owner insert left neither row behind';
+
+  -- The suppressor is removed before the next section: nothing after this
+  -- block may see a cancelled quota-row insert.
+  EXECUTE 'DROP TRIGGER pr11_miss_quota_row ON public.user_quotas';
+  EXECUTE 'DROP FUNCTION pg_temp.pr11_miss_quota_row()';
+
+  -- The user the suppressor was scoped to was never written, by any path.
+  ASSERT NOT EXISTS (SELECT 1 FROM public.user_quotas WHERE user_id = u_nl),
+    'R55 no path of this block materialised the quota row';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts
+                      WHERE user_id = u_nl AND status IS DISTINCT FROM 'failed'),
+    'R56 no path of this block admitted a post of the user';
 
   -- -------------------------------------------------------------------------
   -- The non-strict claim.

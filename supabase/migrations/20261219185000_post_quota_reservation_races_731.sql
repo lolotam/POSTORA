@@ -251,6 +251,11 @@ DECLARE
   -- timezone and without a setting.
   v_needs_lock boolean;
   v_lock_attempt integer;
+  -- Whether the quota row of THIS user was really locked. It carries the
+  -- result of the lock loop out of the loop: FOUND cannot, because a FOR
+  -- loop that exhausts its attempts leaves FOUND true merely for having
+  -- iterated.
+  v_locked boolean;
   -- The BEFORE side of the statement. It is carried as JSON so that the rest of
   -- the function reads one shape in both cases and never names a transition
   -- table that the trigger it runs under does not have.
@@ -396,15 +401,22 @@ BEGIN
     -- the admission would otherwise run unlocked. The wait is bounded, and a
     -- row that cannot be locked fails the statement instead of admitting on
     -- an unlocked read.
+    --
+    -- The proof is captured in v_locked, and the flag is reset for EVERY
+    -- user: a FOR loop that exhausts its three attempts ends with FOUND true
+    -- (true for having iterated, not for a row held), and a flag carried over
+    -- from an earlier user would let this user admit without a lock.
     -- ---------------------------------------------------------------------
+    v_locked := false;
     FOR v_lock_attempt IN 1..3 LOOP
       INSERT INTO public.user_quotas (user_id) VALUES (v_user.user_id)
       ON CONFLICT (user_id) DO NOTHING;
       PERFORM 1 FROM public.user_quotas WHERE user_id = v_user.user_id FOR UPDATE;
-      EXIT WHEN FOUND;
+      v_locked := FOUND;
+      EXIT WHEN v_locked;
     END LOOP;
 
-    IF NOT FOUND THEN
+    IF NOT v_locked THEN
       RAISE EXCEPTION 'POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.'
         USING ERRCODE = '40001';
     END IF;
@@ -943,6 +955,11 @@ DECLARE
   v_ov_day integer;
   v_ov_month integer;
   v_lock_attempt integer;
+  -- Whether the quota row of the user was really locked. It carries the
+  -- result of the lock loop out of the loop: FOUND cannot, because a FOR
+  -- loop that exhausts its attempts leaves FOUND true merely for having
+  -- iterated.
+  v_locked boolean;
 BEGIN
   SELECT * INTO v_post
     FROM public.posts
@@ -1035,15 +1052,20 @@ BEGIN
   IF v_mode = 'reservation' AND cardinality(v_candidates) > 0 THEN
     -- The lock: the same order as §4.5, the post row first and then the quota
     -- row of the user. The loop proves the row is really held: an INSERT that
-    -- lost to a concurrent insert leaves nothing for the SELECT to lock.
+    -- lost to a concurrent insert leaves nothing for the SELECT to lock. The
+    -- proof is captured in v_locked: a FOR loop that exhausts its three
+    -- attempts ends with FOUND true (true for having iterated, not for a row
+    -- held), so the check below would otherwise pass on every miss.
+    v_locked := false;
     FOR v_lock_attempt IN 1..3 LOOP
       INSERT INTO public.user_quotas (user_id) VALUES (p_user_id)
       ON CONFLICT (user_id) DO NOTHING;
       PERFORM 1 FROM public.user_quotas WHERE user_id = p_user_id FOR UPDATE;
-      EXIT WHEN FOUND;
+      v_locked := FOUND;
+      EXIT WHEN v_locked;
     END LOOP;
 
-    IF NOT FOUND THEN
+    IF NOT v_locked THEN
       RAISE EXCEPTION 'POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.'
         USING ERRCODE = '40001';
     END IF;
