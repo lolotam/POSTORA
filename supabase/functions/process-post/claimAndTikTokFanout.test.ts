@@ -462,9 +462,10 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
     );
 
     const invoke = handler;
-    async function publishVideo(scenario: VideoScenario) {
+    async function publishVideo(scenario: VideoScenario, interactive = false) {
       videoScenario = scenario;
       resetPost({
+        ...(interactive ? { status: "pending", scheduled_at: null } : {}),
         platforms: ["tiktok"],
         media_file_ids: ["d1000000-0000-4000-8000-000000000001"],
         metadata: {
@@ -475,9 +476,28 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
       return invoke(new Request(`${ORIGIN}/functions/v1/process-post`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
-        body: JSON.stringify({ post_id: POST, expected_scheduled_at: "2026-12-09T12:00:00Z" }),
+        body: JSON.stringify(interactive ? { post_id: POST } : { post_id: POST, expected_scheduled_at: "2026-12-09T12:00:00Z" }),
       }));
     }
+
+    await test.step("a reused worker refuses scheduled work but uploads and polls an interactive TikTok request", async () => {
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() + 180_000;
+        const scheduled = await publishVideo("success");
+        assertEquals(scheduled.status, 503);
+        assertEquals(rpcClaimCalls, 0);
+        assertEquals(rows, []);
+        const interactive = await publishVideo("success", true);
+        assertEquals(interactive.status, 200);
+        assertEquals(events.filter((e) => ["register", "PUT", "poll", "settle:success"].includes(e)),
+          ["register", "PUT", "poll", "settle:success"]);
+        assertEquals((await interactive.json()).status, "completed");
+        assertEquals(rows.map((row) => row.status), ["success"]);
+      } finally {
+        Date.now = realNow;
+      }
+    });
 
     for (const outcome of ["success", "failed"] as const) {
       await test.step(`TikTok ${outcome} settles only the registered row`, async () => {

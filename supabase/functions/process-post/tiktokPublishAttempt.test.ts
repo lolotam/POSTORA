@@ -582,6 +582,7 @@ const fastPoll = { sleep: async () => {} };
 function attemptContext(overrides: Partial<{ reviewSubmissionId: string | null }> = {}) {
   return {
     processingStartedAt: PROCESSING_STARTED_AT,
+    deadlineMs: Date.now() + 120_000,
     reviewSubmissionId: overrides.reviewSubmissionId ?? null,
     ...fastPoll,
   };

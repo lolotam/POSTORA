@@ -1326,6 +1326,8 @@ interface PlatformPostResult {
  * lock, so a worker that cannot name its own attempt may not upload.
  */
 export interface TikTokAttemptContext {
+  /** Shared by every chunk and status poll, fixed for this invocation. */
+  deadlineMs: number;
   /** The `posts.processing_started_at` of this claim. */
   processingStartedAt: string;
   /** The review submission, when this post is a review post. */
@@ -5039,6 +5041,9 @@ export async function handleProcessPostRequest(
             result = await postToTikTok(account, post, mediaUrls, supabase, {
               processingStartedAt: attemptStartedAt,
               reviewSubmissionId,
+              deadlineMs: workerPublishDeadline(
+                interactiveWorkerStartMs(WORKER_STARTED_AT_MS, nowMs(), requestStartedAt),
+              ),
             });
             break;
           }
@@ -11932,7 +11937,7 @@ export async function postToTikTok(
         totalChunks: totalChunkCount,
         uploadChunk: async ({ chunk, startByte, endByte, totalBytes }) => {
           try {
-            const remainingMs = workerPublishDeadline(WORKER_STARTED_AT_MS) - Date.now();
+            const remainingMs = attempt.deadlineMs - Date.now();
             if (remainingMs <= 0) return { ok: false, status: null, transportError: true };
             const uploadRes = await fetch(uploadUrl, {
               method: "PUT",
@@ -12045,7 +12050,7 @@ export async function postToTikTok(
       publishId,
       maxChecks: TIKTOK_STATUS_CHECK_LIMIT,
       delayMs: TIKTOK_STATUS_CHECK_DELAY_MS,
-      deadlineMs: workerPublishDeadline(WORKER_STARTED_AT_MS),
+      deadlineMs: attempt.deadlineMs,
       now: () => Date.now(),
       sleep: attempt.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms))),
     },
