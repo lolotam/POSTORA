@@ -36,13 +36,36 @@
 --   account, because a retry counts the day of its own statement: a holder
 --   whose post sat on tomorrow would leave today empty, and a stale cap of
 --   one would then still accept the retry, so the case would prove nothing.
---   The holder therefore writes into noon of the CURRENT UTC day, after a
---   guard that waits out the last half-minute of the day, so the run cannot
---   straddle a midnight between the fixture and the retry's own day.
+--   The holder therefore writes into LOCAL NOON of the current local day of
+--   the fixture zone, a zone the suite picks so that its local clock is FAR
+--   from a local midnight for the whole run (UTC, or Pacific/Auckland when
+--   UTC is itself near a midnight): a run can take minutes, and a midnight
+--   crossed between the fixture and the retry's own day would put the two in
+--   different buckets and fail the case. The zone is validated to be at
+--   least two hours from a local midnight at the start, far more than any
+--   run of this file takes, so no sleeping guard is needed.
 --
 --   Case F covers the timezone: the profile zone changes while the waiter is
 --   blocked, and the bucket the waiter moves a post into is the bucket of the
 --   NEW zone.
+--
+--   PR 1.1 REVIEW ROUND 3 ADDED THREE CASES of its own:
+--     M   the rollout mode switches reservation -> creation_date while an
+--         admission waits for the quota row. The waiter is refused with the
+--         retryable 40001 POST_QUOTA_MODE_CHANGED (a silent skip would admit
+--         a reserved post unchecked: the legacy trigger of the new mode
+--         checks the creation date only), and the day ends with exactly one
+--         post. A retried insert under the new mode is admitted by the
+--         legacy path, which is what the refusal hands the caller to.
+--     L   the quota row is held open by a live writer while the waiter's own
+--         lock_timeout is 150 ms. The three bounded attempts answer with the
+--         typed 40001 POST_QUOTA_LOCK_UNAVAILABLE, never a raw 55P03, the
+--         caller's session setting is unchanged, and nothing is admitted;
+--         the release then commits the holder normally.
+--     G   a profile save is blocked for as long as an open admission holds
+--         the quota row (the FOR SHARE that freezes the admission zone),
+--         lands only after the admission's transaction commits, and the
+--         admission is decided by the zone that was in force when it ran.
 --
 --   The target instant of every reservation case is computed ONCE and handed
 --   to both sessions, so a UTC midnight that ticks during the run cannot put
@@ -132,11 +155,14 @@ BEGIN
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_enable_cap(text, uuid, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_lock_tz(text, uuid, text);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_switch_mode(text, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_insert(text, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_bulk(text, uuid, text, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_retry(text, uuid, uuid, uuid);
+  DROP FUNCTION IF EXISTS public.post_quota_race_try_retry_raw(text, uuid, uuid, uuid);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_move(text, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_race_try_zone(text, uuid, text);
   DROP FUNCTION IF EXISTS public.post_quota_race_wait_lock(text, text);
 
   DROP TABLE IF EXISTS public.post_quota_race_outcomes;
@@ -156,7 +182,8 @@ BEGIN
     'e1000000-0000-4000-8000-000000000004');
 
   DELETE FROM public.social_accounts WHERE id IN (
-    'e2000000-0000-4000-8000-000000000001');
+    'e2000000-0000-4000-8000-000000000001',
+    'e2000000-0000-4000-8000-000000000002');
 
   -- The refusal logs the suite's OWN calls wrote. The E5 retry is the only
   -- call of this suite that can be refused with a log row (case E is
@@ -212,7 +239,9 @@ BEGIN
               'e1000000-0000-4000-8000-000000000002',
               'e1000000-0000-4000-8000-000000000003',
               'e1000000-0000-4000-8000-000000000004'))
-     OR EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'e2000000-0000-4000-8000-000000000001') THEN
+     OR EXISTS (SELECT 1 FROM public.social_accounts WHERE id IN (
+              'e2000000-0000-4000-8000-000000000001',
+              'e2000000-0000-4000-8000-000000000002')) THEN
     RAISE EXCEPTION 'FAIL: unexpected pre-existing post quota race fixture row';
   END IF;
 END $pqr_precheck$;
@@ -268,6 +297,13 @@ UPDATE public.profiles SET preferred_timezone = 'UTC'
 -- full for one account is full for that account alone.
 INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
 VALUES ('e2000000-0000-4000-8000-000000000001', 'e1000000-0000-4000-8000-000000000003', 'tiktok', 'tt-race-1', 'race_one', 'fixture-token', true);
+
+-- The TikTok account of the LAST-SLOT user: the lock-unavailable case (L)
+-- retries a failed post of that user onto a NEW destination, and the
+-- candidate set that forces the quota lock needs an account of the user's
+-- own.
+INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+VALUES ('e2000000-0000-4000-8000-000000000002', 'e1000000-0000-4000-8000-000000000001', 'tiktok', 'tt-race-2', 'race_two', 'fixture-token', true);
 
 -- The table the writers answer in. It is committed with the answer, so the
 -- session that reads it does not need the writer's result set.
@@ -507,6 +543,56 @@ BEGIN
 END;
 $$;
 
+-- The holder of the MODE TRANSITION case: it takes its slot under the
+-- reservation rule, and then switches the rollout to creation_date while the
+-- waiter is blocked on the quota row. The waiter must be refused atomically
+-- with the retryable 40001 (r4990159850): returning silently would admit its
+-- already-written rows unchecked, because the legacy trigger of the new mode
+-- enforces the creation date only.
+CREATE FUNCTION public.post_quota_race_hold_switch_mode(p_label text, p_id uuid, p_user uuid, p_at timestamptz)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at)
+  VALUES (p_id, p_user, ARRAY['facebook'], 'pending', p_at, p_at);
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
+-- A profile save: the contender of the zone-serialization case (G). It
+-- answers with what happened instead of raising, exactly like the other
+-- tries: while the admission holds its share lock the UPDATE blocks, and
+-- only the release lets it commit.
+CREATE FUNCTION public.post_quota_race_try_zone(p_label text, p_user uuid, p_tz text)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_message text;
+  v_outcome text;
+BEGIN
+  BEGIN
+    UPDATE public.profiles SET preferred_timezone = p_tz WHERE id = p_user;
+    v_outcome := 'committed';
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_message = MESSAGE_TEXT;
+    v_outcome := 'refused: ' || SQLSTATE || ' ' || v_message;
+  END;
+  INSERT INTO public.post_quota_race_outcomes (label, outcome) VALUES (p_label, v_outcome);
+  RETURN v_outcome;
+END;
+$$;
+
 -- A write that answers with what happened instead of raising: the refusal is
 -- the answer of the case.
 CREATE FUNCTION public.post_quota_race_try_insert(p_label text, p_id uuid, p_user uuid, p_at timestamptz)
@@ -592,6 +678,29 @@ BEGIN
 END;
 $$;
 
+-- The SAME retry admission, but the RAW answer of a RAISE: the retry
+-- function answers a lock it cannot take with the typed 40001 exception,
+-- which this write records the way try_insert records one, so the case can
+-- assert the sqlstate. The normal path is identical to try_retry above.
+CREATE FUNCTION public.post_quota_race_try_retry_raw(p_label text, p_post uuid, p_user uuid, p_account uuid)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_message text;
+  v_result text;
+BEGIN
+  BEGIN
+    v_result := public.post_admit_retry_targets(p_post, p_user, ARRAY[p_account])::text;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_message = MESSAGE_TEXT;
+    v_result := 'refused: ' || SQLSTATE || ' ' || v_message;
+  END;
+  INSERT INTO public.post_quota_race_outcomes (label, outcome) VALUES (p_label, v_result);
+  RETURN v_result;
+END;
+$$;
+
 -- A reschedule of one row: the case of the timezone.
 CREATE FUNCTION public.post_quota_race_try_move(p_label text, p_post uuid, p_at timestamptz)
 RETURNS text
@@ -620,10 +729,13 @@ REVOKE ALL ON FUNCTION public.post_quota_race_wait(regclass), public.post_quota_
   public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz),
   public.post_quota_race_hold_tiktok_enable_cap(text, uuid, uuid, uuid, timestamptz),
   public.post_quota_race_hold_lock_tz(text, uuid, text),
+  public.post_quota_race_hold_switch_mode(text, uuid, uuid, timestamptz),
   public.post_quota_race_try_insert(text, uuid, uuid, timestamptz), public.post_quota_race_try_bulk(text, uuid, text, timestamptz),
   public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz),
   public.post_quota_race_try_retry(text, uuid, uuid, uuid),
+  public.post_quota_race_try_retry_raw(text, uuid, uuid, uuid),
   public.post_quota_race_try_move(text, uuid, timestamptz),
+  public.post_quota_race_try_zone(text, uuid, text),
   public.post_quota_race_wait_lock(text, text)
   FROM PUBLIC, anon, authenticated, service_role;
 
@@ -840,6 +952,239 @@ DO $b5$ DECLARE v_count integer; v_used integer; v_holder text; v_waiter text; B
 END; $b5$;
 
 -- ---------------------------------------------------------------------------
+-- M. The rollout mode switches while the admission waits (r4990159850)
+--
+-- Both writers begin under reservation mode with a limit of one. The holder
+-- takes the slot, holds the quota row, and switches the rollout to
+-- creation_date while the waiter is blocked on that row.
+--
+-- The waiter's admission BEGAN under reservation mode: its rows are already
+-- written when the mode re-read runs (this is an AFTER trigger), and a
+-- silent RETURN would admit them unchecked, because the legacy trigger of
+-- the new mode enforces the creation date only and this post is reserved
+-- for a future day. The fix refuses the whole statement atomically with the
+-- retryable 40001 POST_QUOTA_MODE_CHANGED: the day must end with exactly
+-- one post, and a retried insert under the new mode must be admitted by the
+-- legacy path, which is what the refusal hands the caller to.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
+UPDATE public.user_quotas SET max_posts_per_day = 1
+ WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
+UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_switch_mode(''m-held'', ''e3000000-0000-4000-8000-000000000007'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_insert(''m-waiter'', ''e3000000-0000-4000-8000-000000000008'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $m$ DECLARE v_count integer; v_used integer; v_holder text; v_waiter text;
+              v_day date; v_mode jsonb; BEGIN
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'm-held');
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'm-waiter');
+  -- The bucket of the case, read from the row the holder committed.
+  SELECT (reservation_at AT TIME ZONE 'UTC')::date INTO v_day
+    FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000007';
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000001'
+                 AND id IN ('e3000000-0000-4000-8000-000000000007', 'e3000000-0000-4000-8000-000000000008'));
+  v_used := public.post_quota_usage('e1000000-0000-4000-8000-000000000001', v_day, 'daily');
+  v_mode := (SELECT value FROM public.app_settings WHERE key = 'post_quota_rollout');
+
+  ASSERT v_holder = 'committed',
+    'M1 the holder commits its slot under the reservation rule: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 40001 %POST_QUOTA_MODE_CHANGED%',
+    'M2 the waiter is refused with the retryable mode code, and not ' || coalesce(v_waiter, '<none>');
+  ASSERT v_count = 1,
+    'M3 zero over-admission: the day holds exactly one post after the mode switch, and not ' || v_count;
+  ASSERT v_used = 1,
+    'M4 the bucket counts exactly one reservation, and not ' || v_used;
+  ASSERT (v_mode ->> 'mode') = 'creation_date',
+    'M5 the rollout really is in creation_date mode when the waiter is judged: ' || v_mode::text;
+END; $m$;
+
+-- The refusal hands the caller to the legacy checks: a RETRIED insert under
+-- the new mode goes through the mode gate of the admission (which returns
+-- NULL) and the legacy creation-date trigger, and is admitted. The retry
+-- creates its row TODAY, so the legacy rule of one post per created day
+-- still applies to it; the holder's row is removed first, because its
+-- created_at was written into the FUTURE and the legacy window
+-- (created_at >= today's midnight) counts that row as "today".
+DELETE FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000007';
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_insert(''m-retry'', ''e3000000-0000-4000-8000-000000000009'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $m_retry$ DECLARE v_retry text; BEGIN
+  v_retry := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'm-retry');
+  ASSERT v_retry = 'committed',
+    'M6 the retried insert is admitted by the legacy checks of the new mode, and not ' || coalesce(v_retry, '<none>');
+END; $m_retry$;
+
+-- ---------------------------------------------------------------------------
+-- L. An active holder outlasts the caller's own lock_timeout (r4990159839)
+--
+-- Before the bounded attempts, a waiter whose CALLER had set a short
+-- lock_timeout leaked the raw 55P03 of the caller's setting out of the
+-- trigger, and a waiter whose caller set none waited forever on a holder
+-- that never commits. The fix bounds every attempt of BOTH admission
+-- functions: the caller's own timeout is honoured when it is the shorter
+-- one, three attempts answer with the typed 40001
+-- POST_QUOTA_LOCK_UNAVAILABLE, the caller's settings are left as they were,
+-- nothing is admitted, and the release still commits the holder normally.
+-- The wait-then-acquire path (a holder that commits INSIDE the bounded
+-- wait) is what cases B, B5, M, D, D5 and F already exercise.
+--
+-- The caller's own limit is honoured, not merely remembered: the waiter
+-- runs under an outer statement_timeout of 800 ms, above the roughly
+-- 450 ms that three honoured 150 ms attempts take and far below the three
+-- seconds the attempts would need if the code ignored a shorter caller and
+-- capped each at one second. Ignoring the caller therefore kills the
+-- statement with a 57014 long before any 40001 could land, and the case
+-- fails loudly.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
+UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+
+-- The failed post of the RETRY path: a failed row counts nothing, so its
+-- own insert takes no quota lock even with the holder already running.
+-- Its TikTok target is a NEW destination of the user's own account, which
+-- is what forces the retry function onto the quota row.
+INSERT INTO public.posts (id, user_id, platforms, status)
+VALUES ('e3000000-0000-4000-8000-00000000000c',
+        'e1000000-0000-4000-8000-000000000001', ARRAY['facebook'], 'failed');
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold(''l-held'', ''e3000000-0000-4000-8000-00000000000a'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+
+-- The waiter's caller set a SHORT lock_timeout of its own: 150 ms, under an
+-- outer statement_timeout of 800 ms (see above). The attempts must honour
+-- it, convert nothing into a silent admission, and answer with the typed
+-- 40001.
+SELECT extensions.dblink_exec('quota_race_b', 'SET lock_timeout = ''150ms''');
+SELECT extensions.dblink_exec('quota_race_b', 'SET statement_timeout = ''800ms''');
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_insert(''l-waiter'', ''e3000000-0000-4000-8000-00000000000b'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+
+-- THE REFUSALS MUST LAND BEFORE THE RELEASE. The holder is proven to be
+-- the blocker; releasing now could let a later attempt acquire the row
+-- (the holder commits with the release) and turn the case into a quota
+-- refusal. The bounded attempts take about half a second; the outcome row
+-- of a try function is committed the moment its refusal is caught, so a
+-- bounded poll for it is deterministic, and five seconds are an order of
+-- magnitude above what three 150 ms attempts take.
+DO $l_wait$
+DECLARE
+  i integer;
+  v_outcome text;
+BEGIN
+  FOR i IN 1..100 LOOP
+    SELECT outcome INTO v_outcome
+      FROM public.post_quota_race_outcomes WHERE label = 'l-waiter';
+    EXIT WHEN v_outcome IS NOT NULL;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  ASSERT v_outcome IS NOT NULL,
+    'FAIL: the lock-unavailable refusal of the insert never landed within five seconds';
+END $l_wait$;
+
+-- The async answer of the try function is DRAINED before the next send: a
+-- dblink connection refuses a new query while its previous result is unread.
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+-- THE SAME HOLDER, THE RETRY PATH: the retry admission of the failed post
+-- onto a new destination reaches the quota row the holder still holds, and
+-- its own three bounded attempts answer with the same typed 40001.
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_retry_raw(''l-retry'', ''e3000000-0000-4000-8000-00000000000c'', ''e1000000-0000-4000-8000-000000000001'', ''e2000000-0000-4000-8000-000000000002'')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+
+DO $l_wait2$
+DECLARE
+  i integer;
+  v_outcome text;
+BEGIN
+  FOR i IN 1..100 LOOP
+    SELECT outcome INTO v_outcome
+      FROM public.post_quota_race_outcomes WHERE label = 'l-retry';
+    EXIT WHEN v_outcome IS NOT NULL;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  ASSERT v_outcome IS NOT NULL,
+    'FAIL: the lock-unavailable refusal of the retry never landed within five seconds';
+END $l_wait2$;
+
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+-- The caller's session settings, read on the SAME connection the waiter ran
+-- on: the functions must have restored them on the exit that keeps running
+-- (and the aborted statements must have discarded their transaction-local
+-- SETs). The values are carried through the outcomes table because a psql
+-- variable is not interpolated inside a dollar-quoted block.
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT current_setting(''lock_timeout''), current_setting(''statement_timeout'')');
+INSERT INTO public.post_quota_race_outcomes (label, outcome)
+SELECT 'l-timeout', lock_setting || ' / ' || statement_setting
+  FROM extensions.dblink_get_result('quota_race_b')
+       AS t(lock_setting text, statement_setting text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $l$ DECLARE v_holder text; v_waiter text; v_retry text; v_timeout text;
+           v_count integer; v_additions integer; BEGIN
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'l-held');
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'l-waiter');
+  v_retry := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'l-retry');
+  v_timeout := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'l-timeout');
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000001'
+                 AND id IN ('e3000000-0000-4000-8000-00000000000a', 'e3000000-0000-4000-8000-00000000000b'));
+  v_additions := (SELECT count(*) FROM public.post_tiktok_retry_additions
+                   WHERE post_id = 'e3000000-0000-4000-8000-00000000000c');
+
+  ASSERT v_holder = 'committed',
+    'L1 the holder still commits when the release comes: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 40001 %POST_QUOTA_LOCK_UNAVAILABLE%'
+     AND v_waiter NOT LIKE '%55P03%' AND v_waiter NOT LIKE '%57014%',
+    'L2 the insert answers with the typed 40001 within the caller''s own limits, never a raw 55P03 or a 57014: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_retry LIKE 'refused: 40001 %POST_QUOTA_LOCK_UNAVAILABLE%'
+     AND v_retry NOT LIKE '%55P03%' AND v_retry NOT LIKE '%57014%',
+    'L3 the retry answers with the same typed 40001, never a raw 55P03 or a 57014: ' || coalesce(v_retry, '<none>');
+  ASSERT v_timeout = '150ms / 800ms',
+    'L4 the caller''s own lock_timeout and statement_timeout are unchanged after the refusals, and not ' || coalesce(v_timeout, '<none>');
+  ASSERT v_count = 1,
+    'L5 nothing was admitted while the row was unavailable: the day holds the holder''s post only, and not ' || v_count;
+  ASSERT v_additions = 0,
+    'L6 the refused retry recorded no addition, and not ' || v_additions;
+END; $l$;
+
+SELECT extensions.dblink_exec('quota_race_b', 'RESET statement_timeout');
+SELECT extensions.dblink_exec('quota_race_b', 'RESET lock_timeout');
+
+-- ---------------------------------------------------------------------------
 -- C. A bulk write against a single write (test 33)
 --
 -- The bulk writes two posts in one statement, the single write writes one.
@@ -989,33 +1334,73 @@ END; $d5$;
 --
 -- A retry counts the day of its OWN statement (the local day of now() in the
 -- profile zone), not a day the suite can name. The holder of an E case
--- therefore fills the day the retry itself will count: noon of the CURRENT
--- UTC day. A noon sits inside its day whenever the run starts, and the guard
--- below waits out the last half-minute of the day first, so the run cannot
--- straddle a midnight between the fixture and the retry's own day. A holder
--- that wrote into TOMORROW would leave today empty, a stale cap of one
--- would still accept the retry, and the case would prove nothing.
+-- therefore fills the day the retry itself will count: LOCAL NOON of the
+-- current local day. A noon sits inside its day whenever the run starts.
+--
+-- THE FIXTURE ZONE IS PICKED FOR THE WHOLE RUN (r4990159866): the retry's
+-- own day and the holder's day are days in the PROFILE zone, so the zone
+-- must stay the same and far from a local midnight from the fixture to the
+-- last assertion of E5, across every wait this file can make (minutes).
+-- UTC and Pacific/Auckland sit about twelve or thirteen hours apart, so at
+-- every instant at least one of them is far from its local midnight; the
+-- suite picks the farther one, sets it on the fixture profile, and refuses
+-- to run when the picked zone is nearer than two hours to a local midnight
+-- -- impossible for both zones at once, so the refusal can only mean a
+-- broken clock. Two hours dwarf the minutes a run of this file takes, so no
+-- sleeping guard is needed and none is used: a bounded guard that samples
+-- the clock once cannot cover the whole run, and an unbounded one is a hang.
 -- ---------------------------------------------------------------------------
-DO $pqr_same_day_guard$
-DECLARE
-  v_remaining interval;
-BEGIN
-  -- now() is frozen at the transaction start of this DO block, so a WHILE
-  -- that compares it twice never observes its own sleeps: entered in the
-  -- last half-minute of the UTC day it can never exit and the statement
-  -- times out. clock_timestamp() advances inside the block, so the remaining
-  -- time to midnight is sampled ONCE and a single bounded sleep waits out
-  -- the rest of the day plus a small margin past the midnight itself.
-  v_remaining := (date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC')
-                  + interval '1 day')
-                 - (clock_timestamp() AT TIME ZONE 'UTC');
-  IF v_remaining < interval '30 seconds' THEN
-    PERFORM pg_sleep(EXTRACT(EPOCH FROM v_remaining) + 2.0);
-  END IF;
-END $pqr_same_day_guard$;
+SELECT CASE
+         WHEN least(
+                clock_timestamp() AT TIME ZONE 'UTC'
+                  - date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC'),
+                date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC')
+                  + interval '1 day'
+                  - (clock_timestamp() AT TIME ZONE 'UTC'))
+              >= least(
+                clock_timestamp() AT TIME ZONE 'Pacific/Auckland'
+                  - date_trunc('day', clock_timestamp() AT TIME ZONE 'Pacific/Auckland'),
+                date_trunc('day', clock_timestamp() AT TIME ZONE 'Pacific/Auckland')
+                  + interval '1 day'
+                  - (clock_timestamp() AT TIME ZONE 'Pacific/Auckland'))
+           THEN 'UTC'
+           ELSE 'Pacific/Auckland'
+       END AS pqr_fixture_zone \gset
 
-SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-        + interval '12 hours')::text AS pqr_today_noon \gset
+-- The profile zone IS the fixture zone from here to the end of E5: the retry
+-- counts its own day in this zone, and every assertion of E and E5 reads the
+-- day through post_quota_timezone of the same profile, so the three agree by
+-- construction. D and D5 above ran with the profile still at its default
+-- (UTC), which their own assertions count on.
+UPDATE public.profiles SET preferred_timezone = :'pqr_fixture_zone'
+ WHERE id = 'e1000000-0000-4000-8000-000000000003';
+
+-- The validation reads the zone back from the profile row, because a psql
+-- variable is not interpolated inside a dollar-quoted block.
+DO $pqr_fixture_zone_guard$
+DECLARE
+  v_zone text;
+  v_distance interval;
+BEGIN
+  SELECT preferred_timezone INTO v_zone
+    FROM public.profiles
+   WHERE id = 'e1000000-0000-4000-8000-000000000003';
+  SELECT least(
+           clock_timestamp() AT TIME ZONE v_zone
+             - date_trunc('day', clock_timestamp() AT TIME ZONE v_zone),
+           date_trunc('day', clock_timestamp() AT TIME ZONE v_zone)
+             + interval '1 day'
+             - (clock_timestamp() AT TIME ZONE v_zone))
+    INTO v_distance;
+  ASSERT v_distance >= interval '2 hours',
+    'FAIL: the fixture zone ' || v_zone || ' is nearer than two hours to its local midnight (' || v_distance || '), and the retry cases could straddle it';
+END $pqr_fixture_zone_guard$;
+
+-- Local noon of the current local day in the fixture zone, as an instant:
+-- naive local midnight plus twelve hours, converted back with the SAME zone.
+SELECT ((date_trunc('day', now() AT TIME ZONE :'pqr_fixture_zone')
+         + interval '12 hours') AT TIME ZONE :'pqr_fixture_zone')::text
+       AS pqr_today_noon \gset
 
 -- ---------------------------------------------------------------------------
 -- E. The cap is switched OFF while a retry waits for the lock
@@ -1243,6 +1628,92 @@ DO $f$ DECLARE v_waiter text; v_tz text; v_moved text; v_before text; BEGIN
   ASSERT v_moved = v_before,
     'F3 the refused move left the schedule of the post untouched: ' || coalesce(v_moved, '<none>');
 END; $f$;
+
+-- ---------------------------------------------------------------------------
+-- G. A profile save is serialised against an open admission (r4990159828)
+--
+-- The counters of an admission read the profile zone again in fresh
+-- snapshots, so a profile save that commits between the rule read and a
+-- counter would make the whole admission count in ANOTHER zone than the
+-- zone the buckets were computed with, and a full day would count as
+-- empty. The fix takes a bounded FOR SHARE on the profile after the quota
+-- row, so the save cannot commit until the admission's transaction ends.
+--
+-- The case holds an ADMITTED writer open (its transaction keeps the quota
+-- row and the profile share lock), proves with pg_blocking_pids that a
+-- concurrent zone save is genuinely blocked by it, releases, and asserts
+-- the save landed only after the writer committed and the admission was
+-- decided by the zone that was in force when it ran:
+--
+--   * P1 sits at UTC 23:00 of day X-1 and P2 at UTC 00:30 of day X. In UTC
+--     the two sit on DIFFERENT days; in Asia/Kuwait both sit on day X.
+--   * The limit is one. The zone at admission time is UTC, so P2 is
+--     admitted (its UTC day has room) and holds the row open.
+--   * Had the Kuwait zone leaked into the admission, P2's day would have
+--     been the full Kuwait day X and the writer would have been refused:
+--     the day ending with BOTH posts is the proof that the admission ran
+--     entirely under UTC, which the blocking proof above pins down to the
+--     share lock.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000004';
+UPDATE public.profiles SET preferred_timezone = 'UTC'
+ WHERE id = 'e1000000-0000-4000-8000-000000000004';
+UPDATE public.user_quotas SET max_posts_per_day = 1
+ WHERE user_id = 'e1000000-0000-4000-8000-000000000004';
+
+-- P1: UTC day X-1 23:00 = Kuwait day X 02:00. X is the UTC day of the
+-- target noon, so the instant is target minus thirteen hours.
+INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at)
+VALUES ('e3000000-0000-4000-8000-000000000042', 'e1000000-0000-4000-8000-000000000004',
+        ARRAY['facebook'], 'pending', :'pqr_target'::timestamptz,
+        (:'pqr_target'::timestamptz - interval '13 hours'));
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold(''g-held'', ''e3000000-0000-4000-8000-000000000043'', ''e1000000-0000-4000-8000-000000000004'', ' || quote_literal(:'pqr_target'::timestamptz - interval '11 hours 30 minutes') || ')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+
+-- The zone save: it must be BLOCKED by the open admission, not queued
+-- behind a quota row it does not need but behind the profile share lock
+-- the admission holds.
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_zone(''g-zone'', ''e1000000-0000-4000-8000-000000000004'', ''Asia/Kuwait'')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $g$ DECLARE v_holder text; v_zone text; v_tz text; v_kuwait_day date;
+              v_on_day integer; v_count integer; BEGIN
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'g-held');
+  v_zone := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'g-zone');
+  v_tz := public.post_quota_timezone('e1000000-0000-4000-8000-000000000004');
+  SELECT (reservation_at AT TIME ZONE 'Asia/Kuwait')::date INTO v_kuwait_day
+    FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000043';
+  v_on_day := (SELECT count(*) FROM public.posts
+                WHERE user_id = 'e1000000-0000-4000-8000-000000000004'
+                  AND (reservation_at AT TIME ZONE 'Asia/Kuwait')::date = v_kuwait_day);
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000004'
+                 AND id IN ('e3000000-0000-4000-8000-000000000042', 'e3000000-0000-4000-8000-000000000043'));
+
+  ASSERT v_holder = 'committed',
+    'G1 the admitted writer still commits when the release comes: ' || coalesce(v_holder, '<none>');
+  ASSERT v_zone = 'committed',
+    'G2 the zone save was blocked, not refused, and committed after the release: ' || coalesce(v_zone, '<none>');
+  ASSERT v_tz = 'Asia/Kuwait',
+    'G3 the profile really is in Asia/Kuwait after both transactions, and not ' || coalesce(v_tz, '<none>');
+  ASSERT v_on_day = 2,
+    'G4 the admission was decided by the zone in force when it ran: both posts sit on the same Kuwait day, so the writer was NOT judged by the zone that landed after it, and not ' || v_on_day;
+  ASSERT v_count = 2,
+    'G5 the admitted writer was not silently refused either, and not ' || v_count;
+END; $g$;
 
 -- ---------------------------------------------------------------------------
 -- The teardown

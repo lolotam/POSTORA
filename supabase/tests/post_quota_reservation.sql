@@ -2683,7 +2683,9 @@ RESET ROLE;
 --     refused in SQL, with the row untouched and the refusal written down;
 --   * the privileged reassignment: a transfer into a full day of the
 --     destination is refused in SQL with the typed daily error, and the row
---     keeps its owner (GR-002);
+--     keeps its owner (GR-002) — from a pending source AND from a failed
+--     source, whose old row must never exempt the destination's addition
+--     (r4990159855);
 --   * a quota row that cannot be locked: three misses refuse BOTH functions
 --     with the typed 40001 and leave nothing behind, and the proof is reset
 --     for every user of a multi-owner statement (GR2-001).
@@ -2939,6 +2941,54 @@ BEGIN
     'R41 the refused reassignment preserved the owner of the row';
   ASSERT (SELECT user_id = u_rx FROM public.posts WHERE id = p_full),
     'R42 the destination kept the row that filled its day';
+
+  -- -------------------------------------------------------------------------
+  -- The SAME reassignment, from a FAILED post (r4990159855).
+  --
+  -- The delta exemptions used to match the BEFORE row by the post id alone,
+  -- so a failed row moved to ANOTHER user exempted the DESTINATION's
+  -- addition: the exemption treated the row as re-occupying a bucket it
+  -- never counted for the destination, the net delta came out zero, the
+  -- check was skipped, and the transfer was admitted into the full day
+  -- (reproduced 2/1). The o2 recordsets now carry user_id and match the
+  -- BEFORE row BY OWNER TOO, so this transfer is refused exactly like the
+  -- pending one above, while a same-owner failed -> pending re-occupancy
+  -- stays exempt (the L and N blocks prove those).
+  -- -------------------------------------------------------------------------
+  p_move := 'd9000000-0000-4000-8000-000000000011';
+
+  -- The failed source row. It must fail AFTER it held its reservation, the
+  -- way a real failed post does: the compute trigger freezes the
+  -- reservation of a row that turns failed (§4.3 decision 6), so the row
+  -- re-occupies its stored day when it is reactivated. A failed-from-birth
+  -- row would carry no reservation at all and would transfer as a parked
+  -- row that counts nowhere -- accepted, correctly, and proving nothing.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_move, u_r, ARRAY['facebook'], 'pending', now());
+  UPDATE public.posts SET status = 'failed' WHERE id = p_move;
+  ASSERT (SELECT reservation_at IS NOT NULL FROM public.posts WHERE id = p_move),
+    'R57pre the failed source row kept the frozen reservation of its former day';
+
+  BEGIN
+    UPDATE public.posts SET user_id = u_rx, status = 'pending' WHERE id = p_move;
+    RAISE EXCEPTION 'R57 a failed-post reassignment into a full day was accepted';
+  EXCEPTION
+    WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
+                              v_message  = MESSAGE_TEXT;
+      ASSERT v_sqlstate = '23514',
+        'R58 the failed-post transfer refusal carries SQLSTATE 23514, and not ' || v_sqlstate;
+      ASSERT v_message LIKE 'POST_QUOTA_DAILY_EXCEEDED%',
+        'R59 the failed-post transfer refusal names the daily quota: ' || v_message;
+  END;
+
+  ASSERT (SELECT user_id = u_r AND status = 'failed' FROM public.posts WHERE id = p_move),
+    'R60 the refused failed-post transfer preserved the owner and the failed status of the row';
+  ASSERT (SELECT count(*) = 1 FROM public.posts
+           WHERE user_id = u_rx AND status = 'pending'
+             AND scheduled_at >= date_trunc('day', now())
+             AND scheduled_at < date_trunc('day', now()) + interval '1 day'),
+    'R61 the destination still holds only the row that filled its day';
 
   -- -------------------------------------------------------------------------
   -- A quota row that cannot be locked fails closed (GR2-001).

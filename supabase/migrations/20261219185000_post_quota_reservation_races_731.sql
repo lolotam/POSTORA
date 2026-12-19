@@ -31,6 +31,34 @@
 --      expectation at all. A caller that passed a request stamp gets the
 --      precedence the Edge helper gives it.
 --
+-- REVIEW ROUND 3 (r4990159828/50/55, r4990159839/66)
+--   5. The admission zone survives the whole admission: after the quota row
+--      is locked, both admission functions take a bounded FOR SHARE on the
+--      profile row, so a concurrent profile save cannot commit a new
+--      timezone between the rule read and the counters, which re-read the
+--      profile in fresh snapshots of their own. The zone the admission
+--      selected is the zone every count of that admission uses, the error
+--      details included. The two counters stay VOLATILE.
+--   6. An admission that began under reservation mode and finds the mode
+--      switched off while it waited for the quota row is refused atomically
+--      with the retryable 40001 POST_QUOTA_MODE_CHANGED, instead of being
+--      admitted unchecked: the legacy trigger of the new mode only checks
+--      the creation date, so a silent skip would admit a reserved post
+--      without any check at all.
+--   7. The three delta exemptions match the BEFORE row to the AFTER row BY
+--      OWNER TOO: the exemption of a row that leaves a terminal status (a
+--      failed post) covers only the owner it counted for, never the
+--      destination of a privileged reassignment.
+--   8. Every quota lock attempt is bounded: a transaction-local lock_timeout
+--      of the caller's own value when it is shorter, one second when it is
+--      unlimited or longer, is set inside each attempt's subtransaction and
+--      covers the INSERT ON CONFLICT, the SELECT FOR UPDATE and the profile
+--      FOR SHARE. Only lock_not_available (55P03) is retried, three times,
+--      and then the typed 40001 POST_QUOTA_LOCK_UNAVAILABLE answers. The
+--      caller's own lock_timeout is restored on the exit that keeps running;
+--      every other exit raises, and the aborted transaction discards a
+--      transaction-local SET.
+--
 -- WHAT IT DOES NOT DO
 --   * It enables nothing. post_quota_rollout stays
 --     {"mode":"creation_date","public_guard":false} and tiktok_daily_post_cap
@@ -46,6 +74,8 @@
 --   SET lock_timeout = '3s', as in the PR 1 schema step: transaction-scoped
 --   under the Supabase CLI and session-scoped under psql, and each psql run is
 --   its own session. The statements here are catalog-only.
+--   Inside the two admission functions the waits are bounded the same way for
+--   the caller: see item 8 above.
 -- ============================================================================
 
 SET lock_timeout = '3s';
@@ -256,6 +286,14 @@ DECLARE
   -- loop that exhausts its attempts leaves FOUND true merely for having
   -- iterated.
   v_locked boolean;
+  -- The caller's lock_timeout, saved before the bounded lock waits, and the
+  -- wait one attempt may take: the caller's own value when it is the shorter
+  -- one, one second when it is unlimited or longer. The milliseconds come
+  -- from the catalog, because current_setting returns the value WITH ITS
+  -- UNIT ('150ms'); the saved string is what gets restored.
+  v_saved_lock_timeout text;
+  v_saved_lock_ms integer;
+  v_lock_wait_ms text;
   -- The BEFORE side of the statement. It is carried as JSON so that the rest of
   -- the function reads one shape in both cases and never names a transition
   -- table that the trigger it runs under does not have.
@@ -393,14 +431,20 @@ BEGIN
     END IF;
 
     -- ---------------------------------------------------------------------
-    -- THE LOCK, in user order.
+    -- THE LOCK, in user order, BOUNDED.
     --
     -- The insert comes first on every path, so a user without a row is still
     -- serialised. The loop then proves the row is really held: an INSERT that
     -- lost to a concurrent insert leaves nothing for the SELECT to lock, and
-    -- the admission would otherwise run unlocked. The wait is bounded, and a
-    -- row that cannot be locked fails the statement instead of admitting on
-    -- an unlocked read.
+    -- the admission would otherwise run unlocked. Each attempt is bounded by
+    -- a transaction-local lock_timeout that covers the INSERT ON CONFLICT,
+    -- the SELECT FOR UPDATE and the profile FOR SHARE below; only
+    -- lock_not_available (55P03) is retried, three times, and the exhausted
+    -- loop raises the typed 40001 instead of waiting forever or leaking the
+    -- raw 55P03 of a caller's own shorter timeout. A genuine short wait is
+    -- preserved: the caller's own lock_timeout is honoured when it is the
+    -- shorter one, and an unlimited caller waits at most one second per
+    -- attempt.
     --
     -- The proof is captured in v_locked, and the flag is reset for EVERY
     -- user: a FOR loop that exhausts its three attempts ends with FOUND true
@@ -408,11 +452,51 @@ BEGIN
     -- from an earlier user would let this user admit without a lock.
     -- ---------------------------------------------------------------------
     v_locked := false;
+    v_saved_lock_timeout := COALESCE(current_setting('lock_timeout', true), '0');
+    -- The numeric milliseconds of the caller's own setting, from the catalog:
+    -- current_setting would hand back a value with its unit attached.
+    SELECT setting::int INTO v_saved_lock_ms
+      FROM pg_catalog.pg_settings
+     WHERE name = 'lock_timeout';
+    v_lock_wait_ms := CASE
+      WHEN COALESCE(v_saved_lock_ms, 0) BETWEEN 1 AND 1000
+        THEN v_saved_lock_ms::text
+      ELSE '1000'
+    END;
     FOR v_lock_attempt IN 1..3 LOOP
-      INSERT INTO public.user_quotas (user_id) VALUES (v_user.user_id)
-      ON CONFLICT (user_id) DO NOTHING;
-      PERFORM 1 FROM public.user_quotas WHERE user_id = v_user.user_id FOR UPDATE;
-      v_locked := FOUND;
+      BEGIN
+        -- The timeout is transaction-local and set inside the attempt's own
+        -- subtransaction, so a caught miss rolls the SET back with the miss
+        -- and the next attempt starts from the caller's setting again.
+        PERFORM set_config('lock_timeout', v_lock_wait_ms, true);
+
+        INSERT INTO public.user_quotas (user_id) VALUES (v_user.user_id)
+        ON CONFLICT (user_id) DO NOTHING;
+        PERFORM 1 FROM public.user_quotas WHERE user_id = v_user.user_id FOR UPDATE;
+        v_locked := FOUND;
+        IF v_locked THEN
+          -- ---------------------------------------------------------------
+          -- THE ADMISSION ZONE IS FROZEN FROM THIS LOCK ON.
+          --
+          -- The counters of this admission read the profile timezone again
+          -- in fresh snapshots of their own, so a profile save that commits
+          -- between the rule read below and a counter would make the count
+          -- run in ANOTHER zone than the zone the buckets were computed
+          -- with, and a full day would count as empty. The share lock
+          -- serialises that save: a profile writer blocks here until this
+          -- transaction ends, so the zone this statement reads after the
+          -- lock is the zone every count and every error detail of this
+          -- statement uses. A missing profile is a fallback to the default
+          -- zone and locks nothing. The order is the quota row first and
+          -- the profile second; no writer of the profile takes a quota row
+          -- first, so the order cannot deadlock.
+          -- ---------------------------------------------------------------
+          PERFORM 1 FROM public.profiles WHERE id = v_user.user_id FOR SHARE;
+        END IF;
+      EXCEPTION
+        WHEN lock_not_available THEN
+          v_locked := false;
+      END;
       EXIT WHEN v_locked;
     END LOOP;
 
@@ -421,6 +505,11 @@ BEGIN
         USING ERRCODE = '40001';
     END IF;
 
+    -- Restore the caller's setting on the exit that keeps running. The other
+    -- exits raise, and an aborted transaction discards a transaction-local
+    -- SET, so no exit can leave the capped timeout behind.
+    PERFORM set_config('lock_timeout', v_saved_lock_timeout, true);
+
     -- ---------------------------------------------------------------------
     -- THE RULE THAT IS IN FORCE NOW.
     --
@@ -428,12 +517,13 @@ BEGIN
     -- statement of their own, so each takes the fresh snapshot the lock was
     -- granted on. The plan limits are read the same way.
     --
-    -- The refresh sees what was committed before this read. It does NOT
-    -- serialise an independent writer of app_settings or of the profile: the
-    -- quota row of the user is not a lock those writers take, so a setting
-    -- that is committed after this statement is still not seen. What the
-    -- refresh removes is the window in which a statement that began before a
-    -- committed change kept enforcing the old rule.
+    -- The refresh sees what was committed before this read. The profile row
+    -- is share-locked (above), so the timezone cannot change again until
+    -- this transaction ends; a writer of app_settings takes no lock this
+    -- statement holds, so a mode or a cap committed after this read is
+    -- still not seen — the refresh removes the window in which a statement
+    -- that began before a committed change kept enforcing the old rule, not
+    -- the window after its own read.
     -- ---------------------------------------------------------------------
     SELECT public.post_quota_mode(),
            public.post_tiktok_daily_cap_setting(),
@@ -441,10 +531,19 @@ BEGIN
            public.has_role(v_user.user_id, 'admin'::public.app_role)
       INTO v_mode, v_cap, v_tz, v_is_admin;
 
-    -- The mode was switched off while this statement waited: the rule that
-    -- would refuse this post is no longer in force.
+    -- The mode was switched off while this statement waited: refuse the
+    -- whole statement atomically instead of returning. Returning here would
+    -- admit the rows of this statement WITHOUT ANY CHECK: the rows are
+    -- already written (this is an AFTER trigger), the admission began under
+    -- reservation mode, and the legacy trigger of the new mode enforces the
+    -- creation date only, so a reserved post would slip through uncounted.
+    -- The retryable serialization-class error sends the caller back, and the
+    -- retried statement enters through the mode gate above, under the new
+    -- mode, where the legacy checks decide. Everything this statement wrote
+    -- is rolled back with the error, so the refusal is atomic.
     IF v_mode <> 'reservation' THEN
-      RETURN NULL;
+      RAISE EXCEPTION 'POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode.'
+        USING ERRCODE = '40001';
     END IF;
 
     v_cap_enabled := COALESCE((v_cap ->> 'enabled')::boolean, false);
@@ -506,6 +605,13 @@ BEGIN
             -- the backfill has not reached yet, counts as having occupied the
             -- bucket it now occupies before the statement, so its net is
             -- zero and it is never checked.
+            --
+            -- The BEFORE row is matched BY OWNER TOO: the exemption belongs
+            -- to the owner the row counted for. A privileged reassignment
+            -- that moves a FAILED row to another user must not exempt the
+            -- destination's addition — the row never counted for the
+            -- destination, so the new day is a real growth and is checked
+            -- against the destination's quota.
             SELECT (n.reservation_at AT TIME ZONE v_tz)::date AS day, -1 AS delta
               FROM new_rows n
              WHERE n.user_id = v_user.user_id
@@ -513,8 +619,10 @@ BEGIN
                AND n.status IS DISTINCT FROM 'failed'
                AND EXISTS (
                  SELECT 1 FROM jsonb_to_recordset(v_old)
-                   AS o2(id uuid, status text, reservation_rule_version smallint)
+                   AS o2(id uuid, user_id uuid, status text,
+                         reservation_rule_version smallint)
                   WHERE o2.id = n.id
+                    AND o2.user_id = n.user_id
                     AND (o2.status = 'failed'
                          OR o2.reservation_rule_version IS NULL))
           ) b
@@ -547,6 +655,8 @@ BEGIN
                AND o.status IS DISTINCT FROM 'failed'
                AND o.reservation_rule_version IS NOT NULL
             UNION ALL
+            -- The same exemption, scoped BY OWNER, for the same reason as
+            -- the daily buckets above.
             SELECT date_trunc('month', n.reservation_at AT TIME ZONE v_tz)::date AS mon, -1 AS delta
               FROM new_rows n
              WHERE n.user_id = v_user.user_id
@@ -554,8 +664,10 @@ BEGIN
                AND n.status IS DISTINCT FROM 'failed'
                AND EXISTS (
                  SELECT 1 FROM jsonb_to_recordset(v_old)
-                   AS o2(id uuid, status text, reservation_rule_version smallint)
+                   AS o2(id uuid, user_id uuid, status text,
+                         reservation_rule_version smallint)
                   WHERE o2.id = n.id
+                    AND o2.user_id = n.user_id
                     AND (o2.status = 'failed'
                          OR o2.reservation_rule_version IS NULL))
           ) b
@@ -606,14 +718,20 @@ BEGIN
                AND n.status IS DISTINCT FROM 'failed'
                AND EXISTS (
                  SELECT 1 FROM jsonb_to_recordset(v_old)
-                   AS o2(id uuid, status text, reservation_rule_version smallint,
+                   AS o2(id uuid, user_id uuid, status text,
+                         reservation_rule_version smallint,
                          tiktok_reserved_account_ids uuid[])
-                  WHERE o2.id = n.id
-                    AND (
-                      -- A retry that leaves a terminal status: only the
-                      -- accounts it reserved before are exempted.
-                      (o2.status = 'failed'
-                       AND a.acct = ANY (COALESCE(o2.tiktok_reserved_account_ids, ARRAY[]::uuid[])))
+                   WHERE o2.id = n.id
+                     -- The exemption belongs to the owner the row counted
+                     -- for: a failed row moved to ANOTHER user is a real
+                     -- addition for the destination, never its own
+                     -- re-occupation.
+                     AND o2.user_id = n.user_id
+                     AND (
+                       -- A retry that leaves a terminal status: only the
+                       -- accounts it reserved before are exempted.
+                       (o2.status = 'failed'
+                        AND a.acct = ANY (COALESCE(o2.tiktok_reserved_account_ids, ARRAY[]::uuid[])))
                       -- An unproven settlement: the targets are written by the
                       -- server on a row that is not pending or scheduled, or
                       -- on a queued retry.
@@ -913,14 +1031,20 @@ $$;
 --        of the additions that can be written, so an empty candidate set proves
 --        that no enforced addition can be written and the quota row is not
 --        touched at all;
---     2. the quota row lock, and the proof that the row really was locked;
+--     2. the quota row lock, BOUNDED the same way as §4.5, and the proof that
+--        the row really was locked, followed by a bounded FOR SHARE on the
+--        profile row, so the timezone read under the lock is the timezone
+--        every count of this call uses;
 --     3. the mode, the cap and the timezone, re-read under the lock;
 --     4. the authoritative new destinations, computed once from those inputs;
 --     5. the cap check, the refusal or the write of the lock row.
 --
 --   The creation_date mode still records the additions and still neither locks
 --   nor refuses (NF-004): the bookkeeping is identical in every rollout state,
---   only the refusal is switched.
+--   only the refusal is switched. A mode that is switched off while this
+--   caller waits for the quota row is answered exactly as the steady state of
+--   the new mode would answer it: the additions are recorded and no cap is
+--   enforced, because the cap is a reservation-mode rule.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(
   p_post_id     uuid,
@@ -960,11 +1084,19 @@ DECLARE
   -- loop that exhausts its attempts leaves FOUND true merely for having
   -- iterated.
   v_locked boolean;
+  -- The caller's lock_timeout, saved before the bounded lock waits, and the
+  -- wait one attempt may take: the caller's own value when it is the shorter
+  -- one, one second when it is unlimited or longer. The milliseconds come
+  -- from the catalog, because current_setting returns the value WITH ITS
+  -- UNIT ('150ms'); the saved string is what gets restored.
+  v_saved_lock_timeout text;
+  v_saved_lock_ms integer;
+  v_lock_wait_ms text;
 BEGIN
   SELECT * INTO v_post
     FROM public.posts
    WHERE id = p_post_id AND user_id = p_user_id
-   FOR UPDATE;
+    FOR UPDATE;
 
   -- EVERY REFUSAL IS WRITTEN DOWN (AGENTS.md rule 4): a refusal that returns
   -- without a log row is an afternoon of blind debugging. The row carries the
@@ -1050,18 +1182,52 @@ BEGIN
                  AND pp.status = 'success')));
 
   IF v_mode = 'reservation' AND cardinality(v_candidates) > 0 THEN
-    -- The lock: the same order as §4.5, the post row first and then the quota
-    -- row of the user. The loop proves the row is really held: an INSERT that
-    -- lost to a concurrent insert leaves nothing for the SELECT to lock. The
-    -- proof is captured in v_locked: a FOR loop that exhausts its three
-    -- attempts ends with FOUND true (true for having iterated, not for a row
-    -- held), so the check below would otherwise pass on every miss.
+    -- The lock: the same order and the same bounds as §4.5, the post row
+    -- first and then the quota row of the user. Each attempt is bounded by a
+    -- transaction-local lock_timeout that covers the INSERT ON CONFLICT, the
+    -- SELECT FOR UPDATE and the profile FOR SHARE below; only
+    -- lock_not_available (55P03) is retried, three times, and the exhausted
+    -- loop raises the typed 40001 instead of waiting forever or leaking the
+    -- raw 55P03 of a caller's own shorter timeout. The proof is captured in
+    -- v_locked: a FOR loop that exhausts its three attempts ends with FOUND
+    -- true (true for having iterated, not for a row held), so the check
+    -- below would otherwise pass on every miss.
     v_locked := false;
+    v_saved_lock_timeout := COALESCE(current_setting('lock_timeout', true), '0');
+    -- The numeric milliseconds of the caller's own setting, from the catalog:
+    -- current_setting would hand back a value with its unit attached.
+    SELECT setting::int INTO v_saved_lock_ms
+      FROM pg_catalog.pg_settings
+     WHERE name = 'lock_timeout';
+    v_lock_wait_ms := CASE
+      WHEN COALESCE(v_saved_lock_ms, 0) BETWEEN 1 AND 1000
+        THEN v_saved_lock_ms::text
+      ELSE '1000'
+    END;
     FOR v_lock_attempt IN 1..3 LOOP
-      INSERT INTO public.user_quotas (user_id) VALUES (p_user_id)
-      ON CONFLICT (user_id) DO NOTHING;
-      PERFORM 1 FROM public.user_quotas WHERE user_id = p_user_id FOR UPDATE;
-      v_locked := FOUND;
+      BEGIN
+        -- Transaction-local, inside the attempt's subtransaction: a caught
+        -- miss rolls the SET back with the miss.
+        PERFORM set_config('lock_timeout', v_lock_wait_ms, true);
+
+        INSERT INTO public.user_quotas (user_id) VALUES (p_user_id)
+        ON CONFLICT (user_id) DO NOTHING;
+        PERFORM 1 FROM public.user_quotas WHERE user_id = p_user_id FOR UPDATE;
+        v_locked := FOUND;
+        IF v_locked THEN
+          -- THE ADMISSION ZONE IS FROZEN FROM THIS LOCK ON, for the same
+          -- reason as §4.5: the counter of the cap check reads the profile
+          -- timezone again in a fresh snapshot, and the share lock keeps a
+          -- concurrent profile save from committing a new zone between this
+          -- read and that count. A missing profile is a fallback to the
+          -- default zone and locks nothing. The quota row is taken first
+          -- and the profile second, the same order as §4.5.
+          PERFORM 1 FROM public.profiles WHERE id = p_user_id FOR SHARE;
+        END IF;
+      EXCEPTION
+        WHEN lock_not_available THEN
+          v_locked := false;
+      END;
       EXIT WHEN v_locked;
     END LOOP;
 
@@ -1069,6 +1235,11 @@ BEGIN
       RAISE EXCEPTION 'POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.'
         USING ERRCODE = '40001';
     END IF;
+
+    -- Restore the caller's setting on the exit that keeps running. The
+    -- refusal exits below raise, and an aborted transaction discards a
+    -- transaction-local SET.
+    PERFORM set_config('lock_timeout', v_saved_lock_timeout, true);
 
     -- The rule that is in force now: a cap that was switched on or off while
     -- this caller waited for the quota row is the cap this retry is judged by.
