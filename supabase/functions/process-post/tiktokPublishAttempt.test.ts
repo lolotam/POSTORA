@@ -177,6 +177,7 @@ interface FakeAdminOptions {
   budgetFailure?: "throw" | "error" | "malformed";
   /** The settled answer the first settlement answers with. */
   firstSettlement?: Record<string, unknown>;
+  settlementFailure?: "throw" | "error";
   /** The read of the destination rows fails, as a database timeout does. */
   platformPostsReadError?: boolean;
 }
@@ -354,7 +355,10 @@ function createFakeAdmin(options: FakeAdminOptions = {}) {
               response_data: {
                 tiktok_publish_id: String(args.p_publish_id),
                 tiktok_attempt: { attempt_started_at: String(args.p_expected_processing_started_at) },
-                ...(args.p_response_data as Record<string, unknown> ?? {}),
+                // An existing row retains its original worker identity on replay.
+                ...(answer.reason === "replay"
+                  ? { tiktok_registration_id: "different-worker" }
+                  : args.p_response_data as Record<string, unknown> ?? {}),
               },
               social_accounts: {
                 platform_user_id: "tt-user-42",
@@ -379,6 +383,9 @@ function createFakeAdmin(options: FakeAdminOptions = {}) {
 
       if (name === "settle_tiktok_publish_attempt") {
         settlementCalls++;
+        const message = "private settlement payload";
+        if (options.settlementFailure === "throw") throw new Error(message);
+        if (options.settlementFailure === "error") return Promise.resolve({ data: null, error: { message } });
         const row = rows.find((candidate) => candidate.id === args.p_platform_post_id);
         if (!row) {
           return Promise.resolve({
@@ -465,6 +472,9 @@ const CREATOR_OK = {
 };
 
 interface ProviderLog {
+  requests: number;
+  boundedPut: boolean;
+  cancelled: boolean;
   uploads: number;
   statusReads: number;
   initCalls: number;
@@ -482,6 +492,7 @@ async function withProvider<T>(
   globalThis.fetch = ((input: RequestInfo | URL, _init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
+    log.requests++;
     if (url === MEDIA_URL) {
       const bytes = new Uint8Array(1024);
       return Promise.resolve(
@@ -506,6 +517,14 @@ async function withProvider<T>(
     }
     if (url === UPLOAD_URL) {
       log.uploads++;
+      log.boundedPut = _init?.signal instanceof AbortSignal && _init.redirect === "manual";
+      if (script.putStatus === 416) {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) { controller.close(); },
+          cancel() { log.cancelled = true; },
+        }, { highWaterMark: 0 });
+        return Promise.resolve(new Response(body, { status: 416 }));
+      }
       log.uploadUrls.push(url);
       if (script.putStatus === "throw") {
         return Promise.reject(new Error("the upload answer was lost"));
@@ -569,7 +588,7 @@ function attemptContext(overrides: Partial<{ reviewSubmissionId: string | null }
 }
 
 function makeLog(): ProviderLog {
-  return { uploads: 0, statusReads: 0, initCalls: 0, uploadUrls: [] };
+  return { requests: 0, boundedPut: false, cancelled: false, uploads: 0, statusReads: 0, initCalls: 0, uploadUrls: [] };
 }
 
 for (const mode of ["throw", "error", "malformed", "exhausted"] as const) {
@@ -776,7 +795,7 @@ Deno.test("a duplicate webhook changes nothing, and a contradicting one stays un
   assertEquals(admin.rows[0].status, "success");
 });
 
-Deno.test("a lost registration acknowledgement never authorizes an upload: the row is adopted for the recovery", async () => {
+Deno.test("a replay from a different registration never authorizes an upload or a non-send settlement", async () => {
   const admin = createFakeAdmin({
     registrations: [
       "transport",
@@ -840,6 +859,39 @@ Deno.test("two lost registration replies leave the destination indeterminate, ne
   assertEquals(admin.rows.length, 0, "No generic row is written");
   assertEquals(admin.settlementCalls, 0);
 });
+
+for (const mode of ["throw", "error", "refused", "malformed"] as const) {
+  Deno.test(`a ${mode} settlement leaves a scoped diagnostic and one pending attempt`, async () => {
+    const admin = createFakeAdmin({
+      registrations: [{ recorded: true, platform_post_id: ATTEMPT_ROW }],
+      ...(mode === "throw" || mode === "error"
+        ? { settlementFailure: mode }
+        : { firstSettlement: mode === "refused" ? { settled: false, reason: "stale_lease" } : {} }),
+    });
+    const log = makeLog();
+    const result = await withProvider(
+      { statusAnswers: [{ data: { status: "PUBLISH_COMPLETE" } }] },
+      log,
+      () => postToTikTok(account as never, post as never, [MEDIA_URL], admin.client, attemptContext()),
+    );
+    assertEquals(result.pendingContinuation, true);
+    assertEquals(result.pendingPlatformPostId, ATTEMPT_ROW);
+    assertEquals(admin.rows.map((row) => row.status), ["pending"]);
+    assertEquals(admin.settlementCalls, 1);
+    assertEquals(log.uploads, 1);
+    const event = mode === "throw" || mode === "error"
+      ? "tiktok_attempt_settlement_unavailable"
+      : "tiktok_attempt_settlement_refused";
+    const diagnostics = admin.logs.filter((row) => String((row.metadata as Record<string, unknown>)?.event).startsWith("tiktok_attempt_settlement_"));
+    assertEquals(diagnostics.length, 1);
+    assertEquals(diagnostics[0].user_id, OWNER);
+    assertEquals(diagnostics[0].metadata, {
+      event, post_id: POST, social_account_id: ACCOUNT, platform_post_id: ATTEMPT_ROW,
+    });
+    assert(!JSON.stringify(diagnostics).includes("private settlement payload"));
+    assert(!JSON.stringify(diagnostics).includes(account.access_token));
+  });
+}
 
 Deno.test("a settlement race answers with the stored winner, not the losing outcome", async () => {
   const admin = createFakeAdmin({
@@ -973,6 +1025,22 @@ Deno.test("an ambiguous final upload leaves the row pending for the recovery pas
   assertEquals(admin.settlementCalls, 0);
 });
 
+Deno.test("a rejected final PUT is bounded and its response is cancelled without draining", async () => {
+  const admin = createFakeAdmin({
+    registrations: [{ recorded: true, platform_post_id: ATTEMPT_ROW }],
+    statusBudget: 2,
+  });
+  const log = makeLog();
+  const result = await withProvider({ putStatus: 416 }, log, () =>
+    postToTikTok(account as never, post as never, [MEDIA_URL], admin.client, attemptContext())
+  );
+  assertEquals(result.pendingContinuation, true);
+  assertEquals(log.uploads, 1);
+  assertEquals(log.boundedPut, true);
+  assertEquals(log.cancelled, true);
+  assertEquals(admin.settlementCalls, 0);
+});
+
 Deno.test("a refusal of the admission allows no upload and writes no row", async () => {
   const admin = createFakeAdmin({
     registrations: [{ recorded: false, reason: "attempt_changed" }],
@@ -1029,6 +1097,7 @@ Deno.test("an open attempt of the destination is adopted and no provider is call
 
   assertEquals(result.pendingContinuation, true);
   assertEquals(result.pendingPlatformPostId, ATTEMPT_ROW);
+  assertEquals(log.requests, 0, "No preflight, download or other request");
   assertEquals(log.initCalls, 0, "An adopted destination is never initialised");
   assertEquals(log.uploads, 0);
   assertEquals(admin.rows.length, 1, "The adopted row is left exactly as it was");

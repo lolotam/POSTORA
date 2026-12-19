@@ -29,6 +29,7 @@
  */
 
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
+import { writeLogRow } from "./postSettlement.ts";
 import { applyPendingWebhookEvents } from "../_shared/tiktokPublishOutcome.ts";
 
 /**
@@ -47,8 +48,7 @@ export type PublishStatusRead =
 /**
  * What the admission answered, and what the worker may do about it.
  *
- * - `upload`: a fresh attempt was recorded, or the row of this very publish id
- *   was found again after a lost acknowledgement. The upload may start.
+ * - `upload`: only a fresh registration authorizes a PUT.
  * - `adopt`: an OPEN attempt of this destination already exists. The upload
  *   must NOT start; the open row is handed over as this run's pending row.
  * - `already_published`: the destination already holds a published result. No
@@ -96,15 +96,43 @@ export type UploadFailure = {
   code: string;
 };
 
-/**
- * A failure an operator has to see.
- *
- * The module reports every refusal and every read it could not complete. A
- * swallowed read is indistinguishable from an empty one, and an empty one
- * looks like a destination with no attempt.
- */
-function reportFailure(event: string): void {
-  console.error(event);
+type AttemptEvent =
+  | "tiktok_status_budget_exhausted"
+  | "tiktok_status_budget_unavailable"
+  | "tiktok_status_token_invalid"
+  | "tiktok_attempt_settlement_unavailable"
+  | "tiktok_attempt_settlement_refused"
+  | "tiktok_attempt_settlement_conflict"
+  | "tiktok_attempt_row_read_failed"
+  | "tiktok_attempt_replay_failed"
+  | "tiktok_fanout_candidate_read_failed"
+  | "tiktok_fanout_reclose_refused"
+  | "tiktok_fanout_reclose_unconfirmed"
+  | "tiktok_fanout_reclose_unavailable";
+
+type ReportRefusal = (event: AttemptEvent) => Promise<void>;
+
+/** Only stable event names and internal identifiers cross the logging boundary. */
+export function createAttemptReporter(
+  admin: SupabaseClient,
+  scope: { userId: string; postId: string; socialAccountId: string; platformPostId: string },
+): ReportRefusal {
+  return async (event) => {
+    const error = await writeLogRow(admin, {
+      level: event === "tiktok_status_budget_exhausted" ? "warn" : "error",
+      category: "post",
+      source: "process-post",
+      user_id: scope.userId,
+      message: "TikTok publish attempt requires reconciliation",
+      metadata: {
+        event,
+        post_id: scope.postId,
+        social_account_id: scope.socialAccountId,
+        platform_post_id: scope.platformPostId,
+      },
+    });
+    if (error) console.error("tiktok_attempt_log_failed", { event });
+  };
 }
 
 /**
@@ -194,6 +222,7 @@ export function decideRegistration(answer: Record<string, unknown>): AttemptAdmi
 
 /** One TikTok result row of a destination, as the pre-upload read finds it. */
 export interface ExistingAttempt {
+  registrationId?: string;
   id: string;
   status: string;
   /** The stored outcome marker, when the row carries one. */
@@ -275,6 +304,9 @@ export async function readExistingAttempts(
       ? responseData.tiktok_publish_id
       : null;
     attempts.push({
+      registrationId: typeof responseData?.tiktok_registration_id === "string"
+        ? responseData.tiktok_registration_id
+        : undefined,
       id: row.id,
       status: typeof row.status === "string" ? row.status : "pending",
       publishOutcome,
@@ -282,6 +314,44 @@ export async function readExistingAttempts(
     });
   }
   return attempts;
+}
+
+/**
+ * A replay grants no upload permission. Only the worker that generated the
+ * registration ID can attest, here before its first PUT, that it sent no bytes.
+ * An older worker's row or an unverified outcome stays with recovery.
+ */
+export async function resolveUnacknowledgedRegistration(
+  admin: SupabaseClient,
+  admission: Extract<AttemptAdmission, { kind: "unknown" | "adopt" }>,
+  input: { userId: string; postId: string; socialAccountId: string; publishId: string; registrationId: string },
+): Promise<{ kind: "unsent"; platformPostId: string } | { kind: "pending"; platformPostId?: string }> {
+  let recorded: ExistingAttempt | undefined;
+  let readFailed = false;
+  try {
+    const rows = await readExistingAttempts(admin, input);
+    const matching = rows.filter((row) => row.publishId === input.publishId);
+    if (matching.length === 1) recorded = matching[0];
+  } catch {
+    readFailed = true;
+  }
+  const rowId = admission.kind === "adopt" ? admission.platformPostId : recorded?.id;
+  if (recorded && recorded.id === rowId && recorded.status === "pending" &&
+      recorded.registrationId === input.registrationId) {
+    return { kind: "unsent", platformPostId: recorded.id };
+  }
+  if (readFailed || admission.kind === "unknown") {
+    const logError = await writeLogRow(admin, {
+      level: "error", category: "post", source: "process-post", user_id: input.userId,
+      message: "TikTok registration could not be confirmed. No upload was started.",
+      metadata: {
+        event: "tiktok_attempt_registration_state_unknown", post_id: input.postId,
+        social_account_id: input.socialAccountId, read_failed: readFailed,
+      },
+    });
+    if (logError) console.error("tiktok_registration_diagnostic_unavailable");
+  }
+  return { kind: "pending", platformPostId: rowId };
 }
 
 /** The arguments of the registration, as the SQL reads them. */
@@ -363,7 +433,6 @@ async function callRegistration(
       // The database answered and refused. That is a refusal, not a lost
       // acknowledgement: a retry would ask the same question again. The
       // refusal is reported; its text never reaches a log.
-      reportFailure("tiktok_attempt_registration_refused");
       return { answer: { recorded: false, reason: "registration_failed" }, transportFailed: false };
     }
     const data = result.data;
@@ -475,7 +544,6 @@ export async function settlePublishAttempt(
       p_response_data: null,
     }) as RpcAnswer;
   } catch {
-    reportFailure("tiktok_attempt_settlement_unavailable");
     return {
       settled: false,
       status: null,
@@ -488,7 +556,6 @@ export async function settlePublishAttempt(
     };
   }
   if (result.error) {
-    reportFailure("tiktok_attempt_settlement_refused");
     return {
       settled: false,
       status: null,
@@ -497,7 +564,7 @@ export async function settlePublishAttempt(
       providerPostId: null,
       providerPostUrl: null,
       errorMessage: null,
-      error: "settlement_refused",
+      error: "settlement_unavailable",
     };
   }
 
@@ -530,7 +597,6 @@ export async function settlePublishAttempt(
   if (reason === "already_terminal" || reason === "already terminal") {
     // The stored winner is read back, never re-derived.
     const conflict = input.status === "success" ? status === "failed" : status === "success";
-    if (conflict) reportFailure("tiktok_attempt_settlement_conflict");
     return {
       settled: false,
       status,
@@ -542,7 +608,6 @@ export async function settlePublishAttempt(
       error: null,
     };
   }
-  reportFailure("tiktok_attempt_settlement_refused");
   return {
     settled: false,
     status,
@@ -620,26 +685,28 @@ export async function recloseFanoutAfterRestore(
     processingStartedAt: string;
     content: Record<string, unknown>;
     /** The attempt rows of this run's TikTok destinations. */
-    attemptRowIds: string[];
+    userId: string;
+    attempts: Array<{ platformPostId: string; socialAccountId: string }>;
     /** The scope this run produced. */
     exactPlatformPostIds: string[];
     retainedPlatformPostIds: string[];
   },
-): Promise<string | null> {
-  if (input.attemptRowIds.length === 0) return null;
-
-  for (const attemptRowId of input.attemptRowIds) {
+): Promise<{ status: string; authorizedIds: string[] } | null> {
+  for (const attempt of input.attempts) {
+    const reportRefusal = createAttemptReporter(admin, {
+      userId: input.userId, postId: input.postId, ...attempt,
+    });
     let row: AttemptRowState | null;
     try {
-      row = await readAttemptRow(admin, attemptRowId);
+      row = await readAttemptRow(admin, attempt.platformPostId);
     } catch {
       // The row could not be read: the fan-out stays as it is and the sweep
       // remains the backstop. The read failure is reported.
-      reportFailure("tiktok_attempt_row_read_failed");
+      await reportRefusal("tiktok_attempt_row_read_failed");
       continue;
     }
     if (row && (row.status === "success" || row.status === "failed")) {
-      return await closeFanoutAgain(admin, input);
+      return await closeFanoutAgain(admin, input, reportRefusal);
     }
   }
   return null;
@@ -657,7 +724,8 @@ async function closeFanoutAgain(
     exactPlatformPostIds: string[];
     retainedPlatformPostIds: string[];
   },
-): Promise<string | null> {
+  reportRefusal: ReportRefusal,
+): Promise<{ status: string; authorizedIds: string[] } | null> {
   let frozenExact = input.exactPlatformPostIds;
   let frozenRetained = input.retainedPlatformPostIds;
   try {
@@ -667,7 +735,7 @@ async function closeFanoutAgain(
       .eq("id", input.postId)
       .maybeSingle();
     if (error) {
-      reportFailure("tiktok_fanout_candidate_read_failed");
+      await reportRefusal("tiktok_fanout_candidate_read_failed");
     } else if (data && typeof data === "object") {
       const candidate = (data as { metadata?: unknown }).metadata;
       const metadata = typeof candidate === "object" && candidate !== null && !Array.isArray(candidate)
@@ -690,7 +758,7 @@ async function closeFanoutAgain(
     }
   } catch {
     // The frozen scope could not be read: the run's own scope is used.
-    reportFailure("tiktok_fanout_candidate_read_failed");
+    await reportRefusal("tiktok_fanout_candidate_read_failed");
   }
 
   try {
@@ -702,17 +770,17 @@ async function closeFanoutAgain(
       p_retained_platform_post_ids: frozenRetained,
     }) as RpcAnswer;
     if (error) {
-      reportFailure("tiktok_fanout_reclose_refused");
+      await reportRefusal("tiktok_fanout_reclose_refused");
       return null;
     }
-    const answer = (data ?? {}) as { closed?: unknown; status?: unknown };
-    if (answer.closed !== true) {
-      reportFailure("tiktok_fanout_reclose_unconfirmed");
+    const answer = (data ?? {}) as { closed?: unknown; status?: unknown; authorized_platform_post_ids?: unknown };
+    if (answer.closed !== true || typeof answer.status !== "string") {
+      await reportRefusal("tiktok_fanout_reclose_unconfirmed");
       return null;
     }
-    return typeof answer.status === "string" ? answer.status : null;
+    return { status: answer.status, authorizedIds: uuidList(answer.authorized_platform_post_ids) };
   } catch {
-    reportFailure("tiktok_fanout_reclose_unavailable");
+    await reportRefusal("tiktok_fanout_reclose_unavailable");
     return null;
   }
 }
@@ -824,6 +892,7 @@ export async function uploadTikTokChunks(input: {
  * losing outcome and never turns into a generic failure.
  */
 export async function settleAttemptOutcome(input: {
+  reportRefusal: ReportRefusal;
   admin: SupabaseClient;
   platformPostId: string;
   publishId: string;
@@ -847,12 +916,15 @@ export async function settleAttemptOutcome(input: {
     // The settlement could not be completed. The row stays OPEN: the recovery
     // pass settles it from authoritative evidence. A destination whose row is
     // open is never reported as a failure.
-    reportFailure("tiktok_attempt_settlement_unavailable");
+    await input.reportRefusal(settled.error === "settlement_unavailable"
+      ? "tiktok_attempt_settlement_unavailable"
+      : "tiktok_attempt_settlement_refused");
     return { kind: "pending", platformPostId: input.platformPostId };
   }
 
   // A RACE. The stored winner decides, never the outcome this worker wanted.
   if (settled.alreadyTerminal) {
+    if (settled.conflict) await input.reportRefusal("tiktok_attempt_settlement_conflict");
     if (settled.status === "success") {
       return {
         kind: "published",
@@ -868,11 +940,10 @@ export async function settleAttemptOutcome(input: {
         message: settled.errorMessage ?? input.errorMessage ?? "TikTok publish failed",
       };
     }
-    return { kind: "pending", platformPostId: input.platformPostId };
   }
 
   if (!settled.settled) {
-    reportFailure("tiktok_attempt_settlement_refused");
+    await input.reportRefusal("tiktok_attempt_settlement_refused");
     return { kind: "pending", platformPostId: input.platformPostId };
   }
 
@@ -944,6 +1015,7 @@ export type StoredAttemptOutcome =
  * is not an empty answer: the destination stays pending.
  */
 export async function readStoredAttemptOutcome(input: {
+  reportRefusal: ReportRefusal;
   admin: SupabaseClient;
   platformPostId: string;
   publishId: string;
@@ -953,15 +1025,19 @@ export async function readStoredAttemptOutcome(input: {
   } catch {
     // The saved evidence could not be replayed. That is an observation, not an
     // outcome: the row is read again below.
+    await input.reportRefusal("tiktok_attempt_replay_failed");
   }
 
   let row: AttemptRowState | null;
   try {
     row = await readAttemptRow(input.admin, input.platformPostId);
   } catch {
+    row = null;
+  }
+  if (!row) {
+    await input.reportRefusal("tiktok_attempt_row_read_failed");
     return null;
   }
-  if (!row) return null;
 
   if (row.status === "success") {
     return {
@@ -1005,6 +1081,7 @@ export async function publishAttemptOutcome(input: {
     // the row read again, so a webhook that landed while the worker polled is
     // never reported as pending.
     const stored = await readStoredAttemptOutcome({
+      reportRefusal: input.poll.reportRefusal,
       admin: input.admin,
       platformPostId: input.platformPostId,
       publishId: input.publishId,
@@ -1013,6 +1090,7 @@ export async function publishAttemptOutcome(input: {
   }
 
   return await settleAttemptOutcome({
+    reportRefusal: input.poll.reportRefusal,
     admin: input.admin,
     platformPostId: input.platformPostId,
     publishId: input.publishId,
@@ -1030,7 +1108,7 @@ export interface StatusPollInput {
   fetchStatus: (token: string, publishId: string) => Promise<PublishStatusRead>;
   /** One slot of the shared budget. */
   reserveStatusQuery: (socialAccountId: string) => ReturnType<typeof reserveStatusQuery>;
-  reportRefusal: (event: "tiktok_status_budget_exhausted" | "tiktok_status_budget_unavailable" | "tiktok_status_token_invalid") => Promise<void>;
+  reportRefusal: ReportRefusal;
   token: string;
   socialAccountId: string;
   publishId: string;

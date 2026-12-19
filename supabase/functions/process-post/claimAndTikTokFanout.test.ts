@@ -84,7 +84,7 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
   }
 
   const attemptId = "c2000000-0000-4000-8000-000000000041";
-  type VideoScenario = "refused" | "readFailed" | "lostPut" | "lostAck" | "unknown" | "confirmedDuringRestore" | "success" | "failed";
+  type VideoScenario = "refused" | "readFailed" | "lostPut" | "lostAck" | "lostBoth" | "unknown" | "confirmedDuringRestore" | "success" | "failed";
   let videoScenario: VideoScenario | undefined;
 
   async function registerAttempt(request: Request) {
@@ -98,13 +98,14 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
     if (videoScenario === "refused") return Response.json({ recorded: false, reason: "account_binding_changed" });
     if (videoScenario === "unknown") throw new TypeError("registration unavailable");
     if (rows.length) {
+      if (videoScenario === "lostBoth") throw new TypeError("replay lost");
       return Response.json({ recorded: false, reason: "replay", platform_post_id: attemptId, status: "pending" });
     }
     rows.push({
       id: attemptId, post_id: POST, social_account_id: TT_ALLOWED, platform: "tiktok", status: "pending",
-      response_data: { tiktok_publish_id: "publish-fixture", tiktok_attempt: {} },
+      response_data: { ...input.p_response_data, tiktok_publish_id: "publish-fixture", tiktok_attempt: {} },
     });
-    if (videoScenario === "lostAck") throw new TypeError("response lost after commit");
+    if (videoScenario === "lostAck" || videoScenario === "lostBoth") throw new TypeError("response lost after commit");
     return Response.json({ recorded: true, platform_post_id: attemptId });
   }
 
@@ -534,13 +535,22 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
     await test.step("a lost registration acknowledgement never authorizes an upload on replay", async () => {
       const response = await publishVideo("lostAck");
       assertEquals(response.status, 200);
-      assertEquals((await response.json()).hasFailed, false);
-      assertEquals(events.filter((event) => ["init", "register", "PUT", "poll"].includes(event)),
-        ["init", "register", "register"]);
-      assertEquals(rows.map((r) => r.status), ["pending"]);
+      assertEquals((await response.json()).hasFailed, true);
+      assertEquals(events.filter((event) => ["init", "register", "PUT", "poll", "settle:failed"].includes(event)),
+        ["init", "register", "register", "settle:failed"]);
+      assertEquals(rows.map((r) => r.status), ["failed"]);
       assertEquals(closedExactIds, [attemptId]);
-      assertEquals(post.status, "processing");
-      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+      assertEquals(post.status, "failed");
+    });
+
+    await test.step("a matching registration read proves non-dispatch after both answers are lost", async () => {
+      const response = await publishVideo("lostBoth");
+      assertEquals(response.status, 200);
+      assertEquals((await response.json()).hasFailed, true);
+      assertEquals(events.filter((event) => ["register", "PUT", "poll", "settle:failed"].includes(event)),
+        ["register", "register", "settle:failed"]);
+      assertEquals(closedExactIds, [attemptId]);
+      assertEquals(rows.map((r) => r.status), ["failed"]);
     });
 
     await test.step("two missing registration responses cannot report a failed publication", async () => {
@@ -564,7 +574,11 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
       assertEquals(rows.map((r) => r.status), ["success"]);
       assertEquals(closedExactIds, [attemptId]);
       assertEquals(post.status, "completed");
-      assertEquals((await response.json()).status, "completed");
+      const body = await response.json();
+      assertEquals(body.status, "completed");
+      assertEquals(body.hasSuccess, true);
+      assertEquals(body.hasFailed, false);
+      assertEquals(body.platform_results.map((r: { status: string }) => r.status), ["success"]);
     });
   } finally {
     globalThis.fetch = previousFetch;
