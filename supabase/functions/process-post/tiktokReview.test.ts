@@ -6,7 +6,6 @@ import {
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import {
   prepareTikTokReviewPublish,
-  recordReviewPublishId,
   requiredReviewSubmissionId,
   tiktokReviewSubmissionId,
 } from "./tiktokReview.ts";
@@ -114,7 +113,6 @@ function createFakeAdmin(options: {
   submission?: { data: unknown; error: unknown };
   media?: { data: unknown; error: unknown };
   claim?: { data: unknown; error: unknown };
-  recordPublishId?: { data?: unknown; error?: unknown };
 } = {}) {
   const calls: AdminCall[] = [];
   const client = {
@@ -175,14 +173,7 @@ function createFakeAdmin(options: {
         then: (resolve: (val: unknown) => void, reject: (err: unknown) => void) => {
           let result: unknown;
           if (currentTable === "tiktok_review_submissions" && updatePayload) {
-            const payload = updatePayload as Record<string, unknown>;
-            if ("provider_publish_id" in payload) {
-              result = options.recordPublishId !== undefined
-                ? { data: options.recordPublishId.data ?? null, error: options.recordPublishId.error ?? null }
-                : { data: [{ id: "sub-123" }], error: null };
-            } else {
-              result = options.claim ?? { data: [{ id: "sub-uuid-1" }], error: null };
-            }
+            result = options.claim ?? { data: [{ id: "sub-uuid-1" }], error: null };
           } else {
             result = { data: null, error: null };
           }
@@ -626,74 +617,6 @@ Deno.test("valid input returns postInfo matching snapshot settings with explicit
     assertEquals(result.postInfo.brand_content_toggle, false);
     assertEquals(result.postInfo.is_aigc, false);
   });
-});
-
-Deno.test("recordReviewPublishId filters on dispatch_state 'publishing' and 'unknown' and provider_publish_id null and throws on error or row count !== 1", async () => {
-  // 1. Success case: verify filters and update payload
-  const { client: adminSuccess, calls } = createFakeAdmin({});
-  await recordReviewPublishId(adminSuccess, {
-    submissionId: "sub-123",
-    postId: "post-456",
-    userId: "user-789",
-    publishId: "v_pub_tiktok_abc",
-  });
-
-  const updateCall = calls.find(
-    (c) => c.table === "tiktok_review_submissions" && c.action === "update",
-  );
-  assert(updateCall, "Expected update call in recordReviewPublishId");
-  assertEquals(updateCall.args?.[0], { provider_publish_id: "v_pub_tiktok_abc" });
-  assertEquals(updateCall.filters?.["id"], "sub-123");
-  assertEquals(updateCall.filters?.["post_id"], "post-456");
-  assertEquals(updateCall.filters?.["user_id"], "user-789");
-  assertEquals(updateCall.filters?.["in:dispatch_state"], ["publishing", "unknown"]);
-  assertEquals(updateCall.filters?.["is:provider_publish_id"], null);
-
-  const selectCall = calls.find(
-    (c) => c.table === "tiktok_review_submissions" && c.action === "select",
-  );
-  assert(selectCall, "Expected select('id') call in recordReviewPublishId");
-  assertEquals(selectCall.args?.[0], "id");
-
-  // 2. Error case: throws tiktok_review_publish_id_record_failed on DB error
-  const { client: adminError } = createFakeAdmin({
-    recordPublishId: { error: { message: "database deadlock" } },
-  });
-  await assertRejects(
-    () =>
-      recordReviewPublishId(adminError, {
-        submissionId: "sub-123",
-        postId: "post-456",
-        userId: "user-789",
-        publishId: "v_pub_tiktok_abc",
-      }),
-    Error,
-    "tiktok_review_publish_id_record_failed",
-  );
-
-  // 3. Row count cases: throws when update did not change exactly one row
-  const rowCountCases = [
-    { name: "zero rows updated", data: [] },
-    { name: "null data returned", data: null },
-    { name: "multiple rows updated", data: [{ id: "sub-1" }, { id: "sub-2" }] },
-  ];
-  for (const tc of rowCountCases) {
-    const { client: adminCount } = createFakeAdmin({
-      recordPublishId: { data: tc.data, error: null },
-    });
-    await assertRejects(
-      () =>
-        recordReviewPublishId(adminCount, {
-          submissionId: "sub-123",
-          postId: "post-456",
-          userId: "user-789",
-          publishId: "v_pub_tiktok_abc",
-        }),
-      Error,
-      "tiktok_review_publish_id_record_failed",
-      `Expected reject for: ${tc.name}`,
-    );
-  }
 });
 
 Deno.test("a post moved to another account or publish time after consent is refused before the claim", async () => {

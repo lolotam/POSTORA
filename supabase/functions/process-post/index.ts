@@ -37,8 +37,9 @@ import { hashRequest } from "../_shared/partnerApiIdempotency.ts";
  *   3.4 Webhook Helpers
  *       - sendWebhookNotifications()
  *   3.5 Background Task Helpers
- *       - pollTikTokPublishStatus()
- * 
+ *       - (the in-memory TikTok poller is gone: the durable attempt row,
+ *         the recovery pass and the webhook settle it now)
+ *
  * SECTION 4: MAIN REQUEST HANDLER ............................. Line ~450
  *   - CORS preflight handling
  *   - Post retrieval and validation
@@ -168,10 +169,22 @@ import { checkCaptionUploadCounter } from "../_shared/youtubeWriteCounters.ts";
 import { scrubSettledPostCaptionInDb } from "./youtubeCaptionSettlement.ts";
 import { resolveYouTubeVideoTitle } from "../_shared/youtubeVideoTitle.ts";
 import { resolveYoutubeThumbnail } from "./youtubeThumbnailIntake.ts";
-import { prepareTikTokReviewPublish, recordReviewPublishId, requiredReviewSubmissionId } from "./tiktokReview.ts";
-import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
+import { prepareTikTokReviewPublish, requiredReviewSubmissionId } from "./tiktokReview.ts";
+import {
+  decideExistingAttempt,
+  createAttemptReporter,
+  publishAttemptOutcome,
+  readExistingAttempts,
+  recordPublishAttempt,
+  resolveUnacknowledgedRegistration,
+  recloseFanoutAfterRestore,
+  reserveStatusQuery,
+  settleAttemptOutcome,
+  TikTokAttemptRefused,
+  uploadTikTokChunks,
+} from "./tiktokPublishAttempt.ts";
+import { fetchPublishStatus, queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
 import { validateTikTokCreatorCapabilities } from "../_shared/tiktokPublishOptions.ts";
-import { firstPublicPostId } from "../_shared/tiktokPublishOutcome.ts";
 import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer, TerminalContainerFailureError, terminalContainerFailureReason } from "../_shared/metaContainerStatus.ts";
 import {
   abandonReason,
@@ -1266,6 +1279,16 @@ interface PlatformPostResult {
   /** The platform's public post id when it differs from `id`. TikTok's `id` is the publish_id
    *  that webhooks are matched on, so the post id it reports on completion travels here. */
   providerPostId?: string;
+  /**
+   * The outcome the handler settled its own row with.
+   *
+   * TikTok records its attempt row before the first upload byte and settles
+   * that row itself, so the outer loop must not settle it a second time and
+   * must not invent an outcome of its own.
+   */
+  settledStatus?: "success" | "failed";
+  /** The message a failed destination reports. */
+  failureMessage?: string;
   publicationSubtype?: "reel";
   /** When true, the platform handler has already written its own platform_posts rows
    *  (one or more) and the outer loop must skip the default insert. */
@@ -1294,6 +1317,27 @@ interface PlatformPostResult {
     dark_mode: boolean;
     status: unknown;
   };
+}
+
+/**
+ * The claim this TikTok publish belongs to.
+ *
+ * The admission compares the processing attempt of the claim under the parent
+ * lock, so a worker that cannot name its own attempt may not upload.
+ */
+export interface TikTokAttemptContext {
+  /** The `posts.processing_started_at` of this claim. */
+  processingStartedAt: string;
+  /** The review submission, when this post is a review post. */
+  reviewSubmissionId: string | null;
+  /**
+   * The pause between two status checks.
+   *
+   * The default is the production cadence. It is a port for the same reason
+   * the Meta container poll has one: the suite must not spend wall time
+   * waiting for a provider that answers immediately.
+   */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1980,123 +2024,15 @@ async function sendWebhookNotifications(
 
 // ───────────────────────────────────────────────────────────────────────────
 // 3.5 Background Task Helpers
+//
+// The in-memory TikTok status poller is gone. It stopped at the first error
+// code and died with the worker, so a lost webhook left the post in
+// `processing` for ever, and a status error after a completed upload was
+// stored as a failed result with no publish id - the false failure this path
+// exists to remove. The durable attempt row, the recovery pass and the
+// webhook settle it now
+// (docs/superpowers/plans/2026-12-16-tiktok-false-failure-durable-publish-id.md).
 // ───────────────────────────────────────────────────────────────────────────
-
-/**
- * Background polling for TikTok publish status
- * This runs after the HTTP response is sent using EdgeRuntime.waitUntil()
- */
-async function pollTikTokPublishStatus(
-  publishId: string,
-  accessToken: string,
-  username: string | null,
-  platformPostId: string,
-  postId: string,
-  supabase: SupabaseClient,
-  tiktokUsername?: string | null // The actual TikTok handle from account_metadata
-): Promise<void> {
-  console.log(`[Background] Starting TikTok status polling for publish_id: ${publishId}, tiktokUsername: ${tiktokUsername}`);
-
-  const maxAttempts = 60; // Poll for up to 2 minutes
-  let attempts = 0;
-
-  while (attempts < maxAttempts) {
-    await new Promise(resolve => setTimeout(resolve, 2000)); // Wait 2 seconds
-    attempts++;
-
-    try {
-      const statusResponse = await fetch(
-        "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
-        {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ publish_id: publishId }),
-        }
-      );
-
-      const statusData = await statusResponse.json();
-      console.log(`[Background] TikTok status (attempt ${attempts}):`, JSON.stringify(statusData));
-
-      if (statusData?.error?.code && statusData.error.code !== "ok") {
-        console.error(`[Background] TikTok status check failed:`, statusData.error.message);
-        break;
-      }
-
-      const status = statusData?.data?.status;
-
-      if (status === "PUBLISH_COMPLETE") {
-        // TikTok API may or may not return the video ID depending on the publishing method
-        const publiclyAvailablePostId = firstPublicPostId(statusData?.data?.publicaly_available_post_id);
-        let postUrl: string | undefined;
-
-        // Prefer the tiktokUsername (the actual handle like "nonywaleed.tam201") over the display name
-        // The username parameter might be a display name with unicode characters
-        const effectiveUsername = tiktokUsername || username;
-        const cleanUsername = effectiveUsername?.replace(/^@/, '');
-
-        console.log(`[Background] Building TikTok URL - postId: ${publiclyAvailablePostId}, tiktokUsername: ${tiktokUsername}, username: ${username}, cleanUsername: ${cleanUsername}`);
-
-        if (publiclyAvailablePostId && cleanUsername) {
-          postUrl = `https://www.tiktok.com/@${cleanUsername}/video/${publiclyAvailablePostId}`;
-        }
-
-        console.log(`[Background] TikTok video published! Post ID: ${publiclyAvailablePostId}, URL: ${postUrl}`);
-
-        // The terminal status, the parent roll-up and the post.published
-        // enqueue are ONE database operation (Phase 7.4). Three separate client
-        // calls -- as this was -- leave two crash windows: a worker killed
-        // between them publishes a post the partner is never told about, and
-        // the platform will not tell us again.
-        const { error: settleError } = await settlePlatformPost(supabase, {
-          platformPostId,
-          postId,
-          socialAccountId: null,
-          platform: null,
-          status: "success",
-          providerPostId: publiclyAvailablePostId || publishId,
-          providerPostUrl: postUrl,
-        });
-        if (settleError) {
-          console.error(`[Background] Failed to settle platform_posts:`, settleError);
-        }
-
-        return;
-      } else if (status === "FAILED") {
-        const failReason = statusData?.data?.fail_reason || "Unknown reason";
-        console.error(`[Background] TikTok publish failed:`, failReason);
-
-        // Same single operation as the success branch. Note this REPLACES an
-        // unconditional `posts.status = failed`: the seam's roll-up marks the
-        // parent failed only when every target failed, because a two-platform
-        // post where one worked is not a failed post. That is the one
-        // deliberate behaviour change in 7.4 and it is recorded in the
-        // decision record -- the two old writers disagreed with each other, so
-        // one operation could not reproduce both.
-        const { error: settleError } = await settlePlatformPost(supabase, {
-          platformPostId,
-          postId,
-          socialAccountId: null,
-          platform: null,
-          status: "failed",
-          errorMessage: `TikTok publish failed: ${failReason}`,
-        });
-        if (settleError) {
-          console.error(`[Background] Failed to settle platform_posts:`, settleError);
-        }
-
-        return;
-      }
-      // Still processing, continue polling
-    } catch (error) {
-      console.error(`[Background] Polling error:`, error);
-    }
-  }
-
-  console.warn(`[Background] TikTok polling timed out after ${maxAttempts} attempts`);
-}
 
 // ───────────────────────────────────────────────────────────────────────────
 // 3.6 Email Notification Helper
@@ -4877,6 +4813,10 @@ export async function handleProcessPostRequest(
     let hasDeferred = false;
     // The open YouTube row a pending handoff names; the restore asks the database whether it is still open.
     let youtubePendingRowId: string | null = null;
+    // The attempt rows of this run's TikTok destinations, pending and settled.
+    // The restore asks the database whether they are still open, and the
+    // fan-out is closed again when a webhook settled one in the meantime.
+    const tiktokAttempts: Array<{ platformPostId: string; socialAccountId: string }> = [];
     const managedImageFence = claim.processingStartedAt
       ? { processingStartedAt: claim.processingStartedAt, content: threadsImageContentFence(post) }
       : null;
@@ -5087,13 +5027,19 @@ export async function handleProcessPostRequest(
             break;
           }
           case "tiktok": {
+            // The attempt is recorded before the first upload byte, and the
+            // attempt stamp of this claim is what the admission compares
+            // under the parent lock. A worker that cannot name its own claim
+            // may not upload.
             const reviewSubmissionId = requiredReviewSubmissionId(post);
-            result = reviewSubmissionId
-              ? await postToTikTok(account, post, mediaUrls, supabase, (publishId) =>
-                recordReviewPublishId(supabase, {
-                  submissionId: reviewSubmissionId, postId: post.id, userId: post.user_id, publishId,
-                }))
-              : await postToTikTok(account, post, mediaUrls, supabase);
+            const attemptStartedAt = claim.processingStartedAt ?? post.processing_started_at ?? null;
+            if (!attemptStartedAt) {
+              throw new TikTokAttemptRefused("attempt_fence_unavailable");
+            }
+            result = await postToTikTok(account, post, mediaUrls, supabase, {
+              processingStartedAt: attemptStartedAt,
+              reviewSubmissionId,
+            });
             break;
           }
           case "twitter":
@@ -5169,6 +5115,12 @@ export async function handleProcessPostRequest(
           hasDeferred = true;
           if (result.pendingPlatformPostId) exactPlatformPostIds.push(result.pendingPlatformPostId);
           if (account.platform === "youtube" && result.pendingPlatformPostId) youtubePendingRowId ??= result.pendingPlatformPostId;
+          // A PENDING attempt row of this run is remembered too: a webhook may
+          // settle it while the parent is being restored, and the fan-out is
+          // closed again from that row.
+          if (account.platform === "tiktok" && result.pendingPlatformPostId) {
+            tiktokAttempts.push({ platformPostId: result.pendingPlatformPostId, socialAccountId: account.id });
+          }
           console.log(`[${account.platform}] upload left for the continuation`);
           continue;
         }
@@ -5195,10 +5147,15 @@ export async function handleProcessPostRequest(
           continue;
         }
 
-        // Determine status - TikTok uses pending when video is still processing (no URL yet)
-        const isTikTokProcessing = account.platform === "tiktok" && result.id && !result.url;
-        // Use "pending" for TikTok processing status (constraint only allows: pending, success, failed)
-        const resultStatus = isTikTokProcessing ? "pending" : "success";
+        // TikTok owns its row. The attempt was recorded BEFORE the first upload
+        // byte, so the handler either settled that row itself or left it
+        // pending for the recovery pass. A second insert here would give one
+        // publish id two rows, and a failed row without a publish id is
+        // exactly the false failure this path exists to remove.
+        const isTikTok = account.platform === "tiktok";
+        const resultStatus = isTikTok
+          ? (result.settledStatus ?? "success")
+          : "success";
 
         // Save result to platform_posts
         const warnings = (result as any).warnings || [];
@@ -5229,28 +5186,23 @@ export async function handleProcessPostRequest(
           ? withYoutubePublishEvidence(baseResponseData, youtubeSettlementEvidence(post.metadata))
           : baseResponseData;
 
-        // The one writer of the five that can produce a NON-terminal row:
-        // TikTok hands back an id before the video is published, and that row
-        // stays `pending` until the poller settles it. A pending row is not a
-        // transition, so it must not emit -- it keeps the plain insert. Every
-        // other outcome is terminal and goes through the seam.
         let platformPostRecord: { id: string } | null = null;
-        if (resultStatus === "pending") {
-          const { data, error: insertError } = await supabase.from("platform_posts").insert({
-            post_id: post_id,
-            social_account_id: account.id,
-            platform: account.platform,
-            platform_post_id: result.id,
-            platform_post_url: result.url,
-            status: resultStatus,
-            posted_at: result.url ? new Date().toISOString() : null,
-            response_data: responseData,
-          }).select().single();
-          if (insertError) {
-            console.error(`Error inserting platform_posts record for ${account.platform}:`, insertError);
-            throw new Error(`Failed to save platform post: ${insertError.message}`);
+        if (isTikTok) {
+          // The attempt row IS the result row of this destination. The worker
+          // named it when it recorded the attempt, and the worker settled it
+          // when the evidence was authoritative.
+          if (!result.pendingPlatformPostId || result.settledStatus === undefined) {
+            // The handler did not name its row or its outcome. The
+            // destination is UNCONFIRMED: the post stays pending and no
+            // failure is written, because a row that may exist must never be
+            // reported as a failed publication.
+            console.error("tiktok_attempt_row_missing");
+            platformResults.push(pendingDestinationResult(account.platform));
+            hasDeferred = true;
+            continue;
           }
-          platformPostRecord = data;
+          platformPostRecord = { id: result.pendingPlatformPostId };
+          tiktokAttempts.push({ platformPostId: result.pendingPlatformPostId, socialAccountId: account.id });
         } else if (result.settledByUpload && result.pendingPlatformPostId) {
           // The YouTube upload settled its own public row, fenced to the
           // worker that owned the upload. The row is already terminal, so the
@@ -5281,37 +5233,33 @@ export async function handleProcessPostRequest(
 
         console.log(`Saved platform_posts record for ${account.platform}: ${platformPostRecord?.id}`);
 
-        // If TikTok is still processing, start background polling
-        if (isTikTokProcessing && platformPostRecord && typeof EdgeRuntime !== "undefined" && EdgeRuntime.waitUntil) {
-          console.log(`TikTok: Starting background polling for publish_id: ${result.id}`);
-
-          // Extract the actual TikTok username from account_metadata (the handle, not display name)
-          const tiktokUsername = (account.account_metadata as any)?.tiktok_username ||
-            (account.account_metadata as any)?.creator_username;
-
-          EdgeRuntime.waitUntil(
-            pollTikTokPublishStatus(
-              result.id!,
-              account.access_token,
-              account.platform_username,
-              platformPostRecord.id,
-              post_id,
-              supabase,
-              tiktokUsername // Pass the actual TikTok handle
-            )
-          );
-        }
-
         platformResults.push({
           platform: account.platform,
           status: resultStatus,
           platform_post_url: result.url,
+          ...(resultStatus === "failed" && result.failureMessage
+            ? { error_message: result.failureMessage }
+            : {}),
         });
 
-        hasSuccess = true;
-        console.log(`Successfully posted to ${account.platform}${isTikTokProcessing ? " (processing in background)" : ""}`);
+        if (resultStatus === "success") hasSuccess = true;
+        else if (resultStatus === "failed") hasFailed = true;
+        console.log(`Successfully posted to ${account.platform}`);
 
       } catch (caught) {
+        if (caught instanceof TikTokAttemptRefused) {
+          // Registration refused this dispatch. We have no authority to write
+          // a terminal result for a different binding or a superseded attempt.
+          const logError = await writeLogRow(supabase, {
+            level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+            message: "TikTok upload withheld because the attempt could not be admitted",
+            metadata: { event: "tiktok_attempt_refused", post_id, social_account_id: account.id },
+          });
+          if (logError) console.error("tiktok_attempt_refusal_log_failed");
+          platformResults.push(pendingDestinationResult(account.platform));
+          hasDeferred = true;
+          continue;
+        }
         if (imageOutcomeAcknowledged && imageExecution) {
           // Meta acknowledged publication (or reported PUBLISHED). A failed
           // success write cannot become a retryable publishing failure.
@@ -5586,8 +5534,12 @@ export async function handleProcessPostRequest(
           // published. It wins over the deferred image data, which belongs to
           // another platform's rule and never travels with a YouTube failure.
           const activeImageResponseData = imageExecution === resume ? resumeResponseData : imageResponseData;
+          // The row the handler owns is settled, never a second row: a TikTok
+          // attempt that failed before its upload has no row of its own, and
+          // one that has one must not be doubled.
+          const ownedRowId = (error as { platformPostId?: string | null })?.platformPostId ?? null;
           const settled = await settlePlatformPost(supabase, {
-            platformPostId: imageExecution?.platformPostId ?? resume?.platformPostId ?? null,
+            platformPostId: imageExecution?.platformPostId ?? resume?.platformPostId ?? ownedRowId ?? null,
             postId: post_id,
             socialAccountId: account.id,
             platform: account.platform,
@@ -5860,6 +5812,41 @@ export async function handleProcessPostRequest(
           finalStatus = "processing";
           if (!res.already_processing) {
             console.log(`Parent post status restored to processing from same-attempt sibling rollup (${res.prior_status})`);
+          }
+          // A webhook that landed between the worker's last read and the
+          // restore may have settled the attempt row. The restore put the
+          // parent back into `processing`, so the fan-out is closed again
+          // from the scope of THIS attempt: a notice that is pending is
+          // neither lost nor duplicated, and the parent does not wait for the
+          // sweep.
+          const reclosed = await recloseFanoutAfterRestore(supabase, {
+            postId: post_id,
+            processingStartedAt: claim.processingStartedAt,
+            content: threadsImageContentFence(post),
+            userId: post.user_id,
+            attempts: tiktokAttempts,
+            exactPlatformPostIds: uniqueExactRowIds,
+            retainedPlatformPostIds,
+          });
+          if (reclosed) {
+            finalStatus = reclosed.status;
+            if (finalStatus === "completed" || finalStatus === "failed") {
+              const refreshed = await readPostOutcome(postReaderFor(supabase, reclosed.authorizedIds), post_id, {
+                results: [], hasSuccess: false, hasFailed: false,
+              });
+              if (refreshed.kind !== "terminal" || refreshed.degraded || refreshed.status !== finalStatus) {
+                await writeLogRow(supabase, {
+                  level: "error", category: "post", source: "process-post", user_id: post.user_id,
+                  message: "TikTok completion could not be confirmed from the authorized results",
+                  metadata: { event: "tiktok_reclosed_summary_unavailable", post_id },
+                });
+                return createErrorResponse("Publication results retained; completion requires reconciliation", 503);
+              }
+              platformResults.splice(0, platformResults.length, ...refreshed.results);
+              hasSuccess = refreshed.hasSuccess;
+              hasFailed = refreshed.hasFailed;
+              hasDeferred = false;
+            }
           }
         } else {
           await writeLogRow(supabase, {
@@ -11534,17 +11521,91 @@ export async function postToThreads(
 // └─────────────────────────────────────────────────────────────────────────┘
 
 /**
+ * The most status checks one attempt may spend on this worker.
+ *
+ * The budget is shared with the recovery pass and the review refresh (30 per
+ * minute per token), so the poll never spends more than the provider allows.
+ */
+const TIKTOK_STATUS_CHECK_LIMIT = 30;
+
+/** The pause between two status checks. */
+const TIKTOK_STATUS_CHECK_DELAY_MS = 2000;
+
+/**
  * Post to TikTok (video uploads only)
  */
-async function postToTikTok(
+export async function postToTikTok(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],
   supabase: SupabaseClient,
-  onPublishIdAssigned?: (publishId: string) => Promise<void>,
+  attempt: TikTokAttemptContext,
 ): Promise<PlatformPostResult> {
   const accessToken = account.access_token;
   const metadata = post.metadata;
+
+  // THE ATTEMPT FENCE. The admission compares the processing attempt of this
+  // claim under the parent lock, so a worker that cannot name its own attempt
+  // may not upload. It is checked before the first provider call.
+  if (!attempt.processingStartedAt) {
+    throw new TikTokAttemptRefused("attempt_fence_unavailable");
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // The attempt this destination already holds.
+  //
+  // A destination that already has an open attempt is ADOPTED: the worker
+  // makes no provider call and hands the open row over as this run's pending
+  // row, so the run reports the destination as still pending and the recovery
+  // keeps reconciling it. A destination whose outcome is PROTECTED stops
+  // here. A read that fails stops the destination too: an unreadable row must
+  // never look like a destination with no attempt.
+  //
+  // This read is only an early exit. The admission of the attempt below is
+  // the authority, because it runs under the parent lock.
+  // ─────────────────────────────────────────────────────────────────────
+  let existingAttempts: Awaited<ReturnType<typeof readExistingAttempts>> | null = null;
+  try {
+    existingAttempts = await readExistingAttempts(supabase, {
+      postId: post.id,
+      socialAccountId: account.id,
+    });
+  } catch {
+    // The rows of this destination could not be read. A read that cannot be
+    // answered is NOT an empty destination, so nothing is uploaded and the
+    // publication stays UNCONFIRMED: the row may or may not exist, and only
+    // the recovery and the sweep may close it. No generic failure is written
+    // and no failure is announced.
+    const logError = await writeLogRow(supabase, {
+      level: "error",
+      category: "post",
+      source: "process-post",
+      user_id: post.user_id,
+      message: "The TikTok destination could not be read; no upload was started and the publication stays pending",
+      metadata: {
+        event: "tiktok_attempt_read_failed",
+        post_id: post.id,
+        social_account_id: account.id,
+      },
+    });
+    if (logError) console.error("[process-post] could not log the TikTok read failure:", logError);
+    console.error("tiktok_attempt_read_failed");
+    return { pendingContinuation: true };
+  }
+  const existingDecision = decideExistingAttempt(existingAttempts);
+  if (existingDecision.kind === "adopt") {
+    console.log("TikTok: an open attempt of this destination is adopted; no provider call is made");
+    return {
+      pendingContinuation: true,
+      pendingPlatformPostId: existingDecision.platformPostId,
+    };
+  }
+  if (existingDecision.kind === "protected") {
+    throw new TikTokAttemptRefused("outcome_protected");
+  }
+  if (existingDecision.kind === "ambiguous") {
+    throw new TikTokAttemptRefused("ambiguous_attempt");
+  }
 
   if (metadata?.tiktok_post_mode && metadata.tiktok_post_mode !== "DIRECT_POST") {
     throw new Error(
@@ -11552,9 +11613,9 @@ async function postToTikTok(
     );
   }
 
-  console.log(`TikTok posting - mediaUrls received:`, mediaUrls);
+  console.log("TikTok posting", { media_count: mediaUrls.length });
 
-  const reviewSubmissionId = requiredReviewSubmissionId(post);
+  const reviewSubmissionId = attempt.reviewSubmissionId;
   let reviewPostInfo: Record<string, unknown> | null = null;
   if (reviewSubmissionId) {
     const prepared = await prepareTikTokReviewPublish({
@@ -11718,7 +11779,7 @@ async function postToTikTok(
   // TikTok title, then the master copy of the post.
   const titleToUse = resolvePlatformCaption("tiktok", post.caption, metadata);
 
-  console.log(`TikTok title - using override: ${!!metadata?.tiktok_title?.trim()}, title: "${titleToUse.substring(0, 50)}..."`);
+  console.log("TikTok title", { has_override: Boolean(metadata?.tiktok_title?.trim()) });
 
   postInfo = {
     privacy_level: privacyLevel,
@@ -11769,7 +11830,13 @@ async function postToTikTok(
   );
 
   const initData = await initResponse.json();
-  console.log("TikTok init response:", JSON.stringify(initData));
+  // The init answer carries the SIGNED UPLOAD URL. It is never logged
+  // (ARCHITECTURE.md §17): only the error code and the fact that a publish id
+  // came back are.
+  console.log("TikTok init answered", {
+    error_code: initData?.error?.code ?? null,
+    has_publish_id: Boolean(initData?.data?.publish_id),
+  });
 
   if (initData?.error?.code && initData.error.code !== "ok") {
     const errorCode = initData.error.code;
@@ -11799,128 +11866,217 @@ async function postToTikTok(
     throw new Error("TikTok upload init failed: missing publish_id or upload_url");
   }
 
-  if (onPublishIdAssigned) {
-    try {
-      await onPublishIdAssigned(publishId);
-    } catch (recordError) {
-      // Without a recorded publish id nothing can reconcile this attempt, so
-      // stop before uploading: an init with no upload never goes live.
-      console.error(
-        "tiktok_review_publish_id_record_failed",
-        recordError instanceof Error ? recordError.message : "unknown",
-      );
-      throw new Error("TIKTOK_REVIEW_NEEDS_ATTENTION:PUBLISH_ID_RECORD_FAILED");
-    }
+  // ─────────────────────────────────────────────────────────────────────
+  // The attempt is recorded BEFORE the first upload byte.
+  //
+  // Without a recorded publish id nothing can reconcile this attempt, so a
+  // refusal stops the publish here: an init with no upload never goes live.
+  // The admission is idempotent on the publish id, so a lost acknowledgement
+  // is answered by the row that already exists instead of a second row.
+  // ─────────────────────────────────────────────────────────────────────
+  // Identifies this invocation only. A replay alone cannot prove who owns the upload.
+  const registrationId = crypto.randomUUID();
+  const admission = await recordPublishAttempt(supabase, {
+    postId: post.id,
+    socialAccountId: account.id,
+    processingStartedAt: attempt.processingStartedAt,
+    publishId,
+    content: threadsImageContentFence(post),
+    accountPlatformUserId: account.platform_user_id,
+    reviewSubmissionId,
+    responseData: {
+      tiktok_registration_id: registrationId,
+      account_username: account.platform_username,
+      account_metadata: account.account_metadata,
+    },
+  });
+
+  if (admission.kind === "refuse") {
+    console.error("tiktok_attempt_refused", { reason: admission.reason });
+    throw new TikTokAttemptRefused(admission.reason);
+  }
+  if (admission.kind === "already_published") {
+    return {
+      settledByUpload: true,
+      settledStatus: "success",
+      pendingPlatformPostId: admission.platformPostId,
+      id: publishId,
+    };
   }
 
-  console.log(
-    `TikTok uploading video: size=${videoSize}, chunkSize=${chunkSize}, totalChunks=${totalChunkCount}`
+  const registration = admission.kind === "upload" ? admission : await resolveUnacknowledgedRegistration(
+    supabase, admission, {
+      postId: post.id, userId: post.user_id, socialAccountId: account.id, publishId, registrationId,
+    },
   );
+  if (registration.kind === "pending") {
+    return { pendingContinuation: true, pendingPlatformPostId: registration.platformPostId };
+  }
+  const attemptRowId = registration.platformPostId;
+  const reportRefusal = createAttemptReporter(supabase, {
+    userId: post.user_id, postId: post.id, socialAccountId: account.id, platformPostId: attemptRowId,
+  });
 
   // Step 2: Upload video chunks
-  let offset = 0;
-  for (let i = 0; i < totalChunkCount; i++) {
-    const isLastChunk = i === totalChunkCount - 1;
-    const endExclusive = isLastChunk ? videoSize : Math.min(offset + chunkSize, videoSize);
-    const chunk = videoBytes.slice(offset, endExclusive);
+  //
+  // A failed chunk is classified before anything is settled: only a chunk
+  // BEFORE the last one proves that the bytes never reached TikTok, and only
+  // that proof may close the row as a plain, retryable failure. The last chunk
+  // may have been stored with its answer lost, so its row stays pending and
+  // the recovery pass decides.
+  const upload = registration.kind === "unsent"
+    ? { kind: "proven_non_send" as const, code: "registration_ack_lost_before_upload" }
+    : await uploadTikTokChunks({
+        bytes: videoBytes,
+        chunkSize,
+        totalChunks: totalChunkCount,
+        uploadChunk: async ({ chunk, startByte, endByte, totalBytes }) => {
+          try {
+            const remainingMs = workerPublishDeadline(WORKER_STARTED_AT_MS) - Date.now();
+            if (remainingMs <= 0) return { ok: false, status: null, transportError: true };
+            const uploadRes = await fetch(uploadUrl, {
+              method: "PUT",
+              redirect: "manual",
+              signal: AbortSignal.timeout(Math.min(remainingMs, 30_000)),
+              headers: {
+                "Content-Type": mimeType,
+                "Content-Length": String(chunk.byteLength),
+                "Content-Range": `bytes ${startByte}-${endByte}/${totalBytes}`,
+              },
+              body: chunk,
+            });
+            // Headers decide the outcome. Never wait for a provider error body.
+            void uploadRes.body?.cancel().catch(() => {});
+            return { ok: uploadRes.ok, status: uploadRes.status, transportError: false };
+          } catch {
+            return { ok: false, status: null, transportError: true };
+          }
+        },
+      });
 
-    const startByte = offset;
-    const endByte = endExclusive - 1;
-
-    const uploadRes = await fetch(uploadUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": mimeType,
-        "Content-Length": String(chunk.byteLength),
-        "Content-Range": `bytes ${startByte}-${endByte}/${videoSize}`,
-      },
-      body: chunk,
+  if (upload.kind !== "uploaded") {
+    console.error("tiktok_upload_not_completed", {
+      total_chunks: totalChunkCount,
+      classification: upload.kind,
+      code: upload.code,
     });
 
-    if (!uploadRes.ok) {
-      const bodyText = await uploadRes.text().catch(() => "");
-      throw new Error(
-        `TikTok upload failed (${uploadRes.status}): ${bodyText.slice(0, 200)}`
-      );
+    if (upload.kind === "proven_non_send") {
+      // The remaining bytes never left, so the video can never be complete:
+      // the row may be settled as a plain, retryable failure.
+      const failureMessage = registration.kind === "unsent"
+        ? "TikTok upload did not start because the registration acknowledgement was lost."
+        : `TikTok upload failed before the last chunk (${upload.code})`;
+      const settled = await settleAttemptOutcome({
+        reportRefusal,
+        admin: supabase,
+        platformPostId: attemptRowId,
+        publishId,
+        socialAccountId: account.id,
+        status: "failed",
+        providerPostId: null,
+        providerPostUrl: null,
+        errorMessage: failureMessage,
+      });
+      if (settled.kind === "published") {
+        // A RACE: the stored winner is a published one, so it decides.
+        return {
+          settledByUpload: true,
+          settledStatus: "success",
+          pendingPlatformPostId: settled.platformPostId,
+          id: publishId,
+          url: settled.url ?? undefined,
+          providerPostId: settled.providerPostId ?? undefined,
+        };
+      }
+      if (settled.kind === "failed") {
+        return {
+          settledByUpload: true,
+          settledStatus: "failed",
+          pendingPlatformPostId: settled.platformPostId,
+          id: publishId,
+          failureMessage: settled.message,
+        };
+      }
+      // The settlement could not be completed: the row stays open and the
+      // destination is indeterminate, never a confirmed failure.
+      return {
+        pendingContinuation: true,
+        pendingPlatformPostId: attemptRowId,
+        id: publishId,
+      };
     }
 
-    offset = endExclusive;
+    // AMBIGUOUS. The bytes may have been stored with the answer lost, so the
+    // row stays pending and the recovery pass decides.
+    return {
+      pendingContinuation: true,
+      pendingPlatformPostId: attemptRowId,
+      id: publishId,
+    };
   }
 
-  // Step 3: Poll for publish status
+  // Step 3: the bounded inline poll
+  //
+  // One status reader, one budgeted slot per read, and no outcome but
+  // PUBLISH_COMPLETE or FAILED. An error envelope, an invalid token, a
+  // timeout and a malformed answer all leave the row PENDING: they are
+  // observations, never outcomes.
   console.log(`TikTok: Polling publish status for publish_id: ${publishId}`);
 
-  let postUrl: string | undefined;
-  let providerPostId: string | undefined;
-  let attempts = 0;
-  const maxAttempts = 30;
+  // Use creator_username from earlier API response if available, fallback to account.platform_username
+  // TikTok API returns the actual handle in creator_info response
+  const tiktokHandle = ((account.account_metadata as Record<string, unknown>)?.tiktok_username ||
+    account.platform_username ||
+    "user") as string;
 
-  while (attempts < maxAttempts) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
+  const outcome = await publishAttemptOutcome({
+    admin: supabase,
+    platformPostId: attemptRowId,
+    publishId,
+    socialAccountId: account.id,
+    handle: tiktokHandle,
+    poll: {
+      fetchStatus: (token, id) => fetchPublishStatus(fetch, token, id),
+      reserveStatusQuery: (socialAccountId) => reserveStatusQuery(supabase, socialAccountId),
+      reportRefusal,
+      token: accessToken,
+      socialAccountId: account.id,
+      publishId,
+      maxChecks: TIKTOK_STATUS_CHECK_LIMIT,
+      delayMs: TIKTOK_STATUS_CHECK_DELAY_MS,
+      deadlineMs: workerPublishDeadline(WORKER_STARTED_AT_MS),
+      now: () => Date.now(),
+      sleep: attempt.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms))),
+    },
+  });
 
-    const statusResponse = await fetch(
-      "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
-      {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ publish_id: publishId }),
-      }
-    );
-
-    const statusData = await statusResponse.json();
-    console.log(`TikTok publish status (attempt ${attempts + 1}):`, JSON.stringify(statusData));
-
-    if (statusData?.error?.code && statusData.error.code !== "ok") {
-      throw new Error(`TikTok status check failed: ${statusData.error.message}`);
-    }
-
-    const status = statusData?.data?.status;
-
-    if (status === "PUBLISH_COMPLETE") {
-      const publiclyAvailablePostId = firstPublicPostId(statusData?.data?.publicaly_available_post_id);
-      providerPostId = publiclyAvailablePostId ?? undefined;
-      // Use creator_username from earlier API response if available, fallback to account.platform_username
-      // TikTok API returns the actual handle in creator_info response
-      const tiktokHandle = (account.account_metadata as Record<string, unknown>)?.tiktok_username ||
-        account.platform_username ||
-        "user";
-      if (publiclyAvailablePostId) {
-        postUrl = `https://www.tiktok.com/@${tiktokHandle}/video/${publiclyAvailablePostId}`;
-      }
-      console.log(`TikTok: Video published successfully! Post ID: ${publiclyAvailablePostId || "unknown"}, URL: ${postUrl || "pending"}`);
-      break;
-    } else if (status === "FAILED") {
-      const failReason = statusData?.data?.fail_reason || "Unknown reason";
-
-      if (failReason === "picture_size_check_failed") {
-        throw new Error(
-          `TikTok rejected this upload because the video dimensions/resolution aren't supported. ` +
-          `Please upload a vertical 9:16 MP4 (recommended 720×1280 or higher) and try again.`
-        );
-      }
-
-      throw new Error(`TikTok publish failed: ${failReason}`);
-    } else if (status === "PROCESSING_UPLOAD" || status === "PROCESSING_DOWNLOAD" || status === "SENDING_TO_USER_INBOX") {
-      attempts++;
-    } else {
-      console.log(`TikTok: Unknown status "${status}", continuing to poll...`);
-      attempts++;
-    }
+  if (outcome.kind === "published") {
+    console.log(`TikTok: Video published successfully! Post ID: ${outcome.providerPostId || "unknown"}`);
+    return {
+      settledByUpload: true,
+      settledStatus: "success",
+      pendingPlatformPostId: outcome.platformPostId,
+      id: publishId,
+      url: outcome.url ?? undefined,
+      providerPostId: outcome.providerPostId ?? undefined,
+    };
   }
 
-  if (attempts >= maxAttempts) {
-    console.warn("TikTok: Status polling timed out, video may still be processing");
+  if (outcome.kind === "failed") {
+    return {
+      settledByUpload: true,
+      settledStatus: "failed",
+      pendingPlatformPostId: outcome.platformPostId,
+      id: publishId,
+      failureMessage: outcome.message,
+    };
   }
 
-  // Return publishId as the ID (for background polling) and postUrl if available
-  // For unaudited API, postUrl may be undefined initially until background polling completes
   return {
+    pendingContinuation: true,
+    pendingPlatformPostId: outcome.platformPostId,
     id: publishId,
-    url: postUrl,
-    providerPostId,
   };
 }
 
