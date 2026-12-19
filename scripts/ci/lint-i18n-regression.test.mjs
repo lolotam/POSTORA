@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -107,6 +107,50 @@ function ownedTemp() {
   assertSafeTemp(dir);
   return dir;
 }
+
+test("the lint CLI removes its failed run and reclaims only stale marked runs from dead processes", () => {
+  const root = ownedTemp();
+  try {
+    const previousRun = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+    assert.equal(previousRun.status, 0, previousRun.stderr);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const stale = `postora-lint-i18n-${previousRun.pid}-${old.getTime()}`;
+    const active = `postora-lint-i18n-${process.pid}-${old.getTime()}`;
+    const recent = `postora-lint-i18n-${previousRun.pid}-${Date.now()}`;
+    const unmarked = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 1}`;
+    const linked = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 2}`;
+    const fixture = "postora-lint-i18n-test-retained";
+    for (const name of [stale, active, recent, unmarked, fixture]) {
+      const dir = join(root, name);
+      mkdirSync(dir);
+      if (name !== unmarked) {
+        const marker = join(dir, ".postora-lint-i18n-owner");
+        writeFileSync(marker, `${hostname()}\n${name}\n`);
+        utimesSync(marker, old, old);
+      }
+      utimesSync(dir, old, old);
+    }
+    // A stale-looking run name behind a symlink/junction must survive: the
+    // sweeper inspects the link itself, never the target it points at.
+    const linkedTarget = join(root, "postora-lint-i18n-test-linked-target");
+    mkdirSync(linkedTarget);
+    writeFileSync(join(linkedTarget, "sentinel.txt"), "keep me\n");
+    symlinkSync(linkedTarget, join(root, linked), process.platform === "win32" ? "junction" : "dir");
+
+    const run = spawnSync(process.execPath, [join(HERE, "lint-i18n-regression.mjs"),
+      "--event", "pull_request", "--base", BASE, "--head", BASE, "--report", join(root, "report.json")], {
+      env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(JSON.parse(readFileSync(join(root, "report.json"), "utf8")).ok, false);
+    assert.deepEqual(readdirSync(root).sort(), [active, recent, unmarked, linked, fixture, "postora-lint-i18n-test-linked-target", "report.json"].sort());
+    assert.equal(lstatSync(join(root, linked)).isSymbolicLink(), true);
+    assert.equal(readFileSync(join(linkedTarget, "sentinel.txt"), "utf8"), "keep me\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function matchingAnalyzer(overrides = {}) {
   const pkg = JSON.stringify({ devDependencies: { eslint: "^9.32.0", globals: "^15.0.0" } });
