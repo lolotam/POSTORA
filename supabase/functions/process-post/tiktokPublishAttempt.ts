@@ -412,20 +412,16 @@ export function isTransportFailure(error: unknown): boolean {
 export async function reserveStatusQuery(
   admin: SupabaseClient,
   socialAccountId: string,
-): Promise<boolean> {
+): Promise<"reserved" | "exhausted" | "unavailable"> {
   try {
     const result = await admin.rpc("reserve_tiktok_status_query", {
       p_social_account_id: socialAccountId,
       p_limit: 30,
     }) as RpcAnswer;
-    if (result.error) {
-      reportFailure("tiktok_status_budget_unavailable");
-      return false;
-    }
-    return result.data === true;
+    if (result.error || typeof result.data !== "boolean") return "unavailable";
+    return result.data ? "reserved" : "exhausted";
   } catch {
-    reportFailure("tiktok_status_budget_unavailable");
-    return false;
+    return "unavailable";
   }
 }
 
@@ -1033,7 +1029,8 @@ export interface StatusPollInput {
   /** The one status reader. */
   fetchStatus: (token: string, publishId: string) => Promise<PublishStatusRead>;
   /** One slot of the shared budget. */
-  reserveStatusQuery: (socialAccountId: string) => Promise<boolean>;
+  reserveStatusQuery: (socialAccountId: string) => ReturnType<typeof reserveStatusQuery>;
+  reportRefusal: (event: "tiktok_status_budget_exhausted" | "tiktok_status_budget_unavailable" | "tiktok_status_token_invalid") => Promise<void>;
   token: string;
   socialAccountId: string;
   publishId: string;
@@ -1068,9 +1065,9 @@ export async function pollPublishStatus(input: StatusPollInput): Promise<Publish
   while (checks < input.maxChecks) {
     if (input.deadlineMs !== undefined && input.now() >= input.deadlineMs) break;
 
-    if (!(await input.reserveStatusQuery(input.socialAccountId))) {
-      // The budget is spent: the row stays pending and the recovery pass
-      // continues it. No provider call is made.
+    const slot = await input.reserveStatusQuery(input.socialAccountId);
+    if (slot !== "reserved") {
+      await input.reportRefusal(slot === "exhausted" ? "tiktok_status_budget_exhausted" : "tiktok_status_budget_unavailable");
       break;
     }
     if (input.deadlineMs !== undefined && input.now() >= input.deadlineMs) {
@@ -1086,7 +1083,7 @@ export async function pollPublishStatus(input: StatusPollInput): Promise<Publish
       // The token is invalid. Polling it again would spend the budget of the
       // recovery pass on an answer that cannot change until the account row
       // changes, so the poll stops here.
-      reportFailure("tiktok_status_token_invalid");
+      await input.reportRefusal("tiktok_status_token_invalid");
       break;
     }
 

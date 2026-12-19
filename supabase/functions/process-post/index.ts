@@ -5245,6 +5245,19 @@ export async function handleProcessPostRequest(
         console.log(`Successfully posted to ${account.platform}`);
 
       } catch (caught) {
+        if (caught instanceof TikTokAttemptRefused) {
+          // Registration refused this dispatch. We have no authority to write
+          // a terminal result for a different binding or a superseded attempt.
+          const logError = await writeLogRow(supabase, {
+            level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+            message: "TikTok upload withheld because the attempt could not be admitted",
+            metadata: { event: "tiktok_attempt_refused", post_id, social_account_id: account.id },
+          });
+          if (logError) console.error("tiktok_attempt_refusal_log_failed");
+          platformResults.push(pendingDestinationResult(account.platform));
+          hasDeferred = true;
+          continue;
+        }
         if (imageOutcomeAcknowledged && imageExecution) {
           // Meta acknowledged publication (or reported PUBLISHED). A failed
           // success write cannot become a retryable publishing failure.
@@ -11525,7 +11538,7 @@ export async function postToTikTok(
     throw new TikTokAttemptRefused("attempt_fence_unavailable");
   }
 
-  console.log(`TikTok posting - mediaUrls received:`, mediaUrls);
+  console.log("TikTok posting", { media_count: mediaUrls.length });
 
   const reviewSubmissionId = attempt.reviewSubmissionId;
   let reviewPostInfo: Record<string, unknown> | null = null;
@@ -11691,7 +11704,7 @@ export async function postToTikTok(
   // TikTok title, then the master copy of the post.
   const titleToUse = resolvePlatformCaption("tiktok", post.caption, metadata);
 
-  console.log(`TikTok title - using override: ${!!metadata?.tiktok_title?.trim()}, title: "${titleToUse.substring(0, 50)}..."`);
+  console.log("TikTok title", { has_override: Boolean(metadata?.tiktok_title?.trim()) });
 
   postInfo = {
     privacy_level: privacyLevel,
@@ -12032,6 +12045,22 @@ export async function postToTikTok(
     poll: {
       fetchStatus: (token, id) => fetchPublishStatus(fetch, token, id),
       reserveStatusQuery: (socialAccountId) => reserveStatusQuery(supabase, socialAccountId),
+      reportRefusal: async (event) => {
+        const logError = await writeLogRow(supabase, {
+          level: event === "tiktok_status_budget_unavailable" ? "error" : "warn",
+          category: "post",
+          source: "process-post",
+          user_id: post.user_id,
+          message: "TikTok status polling stopped before confirmation",
+          metadata: {
+            event,
+            post_id: post.id,
+            social_account_id: account.id,
+            platform_post_id: attemptRowId,
+          },
+        });
+        if (logError) console.error("tiktok_status_log_failed", { event });
+      },
       token: accessToken,
       socialAccountId: account.id,
       publishId,

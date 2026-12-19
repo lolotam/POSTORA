@@ -174,6 +174,7 @@ interface FakeAdminOptions {
   registrations?: Array<Record<string, unknown> | "transport">;
   /** How many status queries the shared budget allows. */
   statusBudget?: number;
+  budgetFailure?: "throw" | "error" | "malformed";
   /** The settled answer the first settlement answers with. */
   firstSettlement?: Record<string, unknown>;
   /** The read of the destination rows fails, as a database timeout does. */
@@ -367,6 +368,10 @@ function createFakeAdmin(options: FakeAdminOptions = {}) {
       }
 
       if (name === "reserve_tiktok_status_query") {
+        const message = "private budget response";
+        if (options.budgetFailure === "throw") throw new Error(message);
+        if (options.budgetFailure === "error") return Promise.resolve({ data: null, error: { message } });
+        if (options.budgetFailure === "malformed") return Promise.resolve({ data: null, error: null });
         const limit = options.statusBudget ?? 30;
         budgetUsed++;
         return Promise.resolve({ data: budgetUsed <= limit, error: null });
@@ -565,6 +570,33 @@ function attemptContext(overrides: Partial<{ reviewSubmissionId: string | null }
 
 function makeLog(): ProviderLog {
   return { uploads: 0, statusReads: 0, initCalls: 0, uploadUrls: [] };
+}
+
+for (const mode of ["throw", "error", "malformed", "exhausted"] as const) {
+  Deno.test(`status budget ${mode} logs the scoped refusal and leaves one pending upload`, async () => {
+    const admin = createFakeAdmin({
+      registrations: [{ recorded: true, platform_post_id: ATTEMPT_ROW }],
+      ...(mode === "exhausted" ? { statusBudget: 0 } : { budgetFailure: mode }),
+    });
+    const log = makeLog();
+    const result = await withProvider({ statusAnswers: [] }, log, () =>
+      postToTikTok(account as never, post as never, [MEDIA_URL], admin.client, attemptContext())
+    );
+    assertEquals(log.uploads, 1);
+    assertEquals(log.statusReads, 0);
+    assertEquals(admin.settlementCalls, 0);
+    assertEquals(result.pendingContinuation, true);
+    assertEquals(admin.rows.map((row) => row.status), ["pending"]);
+    const event = mode === "exhausted" ? "tiktok_status_budget_exhausted" : "tiktok_status_budget_unavailable";
+    const entries = admin.logs.filter((row) => (row.metadata as Record<string, unknown>)?.event === event);
+    assertEquals(entries.length, 1);
+    assertEquals(entries[0].user_id, OWNER);
+    assertEquals(entries[0].metadata, {
+      event, post_id: POST, social_account_id: ACCOUNT, platform_post_id: ATTEMPT_ROW,
+    });
+    assert(!JSON.stringify(entries).includes("private budget response"));
+    assert(!JSON.stringify(entries).includes(account.access_token));
+  });
 }
 
 Deno.test("the attempt is recorded before the first upload byte, and a status error afterwards leaves the row pending", async () => {
@@ -870,6 +902,7 @@ Deno.test("a token that answers invalid is not polled again", async () => {
 
   assertEquals(result.pendingContinuation, true);
   assertEquals(log.statusReads, 1, "An invalid token is polled once, not again");
+  assert(admin.logs.some((row) => (row.metadata as Record<string, unknown>)?.event === "tiktok_status_token_invalid"));
   assertEquals(admin.rows[0].status, "pending");
 });
 

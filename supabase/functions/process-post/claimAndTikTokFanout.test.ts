@@ -84,7 +84,7 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
   }
 
   const attemptId = "c2000000-0000-4000-8000-000000000041";
-  type VideoScenario = "readFailed" | "lostPut" | "lostAck" | "unknown" | "confirmedDuringRestore" | "success" | "failed";
+  type VideoScenario = "refused" | "readFailed" | "lostPut" | "lostAck" | "unknown" | "confirmedDuringRestore" | "success" | "failed";
   let videoScenario: VideoScenario | undefined;
 
   async function registerAttempt(request: Request) {
@@ -95,6 +95,7 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
       return Response.json({ recorded: false, reason: "attempt_changed" });
     }
     events.push("register");
+    if (videoScenario === "refused") return Response.json({ recorded: false, reason: "account_binding_changed" });
     if (videoScenario === "unknown") throw new TypeError("registration unavailable");
     if (rows.length) {
       return Response.json({ recorded: false, reason: "replay", platform_post_id: attemptId, status: "pending" });
@@ -492,6 +493,18 @@ Deno.test("process-post honors TikTok allowlists, durable attempts and fan-out c
         assertEquals(body.platform_results[0].status, outcome);
       });
     }
+
+    await test.step("a changed TikTok account leaves the original attempt for reconciliation", async () => {
+      const response = await publishVideo("refused");
+      assertEquals(response.status, 503);
+      assert(!(await response.text()).includes("TIKTOK_ATTEMPT_REFUSED"));
+      assert(events.includes("register"));
+      assert(!events.includes("PUT"));
+      assert(!events.includes("rpc:claim_legacy_notification_snapshot"));
+      assertEquals(rows, []);
+      assertEquals(post.status, "processing");
+      assert(logs.some((log) => (log.metadata as Record<string, unknown>)?.event === "tiktok_attempt_refused"));
+    });
 
     await test.step("an unreadable attempt never creates a new result or a failure notice", async () => {
       const response = await publishVideo("readFailed");
