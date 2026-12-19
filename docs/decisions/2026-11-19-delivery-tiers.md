@@ -30,9 +30,8 @@ The three delivery tiers are recorded as a standing rule in `CLAUDE.md` and `AGE
 
 - Waleed replaced Claude Fable 5.2 with Antigravity Carbon (`gemini-4-carbon`, medium effort) as the implementation plan author for Heavy tasks («بس شيل Claude fabel من كتابة الخطة وخلي antigravity carbone for plane»).
 
-## Update 2026-12-19: fixed implementer for every tier
+## Update 2026-12-19 — implementation model for all tiers
 
-- Waleed selected OpenCode GLM 5.3 Flash as the implementer for every task in Light, Medium and Heavy alike, with the exact T3 target: providerInstanceId `opencode`, model `zai-coding-plan/glm-5.3-flash`.
-- There is no automatic fallback and no alternate provider or model when the target is unavailable: the manager reports the blocker instead of switching lanes. This supersedes the ordered implementer list (Kimi, MiniMax, GLM, Claude Sonnet) and the "cheapest implementer" wording in the Light tier; both are removed from the active tier rules in `CLAUDE.md` and `AGENTS.md`.
-- This settles the open question from 2026-11-20 about Antigravity (Gemini 4 Neon, high) keeping a place in front of Kimi: the implementer order no longer exists, so no lane holds a place. The `vercel/zai/...` GLM ids stay banned (Vercel rejects them on the free tier).
-- Manager, planning, debate, review, CI and approval responsibilities are unchanged. First applied as a Light handoff follow-up; `docs/handover/handoff-postora-online-731.md` points both sessions in its #731 work section to this policy.
+Waleed selected OpenCode GLM 5.3 Flash for every Light, Medium and Heavy implementation. Use `providerInstanceId` `opencode` and model `zai-coding-plan/glm-5.3-flash`. This replaces the previous fallback order and closes the question about Antigravity's place in that order. If the target is unavailable or out of quota, pause that implementation and report the blocker to Waleed. Switching to another provider or model requires his decision.
+
+The manager coordinates implementation. The existing rules for planning, debate, independent review, CI and approvals still apply to both sessions. See the [online handoff](../handover/handoff-postora-online-731.md).
