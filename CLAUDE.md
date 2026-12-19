@@ -16,7 +16,7 @@ There are four agent documents. **`ARCHITECTURE.md` §0 owns the map of which do
 
 On conflict between `ARCHITECTURE.md` and the Task Execution Workflow below, **the workflow wins**.
 
-### Delegating to another agent (Codex / Grok / OpenCode / Antigravity)
+### Delegating to another agent
 
 Nothing auto-loads `ARCHITECTURE.md` for a delegated implementer. **Every delegation brief must name `ARCHITECTURE.md` as required reading**, alongside the specific rule sections that apply to the task.
 
@@ -30,7 +30,7 @@ Follow these steps for every task, in order:
 
 ### Before starting any task
 1. **Recall prior history**: search the `mem0` MCP for previous fixes/debugging of the same or similar issue (`search_memories` with `user_id="HP"`, `app_id="lolotam-postora"`, plus the feature/bug keywords). Old solutions and gotchas are stored there — use them before re-deriving.
-2. **Brainstorm first**: run the `brainstorming` skill before any creative/implementation work to pin down intent, requirements, and design.
+2. **Define the work.** For implementation, the orchestrator writes the specification and plan using the [Spec Kit workflow](docs/decisions/2026-11-19-delivery-tiers.md#assignments).
 3. **Confirm root cause with evidence** before writing any fix. No speculative patches — reproduce, inspect DB state / logs / code paths, and state the proven cause first.
 
 ### While working
@@ -56,7 +56,7 @@ Where a workflow builds multiple Docker targets, reuse the shared stage and chec
 Save links for five comparable successful first-attempt code PR runs before rollout and aim for five afterward. Record wall time to the required gate, aggregate runner minutes, failures, retries, and observed resource pressure. Compare main, reruns, different runners, and differing cache conditions separately. Assign a responsible owner and due date in the project tracker. Recheck two weeks after rollout and give Waleed one report with sample sizes, medians, absolute and percentage changes, and cost and reliability tradeoffs. If volume is low, report the available sample and limits. Frozen projects can record the rule and defer execution until resumed. See [Postora's CI baseline and follow-up procedure](docs/runbooks/ci-critical-path.md).
 
 ### After the task, before committing
-5. **Guard pass (always)**: run `clean-code-guard` on changed production code and `test-guard` on changed/added tests.
+5. **Guard pass.** The implementer runs the [guards for the selected tier](docs/decisions/2026-11-19-delivery-tiers.md#assignments) before committing.
 6. **Commit locally, always**: commit scoped to the task's files only (`git commit -- <files>`). Never commit `b64.txt`, logs, backups, `.env*`, or any secret files.
 
 ### Deployment
@@ -73,18 +73,12 @@ Save links for five comparable successful first-attempt code PR runs before roll
 Owner rule from Waleed, 2026-11-19 (reference: PosPay PP-195, `lolotam/PayPos.systems#1085`). The decision record with his words is `docs/decisions/2026-11-19-delivery-tiers.md`. It applies to every task in this project, side tasks and follow-up issues included. Existing project gates and rules stay in force unless a tier below explicitly replaces them. Production, server, secrets and HOLD decisions stay Waleed's.
 
 1. **Tier card before every new task.** Ask Waleed with an `AskUserQuestion` card, in Arabic, with 3 options and the recommended one first, marked «(المقترح)»: the tier, the recommendation, a one-line reason, and an exception option (for example an extra review or step on top). Do not start before the answer. Put the tier and the exception in the delegation brief and in the PR body. Fix rounds inside a running task need no new card.
-2. **LIGHT**: docs, specs, plans, ADRs, roadmap or status files, i18n, small CSS/UI changes up to about 150 lines. Never money, permissions/auth, database/migrations, API, or a new dependency. The manager assigns implementation under item 5. The PR merges as soon as CI is green, without waiting for review bots. No separate staging deploy; it ships with the next deploy.
-3. **MEDIUM**: at most 3 review rounds. Local review (`/code-review`) plus the project's review bots (CodeRabbit, MergePilot; skip a bot stuck for more than an hour and say so in the merge report). CI green on the exact head commit. After round 3, P2/P3 findings become issues and P0/P1 findings block the merge. Staging deploys go in daily batches.
-4. **HEAVY**: migrations, money, permissions/auth, security, long background jobs. Antigravity Carbon (`gemini-4-carbon`, medium effort) writes the implementation plan, then Codex Astra 6.2 (medium effort) debates it for one round before implementation starts. Full review and CI under the same round cap. A PR that contains a migration, money or permissions/auth merges only after Waleed's card approval, once all other gates pass. Other Heavy work: the manager merges after all gates. Deploy to staging alone right after the merge; take a database snapshot first when there is a migration, and keep the receipt.
-5. **Implementation model for all tiers (2026-12-19).** For Light, Medium and Heavy, assign every implementation task to OpenCode GLM 5.3 Flash. In `delegate_task`, set `target` to `{"providerInstanceId":"opencode","model":"zai-coding-plan/glm-5.3-flash"}`. If the target is unavailable or its quota is exhausted, pause the affected implementation and report the blocker to Waleed. Do not switch models or providers automatically. Planning, debate, review, CI and approval rules stay unchanged.
-
-**Skills per tier (who runs what), Waleed 2026-11-20.** The implementer runs its own guard skills, which is cheaper and faster; the manager runs `/code-review` once, at the end, on the whole PR, with a model different from the one that wrote the code. `/code-review` is built into Claude Code, so an implementer on another CLI (OpenCode and the like) cannot run it, while the guard skills are available to it.
-- **Light:** no skills.
-- **Medium:** the implementer finishes the work and its tests, then runs `clean-code-guard` and `test-guard`; the manager runs `/code-review` once on the whole PR; then PR and CI.
-- **Heavy:** the same, and the implementer also runs `waleed-security-reviewer` (three guard skills in total); the manager runs `/code-review` once on the whole PR; then PR and CI.
-- The manager runs no skill after each stage, only the single final `/code-review`.
+2. **LIGHT** covers docs, specs, plans, ADRs, roadmap or status files, i18n and small CSS/UI changes up to about 150 lines. Exclude money, permissions/auth, database/migrations, API and new dependencies. The orchestrator handles documentation directly. Merge on green CI without waiting for bots. Ship with the next deploy.
+3. **MEDIUM** follows the full implementation and review workflow below. Batch staging deployments daily.
+4. **HEAVY** covers migrations, money, permissions/auth, security and long background jobs. Follow the full workflow. Migration, money and permissions/auth PRs require Waleed's merge card after all other gates pass. The orchestrator merges other Heavy work after all gates pass. Deploy to staging separately after merge with a documented database snapshot before applying any migration. Respect separate application approvals and HOLDs.
+5. **Mandatory workflow.** Read [the current delivery decision](docs/decisions/2026-11-19-delivery-tiers.md#current-workflow) before starting. Every implementation and fix is assigned to OpenCode GLM 5.3 Flash at high effort (in `delegate_task`, `target` = `{"providerInstanceId":"opencode","model":"zai-coding-plan/glm-5.3-flash"}`); if that target is unavailable or out of quota, pause the affected implementation and report the blocker to Waleed without switching models. Follow its [rebase and migration checks](docs/decisions/2026-11-19-delivery-tiers.md#start-from-current-main), [Codex Spec Kit planning, GLM 5.3 Flash High implementation and Neon High review](docs/decisions/2026-11-19-delivery-tiers.md#assignments), [orchestrator triage](docs/decisions/2026-11-19-delivery-tiers.md#decide-which-findings-to-fix) and [separate limits of 3 Neon rounds and 3 Codex bot rounds](docs/decisions/2026-11-19-delivery-tiers.md#two-independent-review-limits). Follow the [final conflict and CI checks](docs/decisions/2026-11-19-delivery-tiers.md#before-merge) before merging.
 6. **Plan summary after every merge**, in three parts: «ما تم» (main tasks done, with PR numbers), «الباقي» (each remaining main task with its sub-tasks underneath and their status), «التوصية». Side tasks are folded into the plan under their main task, and any roadmap or status file is kept in sync. Every report ends with these headings exactly: «المطلوب منك»، «الخطوة الجاية اللي أنصح بيها»، «ملاحظة» (write «مفيش» when there is nothing).
-7. **Opening sessions.** Every session the manager opens for work (implementer, reviewer, debater) is opened with `delegate_task`, because `delegate_task` notifies the manager automatically when the work finishes. If another tool is ever unavoidable, the brief must say "message me when done" with the manager thread's link. Never poll a running session (`task_status`, `sleep`, watchers): its completion wakes the manager. Waleed, 2026-11-20.
+7. **Opening sessions.** Every session the manager opens for work (implementer or reviewer) is opened with `delegate_task`, because `delegate_task` notifies the manager automatically when the work finishes. If another tool is ever unavoidable, the brief must say "message me when done" with the manager thread's link. Never poll a running session (`task_status`, `sleep`, watchers): its completion wakes the manager. Waleed, 2026-11-20.
 
 ## Project Overview
 

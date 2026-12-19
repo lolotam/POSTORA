@@ -38,7 +38,7 @@ Supporting evidence for every rule here lives in `POSTORA_CLEAN_ARCHITECTURE_AUD
 
 **On any conflict, `CLAUDE.md`'s Task Execution Workflow wins.**
 
-This file governs *where code goes and what it may depend on*. It does **not** govern the task lifecycle. The mandatory lifecycle — mem0 recall, brainstorming, evidence-backed root cause, guard skills, edge-function redeployment, mem0 save, final report — is defined in `CLAUDE.md` and is not restated here.
+This file governs *where code goes and what it may depend on*. It does **not** govern the task lifecycle. Follow the [task execution workflow](CLAUDE.md#task-execution-workflow-mandatory) and [current delivery decision](docs/decisions/2026-11-19-delivery-tiers.md#current-workflow).
 
 ## Verification status of the claims in this file
 
@@ -1224,7 +1224,7 @@ Never preserve stale comments because “they were already there.”
 # 45. Agent Workflow for Every Task
 
 > **This section is architectural only and is NOT the full task lifecycle.**
-> `CLAUDE.md`'s Task Execution Workflow is authoritative and takes precedence: mem0 recall → brainstorming → evidence-backed root cause → guard skills (`clean-code-guard` / `test-guard` / `docs-guard`) → scoped commit → **edge-function redeployment** → mem0 save → final report.
+> [The workflow in §0](#0-how-this-file-relates-to-the-other-agent-docs) takes precedence.
 > Treat the checklists below as the architecture-specific additions to that lifecycle, never as a replacement for it.
 
 Before implementation, report internally or in the work summary:
