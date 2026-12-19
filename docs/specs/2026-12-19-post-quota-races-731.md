@@ -1,6 +1,6 @@
 # Post-quota concurrency and stale-claim hardening (PR 1.1, #731) — specification
 
-19 December 2026 · tier **Heavy** (database migration) · issue [#731](https://github.com/lolotam/POSTORA/issues/731) · branch `fix/post-quota-races-731` (commit `b01923f4`, rebased on `main` `7440db9a`) · [implementation plan](../superpowers/plans/2026-12-19-post-quota-races-731.md) · [task list](../superpowers/plans/2026-12-19-post-quota-races-731-tasks.md)
+19 December 2026 · tier **Heavy** (database migration) · issue [#731](https://github.com/lolotam/POSTORA/issues/731) · branch `fix/post-quota-races-731` · [implementation plan](../superpowers/plans/2026-12-19-post-quota-races-731.md) · [task list](../superpowers/plans/2026-12-19-post-quota-races-731-tasks.md)
 
 Authored by the orchestrator following `.agents/skills/speckit-specify`. Spec Kit scaffolding (`.specify/` templates, scripts, hooks and constitution) is absent from this checkout; the artifacts use the repository's existing `docs/specs/` and `docs/superpowers/plans/` layout. The specification records the agreed scope of PR 1.1 and the testable acceptance criteria for the implemented change and its review.
 
@@ -41,8 +41,8 @@ Two sessions reserve the last slot of a day. One commits; the waiter must be ref
 ### Scenario B — contingency for the TikTok cap (Case D/D5)
 Same as A against `tiktok_daily_post_cap`: exactly one accepted, waiter refused `23514 TIKTOK_DAILY_CAP_EXCEEDED`. Holds when the cap is lowered while the waiter is blocked.
 
-### Scenario C — rule changes while blocked (Case E, F)
-- Retry waiter: cap disabled while blocked → retry accepted (1 addition recorded).
+### Scenario C — rule changes while blocked (Cases E, E5 and F)
+- With the current day full, disabling the cap while the retry waits permits one addition (E). Enabling a limit of one while it waits causes a logged refusal and zero additions (E5).
 - Profile timezone changes UTC → Asia/Kuwait while a waiter is blocked → decision uses the zone in force at lock grant.
 
 ### Scenario D — neutral writes (block R)
@@ -57,7 +57,7 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 - **FR-2 (no over-admission):** Under reservation mode and under the TikTok cap, contention for the last slot admits at most one post; the waiter is refused with the typed `23514` error. Repeating the race suite must not produce an over-admission.
 - **FR-3 (rule at admission):** Mode, cap, timezone, plan limits and admin role are evaluated from the rule in force once the quota lock is held.
 - **FR-4 (safe locking):** `posts_admit_reservations` chooses whether to lock through a timezone-independent prefilter that reads no setting; after the lock it re-reads mode, cap, timezone and admin role in one statement and the plan limits (`effective_user_quotas`) in a second statement, then computes the bucket once. If no quota row can be locked it raises `POST_QUOTA_LOCK_UNAVAILABLE` (SQLSTATE `40001`) instead of admitting from an unlocked read.
-- **FR-5 (no neutral writes):** The admission writes the quota row only on enforced growth. Statements that add nothing neither lock nor write it.
+- **FR-5 (no neutral writes):** The admission writes the quota row only on enforced growth. The neutral edits in Scenario D skip the lock. A potential bucket change can require a lock even if the final delta is zero. A change of owner must check the destination owner’s quota.
 - **FR-6 (retry superset):** `post_admit_retry_targets` locks only in reservation mode with a non-empty candidate set, on a superset of possible additions; the enforced block requires reservation mode, an enabled cap and a non-empty addition set.
 - **FR-7 (claim expectations):** `claim_post_processing` reads settings after the `not_found` exit; any caller passing an expectation is refused in SQL on mismatch; publish request stamp takes precedence over schedule and immediate-review branches; the no-expectation fallback remains; a refused claim never moves the row to `processing`.
 - **FR-8 (no enablement):** Rollout settings and cap state after migration are identical to before; PR 3a/3b stay on hold.
@@ -78,7 +78,7 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 | --- | --- |
 | `public.post_quota_usage(uuid, date, text, uuid)` | `VOLATILE SECURITY DEFINER`; counts non-failed usage for the profile bucket via `SELECT ... INTO` timezone read |
 | `public.post_tiktok_daily_usage(uuid, uuid, date, uuid)` | `VOLATILE SECURITY DEFINER`; counts TikTok usage per account/bucket |
-| `public.posts_admit_reservations()` | Trigger function; lock prefilter, post-lock single-statement rule read, bucket once, write only on growth, typed lock refusal |
+| `public.posts_admit_reservations()` | Trigger function; lock prefilter, post-lock rule and plan reads, bucket once, write only on growth, typed lock refusal |
 | `public.post_admit_retry_targets(...)` | Retry admission; superset lock, post-lock additions, enforced block conditions |
 | `public.claim_post_processing(...)` | Claim RPC; expectation precedence and atomic refusal, legacy no-expectation fallback |
 

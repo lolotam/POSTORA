@@ -1,6 +1,6 @@
 # Implementation plan — post-quota concurrency and stale-claim hardening (PR 1.1, #731)
 
-19 December 2026 · tier **Heavy** · [specification](../specs/2026-12-19-post-quota-races-731.md) · [tasks](2026-12-19-post-quota-races-731-tasks.md) · branch `fix/post-quota-races-731` at `b01923f4` on `main` `7440db9a`
+19 December 2026 · tier **Heavy** · [specification](../specs/2026-12-19-post-quota-races-731.md) · [tasks](2026-12-19-post-quota-races-731-tasks.md) · branch `fix/post-quota-races-731`
 
 Authored by the orchestrator following `.agents/skills/speckit-plan`. `.specify/scripts/powershell/setup-plan.ps1`, the plan template and the constitution are not present in this checkout, so the phases are recorded here directly. **Required reading for every implementer and reviewer:** `ARCHITECTURE.md`, especially §23 Database & Migration Rules (never edit an applied migration; controlled `search_path`, minimal privileges, validate caller scope for `SECURITY DEFINER`) and §24 Service Role Rules; `AGENTS.md` Delivery tiers; `docs/decisions/2026-11-19-delivery-tiers.md#current-workflow`; the original plan `docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md` §4.4 d, §4.5, §4.6, §4.8, §4.9 and its amendment log.
 
@@ -8,7 +8,7 @@ Authored by the orchestrator following `.agents/skills/speckit-plan`. `.specify/
 
 - **Change type:** one new SQL migration replacing the bodies of five existing functions; plus tests and documentation.
 - **Migration:** `supabase/migrations/20261219185000_post_quota_reservation_races_731.sql` (online session slot, UTC minute 50; newer than `20261216170000_tiktok_receipt_revalidation.sql`).
-- **Touched tests:** `supabase/tests/post_quota_reservation.sql` (new block R), `supabase/tests/post_quota_reservation_races.sql` (strict B1–B5, D1–D5, E, F).
+- **Touched tests:** `supabase/tests/post_quota_reservation.sql` (new block R), `supabase/tests/post_quota_reservation_races.sql` (strict B1–B5, D1–D5, E, E5, F).
 - **Unchanged:** tables, columns, triggers, grants, owners, search paths, Edge Functions, frontend.
 - **Verification:** `scripts/db-harness.sh` (baseline + delta, all SQL suites), repeated runs of `post_quota_reservation_races.sql` on an isolated PostgreSQL cluster matching CI, `git diff --check`.
 
@@ -37,7 +37,7 @@ Authored by the orchestrator following `.agents/skills/speckit-plan`. `.specify/
 ## Phase 1 — design and contracts
 
 - **Data model:** no schema change. Catalog contract asserted in block R: two counters `VOLATILE`; `post_quota_next_local_midnight` stays `STABLE`; all five functions keep owner, `SECURITY DEFINER`, search path, signature and effective privileges (including `service_role` on helpers).
-- **Admission contract (`posts_admit_reservations`):** prefilter (no settings, no timezone) → lock loop → single post-lock rule read → if mode no longer `reservation`, continue without refusal; else compute bucket once and enforce plan and TikTok caps; write quota row only on growth.
+- **Admission contract (`posts_admit_reservations`):** owner-scoped prefilter (no settings, no timezone) → lock loop → post-lock rule read → return without refusal if mode is no longer `reservation`. In reservation mode, read plan limits, compute the bucket once and enforce plan and TikTok caps. Write the quota row only on enforced growth.
 - **Retry contract (`post_admit_retry_targets`):** returns `accepted` early only when the post is not found or the account list is empty; otherwise it reads mode/timezone, builds the conservative candidate superset, and takes the quota-row lock only when mode is `reservation` and the candidate set is non-empty. Even without the lock it still computes the authoritative additions (`v_new`), deletes released additions on a failed post, and records `v_new` in `post_tiktok_retry_additions` (NF-004). The enforced block needs reservation mode, cap enabled and a non-empty addition set.
 - **Claim contract (`claim_post_processing`):** row lookup and `not_found` exit → read settings from post-lock values → strict guard rules → non-strict fallback only when `p_expected_scheduled_at IS NULL AND p_expected_publish_requested_at IS NULL AND NOT COALESCE(p_expect_unscheduled, false)`.
 - **Verification quickstart:**
