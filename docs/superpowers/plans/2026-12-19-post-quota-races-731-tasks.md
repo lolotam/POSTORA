@@ -16,8 +16,8 @@ Status legend: [x] done in the branch, [~] pending orchestrator/reviewer/impleme
 - [x] **T004 Reservation admission.** Timezone-independent lock prefilter (reads no setting), 3-attempt lock loop, `POST_QUOTA_LOCK_UNAVAILABLE` (40001) on failure, post-lock rule and plan reads, bucket computed once, write quota row only on enforced growth.
 - [x] **T005 Retry admission.** Superset lock only in reservation mode with non-empty candidates; post-lock additions; enforced block needs reservation + cap enabled + non-empty additions.
 - [x] **T006 Claim hardening.** Settings read after `not_found` exit; any passed expectation enforced atomically in SQL; request stamp precedence matching `snapshotMatchesExpectation`; no-expectation legacy fallback only.
-- [x] **T007 Race suite strictness.** Cases B1–B5, D1–D5, E, E5 and F assert strictly. The waiter proves its blocker via `pg_blocking_pids`. E and E5 cover disabling and enabling the cap while a retry waits. F covers timezone changes.
-- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour, reassignment to an owner whose day is full (R38–R42) and lock failure for admission, retry and multi-owner writes (R43–R56).
+- [x] **T007 Race suite strictness.** Cases B1–B5, D1–D5, E, E5 and F assert strictly. The waiter proves its blocker via `pg_blocking_pids`. E and E5 cover disabling and enabling the cap while a retry waits. F covers a timezone change before the lock. G covers a change after admission. L checks bounded waits and M covers rollback during a wait.
+- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour, reassignment to an owner whose day is full (R38–R42) and lock failure for admission, retry and multi-owner writes (R43–R56). R57–R61 cover a failed post reopened under another owner.
 - [x] **T009 Documentation.** Amendment log appended to `docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md`; migration header documents scope and non-goals.
 
 ## Phase 3 — verification
@@ -34,7 +34,7 @@ Status legend: [x] done in the branch, [~] pending orchestrator/reviewer/impleme
 
 ## Phase 5 — delivery
 
-- [~] **T016 Push branch and open PR.** Rebase on `origin/main` first, push `fix/post-quota-races-731`, open a PR linking #731 with tier Heavy, base SHA, review summaries, round counts and test results.
+- [x] **T016 Push branch and open PR.** [PR #757](https://github.com/lolotam/POSTORA/pull/757) opened on `dce1a403` against `4e721869` for #731, Heavy with no exceptions.
 - [~] **T017 CI and Codex bot rounds.** Max 3 Codex bot rounds (tracked separately from Neon rounds; no reset on push/rebase/rerun); triage CodeRabbit/MergePilot the same way.
 - [~] **T018 Merge gate.** Heavy merge card from Waleed, green CI on exact final SHA, migration version recheck, unresolved P0/P1 block merge. Applying to production remains a separate approval with `pg_dump -Fc` snapshot; PR 3a/3b stay on HOLD.
 
@@ -86,3 +86,27 @@ Neon verified the earlier fixes and found no blocker or required code change acr
 | --- | --- | --- |
 | GR3-001 | Note, confirmed | Accepted documentation correction. The original plan amendment at line 980 still described `EXIT WHEN FOUND`. Both loops capture `FOUND` inside the loop and exit on `v_locked` (migration lines 415–419 and 1064–1068). |
 | GR3-002 | Note, confirmed | Accepted documentation correction. The amendment at line 989 and T008 stopped at R42. Both now include the R43–R56 lock failure tests in `post_quota_reservation.sql`. |
+
+### PR #757 — Codex bot round 1 of 3 and CodeRabbit triage on `dce1a403`
+
+All 17 checks passed on the opening head. Codex code and security reviews completed without posted findings. CodeRabbit posted six findings. Priorities below reflect independent verification in the isolated harness or direct code inspection. Line numbers refer to the reviewed head.
+
+| Finding | Original severity | Priority and evidence |
+| --- | --- | --- |
+| [Rollback](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159818) | Major | **P1, confirmed.** The plan at line 56 suggested the PR 1 down script. Line 54 of that script removes `claim_post_processing`, still called by the publisher. Documented how to retain the schema and restore only the five functions. |
+| [Timezone](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159828) | Minor | **P1, confirmed count mismatch.** Lines 94 and 155 reread the zone. A two-session probe held the quota lock and selected UTC. A second session saved Asia/Kuwait. For two reservations at 22:30 UTC on January 31, the selected day and month each counted zero instead of two. This probe isolated the count boundary. |
+| [Lock waits](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159839) | Major | **P2, confirmed.** Lines 411–422 and 1060–1071 limited attempts but inherited an unlimited wait in the harness. A live holder and a 100 ms caller limit produced `55P03` instead of the promised `40001` on exhaustion. |
+| [Mode change](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159850) | Minor | **P1, confirmed.** Line 448 exited after the legacy trigger had skipped the insert. Switching to creation-date mode during a verified lock wait admitted both writers with a limit of one. Serialize the operator switch and prevent an unchecked insert. |
+| [Owner exemptions](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159855) | Minor | **P1, confirmed.** Reopened the earlier decision on `o2` at lines 519, 560 and 612. Moving a failed row to a new owner and making it pending in one privileged update produced two active posts with a limit of one. The old owner's retry exemption cannot cancel a destination addition. |
+| [Midnight fixture](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990159866) | Minor | **P2, timing risk confirmed by inspection.** The 30-second guard at lines 1012–1018 covered two cases sharing a fixed noon. A single fixture wait allows 1,200 sleeps of 50 ms. A slow run can therefore cross midnight. No live midnight failure was observed. |
+
+### CodeRabbit fixes on `25e9e77c` (base `900a5f0d`)
+
+- Both admission paths lock the existing profile after the quota row. Case G verifies that a timezone save waits until the writer commits. Case F still checks that a change committed before the lock is visible.
+- Case M verifies that switching off reservation mode while waiting aborts the admission with `40001 POST_QUOTA_MODE_CHANGED`. A fresh submission uses the creation-date rule. The operator procedure now serializes the switch with in-flight writers.
+- Case L checks active contention for insert and retry with a 150 ms caller lock timeout and an 800 ms statement timeout. Both must return `40001 POST_QUOTA_LOCK_UNAVAILABLE`, leave no partial writes and preserve the caller's settings.
+- R57–R61 verify that a failed row reopened under a different owner cannot claim the original owner's exemption. The daily, monthly and TikTok exemptions all check the owner.
+- E and E5 supersede the round 1 midnight guard. The fixture picks the zone farther from midnight out of UTC and Pacific/Auckland, verifies the margin and uses local noon in that zone.
+- The implementer ran all three Heavy guards and reported no confirmed blocker. The original PR 1 removal script remains unchanged. The plan now separates full removal from the five-function rollback.
+- The orchestrator repeated the full isolated PostgreSQL harness (240 newer migrations, 142 baseline suites and one isolated suite), five consecutive race runs, 88 Deno tests and 58 Vitest tests. All passed. The original owner retained the failed post after a refused transfer and the destination stayed at one post. Both missing-lock probes refused after three attempts.
+- In a separate rolled-back harness transaction the orchestrator acquired the posts lock and restored the five prior definitions from the PR 1 schema migration. The claim RPC still returned `not_found` for an absent fixture post. The privileges and rollout settings matched the baseline. This smoke test did not use a production snapshot or exercise the deployed publisher.

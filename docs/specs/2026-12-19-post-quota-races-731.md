@@ -41,9 +41,11 @@ Two sessions reserve the last slot of a day. One commits; the waiter must be ref
 ### Scenario B — contingency for the TikTok cap (Case D/D5)
 Same as A against `tiktok_daily_post_cap`: exactly one accepted, waiter refused `23514 TIKTOK_DAILY_CAP_EXCEEDED`. Holds when the cap is lowered while the waiter is blocked.
 
-### Scenario C — rule changes while blocked (Cases E, E5 and F)
+### Scenario C — rule changes while blocked (Cases E, E5, F, G and M)
 - With the current day full, disabling the cap while the retry waits permits one addition (E). Enabling a limit of one while it waits causes a logged refusal and zero additions (E5).
 - Profile timezone changes UTC → Asia/Kuwait while a waiter is blocked → decision uses the zone in force at lock grant.
+- A profile save after the quota lock must not change the timezone used for an in-flight count. Use the same zone for bucket selection, daily and monthly usage, TikTok usage and refusal details.
+- Switching back to `creation_date` must not admit an unchecked insert that skipped the legacy check while reservation mode was active.
 
 ### Scenario D — neutral writes (block R)
 Caption edit, pure release, original retry and the backfill row neither lock nor write `user_quotas`.
@@ -56,13 +58,13 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 - **FR-1 (fresh snapshot count):** `public.post_quota_usage` and `public.post_tiktok_daily_usage` are `VOLATILE` and read the profile timezone in their own statement; `post_quota_next_local_midnight` stays `STABLE` and its arithmetic is unchanged.
 - **FR-2 (no over-admission):** Under reservation mode and under the TikTok cap, contention for the last slot admits at most one post; the waiter is refused with the typed `23514` error. Repeating the race suite must not produce an over-admission.
 - **FR-3 (rule at admission):** Mode, cap, timezone, plan limits and admin role are evaluated from the rule in force once the quota lock is held.
-- **FR-4 (safe locking):** `posts_admit_reservations` chooses whether to lock through a timezone-independent prefilter that reads no setting; after the lock it re-reads mode, cap, timezone and admin role in one statement and the plan limits (`effective_user_quotas`) in a second statement, then computes the bucket once. If no quota row can be locked it raises `POST_QUOTA_LOCK_UNAVAILABLE` (SQLSTATE `40001`) instead of admitting from an unlocked read.
-- **FR-5 (no neutral writes):** The admission writes the quota row only on enforced growth. The neutral edits in Scenario D skip the lock. A potential bucket change can require a lock even if the final delta is zero. A change of owner must check the destination owner’s quota.
+- **FR-4 (safe locking):** `posts_admit_reservations` chooses whether to lock through a timezone-independent prefilter that reads no setting; after the lock it re-reads mode, cap, timezone and admin role in one statement and the plan limits (`effective_user_quotas`) in a second statement, then computes the bucket once. Bound the wait for an active lock holder as well as the number of attempts. Respect a shorter caller timeout and preserve the caller's setting. If no quota row can be locked it raises `POST_QUOTA_LOCK_UNAVAILABLE` (SQLSTATE `40001`) instead of admitting from an unlocked read.
+- **FR-5 (no neutral writes):** The admission writes the quota row only on enforced growth. The neutral edits in Scenario D skip the lock. A potential bucket change can require a lock even if the final delta is zero. A change of owner must check the destination owner’s quota. Retry and backfill exemptions apply only to the same owner.
 - **FR-6 (retry superset):** `post_admit_retry_targets` locks only in reservation mode with a non-empty candidate set, on a superset of possible additions; the enforced block requires reservation mode, an enabled cap and a non-empty addition set.
 - **FR-7 (claim expectations):** `claim_post_processing` reads settings after the `not_found` exit; any caller passing an expectation is refused in SQL on mismatch; publish request stamp takes precedence over schedule and immediate-review branches; the no-expectation fallback remains; a refused claim never moves the row to `processing`.
 - **FR-8 (no enablement):** Rollout settings and cap state after migration are identical to before; PR 3a/3b stay on hold.
-- **FR-9 (catalog contract):** The five functions keep their signatures, owners, `SECURITY DEFINER`, search path and effective privileges (including `service_role` EXECUTE on the two internal helpers); only the volatility of the two counters changes; the PR 1 down script drops every signature unchanged.
-- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E, E5 and F must admit no excess posts. E5 must prove the current run logged exactly one refusal. Block R in `post_quota_reservation.sql` covers the catalog, neutral edits, non-strict claims and ownership changes (R38–R42). R43–R56 require `40001` after three failed lock attempts for admission, retry and multi-owner writes. The full database harness must pass.
+- **FR-9 (catalog contract):** The five functions keep their signatures, owners, `SECURITY DEFINER`, search path and effective privileges (including `service_role` EXECUTE on the two internal helpers); only the volatility of the two counters changes.
+- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E, E5, F, G, L and M must admit no excess posts. E5 must prove the current run logged exactly one refusal. Block R in `post_quota_reservation.sql` covers the catalog, neutral edits, non-strict claims and ownership changes (R38–R42). R43–R56 require `40001` after three failed lock attempts for admission, retry and multi-owner writes. R57–R61 verify that a failed post transferred to a different owner consumes a slot for that owner. The full database harness must pass.
 
 ## 7. Success criteria
 
@@ -92,5 +94,5 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 
 - Merge requires Waleed's Heavy approval card, green CI on the exact final SHA and a verified independent review.
 - Applying the migration to Contabo requires a separate approval, a `pg_dump -Fc` snapshot receipt and a clean apply, per the handover and plan.
-- Rollback: PR 1 down script is unchanged and still drops every signature this migration replaces.
+- Follow the [PR 1.1 rollback procedure](../superpowers/plans/2026-12-19-post-quota-races-731.md#rollout-and-rollback). Removing PR 1 would drop functions required by the publisher.
 - **HOLD:** PR 3a (`mode = 'reservation'`) and PR 3b (`tiktok_daily_post_cap.enabled = true`) remain on hold until PR 1.1 is merged and applied.
