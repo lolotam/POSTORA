@@ -3,6 +3,11 @@
  *
  * Called from postToTikTok only when posts.metadata.tiktok_review_submission_id
  * is set. Legacy posts never enter this module. Throws before any init call.
+ *
+ * The publish id of a review post is NOT written here. It is written by the
+ * atomic registration of the attempt, in one transaction with the attempt row
+ * itself (record_tiktok_review_publish_attempt), so the submission and the
+ * durable row can never disagree.
  */
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
@@ -187,19 +192,4 @@ export async function prepareTikTokReviewPublish(input: {
   if (!claimed?.length) throw new Error("TIKTOK_REVIEW_NEEDS_ATTENTION:ALREADY_DISPATCHED");
 
   return { postInfo: buildTikTokPostInfo(caption, settings) };
-}
-
-export async function recordReviewPublishId(
-  admin: SupabaseClient,
-  input: { submissionId: string; postId: string; userId: string; publishId: string },
-): Promise<void> {
-  const { data: recorded, error } = await admin.from("tiktok_review_submissions")
-    .update({ provider_publish_id: input.publishId })
-    .eq("id", input.submissionId)
-    .eq("post_id", input.postId)
-    .eq("user_id", input.userId)
-    .in("dispatch_state", ["publishing", "unknown"])
-    .is("provider_publish_id", null)
-    .select("id");
-  if (error || recorded?.length !== 1) throw new Error("tiktok_review_publish_id_record_failed");
 }
