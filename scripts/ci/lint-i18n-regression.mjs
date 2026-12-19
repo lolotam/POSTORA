@@ -1174,7 +1174,15 @@ function processIsGone(pid) {
 }
 
 function sweepStaleTempRuns(root, cutoff) {
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+  // Some temp roots allow creating a private directory but deny listing siblings.
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (err) {
+    process.stderr.write(`lint temp sweep skipped: ${err.code}\n`);
+    return;
+  }
+  for (const entry of entries) {
     const match = TEMP_RUN_NAME.exec(entry.name);
     if (!entry.isDirectory() || !match || Number(match[2]) >= cutoff) continue;
     const dir = join(root, entry.name);

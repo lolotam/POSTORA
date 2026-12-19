@@ -119,14 +119,19 @@ test("the lint CLI removes its failed run and reclaims only stale marked runs fr
     const recent = `postora-lint-i18n-${previousRun.pid}-${Date.now()}`;
     const unmarked = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 1}`;
     const linked = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 2}`;
+    const foreign = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 3}`;
+    const freshMarker = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 4}`;
+    const wrongName = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 5}`;
     const fixture = "postora-lint-i18n-test-retained";
-    for (const name of [stale, active, recent, unmarked, fixture]) {
+    const protectedRuns = [active, recent, unmarked, fixture, foreign, freshMarker, wrongName];
+    for (const name of [stale, ...protectedRuns]) {
       const dir = join(root, name);
       mkdirSync(dir);
       if (name !== unmarked) {
         const marker = join(dir, ".postora-lint-i18n-owner");
-        writeFileSync(marker, `${hostname()}\n${name}\n`);
-        utimesSync(marker, old, old);
+        const host = name === foreign ? `other-${hostname()}` : hostname();
+        writeFileSync(marker, `${host}\n${name === wrongName ? stale : name}\n`);
+        if (name !== freshMarker) utimesSync(marker, old, old);
       }
       utimesSync(dir, old, old);
     }
@@ -144,7 +149,7 @@ test("the lint CLI removes its failed run and reclaims only stale marked runs fr
     });
     assert.equal(run.status, 1, run.stderr);
     assert.equal(JSON.parse(readFileSync(join(root, "report.json"), "utf8")).ok, false);
-    assert.deepEqual(readdirSync(root).sort(), [active, recent, unmarked, linked, fixture, "postora-lint-i18n-test-linked-target", "report.json"].sort());
+    assert.deepEqual(readdirSync(root).sort(), [...protectedRuns, linked, "postora-lint-i18n-test-linked-target", "report.json"].sort());
     assert.equal(lstatSync(join(root, linked)).isSymbolicLink(), true);
     assert.equal(readFileSync(join(linkedTarget, "sentinel.txt"), "utf8"), "keep me\n");
   } finally {
