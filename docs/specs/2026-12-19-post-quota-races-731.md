@@ -28,7 +28,7 @@ A post admitted under `post_quota_rollout.mode = 'reservation'`, or against `tik
 
 | # | Finding | Evidence |
 | --- | --- | --- |
-| 1 | `post_quota_usage` and `post_tiktok_daily_usage` are `STABLE`, so a waiter reads the calling statement's snapshot and over-admits the last slot | Issue #731; pre-fix reproduction 3/3 runs admitted 2 posts into a limit-1 day; 20/20 runs with a fixed limit passed |
+| 1 | `post_quota_usage` and `post_tiktok_daily_usage` were `STABLE` and could reuse the calling statement's snapshot | All 20 fixed-limit runs passed before the fix. Lowering the daily limit or TikTok cap from two to one while the waiter was blocked admitted two posts in three of three runs for each counter. This reproduces stale rule reads without isolating volatility as the cause. |
 | 2 | Admission and retry prefilter read mode/cap/zone before the lock (NF-003) | Issue #731; reproduced when the limit or cap changed during the wait |
 | 3 | Retry path can refuse under a stale cap when the cap is disabled during the wait | Pre-fix reproduction in #731 |
 | 4 | `claim_post_processing` non-strict branch admits a mismatch when `post_public_guard_enabled()` is false | Issue comment (Codex P1, PR #733); pre-fix probe accepted 3 requests with wrong expectations |
@@ -62,7 +62,7 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 - **FR-7 (claim expectations):** `claim_post_processing` reads settings after the `not_found` exit; any caller passing an expectation is refused in SQL on mismatch; publish request stamp takes precedence over schedule and immediate-review branches; the no-expectation fallback remains; a refused claim never moves the row to `processing`.
 - **FR-8 (no enablement):** Rollout settings and cap state after migration are identical to before; PR 3a/3b stay on hold.
 - **FR-9 (catalog contract):** The five functions keep their signatures, owners, `SECURITY DEFINER`, search path and effective privileges (including `service_role` EXECUTE on the two internal helpers); only the volatility of the two counters changes; the PR 1 down script drops every signature unchanged.
-- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E, E5 and F must admit no excess posts. E5 must prove the current run logged exactly one refusal. Block R in `post_quota_reservation.sql` covers the catalog, neutral edits, non-strict claims and ownership changes (R38–R42). Both admission paths must return `40001` after three failed lock attempts. The full database harness must pass.
+- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E, E5 and F must admit no excess posts. E5 must prove the current run logged exactly one refusal. Block R in `post_quota_reservation.sql` covers the catalog, neutral edits, non-strict claims and ownership changes (R38–R42). R43–R56 require `40001` after three failed lock attempts for admission, retry and multi-owner writes. The full database harness must pass.
 
 ## 7. Success criteria
 

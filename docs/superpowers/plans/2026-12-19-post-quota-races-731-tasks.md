@@ -17,7 +17,7 @@ Status legend: [x] done in the branch, [~] pending orchestrator/reviewer/impleme
 - [x] **T005 Retry admission.** Superset lock only in reservation mode with non-empty candidates; post-lock additions; enforced block needs reservation + cap enabled + non-empty additions.
 - [x] **T006 Claim hardening.** Settings read after `not_found` exit; any passed expectation enforced atomically in SQL; request stamp precedence matching `snapshotMatchesExpectation`; no-expectation legacy fallback only.
 - [x] **T007 Race suite strictness.** Cases B1–B5, D1–D5, E, E5 and F assert strictly. The waiter proves its blocker via `pg_blocking_pids`. E and E5 cover disabling and enabling the cap while a retry waits. F covers timezone changes.
-- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour and reassignment to an owner whose day is full (R38–R42).
+- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour, reassignment to an owner whose day is full (R38–R42) and lock failure for admission, retry and multi-owner writes (R43–R56).
 - [x] **T009 Documentation.** Amendment log appended to `docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md`; migration header documents scope and non-goals.
 
 ## Phase 3 — verification
@@ -77,3 +77,12 @@ Neon verified the round 1 fixes and blocked delivery on GR2-001. The reviewer ra
 - GR2-002 — The isolated race suite checks for zero fixture refusal logs before E5, exactly one during the case and zero after cleanup. The orchestrator reran the unit suite and two consecutive race runs. No fixture log or suppressor trigger remained. Privileges matched the baseline and both rollout settings remained disabled in the harness.
 - GR2-003 — The specification link resolves, the test inventory includes E5 and the ownership checks, and the header lists four transitions.
 - GLM ran all three Heavy guards and reported no blocker. The database harness passed 240 newer migrations, 142 baseline suites and one isolated suite. Five consecutive race runs and three more after rebase passed. The orchestrator independently verified 88 Deno tests and 58 Vitest tests.
+
+### Neon High round 3 of 3 (base `4e721869`, head `8871d4c1`)
+
+Neon verified the earlier fixes and found no blocker or required code change across the seven files. The orchestrator checked and corrected both documentation notes. Neither changes runtime behaviour.
+
+| ID | Original severity and confidence | Decision and evidence |
+| --- | --- | --- |
+| GR3-001 | Note, confirmed | Accepted documentation correction. The original plan amendment at line 980 still described `EXIT WHEN FOUND`. Both loops capture `FOUND` inside the loop and exit on `v_locked` (migration lines 415–419 and 1064–1068). |
+| GR3-002 | Note, confirmed | Accepted documentation correction. The amendment at line 989 and T008 stopped at R42. Both now include the R43–R56 lock failure tests in `post_quota_reservation.sql`. |
