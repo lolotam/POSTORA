@@ -1,0 +1,260 @@
+import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { handleStripeCheckoutHttpRequest } from "./requestHandler.ts";
+import type { CheckoutStore, StripeCheckoutClient } from "./checkoutHandler.ts";
+
+function makeMinimalStore(): CheckoutStore {
+  return {
+    // deno-lint-ignore require-await
+    findPlanById: async () => ({ id: "plan-pro", slug: "pro", name: "Pro" }),
+    // deno-lint-ignore require-await
+    findProfileByUserId: async () => ({ email: "Alice.Caller@Example.COM", full_name: "Alice" }),
+    // deno-lint-ignore require-await
+    findUserSubscriptions: async () => [],
+    // deno-lint-ignore require-await
+    findActiveCouponByCode: async () => null,
+    incrementCouponUses: async () => {},
+  };
+}
+
+function makeMinimalStripe(onList?: () => never): StripeCheckoutClient {
+  return {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => {
+        if (onList) return onList();
+        return { data: [], has_more: false };
+      },
+      // deno-lint-ignore require-await
+      create: async () => ({ id: "cus_1" }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [], has_more: false }),
+    },
+    prices: {
+      // deno-lint-ignore require-await
+      retrieve: async (id) => ({ id, product: "prod_pro" }),
+    },
+    coupons: {
+      // deno-lint-ignore require-await
+      retrieve: async () => ({
+        id: "postora_pro_first_month_5",
+        valid: true,
+        amount_off: 1499,
+        currency: "usd",
+        duration: "once",
+        applies_to: { products: ["prod_pro"] },
+      }),
+      // deno-lint-ignore require-await
+      create: async (params) => ({ id: params.id ?? "cpn_1", duration: "once" }),
+    },
+    checkout: {
+      sessions: {
+        // deno-lint-ignore require-await
+        create: async () => ({ id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1" }),
+      },
+    },
+  };
+}
+
+Deno.test("gex5 regression: scrubs email PII and logs only safe error diagnostics in stripe-checkout", async () => {
+  const callerEmail = "Alice.Caller@Example.COM";
+  const leakedEmail = "other.user@vendor.io";
+  const logEntries: Array<{ step: string; details: unknown }> = [];
+
+  const res = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: callerEmail }),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () =>
+        makeMinimalStripe(() => {
+          const err = new Error(
+            `Stripe lookup failed for ${callerEmail} and ${leakedEmail}`,
+          ) as Error & { code?: string };
+          err.code = "api_connection_error";
+          throw err;
+        }),
+      logStep: (step, details) => {
+        logEntries.push({ step, details });
+      },
+    },
+  );
+
+  assertEquals(res.status, 400);
+  const serializedLogs = JSON.stringify(logEntries);
+  assertEquals(serializedLogs.toLowerCase().includes(callerEmail.toLowerCase()), false);
+  assertEquals(serializedLogs.toLowerCase().includes(leakedEmail.toLowerCase()), false);
+
+  const authEntry = logEntries.find((entry) => entry.step === "User authenticated");
+  assertEquals(authEntry?.details, {
+    userId: "user-1",
+    email: "A***@Example.COM",
+  });
+
+  const errorEntry = logEntries.find((entry) => entry.step === "ERROR");
+  assertEquals(errorEntry?.details, {
+    code: "api_connection_error",
+    name: "Error",
+    timedOut: false,
+  });
+
+  const responseBody = await res.json();
+  assertEquals(responseBody.error.includes(callerEmail), false);
+  assertEquals(responseBody.error.includes(leakedEmail), false);
+});
+
+Deno.test("gex5 regression: redacts Stripe customer, session, checkout URL, and token identifiers from checkout logs", async () => {
+  const logEntries: Array<{ step: string; details: unknown }> = [];
+  const res = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer header.payload.signature",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => ({
+        ...makeMinimalStripe(),
+        customers: {
+          // deno-lint-ignore require-await
+          list: async () => ({
+            data: [{ id: "cus_secret123", metadata: { supabase_user_id: "user-1" } }],
+            has_more: false,
+          }),
+          // deno-lint-ignore require-await
+          create: async () => ({ id: "cus_created999" }),
+        },
+        checkout: {
+          sessions: {
+            // deno-lint-ignore require-await
+            create: async () => ({
+              id: "cs_test_secret789",
+              url: "https://checkout.stripe.com/c/pay/cs_test_secret789#frag",
+            }),
+          },
+        },
+      }),
+      logStep: (step, details) => {
+        logEntries.push({ step, details });
+      },
+    },
+  );
+
+  assertEquals(res.status, 200);
+  const serializedLogs = JSON.stringify(logEntries);
+  assertEquals(serializedLogs.includes("cus_secret123"), false);
+  assertEquals(serializedLogs.includes("cs_test_secret789"), false);
+  assertEquals(serializedLogs.includes("checkout.stripe.com"), false);
+  assertEquals(serializedLogs.includes("buyer@example.com"), false);
+});
+
+Deno.test("gex8 regression: request deadline bounds authenticateUser and req.json() in stripe-checkout", async () => {
+  // 1) Hanging authenticateUser times out within requestBudgetMs
+  const authTimeoutRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      authenticateUser: () => new Promise<never>(() => {}),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => makeMinimalStripe(),
+      requestBudgetMs: 20,
+      logStep: () => {},
+    },
+  );
+  assertEquals(authTimeoutRes.status, 500);
+  assertEquals(await authTimeoutRes.json(), {
+    error: "Stripe checkout timed out. Please try again.",
+  });
+
+  // 2) Hanging req.json() cancels pending body and times out within requestBudgetMs
+  let bodyCanceled = false;
+  const hangingBodyReq = {
+    method: "POST",
+    headers: new Headers({ Authorization: "Bearer test-jwt", "Content-Type": "application/json" }),
+    body: {
+      // deno-lint-ignore require-await
+      cancel: async () => {
+        bodyCanceled = true;
+      },
+    },
+    json: () => new Promise<never>(() => {}),
+  } as unknown as Request;
+  const bodyTimeoutRes = await handleStripeCheckoutHttpRequest(hangingBodyReq, {
+    hasStripeConfigured: true,
+    // deno-lint-ignore require-await
+    authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+    createStore: () => makeMinimalStore(),
+    createStripeClient: () => makeMinimalStripe(),
+    requestBudgetMs: 20,
+    logStep: () => {},
+  });
+  assertEquals(bodyTimeoutRes.status, 500);
+  assertEquals(bodyCanceled, true);
+  assertEquals(await bodyTimeoutRes.json(), {
+    error: "Stripe checkout timed out. Please try again.",
+  });
+
+  // 3) Shared requestStartMs propagates into runCheckout
+  let clockMs = 1_000;
+  let observedStartMs: number | undefined;
+  const okRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => {
+        clockMs += 2_000;
+        return { id: "user-1", email: "buyer@example.com" };
+      },
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => makeMinimalStripe(),
+      getNowMs: () => clockMs,
+      requestBudgetMs: 10_000,
+      // deno-lint-ignore require-await
+      runCheckout: async (deps) => {
+        observedStartMs = deps.requestStartMs;
+        return {
+          url: "https://checkout.stripe.com/c/pay/cs_1",
+          session_id: "cs_1",
+          discount_applied: false,
+          discount_percent: 0,
+          discount_amount: 0,
+          first_month_offer_applied: false,
+        };
+      },
+      logStep: () => {},
+    },
+  );
+  assertEquals(okRes.status, 200);
+  assertEquals(observedStartMs, 1_000);
+});

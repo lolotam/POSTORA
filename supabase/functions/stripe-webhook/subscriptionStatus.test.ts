@@ -1,5 +1,8 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { mapStripeSubscriptionStatus } from "./subscriptionStatus.ts";
+import {
+  mapStripeSubscriptionStatus,
+  resolveSubscriptionPeriod,
+} from "./subscriptionStatus.ts";
 
 // user_subscriptions_status_check permits exactly these values. Every mapped
 // result must be a member or the whole UPDATE violates the constraint.
@@ -62,4 +65,27 @@ Deno.test("mapStripeSubscriptionStatus: unknown statuses fail closed to expired"
   assertEquals(mapStripeSubscriptionStatus("paused"), "expired");
   assertEquals(mapStripeSubscriptionStatus("some_future_stripe_status"), "expired");
   assertEquals(mapStripeSubscriptionStatus(""), "expired");
+});
+
+Deno.test("resolveSubscriptionPeriod: guards out-of-range and non-finite timestamps without throwing RangeError", () => {
+  assertEquals(
+    resolveSubscriptionPeriod({
+      items: { data: [{ current_period_start: 1_700_000_000, current_period_end: 1_702_592_000 }] },
+      current_period_start: 1_600_000_000,
+      current_period_end: 1_600_000_000,
+    }),
+    {
+      start: new Date(1_700_000_000 * 1000).toISOString(),
+      end: new Date(1_702_592_000 * 1000).toISOString(),
+    },
+  );
+
+  for (const badSeconds of [NaN, Infinity, -Infinity, 1e16, -1e16, Number.MAX_SAFE_INTEGER, "1700000000", null]) {
+    assertEquals(
+      resolveSubscriptionPeriod({
+        items: { data: [{ current_period_start: badSeconds, current_period_end: badSeconds }] },
+      }),
+      { start: null, end: null },
+    );
+  }
 });
