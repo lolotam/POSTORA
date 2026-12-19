@@ -8,10 +8,20 @@ import {
   readCandidateLessNotificationRetry,
 } from "../_shared/candidateLessNotification.ts";
 import { logToDatabase } from "../_shared/logging.ts";
+import { fetchPublishStatus } from "../_shared/tiktokContentPostingApi.ts";
+import { replayPendingWebhookEvents } from "../_shared/tiktokPublishOutcome.ts";
 import { isWellFormedClaimRow, resumePayload, type ClaimedRow, type ReconcilePorts } from "./run.ts";
+import {
+  type ClaimedAttempt,
+  runTikTokPublishRecovery,
+  type TikTokRecoveryPorts,
+  type TikTokRecoverySummary,
+} from "./tiktokPublishRecovery.ts";
 
 /** Under this function's own 60 s, so a slow resume cannot take the whole run down with it. */
 const RESUME_TIMEOUT_MS = 50_000;
+/** The recovery pass stops taking rows after this long; the leases then expire by themselves. */
+const TIKTOK_RECOVERY_DEADLINE_MS = 40_000;
 /** How long a discovered notification retry is leased to one reconciler pass. */
 export const NOTIFICATION_RETRY_LEASE_MS = 3 * 60 * 1000;
 /**
@@ -671,6 +681,265 @@ export async function discoverCandidateLessNotificationRetries(
   return claimed;
 }
 
+/**
+ * One claimed attempt, refused when the claim answered with anything else.
+ *
+ * The claim is the boundary with the database, so a row that does not have the
+ * shape its contract promises is refused rather than acted on: a row without a
+ * lease token cannot be handed back safely, and a row without a publish id
+ * cannot be matched to saved evidence.
+ */
+function toClaimedAttempt(raw: unknown, kind: "poll" | "event" | "fanout"): ClaimedAttempt {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+  if (
+    !text(row.platform_post_id) || !text(row.post_id) || !text(row.social_account_id) ||
+    !text(row.publish_id) || !text(row.lease_token)
+  ) {
+    throw new Error("claim_tiktok_publish_checks returned malformed work");
+  }
+  const integer = (value: unknown): number =>
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return {
+    platformPostId: row.platform_post_id,
+    postId: row.post_id,
+    socialAccountId: row.social_account_id,
+    publishId: row.publish_id,
+    leaseToken: row.lease_token,
+    checks: integer(row.checks),
+    giveUpAt: typeof row.give_up_at === "string" && row.give_up_at !== "" ? row.give_up_at : null,
+    eventOnly: kind === "event",
+    fanoutOnly: kind === "fanout",
+    pollingStoppedAt: typeof row.polling_stopped_at === "string" && row.polling_stopped_at !== ""
+      ? row.polling_stopped_at
+      : null,
+    eventChecks: integer(row.event_checks),
+    fanoutChecks: integer(row.fanout_checks),
+    postUserId: text(row.post_user_id) ? row.post_user_id : null,
+    frozenIdentity: text(row.frozen_identity) ? row.frozen_identity : null,
+  };
+}
+
+/**
+ * The real ports of the TikTok publish-attempt recovery pass.
+ *
+ * Every write goes through the SQL of migration 20261216120000, which holds the
+ * parent lock, validates the exact target and compare-and-sets on the lease.
+ * A failed read throws: a status read that failed must never look like an
+ * empty one, or a pass would report "nothing to do" for a row that is live.
+ */
+export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecoveryPorts {
+  const outcomeAdmin = admin as unknown as Parameters<typeof replayPendingWebhookEvents>[0];
+
+  return {
+    async claim(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_checks", {
+        p_limit: limit,
+        p_lease: "2 minutes",
+      });
+      if (error) throw new Error(`claim_tiktok_publish_checks failed: ${error.message}`);
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_checks returned malformed work");
+      return data.map((row) => toClaimedAttempt(row, "poll"));
+    },
+    async claimEventWork(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_event_work", {
+        p_limit: limit,
+        p_lease: "2 minutes",
+      });
+      if (error) throw new Error(`claim_tiktok_publish_event_work failed: ${error.message}`);
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_event_work returned malformed work");
+      return data.map((row) => toClaimedAttempt(row, "event"));
+    },
+    async claimFanoutWork(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_fanout_work", {
+        p_limit: limit,
+        p_lease: "2 minutes",
+      });
+      if (error) throw new Error(`claim_tiktok_publish_fanout_work failed: ${error.message}`);
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_fanout_work returned malformed work");
+      return data.map((row) => toClaimedAttempt(row, "fanout"));
+    },
+    async claimReceiptEvents(limit) {
+      const { data, error } = await admin.rpc("claim_tiktok_publish_receipt_events", {
+        p_limit: limit,
+      });
+      if (error) throw new Error(`claim_tiktok_publish_receipt_events failed: ${error.message}`);
+      // Report malformed receipt work separately so live polling can continue.
+      if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_receipt_events returned malformed work");
+      return data
+        .map((row) => (row as { publish_id?: unknown }).publish_id)
+        .filter((publishId): publishId is string => typeof publishId === "string" && publishId.length > 0);
+    },
+    replayEvents(publishId) {
+      return replayPendingWebhookEvents(outcomeAdmin, publishId);
+    },
+    async isTerminal(platformPostId) {
+      const { data, error } = await admin
+        .from("platform_posts")
+        .select("status")
+        .eq("id", platformPostId)
+        .maybeSingle();
+      if (error) throw new Error(`platform_posts status read failed: ${error.message}`);
+      if (!data) throw new Error(`platform_posts status read found no row ${platformPostId}`);
+      return (data as { status?: unknown }).status !== "pending";
+    },
+    async readAccount(input) {
+      // A claim that carries no owner or no frozen identity proves nothing, so
+      // it must not fall through to a token or to a budget reservation.
+      if (!input.expectedUserId || !input.expectedPlatformUserId) {
+        return { token: null, handle: "", refused: "claim_identity_missing" };
+      }
+      // ONE read carries the token AND everything that decides whether this
+      // account may still be polled for this claim: the owner, the native
+      // platform AND the native auth provider, the active flag and the identity
+      // the attempt froze. An account that was re-bound, disconnected or handed
+      // to another owner between the claim and this read is never queried.
+      const { data, error } = await admin
+        .from("social_accounts")
+        .select(
+          "access_token, platform_username, account_metadata, user_id, platform, is_active, platform_user_id, auth_provider",
+        )
+        .eq("id", input.socialAccountId)
+        .maybeSingle();
+      if (error) throw new Error(`social_accounts read failed: ${error.message}`);
+      if (!data) return { token: null, handle: "", refused: "account_missing" };
+      const row = data as {
+        access_token?: unknown;
+        platform_username?: unknown;
+        account_metadata?: unknown;
+        user_id?: unknown;
+        platform?: unknown;
+        is_active?: unknown;
+        platform_user_id?: unknown;
+        auth_provider?: unknown;
+      };
+      const metadata = (row.account_metadata ?? null) as Record<string, unknown> | null;
+      const fromMetadata = metadata?.tiktok_username;
+      const raw = typeof fromMetadata === "string" && fromMetadata.length > 0
+        ? fromMetadata
+        : (typeof row.platform_username === "string" ? row.platform_username : "");
+      const handle = raw.startsWith("@") ? raw.slice(1) : raw;
+
+      let refused: string | null = null;
+      if (row.user_id !== input.expectedUserId) {
+        refused = "account_foreign";
+      } else if (row.platform !== "tiktok") {
+        refused = "account_not_native";
+      } else if (row.auth_provider !== "native") {
+        // A connector-managed account is not a native TikTok identity the
+        // frozen fingerprint was taken for.
+        refused = "account_not_native_provider";
+      } else if (row.is_active !== true) {
+        refused = "account_disconnected";
+      } else if (row.platform_user_id !== input.expectedPlatformUserId) {
+        refused = "account_rebound";
+      }
+
+      return {
+        token: refused === null && typeof row.access_token === "string" && row.access_token.length > 0
+          ? row.access_token
+          : null,
+        handle,
+        refused,
+      };
+    },
+    async reserveStatusQuery(socialAccountId) {
+      const { data, error } = await admin.rpc("reserve_tiktok_status_query", {
+        p_social_account_id: socialAccountId,
+        p_limit: 30,
+      });
+      if (error) throw new Error(`reserve_tiktok_status_query failed: ${error.message}`);
+      return data === true;
+    },
+    async fetchStatus(token, publishId) {
+      const read = await fetchPublishStatus(fetch, token, publishId);
+      if (read.kind === "failed") return { kind: "failed", reason: read.reason };
+      return read;
+    },
+    async settle(input) {
+      const { data, error } = await admin.rpc("settle_tiktok_publish_attempt", {
+        p_platform_post_id: input.platformPostId,
+        p_publish_id: input.publishId,
+        p_social_account_id: input.socialAccountId,
+        p_status: input.status,
+        p_provider_post_id: input.providerPostId,
+        p_provider_post_url: input.providerPostUrl,
+        p_error_message: input.errorMessage,
+        p_response_data: null,
+        p_lease_token: input.leaseToken,
+      });
+      if (error) throw new Error(`settle_tiktok_publish_attempt failed: ${error.message}`);
+      const answer = (data ?? {}) as { settled?: unknown; reason?: unknown };
+      if (answer.settled === true) return "settled";
+      if (answer.reason === "already_terminal") return "already_terminal";
+      return "refused";
+    },
+    async reschedule(input) {
+      const { data, error } = await admin.rpc("reschedule_tiktok_publish_check", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_next_check_at: input.nextCheckAt,
+        p_observation: input.observation,
+        p_check_performed: input.checkPerformed,
+      });
+      if (error) throw new Error(`reschedule_tiktok_publish_check failed: ${error.message}`);
+      return data === true;
+    },
+    async rescheduleEventCheck(input) {
+      const { data, error } = await admin.rpc("reschedule_tiktok_publish_event_check", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_next_event_check_at: input.nextEventCheckAt,
+        p_observation: input.observation,
+      });
+      if (error) throw new Error(`reschedule_tiktok_publish_event_check failed: ${error.message}`);
+      return data === true;
+    },
+    async stopPolling(input) {
+      const { data, error } = await admin.rpc("stop_tiktok_publish_polling", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_observation: input.observation,
+      });
+      if (error) throw new Error(`stop_tiktok_publish_polling failed: ${error.message}`);
+      return data === true;
+    },
+    async releaseFanoutClaim(input) {
+      const { data, error } = await admin.rpc("release_tiktok_publish_fanout_claim", {
+        p_platform_post_id: input.platformPostId,
+        p_lease_token: input.leaseToken,
+        p_next_check_at: input.nextCheckAt,
+        p_reason: input.reason,
+      });
+      if (error) throw new Error(`release_tiktok_publish_fanout_claim failed: ${error.message}`);
+      return data === true;
+    },
+    async recoverFanout(input) {
+      const { data, error } = await admin.rpc("recover_tiktok_publish_fanout", {
+        p_post_id: input.postId,
+        p_platform_post_id: input.platformPostId,
+      });
+      if (error) throw new Error(`recover_tiktok_publish_fanout failed: ${error.message}`);
+      if (data?.recovered === true) return { recovered: true };
+      if (data?.recovered !== false) throw new Error("tiktok_fanout_invalid_result");
+      const reason = typeof data.reason === "string" && /^[a-z0-9_]{1,80}$/.test(data.reason)
+        ? data.reason
+        : "unknown_refusal";
+      return { recovered: false, reason };
+    },
+    log(level, message, metadata) {
+      return logToDatabase(admin, {
+        level,
+        category: "post",
+        source: "reconcile-deferred-publishes",
+        message,
+        metadata,
+      });
+    },
+    now: () => Date.now(),
+  };
+}
+
 export function createReconcilePorts(
   config?: { supabaseUrl?: string | null; serviceRoleKey?: string | null; retryBackoffMs?: number[] },
 ): ReconcilePorts {
@@ -853,6 +1122,11 @@ export function createReconcilePorts(
       if (error) throw new Error(`sweep_stale_processing_posts failed: ${error.message}`);
       const result = (data ?? {}) as { posts?: number; rows_failed?: number };
       return { posts: result.posts ?? 0, rows_failed: result.rows_failed ?? 0 };
+    },
+    recoverTikTokPublishes(): Promise<TikTokRecoverySummary> {
+      return runTikTokPublishRecovery(createTikTokRecoveryPorts(admin), {
+        deadlineMs: Date.now() + TIKTOK_RECOVERY_DEADLINE_MS,
+      });
     },
     log(level, message, metadata) {
       return logToDatabase(admin, { level, category: "post", source: "reconcile-deferred-publishes", message, metadata });

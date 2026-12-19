@@ -34,6 +34,64 @@ export type Database = {
   }
   public: {
     Tables: {
+      tiktok_publish_attempt_receipts: {
+        Row: {
+          post_id: string
+          publish_id: string
+          account_fingerprint: string
+          attempt_started_at: string
+          outcome: string
+        }
+        Insert: {
+          post_id: string
+          publish_id: string
+          account_fingerprint: string
+          attempt_started_at: string
+          outcome?: string
+        }
+        Update: {
+          post_id?: string
+          publish_id?: string
+          account_fingerprint?: string
+          attempt_started_at?: string
+          outcome?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "tiktok_publish_attempt_receipts_post_id_fkey"
+            columns: ["post_id"]
+            isOneToOne: false
+            referencedRelation: "posts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      tiktok_status_query_budget: {
+        Row: {
+          social_account_id: string
+          used: number
+          window_started_at: string
+        }
+        Insert: {
+          social_account_id: string
+          used?: number
+          window_started_at?: string
+        }
+        Update: {
+          social_account_id?: string
+          used?: number
+          window_started_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "tiktok_status_query_budget_social_account_id_fkey"
+            columns: ["social_account_id"]
+            isOneToOne: true
+            referencedRelation: "social_accounts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       analytics_legacy_bootstrap_jobs: {
         Row: {
           source_kind: string
@@ -11897,6 +11955,217 @@ export type Database = {
       }
     }
     Functions: {
+      record_tiktok_publish_attempt: {
+        Args: {
+          p_post_id: string
+          p_social_account_id: string
+          p_expected_processing_started_at: string
+          p_publish_id: string
+          p_response_data?: Json
+          p_expected_content?: Json
+          p_expected_content_hash?: string
+          p_expected_target_account_ids?: string[]
+          p_expected_account_platform_user_id?: string
+        }
+        Returns: Json
+      }
+      record_tiktok_review_publish_attempt: {
+        Args: {
+          p_submission_id: string
+          p_post_id: string
+          p_social_account_id: string
+          p_expected_processing_started_at: string
+          p_publish_id: string
+          p_response_data?: Json
+          p_expected_content?: Json
+          p_expected_content_hash?: string
+          p_expected_target_account_ids?: string[]
+          p_expected_account_platform_user_id?: string
+        }
+        Returns: Json
+      }
+      tiktok_attempt_account_fingerprint: {
+        Args: { p_platform_user_id: string; p_post_id: string }
+        Returns: string
+      }
+      tiktok_attempt_receipt_blocks: {
+        Args: { p_post_id: string; p_platform_user_id: string }
+        Returns: boolean
+      }
+      settle_tiktok_attempt_receipt: {
+        Args: {
+          p_post_id: string
+          p_publish_id: string
+          p_platform_user_id: string
+          p_status: string
+        }
+        Returns: Json
+      }
+      close_tiktok_attempt_receipt_parent: {
+        Args: { p_post_id: string; p_publish_id: string }
+        Returns: Json
+      }
+      claim_tiktok_publish_receipt_events: {
+        Args: { p_limit?: number }
+        Returns: {
+          publish_id: string
+        }[]
+      }
+      tiktok_receipt_rotation_bucket: {
+        Args: Record<PropertyKey, never>
+        Returns: number
+      }
+      tiktok_receipt_evidence: {
+        Args: { p_post_id: string; p_attempt: string }
+        Returns: {
+          publish_id: string
+          outcome: string
+          account_fingerprint: string
+        }[]
+      }
+      tiktok_detached_receipt: {
+        Args: {
+          p_post_id: string
+          p_attempt: string
+          p_target_ids: string[]
+          p_exact_ids: string[]
+        }
+        Returns: Json
+      }
+      tiktok_detached_results: {
+        Args: { p_post_id: string }
+        Returns: Json
+      }
+      refresh_legacy_notification_candidate: {
+        Args: {
+          p_post_id: string
+          p_expected_processing_started_at: string
+          p_expected_content: Json
+        }
+        Returns: Json
+      }
+      claim_tiktok_publish_checks: {
+        Args: { p_limit?: number; p_lease?: string }
+        Returns: {
+          platform_post_id: string
+          post_id: string
+          social_account_id: string
+          publish_id: string
+          lease_token: string
+          checks: number
+          give_up_at: string | null
+          attempt_started_at: string | null
+          post_user_id: string
+          frozen_identity: string | null
+          event_checks: number
+        }[]
+      }
+      claim_tiktok_publish_event_work: {
+        Args: { p_limit?: number; p_lease?: string }
+        Returns: {
+          platform_post_id: string
+          post_id: string
+          social_account_id: string
+          publish_id: string
+          lease_token: string
+          checks: number
+          give_up_at: string | null
+          attempt_started_at: string | null
+          has_events: boolean
+          polling_stopped_at: string | null
+          post_user_id: string
+          frozen_identity: string | null
+          event_checks: number
+        }[]
+      }
+      claim_tiktok_publish_fanout_work: {
+        Args: { p_limit?: number; p_lease?: string }
+        Returns: {
+          platform_post_id: string
+          post_id: string
+          social_account_id: string
+          publish_id: string
+          lease_token: string
+          attempt_started_at: string | null
+          row_status: string
+          fanout_checks: number
+        }[]
+      }
+      release_tiktok_publish_fanout_claim: {
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_next_check_at?: string
+          p_reason?: string
+        }
+        Returns: boolean
+      }
+      reschedule_tiktok_publish_check: {
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_next_check_at: string
+          p_observation: string
+          p_check_performed?: boolean
+        }
+        Returns: boolean
+      }
+      reschedule_tiktok_publish_event_check: {
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_next_event_check_at: string
+          p_observation: string
+        }
+        Returns: boolean
+      }
+      stop_tiktok_publish_polling: {
+        Args: {
+          p_platform_post_id: string
+          p_lease_token: string
+          p_observation: string
+        }
+        Returns: boolean
+      }
+      settle_tiktok_publish_attempt: {
+        Args: {
+          p_platform_post_id: string
+          p_publish_id: string
+          p_social_account_id: string
+          p_status: string
+          p_provider_post_id?: string
+          p_provider_post_url?: string
+          p_error_message?: string
+          p_response_data?: Json
+          p_lease_token?: string
+        }
+        Returns: Json
+      }
+      settle_tiktok_orphan_publish: {
+        Args: {
+          p_submission_id: string
+          p_post_id: string
+          p_social_account_id: string
+          p_publish_id: string
+          p_status: string
+          p_provider_post_id?: string
+          p_provider_post_url?: string
+          p_error_message?: string
+        }
+        Returns: Json
+      }
+      recover_tiktok_publish_fanout: {
+        Args: { p_post_id: string; p_platform_post_id?: string }
+        Returns: Json
+      }
+      tiktok_publish_attempt_quiet_after: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      reserve_tiktok_status_query: {
+        Args: { p_social_account_id: string; p_limit?: number }
+        Returns: boolean
+      }
       analytics_bootstrap_direct_reconnect_available: {
         Args: { p_owner: string }
         Returns: boolean
@@ -12482,6 +12751,18 @@ export type Database = {
           p_post_id: string
           p_expected_processing_started_at: string
           p_expected_content: Json
+          p_candidate_id?: string | null
+          p_lease?: unknown
+          p_claim_id?: string | null
+        }
+        Returns: Json
+      }
+      claim_legacy_notification_snapshot: {
+        Args: {
+          p_post_id: string
+          p_expected_processing_started_at: string
+          p_expected_content: Json
+          p_expected_snapshot: Json
           p_candidate_id?: string | null
           p_lease?: unknown
           p_claim_id?: string | null

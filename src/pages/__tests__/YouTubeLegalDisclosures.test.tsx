@@ -44,7 +44,7 @@ const EMBEDDED_PLAYER_DISCLOSURE =
 describe("YouTube legal disclosures", () => {
   it.each([
     ["Google API Services Disclosure", <GoogleApiDisclosure />, "November 26, 2026"],
-    ["Postora Privacy Policy", <Privacy />, "December 10, 2026"],
+    ["Postora Privacy Policy", <Privacy />, "December 16, 2026"],
     ["Postora Terms of Service", <Terms />, "December 10, 2026"],
   ])("pins the update date on %s", (_heading, page, date) => {
     const { container } = renderPage(page);
@@ -430,6 +430,16 @@ describe("Privacy Policy platform duties", () => {
     expect(text).toContain("creator_info/query");
     expect(text).toContain("The video and photo files you upload are sent to TikTok unmodified");
     expect(text).toContain("We do not add watermarks, overlays or Postora branding to your content");
+  });
+
+  it("explains what remains after TikTok disconnect and when the receipt is deleted", () => {
+    const { container } = renderPage(<Privacy />);
+    const text = pageText(container);
+    expect(text).toContain("match a delayed confirmation from TikTok");
+    expect(text).toContain("publish_id, a fingerprint of the TikTok account, the attempt identifier and its outcome");
+    expect(text).toContain("The receipt contains no access or refresh tokens, captions, photos or videos.");
+    expect(text).toContain("Disconnecting TikTok does not delete the receipt.");
+    expect(text).toContain("We delete it when you delete the post or close your Postora account, whichever comes first.");
   });
 
   it("states the LinkedIn 24/48-hour retention rule and its prohibited uses", () => {

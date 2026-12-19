@@ -64,7 +64,7 @@ footer nav a:hover { color: #1c1d20; }
 <!-- LEGAL_BODY_START -->
 <h1>Postora Privacy Policy</h1>
 <p class="subtitle">How Postora collects, uses, shares, and protects your personal data across all connected platforms.</p>
-<p class="dates"><strong>Version: 2.0</strong> &nbsp; | &nbsp; <strong>Effective: December 10, 2026</strong> &nbsp; | &nbsp; <strong>Last updated: December 10, 2026</strong></p>
+<p class="dates"><strong>Version: 2.1</strong> &nbsp; | &nbsp; <strong>Last updated: December 16, 2026</strong></p>
 
 <h2 id="who-this-policy-covers">1. Who This Policy Covers</h2>
 <p>Postora is owned and operated by <strong>WALEED PROLIFE LLC</strong>, a Limited Liability Company registered in Hawaii, USA (200 N Vineyard Blvd, Ste A325 334, Honolulu, HI 96817 USA). WALEED PROLIFE LLC operates <code>postora.cloud</code>, <code>api.postora.cloud</code> and the Postora web application and API.</p>
@@ -123,8 +123,9 @@ footer nav a:hover { color: #1c1d20; }
 <li><strong>Creator identity:</strong> your TikTok <code>open_id</code> and display nickname, used to identify which TikTok account a post will be published to.</li>
 <li><strong>Creator posting capabilities:</strong> the values returned by TikTok's <code>creator_info/query</code> endpoint (privacy options, interaction settings, maximum video duration). These are read live before each post and are not kept long-term.</li>
 <li><strong>OAuth tokens:</strong> access and refresh tokens, encrypted at rest with AES-256-GCM, used only to publish and check the status of posts you compose.</li>
-<li><strong>Publish identifiers:</strong> after a successful publish, the <code>publish_id</code> returned by TikTok and, once the post is live, its <code>publicly_available_post_id</code>, so you can see which Postora post became which TikTok video.</li>
+<li><strong>Publish identifiers:</strong> TikTok gives us a <code>publish_id</code> when a publishing attempt starts. We use it to check the outcome. When TikTok provides a <code>publicly_available_post_id</code>, we use it to link your Postora post to the public video.</li>
 </ul>
+<p><strong>Publishing receipts:</strong> To prevent duplicate uploads and match a delayed confirmation from TikTok, we may keep a limited receipt with your Postora post. It contains only the <code>publish_id</code>, a fingerprint of the TikTok account, the attempt identifier and its outcome. The receipt contains no access or refresh tokens, captions, photos or videos.</p>
 <p>The video and photo files you upload are sent to TikTok unmodified. We do not add watermarks, overlays or Postora branding to your content.</p>
 
 <h3 id="linkedin-data">2.7 LinkedIn Data Collection &amp; Strict 24/48-Hour Retention Rule</h3>
@@ -251,6 +252,7 @@ footer nav a:hover { color: #1c1d20; }
 <tr><td>Account information (name, email, hashed password)</td><td>While your account is active.</td></tr>
 <tr><td>Connected social account tokens</td><td>Until you disconnect the account or the token expires.</td></tr>
 <tr><td>Posts and scheduled content</td><td>Until you delete them or close your account.</td></tr>
+<tr><td>TikTok publishing receipts</td><td>Disconnecting TikTok does not delete the receipt. We delete it when you delete the post or close your Postora account, whichever comes first.</td></tr>
 <tr><td>Media library files eligible for automatic cleanup</td><td>Based on your media library retention setting: 7, 30, or 90 days, or automatic cleanup disabled.</td></tr>
 <tr><td>YouTube Analytics (read on demand)</td><td>Never stored. On-demand YouTube Analytics numbers are never stored; disconnecting ends analytics authorization for that connection, and reconnecting requires fresh acceptance of the current Analytics Purpose Clause. Historical acceptance events contain no analytics numbers.</td></tr>
 <tr><td>YouTube public channel benchmark</td><td>Never stored. Public channel benchmark figures are never stored: they are read on demand for the channels you name, kept only in your browser's in-memory session cache, and sent with Cache-Control: no-store.</td></tr>

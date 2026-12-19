@@ -28,6 +28,14 @@ function createStatusFixture(options: {
   claimSucceeds?: boolean;
   webhookEventsError?: unknown;
   reopenAllowed?: unknown;
+  /** The shared status budget: true, false, or a failed read. */
+  budget?: true | false | "error";
+  /** The reason settle_tiktok_orphan_publish refuses with. */
+  orphanRefusal?: string;
+  /** The outcome applyTikTokPublishOutcome / the replay answers with. */
+  outcome?: string;
+  /** The outcome the saved-event replay answers with. */
+  replayOutcome?: string;
 } = {}) {
   const calls: Call[] = [];
   const rpcCalls: { name: string; params: Row }[] = [];
@@ -148,7 +156,13 @@ function createStatusFixture(options: {
       if (name === "tiktok_review_reopen_allowed") {
         return Promise.resolve({ data: "reopenAllowed" in options ? options.reopenAllowed : false, error: null });
       }
-      if (name === "partner_settle_platform_post") {
+      if (name === "reserve_tiktok_status_query") {
+        if (options.budget === "error") {
+          return Promise.resolve({ data: null, error: { message: "budget read failed" } });
+        }
+        return Promise.resolve({ data: options.budget ?? true, error: null });
+      }
+      if (name === "partner_settle_platform_post" || name === "settle_tiktok_orphan_publish") {
         currentPlatformPost = {
           id: (params.p_platform_post_id as string) ?? "pp-settled-1",
           post_id: params.p_post_id,
@@ -156,7 +170,7 @@ function createStatusFixture(options: {
           status: params.p_status,
           platform_post_url: params.p_provider_post_url,
           error_message: params.p_error_message,
-          response_data: params.p_response_data ?? { tiktok_publish_id: testPublishId },
+          response_data: params.p_response_data ?? { tiktok_publish_id: (params.p_publish_id as string) ?? testPublishId },
           created_at: new Date(nowMs - 10 * 60 * 1000).toISOString(),
           posted_at: params.p_status === "success" ? new Date(nowMs).toISOString() : null,
           social_accounts: {
@@ -165,6 +179,21 @@ function createStatusFixture(options: {
             account_metadata: {},
           },
         };
+        if (name === "settle_tiktok_orphan_publish") {
+          if (options.orphanRefusal) {
+            return Promise.resolve({ data: { settled: false, reason: options.orphanRefusal }, error: null });
+          }
+          return Promise.resolve({ data: { settled: true }, error: null });
+        }
+      }
+      if (name === "settle_tiktok_publish_attempt" && options.outcome) {
+        if (options.outcome === "applied") {
+          return Promise.resolve({ data: { settled: true }, error: null });
+        }
+        return Promise.resolve({
+          data: { settled: false, reason: "already_terminal", status: options.outcome === "conflict" ? "failed" : "success" },
+          error: null,
+        });
       }
       return Promise.resolve({ data: { success: true }, error: null });
     },
@@ -255,19 +284,18 @@ Deno.test("orphan reconciliation terminal paths settle post to success/failed an
       publish_id: testPublishId,
     });
 
-    // partner_settle_platform_post called with expected arguments
-    const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+    // The guarded orphan settle is called with the exact target
+    const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
     assertEquals(settleCalls.length, 1);
     assertEquals(settleCalls[0].params, {
-      p_platform_post_id: null,
+      p_submission_id: testSubmissionId,
       p_post_id: testPostId,
       p_social_account_id: testAccountId,
-      p_platform: "tiktok",
+      p_publish_id: testPublishId,
       p_status: tc.expectedSettleStatus,
       p_provider_post_id: tc.expectedProviderPostId,
       p_provider_post_url: tc.expectedProviderPostUrl,
       p_error_message: tc.expectedErrorMessage,
-      p_response_data: { tiktok_publish_id: testPublishId, reconciled_by: "tiktok-review" },
     });
 
     // Claim builder assertions: is("last_status_check_at", null) and eq("user_id", testUserId)
@@ -339,7 +367,7 @@ Deno.test("orphan reconciliation: younger than 3 min makes ZERO TikTok calls and
   assertEquals(f.fetchCalls.length, 0);
 
   // ZERO settle RPC calls
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -366,7 +394,7 @@ Deno.test("orphan reconciliation: non-terminal status makes NO settle RPC call",
   assertEquals(f.fetchCalls.length, 1);
 
   // But NO settle RPC call because status is pending
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -387,7 +415,7 @@ Deno.test("orphan reconciliation: claim failure makes ZERO TikTok calls and ZERO
   assertEquals(f.fetchCalls.length, 0);
 
   // ZERO settle RPC calls
-  const settleCalls = f.rpcCalls.filter((c) => c.name === "partner_settle_platform_post");
+  const settleCalls = f.rpcCalls.filter((c) => c.name === "settle_tiktok_orphan_publish");
   assertEquals(settleCalls.length, 0);
 });
 
@@ -459,7 +487,7 @@ Deno.test("15-second throttle: fresh last_status_check_at makes ZERO status fetc
   const res = await readStatus(f.deps, testUserId, testSubmissionId);
   assertEquals(res.status, 200);
   assertEquals(f.fetchCalls.length, 0);
-  assertEquals(f.rpcCalls.filter((call) => call.name === "partner_settle_platform_post").length, 0);
+  assertEquals(f.rpcCalls.filter((call) => call.name === "settle_tiktok_orphan_publish").length, 0);
 });
 
 Deno.test("orphan gate: dispatch_state dispatching/pending_dispatch or provider_publish_id null makes ZERO fetch calls", async () => {
@@ -481,7 +509,7 @@ Deno.test("orphan gate: dispatch_state dispatching/pending_dispatch or provider_
     assertEquals(res.status, 200);
     assertEquals(f.fetchCalls.length, 0, `Expected 0 fetch calls for ${tc.name}`);
     assertEquals(
-      f.rpcCalls.filter((call) => call.name === "partner_settle_platform_post").length,
+      f.rpcCalls.filter((call) => call.name === "settle_tiktok_orphan_publish").length,
       0,
       `Expected no settle call for ${tc.name}`,
     );
@@ -533,4 +561,157 @@ Deno.test("status carries the database's reopen answer for the submission's draf
 Deno.test("status fails rather than guess when the reopen check gives no answer", async () => {
   const f = createStatusFixture({ platformPost: null, submissionState: "needs_attention", reopenAllowed: null });
   await assertRejects(() => readStatus(f.deps, testUserId, testSubmissionId));
+});
+
+// ---------------------------------------------------------------------------
+// The shared status budget of a durable attempt row (D6).
+// ---------------------------------------------------------------------------
+
+function durablePlatformPost(): Row {
+  return {
+    id: "pp-durable-1",
+    post_id: testPostId,
+    social_account_id: testAccountId,
+    status: "pending",
+    platform_post_url: null,
+    error_message: null,
+    response_data: {
+      tiktok_publish_id: testPublishId,
+      tiktok_attempt: { version: 2, attempt_started_at: new Date(nowMs - 60_000).toISOString() },
+    },
+    created_at: new Date(nowMs - 60 * 1000).toISOString(),
+    posted_at: null,
+    social_accounts: {
+      platform_user_id: "tiktok-open-id-123",
+      platform_username: "@creator_handle",
+      account_metadata: {},
+    },
+  };
+}
+
+Deno.test("a durable attempt row reserves the shared budget before the status call", async () => {
+  const f = createStatusFixture({
+    platformPost: durablePlatformPost(),
+    submissionState: "publishing",
+    claimSucceeds: true,
+    tiktokStatusResponse: { data: { status: "PROCESSING_UPLOAD" }, error: { code: "ok" } },
+  });
+
+  await readStatus(f.deps, testUserId, testSubmissionId);
+
+  const reserve = f.rpcCalls.filter((call) => call.name === "reserve_tiktok_status_query");
+  assertEquals(reserve.length, 1);
+  assertEquals(reserve[0].params, { p_social_account_id: testAccountId, p_limit: 30 });
+  assertEquals(f.fetchCalls.length, 1);
+});
+
+Deno.test("an exhausted shared budget makes no status call", async () => {
+  const f = createStatusFixture({
+    platformPost: durablePlatformPost(),
+    submissionState: "publishing",
+    claimSucceeds: true,
+    budget: false,
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  assertEquals(f.fetchCalls.length, 0);
+  const logged = f.logs.find((log) => (log as Record<string, unknown>).code === "BUDGET_EXHAUSTED");
+  assert(logged, "Expected a BUDGET_EXHAUSTED log entry");
+});
+
+Deno.test("a failed budget read is not an exhausted budget and makes no status call", async () => {
+  const f = createStatusFixture({
+    platformPost: durablePlatformPost(),
+    submissionState: "publishing",
+    claimSucceeds: true,
+    budget: "error",
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  assertEquals(f.fetchCalls.length, 0);
+  const logged = f.logs.find((log) => (log as Record<string, unknown>).code === "BUDGET_UNAVAILABLE");
+  assert(logged, "Expected a BUDGET_UNAVAILABLE log entry");
+  assertEquals(f.logs.some((log) => (log as Record<string, unknown>).code === "BUDGET_EXHAUSTED"), false);
+});
+
+// ---------------------------------------------------------------------------
+// The reasons this reader must be able to see.
+// ---------------------------------------------------------------------------
+
+Deno.test("an orphan refusal logs the reason the SQL gave, not a single code", async () => {
+  const f = createStatusFixture({
+    platformPost: null,
+    submissionState: "publishing",
+    providerPublishId: testPublishId,
+    submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
+    claimSucceeds: true,
+    orphanRefusal: "submission_superseded",
+  });
+
+  await readStatus(f.deps, testUserId, testSubmissionId);
+
+  const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
+  assert(refused, "Expected an orphan refusal log entry");
+  assertEquals((refused as Record<string, unknown>).code, "SUBMISSION_SUPERSEDED");
+});
+
+Deno.test("an orphan refusal with an unknown reason is still logged under a stable code", async () => {
+  const f = createStatusFixture({
+    platformPost: null,
+    submissionState: "publishing",
+    providerPublishId: testPublishId,
+    submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
+    claimSucceeds: true,
+    orphanRefusal: "something nobody expected",
+  });
+
+  await readStatus(f.deps, testUserId, testSubmissionId);
+
+  const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
+  assert(refused, "Expected an orphan refusal log entry");
+  assertEquals((refused as Record<string, unknown>).code, "ORPHAN_REFUSED");
+});
+
+Deno.test("a contradicting settlement is logged instead of ignored", async () => {
+  const f = createStatusFixture({
+    platformPost: durablePlatformPost(),
+    submissionState: "publishing",
+    claimSucceeds: true,
+    outcome: "conflict",
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  const ignored = f.logs.find((log) => log.event === "tiktok_review_outcome_ignored");
+  assert(ignored, "Expected an ignored-outcome log entry");
+  assertEquals((ignored as Record<string, unknown>).code, "OUTCOME:CONFLICT");
+});
+
+Deno.test("a re-bound account is never polled under its fresh identity", async () => {
+  const platform = durablePlatformPost();
+  platform.response_data = {
+    tiktok_publish_id: testPublishId,
+    tiktok_attempt: {
+      version: 3,
+      account_platform_user_id: "tiktok-open-id-original",
+      attempt_started_at: new Date(nowMs - 60_000).toISOString(),
+    },
+  };
+  const f = createStatusFixture({
+    platformPost: platform,
+    submissionState: "publishing",
+    claimSucceeds: true,
+  });
+
+  const res = await readStatus(f.deps, testUserId, testSubmissionId);
+
+  assertEquals(res.status, 200);
+  assertEquals(f.fetchCalls.length, 0);
+  const logged = f.logs.find((log) => (log as Record<string, unknown>).code === "IDENTITY_CHANGED");
+  assert(logged, "Expected an IDENTITY_CHANGED log entry");
 });

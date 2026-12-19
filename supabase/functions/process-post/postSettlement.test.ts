@@ -1,12 +1,16 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   buildWebhookResults,
+  detachedOnlyOutcome,
+  parseDetachedResults,
   type PlatformRow,
   type PostReader,
   readPostOutcome,
+  sameDetachedResults,
   summarizeRows,
   unreadableOutcomeLog,
   unrecordedStoryLog,
+  withDetachedResults,
   writeLogRow,
 } from "./postSettlement.ts";
 
@@ -235,4 +239,55 @@ Deno.test("usedFallbackResults distinguishes derived parent status from fallback
     assertEquals(fallbackRows.usedFallbackResults, true);
     assertEquals(fallbackRows.results, FALLBACK.results);
   }
+});
+
+// A TikTok destination whose account was disconnected has no result row; the
+// receipt snapshot is the only thing that can name it.
+
+Deno.test("a detached snapshot is read strictly: platform and status only, anything else is unreadable", () => {
+  assertEquals(parseDetachedResults([]), []);
+  assertEquals(
+    parseDetachedResults([{ platform: "tiktok", status: "success", platform_post_url: "https://invented.example/x" }]),
+    [{ platform: "tiktok", status: "success" }],
+  );
+  for (const bad of [null, undefined, {}, "[]", [null], [{ platform: "facebook", status: "success" }], [{ platform: "tiktok", status: "published" }], [{ platform: "tiktok" }]]) {
+    assertEquals(parseDetachedResults(bad), null, `unreadable: ${JSON.stringify(bad)}`);
+  }
+});
+
+Deno.test("two detached snapshots agree only when they name the same destinations", () => {
+  const success = [{ platform: "tiktok", status: "success" }];
+  assertEquals(sameDetachedResults(success, [{ platform: "tiktok", status: "success" }]), true);
+  assertEquals(sameDetachedResults([], []), true);
+  assertEquals(sameDetachedResults(success, []), false);
+  assertEquals(sameDetachedResults(success, [{ platform: "tiktok", status: "failed" }]), false);
+});
+
+Deno.test("a post whose only destination is detached takes the parent status and the receipt summary", () => {
+  const ok = detachedOnlyOutcome("completed", [{ platform: "tiktok", status: "success" }]);
+  assertEquals(ok, {
+    kind: "terminal",
+    status: "completed",
+    degraded: null,
+    usedFallbackResults: false,
+    results: [{ platform: "tiktok", status: "success" }],
+    hasSuccess: true,
+    hasFailed: false,
+  });
+  const failed = detachedOnlyOutcome("failed", [{ platform: "tiktok", status: "failed" }]);
+  assertEquals(failed.kind === "terminal" && failed.hasFailed, true);
+  // A parent that is not terminal is never announced.
+  assertEquals(detachedOnlyOutcome("processing", [{ platform: "tiktok", status: "success" }]), { kind: "in_progress" });
+  assertEquals(detachedOnlyOutcome(null, []), { kind: "in_progress" });
+});
+
+Deno.test("a mixed post reports its rows and the detached destination, and a failed row stays failed", () => {
+  const rows = summarizeRows([{ platform: "facebook", status: "failed", platform_post_url: null, error_message: "unknown outcome" }]);
+  const base = { kind: "terminal" as const, status: "completed" as const, degraded: null, usedFallbackResults: false, ...rows };
+  const merged = withDetachedResults(base, [{ platform: "tiktok", status: "success" }]);
+  assertEquals(merged.kind === "terminal" && merged.results.map((r) => `${r.platform}:${r.status}`), ["facebook:failed", "tiktok:success"]);
+  assertEquals(merged.kind === "terminal" && [merged.hasSuccess, merged.hasFailed], [true, true]);
+  // No detached destination, or a parent that is not terminal: nothing changes.
+  assertEquals(withDetachedResults(base, []), base);
+  assertEquals(withDetachedResults({ kind: "in_progress" }, [{ platform: "tiktok", status: "success" }]), { kind: "in_progress" });
 });
