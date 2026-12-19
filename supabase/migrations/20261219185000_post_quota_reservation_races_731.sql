@@ -332,18 +332,24 @@ BEGIN
          WHERE n.user_id = v_user.user_id
            AND n.reservation_at IS NOT NULL
            AND n.status IS DISTINCT FROM 'failed'
-           AND NOT EXISTS (
-             SELECT 1
-               FROM jsonb_to_recordset(v_old)
-                 AS o(id uuid, reservation_at timestamptz, status text,
-                      reservation_rule_version smallint)
-              WHERE o.id = n.id
-                AND (
-                  o.reservation_rule_version IS NULL
-                  OR o.status = 'failed'
-                  OR (o.reservation_at = n.reservation_at
-                      AND o.status IS DISTINCT FROM 'failed'
-                      AND o.reservation_rule_version IS NOT NULL))))
+            AND NOT EXISTS (
+              SELECT 1
+                FROM jsonb_to_recordset(v_old)
+                  AS o(id uuid, user_id uuid, reservation_at timestamptz,
+                       status text, reservation_rule_version smallint)
+               WHERE o.id = n.id
+                 -- The BEFORE side cancels the AFTER side of THE SAME OWNER
+                 -- only. A privileged reassignment moves the row to another
+                 -- user: its old row must never cancel the new destination's
+                 -- addition, or the destination skips the lock and its quota
+                 -- is never checked.
+                 AND o.user_id = n.user_id
+                 AND (
+                   o.reservation_rule_version IS NULL
+                   OR o.status = 'failed'
+                   OR (o.reservation_at = n.reservation_at
+                       AND o.status IS DISTINCT FROM 'failed'
+                       AND o.reservation_rule_version IS NOT NULL))))
       OR EXISTS (
         SELECT 1
           FROM new_rows n
@@ -351,26 +357,30 @@ BEGIN
          WHERE n.user_id = v_user.user_id
            AND n.reservation_at IS NOT NULL
            AND n.status IS DISTINCT FROM 'failed'
-           AND NOT EXISTS (
-             SELECT 1
-               FROM jsonb_to_recordset(v_old)
-                 AS o(id uuid, reservation_at timestamptz, status text,
-                      reservation_rule_version smallint,
-                      tiktok_reserved_account_ids uuid[])
-              WHERE o.id = n.id
-                AND (
-                  o.reservation_rule_version IS NULL
-                  OR (o.status = 'failed'
-                      AND a.acct = ANY (COALESCE(o.tiktok_reserved_account_ids, ARRAY[]::uuid[])))
-                  OR (o.tiktok_reserved_account_ids IS NULL
-                      AND n.tiktok_reserved_account_ids IS NOT NULL
-                      AND (n.status IS NULL
-                           OR n.status NOT IN ('pending', 'scheduled')
-                           OR public.publish_request_is_retry(n)))
-                  OR (o.reservation_at = n.reservation_at
-                      AND o.status IS DISTINCT FROM 'failed'
-                      AND o.reservation_rule_version IS NOT NULL
-                      AND a.acct = ANY (COALESCE(o.tiktok_reserved_account_ids, ARRAY[]::uuid[])))))))
+            AND NOT EXISTS (
+              SELECT 1
+                FROM jsonb_to_recordset(v_old)
+                  AS o(id uuid, user_id uuid, reservation_at timestamptz,
+                       status text, reservation_rule_version smallint,
+                       tiktok_reserved_account_ids uuid[])
+               WHERE o.id = n.id
+                 -- The owner of the BEFORE side must be the owner of the
+                 -- AFTER side: a reassignment to another user is a real
+                 -- addition for the destination, never a cancellation.
+                 AND o.user_id = n.user_id
+                 AND (
+                   o.reservation_rule_version IS NULL
+                   OR (o.status = 'failed'
+                       AND a.acct = ANY (COALESCE(o.tiktok_reserved_account_ids, ARRAY[]::uuid[])))
+                   OR (o.tiktok_reserved_account_ids IS NULL
+                       AND n.tiktok_reserved_account_ids IS NOT NULL
+                       AND (n.status IS NULL
+                            OR n.status NOT IN ('pending', 'scheduled')
+                            OR public.publish_request_is_retry(n)))
+                   OR (o.reservation_at = n.reservation_at
+                       AND o.status IS DISTINCT FROM 'failed'
+                       AND o.reservation_rule_version IS NOT NULL
+                       AND a.acct = ANY (COALESCE(o.tiktok_reserved_account_ids, ARRAY[]::uuid[])))))))
       INTO v_needs_lock;
 
     IF NOT v_needs_lock THEN

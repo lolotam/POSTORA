@@ -26,9 +26,19 @@
 --   failure that mattered: the rule that decides is the rule in force when the
 --   lock is GRANTED, and the cases below change the rule while the waiter is
 --   blocked.
---     B2  the daily limit falls from 2 to 1 while the waiter is blocked;
---     D2  the TikTok cap falls from 2 to 1 while the waiter is blocked;
---     E   the TikTok cap is switched OFF while a retry waits for the lock.
+--     B5  the daily limit falls from 2 to 1 while the waiter is blocked;
+--     D5  the TikTok cap falls from 2 to 1 while the waiter is blocked;
+--     E   the TikTok cap is switched OFF while a retry waits for the lock;
+--     E5  the TikTok cap is switched ON over a full day while a retry waits,
+--         and the retry is refused with NOTHING recorded.
+--
+--   The two retry cases (E and E5) fill the CURRENT local day of the retry's
+--   account, because a retry counts the day of its own statement: a holder
+--   whose post sat on tomorrow would leave today empty, and a stale cap of
+--   one would then still accept the retry, so the case would prove nothing.
+--   The holder therefore writes into noon of the CURRENT UTC day, after a
+--   guard that waits out the last half-minute of the day, so the run cannot
+--   straddle a midnight between the fixture and the retry's own day.
 --
 --   Case F covers the timezone: the profile zone changes while the waiter is
 --   blocked, and the bucket the waiter moves a post into is the bucket of the
@@ -116,6 +126,7 @@ BEGIN
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_lower_day(text, uuid, uuid, timestamptz, integer);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_lower_cap(text, uuid, uuid, uuid, timestamptz, integer);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_enable_cap(text, uuid, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_lock_tz(text, uuid, text);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_insert(text, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_bulk(text, uuid, text, timestamptz);
@@ -429,6 +440,32 @@ BEGIN
 END;
 $$;
 
+-- The holder of the RETRY raise: it takes the slot of the account while the
+-- cap is OFF, and then switches the cap ON with a limit of ONE while the
+-- retry waits. A retry that read the cap before the lock judges its new
+-- destination by a cap that was never in force when its lock was granted,
+-- and admits over a day that the fresh read proves full.
+CREATE FUNCTION public.post_quota_race_hold_tiktok_enable_cap(p_label text, p_id uuid, p_user uuid, p_account uuid, p_at timestamptz)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at, metadata)
+  VALUES (p_id, p_user, ARRAY['tiktok'], 'pending', p_at, p_at,
+          jsonb_build_object('selected_account_ids', jsonb_build_array(p_account)));
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":1}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
 -- The holder of the TIMEZONE case: it takes no post at all, it only holds the
 -- quota row of the user and changes the profile zone while the waiter is
 -- blocked on that row.
@@ -561,6 +598,7 @@ REVOKE ALL ON FUNCTION public.post_quota_race_wait(regclass), public.post_quota_
   public.post_quota_race_hold_lower_day(text, uuid, uuid, timestamptz, integer),
   public.post_quota_race_hold_tiktok_lower_cap(text, uuid, uuid, uuid, timestamptz, integer),
   public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz),
+  public.post_quota_race_hold_tiktok_enable_cap(text, uuid, uuid, uuid, timestamptz),
   public.post_quota_race_hold_lock_tz(text, uuid, text),
   public.post_quota_race_try_insert(text, uuid, uuid, timestamptz), public.post_quota_race_try_bulk(text, uuid, text, timestamptz),
   public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz),
@@ -927,11 +965,37 @@ DO $d5$ DECLARE v_used integer; v_count integer; v_holder text; v_waiter text; B
 END; $d5$;
 
 -- ---------------------------------------------------------------------------
+-- THE SAME-DAY FIXTURE OF THE RETRY CASES.
+--
+-- A retry counts the day of its OWN statement (the local day of now() in the
+-- profile zone), not a day the suite can name. The holder of an E case
+-- therefore fills the day the retry itself will count: noon of the CURRENT
+-- UTC day. A noon sits inside its day whenever the run starts, and the guard
+-- below waits out the last half-minute of the day first, so the run cannot
+-- straddle a midnight between the fixture and the retry's own day. A holder
+-- that wrote into TOMORROW would leave today empty, a stale cap of one
+-- would still accept the retry, and the case would prove nothing.
+-- ---------------------------------------------------------------------------
+DO $pqr_same_day_guard$
+BEGIN
+  WHILE (date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day')
+        - (now() AT TIME ZONE 'UTC') < interval '30 seconds' LOOP
+    PERFORM pg_sleep(0.5);
+  END LOOP;
+END $pqr_same_day_guard$;
+
+SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+        + interval '12 hours')::text AS pqr_today_noon \gset
+
+-- ---------------------------------------------------------------------------
 -- E. The cap is switched OFF while a retry waits for the lock
 --
--- The holder takes the last slot of the account and then disables the cap
--- while the retry is blocked on the quota row. A retry that read the cap
--- before the lock would refuse a destination the cap no longer forbids.
+-- The holder fills the retry's OWN day (today, one post on the account, the
+-- cap of one) and then disables the cap while the retry is blocked on the
+-- quota row. A retry that read the cap before the lock would refuse a
+-- destination the cap no longer forbids: today's bucket is genuinely full,
+-- so a stale cap of one refuses it. The case therefore fails the moment the
+-- post-lock cap re-read is removed, which is exactly the bug it targets.
 --
 -- The retry adds a NEW destination: the failed post reserves no TikTok
 -- account at all, so the account is not an original destination.
@@ -948,7 +1012,7 @@ ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
 ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
 
 SELECT extensions.dblink_send_query('quota_race_a',
-  'SELECT public.post_quota_race_hold_tiktok_disable_cap(''e-held'', ''e3000000-0000-4000-8000-000000000035'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+  'SELECT public.post_quota_race_hold_tiktok_disable_cap(''e-held'', ''e3000000-0000-4000-8000-000000000035'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_today_noon'::timestamptz) || ')');
 SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
 SELECT extensions.dblink_send_query('quota_race_b',
   'SELECT public.post_quota_race_try_retry(''e-waiter'', ''e3000000-0000-4000-8000-000000000034'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'')');
@@ -960,12 +1024,32 @@ SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome te
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
 
-DO $e$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; BEGIN
+DO $e$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; v_used integer;
+              v_holder text; v_tz text; BEGIN
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'e-held');
   v_waiter := (SELECT outcome::jsonb FROM public.post_quota_race_outcomes WHERE label = 'e-waiter');
   v_additions := (SELECT count(*) FROM public.post_tiktok_retry_additions
                    WHERE post_id = 'e3000000-0000-4000-8000-000000000034');
   v_cap := public.post_tiktok_daily_cap_setting();
+  v_tz := public.post_quota_timezone('e1000000-0000-4000-8000-000000000003');
+  -- The bucket the retry judged, counted WITHOUT the retry's own addition
+  -- (the counter excludes the retry's post): it is the count the waiter saw
+  -- at the moment its lock was granted.
+  v_used := public.post_tiktok_daily_usage(
+    'e1000000-0000-4000-8000-000000000003',
+    'e2000000-0000-4000-8000-000000000001',
+    (SELECT (reservation_at AT TIME ZONE v_tz)::date
+       FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000035'),
+    'e3000000-0000-4000-8000-000000000034');
 
+  ASSERT v_holder = 'committed',
+    'E0 the holder of the account''s slot commits: ' || coalesce(v_holder, '<none>');
+  ASSERT (SELECT (reservation_at AT TIME ZONE v_tz)::date
+            FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000035')
+         = (now() AT TIME ZONE v_tz)::date,
+    'E0b the holder''s post sits in the CURRENT local day, the day the retry itself counts';
+  ASSERT v_used = 1,
+    'E0c the day the retry judged was genuinely full (one reservation), and not ' || v_used;
   ASSERT v_waiter ->> 'status' = 'accepted',
     'E1 the retry is accepted once the cap is off, and not ' || coalesce(v_waiter::text, '<none>');
   ASSERT v_additions = 1,
@@ -973,6 +1057,80 @@ DO $e$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; BEGIN
   ASSERT (v_cap ->> 'enabled') = 'false',
     'E3 the cap really is off when the retry is judged';
 END; $e$;
+
+-- ---------------------------------------------------------------------------
+-- E5. The cap is switched ON over a full day while a retry waits for the lock
+--
+-- The mirror of E: the account's day is full when both sides begin, but the
+-- cap is OFF. The holder takes the slot with the cap off, holds the quota
+-- row, and raises the cap to enabled with a limit of one while the retry is
+-- blocked on that row. The retry must be judged by the cap that is committed
+-- when its lock is granted: the day it adds to is full, so the retry is
+-- refused and NOTHING is recorded. A retry that read the cap before the lock
+-- would judge the destination by a cap that was never in force at its lock,
+-- and admit over a full day.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000003';
+UPDATE public.app_settings SET value = '{"enabled":false,"limit":1}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+
+INSERT INTO public.posts (id, user_id, platforms, status)
+VALUES ('e3000000-0000-4000-8000-000000000036',
+        'e1000000-0000-4000-8000-000000000003', ARRAY['facebook'], 'failed');
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_tiktok_enable_cap(''e5-held'', ''e3000000-0000-4000-8000-000000000037'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_today_noon'::timestamptz) || ')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_retry(''e5-waiter'', ''e3000000-0000-4000-8000-000000000036'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $e5$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; v_used integer;
+               v_holder text; v_tz text; BEGIN
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'e5-held');
+  v_waiter := (SELECT outcome::jsonb FROM public.post_quota_race_outcomes WHERE label = 'e5-waiter');
+  v_additions := (SELECT count(*) FROM public.post_tiktok_retry_additions
+                   WHERE post_id = 'e3000000-0000-4000-8000-000000000036');
+  v_cap := public.post_tiktok_daily_cap_setting();
+  v_tz := public.post_quota_timezone('e1000000-0000-4000-8000-000000000003');
+  -- The committed state: the holder's post is the one reservation of the
+  -- day, and the refused retry added nothing to it.
+  v_used := public.post_tiktok_daily_usage(
+    'e1000000-0000-4000-8000-000000000003',
+    'e2000000-0000-4000-8000-000000000001',
+    (SELECT (reservation_at AT TIME ZONE v_tz)::date
+       FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000037'));
+
+  ASSERT v_holder = 'committed',
+    'E5a the holder of the account''s slot commits: ' || coalesce(v_holder, '<none>');
+  ASSERT (SELECT (reservation_at AT TIME ZONE v_tz)::date
+            FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000037')
+         = (now() AT TIME ZONE v_tz)::date,
+    'E5b the holder''s post sits in the CURRENT local day, the day the retry itself counts';
+  ASSERT (v_cap ->> 'enabled') = 'true' AND (v_cap ->> 'limit') = '1',
+    'E5c the cap really is raised to one while the retry is judged: ' || v_cap::text;
+  ASSERT v_waiter ->> 'status' = 'refused' AND v_waiter ->> 'reason' = 'tiktok_daily_cap',
+    'E5d the retry is refused by the cap that was raised while it was blocked: '
+      || coalesce(v_waiter::text, '<none>');
+  ASSERT v_additions = 0,
+    'E5e the refused retry recorded NOTHING, and not ' || v_additions || ' additions';
+  ASSERT v_used = 1,
+    'E5f the committed day holds exactly the holder''s one reservation, and not ' || v_used;
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'post_admit_retry_targets'
+                    AND l.metadata ->> 'post_id' = 'e3000000-0000-4000-8000-000000000036'
+                    AND l.metadata ->> 'reason' = 'tiktok_daily_cap'),
+    'E5g the refusal of the raised cap is written down';
+END; $e5$;
 
 -- ---------------------------------------------------------------------------
 -- F. The timezone changes while the waiter is blocked

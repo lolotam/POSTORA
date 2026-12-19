@@ -2680,11 +2680,15 @@ RESET ROLE;
 --     LOCK the row nor WRITE it;
 --   * the claim: with the guard off, a caller that passed NO expectation still
 --     claims an open row, and a caller that passed a stale expectation is
---     refused in SQL, with the row untouched and the refusal written down.
+--     refused in SQL, with the row untouched and the refusal written down;
+--   * the privileged reassignment: a transfer into a full day of the
+--     destination is refused in SQL with the typed daily error, and the row
+--     keeps its owner (GR-002).
 -- ---------------------------------------------------------------------------
 DO $pr11$
 DECLARE
   u_r     uuid := 'd1000000-0000-4000-8000-00000000000f';
+  u_rx    uuid;
   acct_r  uuid := 'd2000000-0000-4000-8000-000000000013';
   p_cap   uuid := 'd9000000-0000-4000-8000-000000000003';
   p_rel   uuid := 'd9000000-0000-4000-8000-000000000004';
@@ -2692,9 +2696,13 @@ DECLARE
   p_back  uuid := 'd9000000-0000-4000-8000-000000000006';
   p_new   uuid := 'd9000000-0000-4000-8000-000000000007';
   p_claim uuid := 'd9000000-0000-4000-8000-000000000008';
+  p_full  uuid;
+  p_move  uuid;
   v_result jsonb;
   v_expected timestamptz;
   v_stamp timestamptz;
+  v_sqlstate text;
+  v_message text;
 BEGIN
   -- -------------------------------------------------------------------------
   -- The catalog.
@@ -2867,6 +2875,63 @@ BEGIN
   ASSERT (SELECT updated_at <> '2000-01-01 00:00:00+00'::timestamptz
             FROM public.user_quotas WHERE user_id = u_r),
     'R21 the enforced retry wrote the quota row';
+
+  -- -------------------------------------------------------------------------
+  -- A privileged reassignment must pay for the bucket it fills (GR-002).
+  --
+  -- The prefilter proves a bucket can grow only when the BEFORE side belongs
+  -- to the SAME owner as the AFTER side. A privileged UPDATE that moves a
+  -- row to another user is a real addition for the destination: the
+  -- destination must take the lock and be checked, and a destination whose
+  -- day is full refuses the transfer in SQL. A prefilter that matched the
+  -- old row by the post id alone skipped the destination's lock and admitted
+  -- the transfer into a full day.
+  --
+  -- The reassignment is a privileged write ON PURPOSE: the browser is
+  -- refused by the ownership guard of section 4.4 b (L11), so the quota
+  -- behaviour below is reachable only through the service role.
+  -- -------------------------------------------------------------------------
+  u_rx := 'd1000000-0000-4000-8000-000000000010';
+  p_full := 'd9000000-0000-4000-8000-00000000000b';
+  p_move := 'd9000000-0000-4000-8000-00000000000c';
+
+  INSERT INTO auth.users (id, email)
+  VALUES (u_rx, 'post-quota-pr11-reassign@example.invalid');
+
+  -- The destination of the transfer: ONE post a day.
+  INSERT INTO public.user_quotas (user_id, max_posts_per_day, max_posts_per_month, max_media_uploads_per_day)
+  VALUES (u_rx, 1, -1, -1)
+  ON CONFLICT (user_id) DO UPDATE SET
+    max_posts_per_day = EXCLUDED.max_posts_per_day,
+    max_posts_per_month = EXCLUDED.max_posts_per_month,
+    max_media_uploads_per_day = EXCLUDED.max_media_uploads_per_day;
+
+  -- The destination's day is full.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_full, u_rx, ARRAY['facebook'], 'pending', now());
+
+  -- The row the transfer moves: it belongs to the unlimited source, and it
+  -- carries a reservation of the SAME day.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_move, u_r, ARRAY['facebook'], 'pending', now());
+
+  BEGIN
+    UPDATE public.posts SET user_id = u_rx WHERE id = p_move;
+    RAISE EXCEPTION 'R38 a reassignment into a full day was accepted';
+  EXCEPTION
+    WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
+                              v_message  = MESSAGE_TEXT;
+      ASSERT v_sqlstate = '23514',
+        'R39 the reassignment refusal carries SQLSTATE 23514, and not ' || v_sqlstate;
+      ASSERT v_message LIKE 'POST_QUOTA_DAILY_EXCEEDED%',
+        'R40 the reassignment refusal names the daily quota: ' || v_message;
+  END;
+
+  ASSERT (SELECT user_id = u_r FROM public.posts WHERE id = p_move),
+    'R41 the refused reassignment preserved the owner of the row';
+  ASSERT (SELECT user_id = u_rx FROM public.posts WHERE id = p_full),
+    'R42 the destination kept the row that filled its day';
 
   -- -------------------------------------------------------------------------
   -- The non-strict claim.
