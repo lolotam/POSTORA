@@ -62,7 +62,7 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 - **FR-7 (claim expectations):** `claim_post_processing` reads settings after the `not_found` exit; any caller passing an expectation is refused in SQL on mismatch; publish request stamp takes precedence over schedule and immediate-review branches; the no-expectation fallback remains; a refused claim never moves the row to `processing`.
 - **FR-8 (no enablement):** Rollout settings and cap state after migration are identical to before; PR 3a/3b stay on hold.
 - **FR-9 (catalog contract):** The five functions keep their signatures, owners, `SECURITY DEFINER`, search path and effective privileges (including `service_role` EXECUTE on the two internal helpers); only the volatility of the two counters changes; the PR 1 down script drops every signature unchanged.
-- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E and F assert strictly (0 over-admissions); unit suite `post_quota_reservation.sql` adds block R (catalog, neutral edits, non-strict claim); the db-harness baseline-plus-delta run passes.
+- **FR-10 (tests):** Race suite Cases B (B1–B5), D (D1–D5), E, E5 and F must admit no excess posts. E5 must prove the current run logged exactly one refusal. Block R in `post_quota_reservation.sql` covers the catalog, neutral edits, non-strict claims and ownership changes (R38–R42). Both admission paths must return `40001` after three failed lock attempts. The full database harness must pass.
 
 ## 7. Success criteria
 

@@ -6,18 +6,18 @@ Status legend: [x] done in the branch, [~] pending orchestrator/reviewer/impleme
 
 ## Phase 1 — prepare
 
-- [x] **T001 Rebase and migration slot.** Rebase `fix/post-quota-races-731` on current `origin/main` (`14dbd766` after #756), keep unrelated graphify artifacts uncommitted; confirm `20261219185000_post_quota_reservation_races_731.sql` remains newer than the newest migration on main and open PRs (UTC minute 50).
+- [x] **T001 Rebase and migration slot.** Rebase `fix/post-quota-races-731` on `origin/main` (`4e721869` after #754), keep unrelated graphify artifacts uncommitted; confirm `20261219185000_post_quota_reservation_races_731.sql` remains newer than the newest migration on main and open PRs (UTC minute 50).
   - Verify: `git rebase origin/main`, `git diff --check origin/main...HEAD`.
 - [x] **T002 Orchestrator spec/plan/tasks.** Author this spec, plan and task list (Spec Kit flow; `.specify/` scaffolding absent and recorded as a gap).
 
-## Phase 2 — implementation (rebased commit `3fbe2c82`)
+## Phase 2 — implementation
 
 - [x] **T003 Counters fresh snapshot.** `post_quota_usage` and `post_tiktok_daily_usage` become `VOLATILE` and read timezone with `SELECT ... INTO`; `post_quota_next_local_midnight` stays `STABLE`; arithmetic unchanged.
 - [x] **T004 Reservation admission.** Timezone-independent lock prefilter (reads no setting), 3-attempt lock loop, `POST_QUOTA_LOCK_UNAVAILABLE` (40001) on failure, post-lock rule and plan reads, bucket computed once, write quota row only on enforced growth.
 - [x] **T005 Retry admission.** Superset lock only in reservation mode with non-empty candidates; post-lock additions; enforced block needs reservation + cap enabled + non-empty additions.
 - [x] **T006 Claim hardening.** Settings read after `not_found` exit; any passed expectation enforced atomically in SQL; request stamp precedence matching `snapshotMatchesExpectation`; no-expectation legacy fallback only.
-- [x] **T007 Race suite strictness.** Cases B1–B5, D1–D5, E and F assert strictly; waiter proves blocker via `pg_blocking_pids`; new E (cap disabled while retry waits) and F (timezone moves while blocked).
-- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour.
+- [x] **T007 Race suite strictness.** Cases B1–B5, D1–D5, E, E5 and F assert strictly. The waiter proves its blocker via `pg_blocking_pids`. E and E5 cover disabling and enabling the cap while a retry waits. F covers timezone changes.
+- [x] **T008 Unit suite block R.** `supabase/tests/post_quota_reservation.sql`: catalog assertions, neutral edits (caption edit, pure release, original retry, backfill row) neither lock nor write quota row, non-strict claim behaviour and reassignment to an owner whose day is full (R38–R42).
 - [x] **T009 Documentation.** Amendment log appended to `docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md`; migration header documents scope and non-goals.
 
 ## Phase 3 — verification
@@ -58,3 +58,22 @@ Reviewer verdict: FINDINGS / BLOCK. Neon round 1 of 3 used.
 - The database harness passed 240 newer migrations, 142 baseline suites and one isolated suite. The implementer repeated the race suite five times. The orchestrator independently repeated it once, compared privileges with the baseline (unchanged) and ran 88 Deno and 58 Vitest tests successfully.
 - Orchestrator P2 (confirmed) — `supabase/tests/post_quota_reservation_races.sql:979–985` at `2ddec582` uses transaction-stable `now()` inside the midnight wait loop. A run starting in the last 30 seconds UTC should resume after midnight. With the clock offset to 50 ms before midnight, the loop reached the 300 ms statement timeout. A bounded wait and a near-midnight regression check were assigned to GLM.
 - GLM fixed the P2 in `306a0535` with one bounded sleep. Under a three-second timeout, the orchestrator simulated 50 ms before midnight and verified completion in 2.055 seconds. The simulated noon case completed in under 1 ms. GLM ran the full race suite three times and the orchestrator ran it twice. All five runs passed and the privilege comparison remained unchanged.
+
+### Neon High round 2 of 3 (base `14dbd766`, head `847b7a8a`)
+
+Neon verified the round 1 fixes and blocked delivery on GR2-001. The reviewer ran read-only PostgreSQL probes and inspected the harness and caller logs. It did not run the suites or access production.
+
+| ID | Original severity and confidence | Decision | Trigger and verification |
+| --- | --- | --- | --- |
+| GR2-001 | P1 blocker, security MEDIUM, confirmed | Accepted P1 | Migration lines 399–410 and 1039–1050 check `FOUND` after the loop. A completed integer loop sets it to true even when all three lock attempts miss. In an isolated transaction, a fixture trigger suppressed the quota insert for one user in reservation mode. Both the post and the retry were accepted with zero quota rows. Both must raise `40001 POST_QUOTA_LOCK_UNAVAILABLE`. This simulates exhausted lock attempts. It does not demonstrate a production incident. |
+| GR2-002 | P2, confirmed | Accepted P2 | Race suite lines 120–169 and 1138–1142 leave refusal logs behind. The orchestrator found 12 rows matching E5g between runs. An old row could satisfy the assertion without a new refusal. Verify zero matching logs before and after each run and exactly one during E5. |
+| GR2-003.1–3 | Note, confirmed | Accepted P2 | The plan link at line 3 missed a directory level. The race header at line 25 listed four rule transitions but stated three. FR-10 and the original plan amendment at lines 988–989 omitted E5 and R38–R42. Correct the link, case count and test inventory. |
+| GR2-003.4 | Note, confirmed | No functional change | The guard at lines 983–990 computes one interval using two wall-clock reads. If midnight falls between them, the day has already changed and the bounded sleep still ends. The guard has no loop and the bucket is computed afterward. |
+
+### Round 2 verification on `cbbc8bca` (base `4e721869`)
+
+- After #754 landed, `git range-diff` showed six unchanged patches. Earlier review entries refer to the commits as reviewed before rebasing.
+- GR2-001 — GLM captured the result of each lock attempt inside both loops. The orchestrator repeated the missing-row simulation. Both paths refused after three misses with `POST_QUOTA_LOCK_UNAVAILABLE`. R43–R56 verify SQLSTATE `40001`, the exact message prefix, no partial writes and rollback across two owners. With the old functions, GLM observed the unit suite fail at R43.
+- GR2-002 — The isolated race suite checks for zero fixture refusal logs before E5, exactly one during the case and zero after cleanup. The orchestrator reran the unit suite and two consecutive race runs. No fixture log or suppressor trigger remained. Privileges matched the baseline and both rollout settings remained disabled in the harness.
+- GR2-003 — The specification link resolves, the test inventory includes E5 and the ownership checks, and the header lists four transitions.
+- GLM ran all three Heavy guards and reported no blocker. The database harness passed 240 newer migrations, 142 baseline suites and one isolated suite. Five consecutive race runs and three more after rebase passed. The orchestrator independently verified 88 Deno tests and 58 Vitest tests.

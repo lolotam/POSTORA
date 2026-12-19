@@ -1,6 +1,6 @@
 # Implementation plan — post-quota concurrency and stale-claim hardening (PR 1.1, #731)
 
-19 December 2026 · tier **Heavy** · [specification](../specs/2026-12-19-post-quota-races-731.md) · [tasks](2026-12-19-post-quota-races-731-tasks.md) · branch `fix/post-quota-races-731`
+19 December 2026 · tier **Heavy** · [specification](../../specs/2026-12-19-post-quota-races-731.md) · [tasks](2026-12-19-post-quota-races-731-tasks.md) · branch `fix/post-quota-races-731`
 
 Authored by the orchestrator following `.agents/skills/speckit-plan`. `.specify/scripts/powershell/setup-plan.ps1`, the plan template and the constitution are not present in this checkout, so the phases are recorded here directly. **Required reading for every implementer and reviewer:** `ARCHITECTURE.md`, especially §23 Database & Migration Rules (never edit an applied migration; controlled `search_path`, minimal privileges, validate caller scope for `SECURITY DEFINER`) and §24 Service Role Rules; `AGENTS.md` Delivery tiers; `docs/decisions/2026-11-19-delivery-tiers.md#current-workflow`; the original plan `docs/superpowers/plans/2026-12-04-post-quota-by-publish-date.md` §4.4 d, §4.5, §4.6, §4.8, §4.9 and its amendment log.
 
