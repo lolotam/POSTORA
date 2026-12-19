@@ -260,6 +260,45 @@ export function safeErrorCode(error: unknown): string {
   return "tiktok_publish_recovery_unexpected_error";
 }
 
+// Detached receipts have no live row to poll. Replay their stored evidence
+// before slow status requests can consume the entire pass.
+async function replayDetachedReceipts(
+  ports: TikTokRecoveryPorts,
+  limit: number,
+  deadlineMs?: number,
+) {
+  const counts = { receipt_events: 0, events_applied: 0, skipped: 0, errors: 0 };
+  let receiptPublishIds: string[];
+  try {
+    receiptPublishIds = await ports.claimReceiptEvents(limit);
+  } catch (error) {
+    await report(ports, "error", "TikTok receipt event lookup failed", {
+      event: "tiktok_publish_recovery_receipt_claim_failed",
+      error: safeErrorCode(error),
+    });
+    return { ...counts, errors: 1 };
+  }
+  counts.receipt_events = receiptPublishIds.length;
+  for (const publishId of receiptPublishIds) {
+    if (deadlineMs !== undefined && ports.now() >= deadlineMs) {
+      counts.skipped += 1;
+      continue;
+    }
+    try {
+      const replay = await ports.replayEvents(publishId);
+      counts.events_applied += replay.applied;
+    } catch (error) {
+      counts.errors += 1;
+      await report(ports, "error", "TikTok receipt event replay failed", {
+        event: "tiktok_publish_recovery_receipt_event_failed",
+        publish_id: publishId,
+        error: safeErrorCode(error),
+      });
+    }
+  }
+  return counts;
+}
+
 /**
  * One pass.
  *
@@ -275,36 +314,36 @@ export async function runTikTokPublishRecovery(
 ): Promise<TikTokRecoverySummary> {
   const limit = options.limit ?? TIKTOK_RECOVERY_BATCH;
   const random = options.random ?? Math.random;
+  const claimed = await ports.claim(limit);
+  const eventWork = await ports.claimEventWork(limit);
+  const fanoutWork = await ports.claimFanoutWork(limit);
+  const leased = [...eventWork, ...fanoutWork, ...claimed];
+  // In a mixed pass reserve half the remaining time for leased work. A
+  // replay already in flight may finish, but we won't start another one.
+  const now = ports.now();
+  const receiptDeadline = leased.length && options.deadlineMs !== undefined
+    ? now + Math.max(0, options.deadlineMs - now) / 2
+    : options.deadlineMs;
+  const receipts = await replayDetachedReceipts(ports, limit, receiptDeadline);
   const summary: TikTokRecoverySummary = {
-    claimed: 0,
-    event_work: 0,
-    fanout_work: 0,
-    receipt_events: 0,
+    ...receipts,
+    claimed: claimed.length,
+    event_work: eventWork.length,
+    fanout_work: fanoutWork.length,
     settled: 0,
     already_terminal: 0,
     rescheduled: 0,
     stopped: 0,
-    skipped: 0,
     refused: 0,
     fanout_recovered: 0,
-    events_applied: 0,
-    errors: 0,
   };
-
-  const claimed = await ports.claim(limit);
-  const eventWork = await ports.claimEventWork(limit);
-  const fanoutWork = await ports.claimFanoutWork(limit);
-  summary.claimed = claimed.length;
-  summary.event_work = eventWork.length;
-  summary.fanout_work = fanoutWork.length;
-
-  const counters = { eventsApplied: 0 };
+  const counters = { eventsApplied: summary.events_applied };
 
   // PROVIDER-INDEPENDENT WORK FIRST. A pass that drains the polling rows first
   // can spend its whole deadline on status calls and never reach the saved
   // evidence or the fan-out a dead worker left open - both of which need no
   // provider at all. The deadline and the batch bounds still apply.
-  for (const row of [...eventWork, ...fanoutWork, ...claimed]) {
+  for (const row of leased) {
     if (options.deadlineMs !== undefined && ports.now() >= options.deadlineMs) {
       // Everything still leased is released by the lease running out; nothing
       // is lost and the next minute picks the rows up again.
@@ -326,30 +365,6 @@ export async function runTikTokPublishRecovery(
       // A row that threw must not stay at the head of the next claim, and past
       // the horizon it must not be polled for ever.
       await handBackAfterFailure(context);
-    }
-  }
-
-  // THE SAVED EVENTS OF AN ATTEMPT WHOSE ROW WENT WITH THE ACCOUNT. There is
-  // no row to claim, no token to read and no provider call to make: the replay
-  // settles the receipt and closes the parent it would otherwise strand. An
-  // event whose application failed stays unapplied and comes back here.
-  const receiptPublishIds = await ports.claimReceiptEvents(limit);
-  summary.receipt_events = receiptPublishIds.length;
-  for (const publishId of receiptPublishIds) {
-    if (options.deadlineMs !== undefined && ports.now() >= options.deadlineMs) {
-      summary.skipped += 1;
-      continue;
-    }
-    try {
-      const replay = await ports.replayEvents(publishId);
-      counters.eventsApplied += replay.applied;
-    } catch (error) {
-      summary.errors += 1;
-      await report(ports, "error", "TikTok receipt event replay failed", {
-        event: "tiktok_publish_recovery_receipt_event_failed",
-        publish_id: publishId,
-        error: safeErrorCode(error),
-      });
     }
   }
 

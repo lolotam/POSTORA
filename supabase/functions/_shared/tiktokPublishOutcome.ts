@@ -382,29 +382,60 @@ async function settleReceipt(
   return "unmatched";
 }
 
-export async function applyTikTokPublishOutcome(
-  admin: SupabaseClient,
-  input: {
-    publishId: string;
-    userOpenId: string | null;
-    accountId?: string | null;
-    outcome: TikTokOutcome;
-  },
-): Promise<ApplyOutcomeResult> {
+async function readPublishRows(admin: SupabaseClient, publishId: string): Promise<PlatformPostMatch[]> {
   const { data, error } = await admin
     .from("platform_posts")
     .select(
       "id, post_id, social_account_id, status, platform_post_id, platform_post_url, response_data, social_accounts!inner(platform_user_id, platform_username, account_metadata)",
     )
     .eq("platform", "tiktok")
-    .eq("response_data->>tiktok_publish_id", input.publishId);
+    .eq("response_data->>tiktok_publish_id", publishId);
   if (error) throw new Error("tiktok_outcome_read_failed");
+  return (data ?? []) as PlatformPostMatch[];
+}
+
+type PublishEvidence = {
+  publishId: string;
+  userOpenId: string | null;
+  accountId?: string | null;
+  outcome: TikTokOutcome;
+};
+
+// Legacy settlement returns only "already terminal" if another writer won.
+// Recheck the original target before acknowledging or enriching its event.
+async function legacyWinner(
+  admin: SupabaseClient,
+  input: PublishEvidence,
+  original: PlatformPostMatch,
+): Promise<PlatformPostMatch | "ambiguous" | "unmatched"> {
+  const matches = ownedRows(await readPublishRows(admin, input.publishId), input);
+  const winner = matches.length === 1 ? matches[0].row : null;
+  if (
+    winner && winner.id === original.id && winner.post_id === original.post_id &&
+    winner.social_account_id === original.social_account_id &&
+    accountOf(winner)?.platform_user_id === accountOf(original)?.platform_user_id &&
+    !carriesAttempt(winner) && (winner.status === "success" || winner.status === "failed")
+  ) return winner;
+
+  console.error(JSON.stringify({
+    event: "tiktok_legacy_winner_unverified",
+    platform_post_id: original.id,
+    matches: matches.length,
+  }));
+  return matches.length > 1 ? "ambiguous" : "unmatched";
+}
+
+export async function applyTikTokPublishOutcome(
+  admin: SupabaseClient,
+  input: PublishEvidence,
+): Promise<ApplyOutcomeResult> {
+  const rows = await readPublishRows(admin, input.publishId);
 
   // The live row is gone with the account it belonged to. The limited attempt
   // receipt still answers for it: the same publish id, matched against the
   // FROZEN fingerprint of the identity the event carries - never against
   // whatever identity a reconnected account holds now.
-  if (((data ?? []) as PlatformPostMatch[]).length === 0) {
+  if (rows.length === 0) {
     return await settleReceipt(admin, input);
   }
 
@@ -412,7 +443,7 @@ export async function applyTikTokPublishOutcome(
   // is an ambiguity this function refuses to resolve: nothing is settled and
   // the evidence stays unapplied, so it can be replayed once an operator has
   // looked at it.
-  const owned = ownedRows((data ?? []) as PlatformPostMatch[], input);
+  const owned = ownedRows(rows, input);
   if (owned.length === 0) return "unmatched";
   if (owned.length > 1) {
     console.error(JSON.stringify({
@@ -423,8 +454,8 @@ export async function applyTikTokPublishOutcome(
     return "ambiguous";
   }
 
-  const { row, account } = owned[0];
-  const handle = handleOf(row, account);
+  let row = owned[0].row;
+  const handle = handleOf(row, owned[0].account);
   const providerPostId = input.outcome.kind === "published"
     ? input.outcome.providerPostId
     : null;
@@ -434,7 +465,10 @@ export async function applyTikTokPublishOutcome(
 
   if (row.status === "pending") {
     const settled = await settleRow(admin, row, input.outcome, url);
-    return settled === "applied" ? "applied" : "already_terminal";
+    if (settled === "applied") return "applied";
+    const winner = await legacyWinner(admin, input, row);
+    if (typeof winner === "string") return winner;
+    row = winner;
   }
 
   if (

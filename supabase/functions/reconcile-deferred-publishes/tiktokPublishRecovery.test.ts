@@ -195,6 +195,53 @@ Deno.test("a saved event of a disconnected attempt is replayed with no row and n
   assertEquals(calls.reserve, []);
 });
 
+Deno.test("a detached success is applied even when four status reads exhaust the pass", async () => {
+  const { ports, calls } = fakePorts({
+    claimed: [1, 2, 3, 4].map((id) => attempt({ platformPostId: `pp-${id}`, publishId: `live-${id}` })),
+    receiptPublishIds: ["detached"],
+  });
+  let now = NOW;
+  ports.now = () => now;
+  const fetch = ports.fetchStatus;
+  ports.fetchStatus = (token, publishId) => {
+    now += 10_000;
+    return fetch(token, publishId);
+  };
+  const replay = ports.replayEvents;
+  ports.replayEvents = (id) => id === "detached"
+    ? Promise.resolve({ outcome: "applied", applied: 1 })
+    : replay(id);
+
+  const summary = await run(ports, { deadlineMs: NOW + 40_000 });
+  assertEquals(summary.events_applied, 1);
+  assertEquals(summary.skipped, 0);
+  assertEquals(calls.status, ["live-1", "live-2", "live-3", "live-4"]);
+});
+
+Deno.test("slow detached replays leave time to check live rows in a mixed pass", async () => {
+  const { ports, calls } = fakePorts({ receiptPublishIds: ["detached-a", "detached-b"] });
+  let now = NOW;
+  ports.now = () => now;
+  const replay = ports.replayEvents;
+  ports.replayEvents = (id) => {
+    if (id.startsWith("detached")) now += 20_000;
+    return replay(id);
+  };
+
+  const summary = await run(ports, { deadlineMs: NOW + 40_000 });
+  assertEquals(calls.replay, ["detached-a", "publish-1"]);
+  assertEquals(summary.skipped, 1);
+  assertEquals(calls.status, ["publish-1"]);
+});
+
+Deno.test("a detached receipt lookup failure is reported without blocking live polling", async () => {
+  const { ports, calls, logs } = fakePorts({ claimReceiptError: new Error("receipt_read_failed") });
+  const summary = await run(ports);
+  assertEquals(summary.errors, 1);
+  assertEquals(calls.status, ["publish-1"]);
+  assert(logs.some((entry) => entry.metadata.event === "tiktok_publish_recovery_receipt_claim_failed"));
+});
+
 Deno.test("a receipt replay that fails is reported and never stops the pass", async () => {
   const { ports, logs } = fakePorts({
     claimed: [],

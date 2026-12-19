@@ -548,41 +548,63 @@ Deno.test("applyPendingWebhookEvents: an event whose apply returns unmatched is 
   assertEquals(updateCalls.length, 0);
 });
 
-Deno.test("applyTikTokPublishOutcome: settle RPC returning already terminal reason returns already_terminal", async () => {
-  const { client } = createFakeSupabase({
-    platformPostsSelect: () =>
-      Promise.resolve({
-        data: [
-          {
-            id: "pp-term",
-            post_id: "post-term",
-            social_account_id: "sa-term",
-            status: "pending",
-            platform_post_url: null,
-            social_accounts: {
-              platform_user_id: "open-term",
-              platform_username: "user_term",
-              account_metadata: {},
-            },
-          },
-        ],
-        error: null,
-      }),
-    rpc: (_name, _params) => {
-      return Promise.resolve({
-        data: { reason: "already terminal" },
-        error: null,
-      });
+function legacyRace(event: string, winner: { data: unknown; error: unknown }) {
+  let settled = false;
+  const { client, calls } = createFakeSupabase({
+    webhookEventsSelect: () => Promise.resolve({
+      data: [{ id: 101, event, user_openid: "open-1" }],
+      error: null,
+    }),
+    platformPostsSelect: () => Promise.resolve(settled ? winner : { data: [ownedRow()], error: null }),
+    rpc: () => {
+      settled = true;
+      return Promise.resolve({ data: { settled: false, reason: "already terminal" }, error: null });
     },
   });
+  return { client, calls };
+}
 
-  const result = await applyTikTokPublishOutcome(client, {
-    publishId: "pub-term",
-    userOpenId: "open-term",
-    outcome: { kind: "published", providerPostId: "video-term" },
+for (const [event, status, expected] of [
+  ["post.publish.complete", "success", "already_terminal"],
+  ["post.publish.failed", "failed", "already_terminal"],
+  ["post.publish.complete", "failed", "conflict"],
+  ["post.publish.failed", "success", "conflict"],
+] as const) {
+  Deno.test(`legacy replay of ${event} racing a stored ${status} returns ${expected}`, async () => {
+    const { client, calls } = legacyRace(event, { data: [ownedRow({ status })], error: null });
+    const result = await replayPendingWebhookEvents(client, "pub-ambiguous");
+    const applied = expected === "conflict" ? 0 : 1;
+    assertEquals(result, { outcome: expected, applied });
+    assertEquals(calls.filter((c) => c.name === "tiktok_webhook_events:update").length, applied);
   });
+}
 
-  assertEquals(result, "already_terminal");
+for (const [scenario, rows] of [
+  ["deleted", []],
+  ["still pending", [ownedRow()]],
+  ["replaced", [ownedRow({ id: "replacement", status: "success" })]],
+  ["rebound", [ownedRow({ status: "success", social_accounts: { platform_user_id: "other" } })]],
+] as const) {
+  Deno.test(`legacy replay keeps the event unapplied when the original winner is ${scenario}`, async () => {
+    const { client, calls } = legacyRace("post.publish.complete", { data: rows, error: null });
+    assertEquals(await replayPendingWebhookEvents(client, "pub-ambiguous"), { outcome: "unmatched", applied: 0 });
+    assert(!calls.some((c) => c.name === "tiktok_webhook_events:update"));
+  });
+}
+
+Deno.test("a second matching target during legacy settlement stops replay as ambiguous", async () => {
+  const { client, calls } = legacyRace("post.publish.complete", {
+    data: [ownedRow({ status: "success" }), ownedRow({ id: "another" })],
+    error: null,
+  });
+  assertEquals(await replayPendingWebhookEvents(client, "pub-ambiguous"), { outcome: "ambiguous", applied: 0 });
+  assert(!calls.some((c) => c.name === "tiktok_webhook_events:update"));
+});
+
+Deno.test("a legacy winner read error leaves the saved event available for recovery", async () => {
+  const { client, calls } = legacyRace("post.publish.complete", { data: null, error: { code: "57014" } });
+  await assertRejects(() => replayPendingWebhookEvents(client, "pub-ambiguous"), Error, "tiktok_outcome_read_failed");
+  assert(!calls.some((c) => c.name === "tiktok_webhook_events:update"));
 });
 
 Deno.test("applyTikTokPublishOutcome: settle RPC error rejects with tiktok_outcome_settle_failed", async () => {

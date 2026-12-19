@@ -764,8 +764,7 @@ export function createTikTokRecoveryPorts(admin: SupabaseClient): TikTokRecovery
         p_limit: limit,
       });
       if (error) throw new Error(`claim_tiktok_publish_receipt_events failed: ${error.message}`);
-      // A failed read must never look like an empty one: a malformed answer
-      // stops the pass instead of silently skipping the saved events.
+      // Report malformed receipt work separately so live polling can continue.
       if (!Array.isArray(data)) throw new Error("claim_tiktok_publish_receipt_events returned malformed work");
       return data
         .map((row) => (row as { publish_id?: unknown }).publish_id)
