@@ -2666,6 +2666,309 @@ $browser$;
 
 RESET ROLE;
 
+-- ---------------------------------------------------------------------------
+-- R. PR 1.1: the catalog, the neutral edits and the non-strict claim (#731).
+--
+-- The races of this work are in post_quota_reservation_races.sql. This block
+-- proves the three things a race cannot:
+--
+--   * the catalog: the two counters are VOLATILE, the midnight helper is not,
+--     and the five functions kept their owner, their security, their search
+--     path and their effective privileges;
+--   * the statements that must never touch the quota row: a caption edit, a
+--     pure release, an original retry and a backfill row. They must neither
+--     LOCK the row nor WRITE it;
+--   * the claim: with the guard off, a caller that passed NO expectation still
+--     claims an open row, and a caller that passed a stale expectation is
+--     refused in SQL, with the row untouched and the refusal written down.
+-- ---------------------------------------------------------------------------
+DO $pr11$
+DECLARE
+  u_r     uuid := 'd1000000-0000-4000-8000-00000000000f';
+  acct_r  uuid := 'd2000000-0000-4000-8000-000000000013';
+  p_cap   uuid := 'd9000000-0000-4000-8000-000000000003';
+  p_rel   uuid := 'd9000000-0000-4000-8000-000000000004';
+  p_retry uuid := 'd9000000-0000-4000-8000-000000000005';
+  p_back  uuid := 'd9000000-0000-4000-8000-000000000006';
+  p_new   uuid := 'd9000000-0000-4000-8000-000000000007';
+  p_claim uuid := 'd9000000-0000-4000-8000-000000000008';
+  v_result jsonb;
+  v_expected timestamptz;
+  v_stamp timestamptz;
+BEGIN
+  -- -------------------------------------------------------------------------
+  -- The catalog.
+  -- -------------------------------------------------------------------------
+  ASSERT (SELECT provolatile = 'v'
+            FROM pg_proc
+           WHERE oid = 'public.post_quota_usage(uuid,date,text,uuid)'::regprocedure),
+    'R1 the plan counter is VOLATILE, so a waiter counts with a fresh snapshot';
+
+  ASSERT (SELECT provolatile = 'v'
+            FROM pg_proc
+           WHERE oid = 'public.post_tiktok_daily_usage(uuid,uuid,date,uuid)'::regprocedure),
+    'R2 the TikTok counter is VOLATILE for the same reason (NF-001)';
+
+  ASSERT (SELECT provolatile = 's'
+            FROM pg_proc
+           WHERE oid = 'public.post_quota_next_local_midnight(text,date)'::regprocedure),
+    'R3 the midnight helper keeps its volatility: it reads no table and no row';
+
+  -- The five functions kept their owner, their SECURITY DEFINER and their
+  -- pinned search path. CREATE OR REPLACE does not reset any of them, and
+  -- this PR must not have.
+  ASSERT (SELECT count(*) = 5
+            FROM pg_proc p
+           WHERE p.oid IN ('public.post_quota_usage(uuid,date,text,uuid)'::regprocedure,
+                           'public.post_tiktok_daily_usage(uuid,uuid,date,uuid)'::regprocedure,
+                           'public.posts_admit_reservations()'::regprocedure,
+                           'public.post_admit_retry_targets(uuid,uuid,uuid[])'::regprocedure,
+                           'public.claim_post_processing(uuid,timestamptz,boolean,timestamptz)'::regprocedure)
+             AND p.prosecdef
+             AND p.proconfig = ARRAY['search_path=public, pg_temp']
+             AND pg_get_userbyid(p.proowner) = 'supabase_admin'),
+    'R4 the five functions kept their owner, their definer security and their pinned search path';
+
+  -- The effective privileges are the ones PR 1 left: the server may call all
+  -- five, the two internal helpers included, and no browser role gained
+  -- anything.
+  ASSERT has_function_privilege('service_role', 'public.post_quota_usage(uuid,date,text,uuid)', 'EXECUTE')
+     AND has_function_privilege('service_role', 'public.post_tiktok_daily_usage(uuid,uuid,date,uuid)', 'EXECUTE')
+     AND has_function_privilege('service_role', 'public.posts_admit_reservations()', 'EXECUTE')
+     AND has_function_privilege('service_role', 'public.post_admit_retry_targets(uuid,uuid,uuid[])', 'EXECUTE')
+     AND has_function_privilege('service_role', 'public.claim_post_processing(uuid,timestamptz,boolean,timestamptz)', 'EXECUTE'),
+    'R5 service_role keeps EXECUTE on the five functions, the internal helpers included';
+
+  ASSERT NOT has_function_privilege('anon', 'public.post_quota_usage(uuid,date,text,uuid)', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.post_quota_usage(uuid,date,text,uuid)', 'EXECUTE')
+     AND NOT has_function_privilege('anon', 'public.post_tiktok_daily_usage(uuid,uuid,date,uuid)', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.post_tiktok_daily_usage(uuid,uuid,date,uuid)', 'EXECUTE')
+     AND NOT has_function_privilege('anon', 'public.posts_admit_reservations()', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.posts_admit_reservations()', 'EXECUTE')
+     AND NOT has_function_privilege('anon', 'public.post_admit_retry_targets(uuid,uuid,uuid[])', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.post_admit_retry_targets(uuid,uuid,uuid[])', 'EXECUTE')
+     AND NOT has_function_privilege('anon', 'public.claim_post_processing(uuid,timestamptz,boolean,timestamptz)', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.claim_post_processing(uuid,timestamptz,boolean,timestamptz)', 'EXECUTE'),
+    'R6 no browser role may execute any of the five functions';
+
+  -- -------------------------------------------------------------------------
+  -- The fixtures of the neutral edits.
+  -- -------------------------------------------------------------------------
+  INSERT INTO auth.users (id, email)
+  VALUES (u_r, 'post-quota-pr11@example.invalid');
+
+  INSERT INTO public.social_accounts
+    (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+  VALUES (acct_r, u_r, 'tiktok', 'tt-pr11', 'pr11_one', 'fixture-token', true);
+
+  UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+   WHERE key = 'post_quota_rollout';
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_cap, u_r, ARRAY['facebook'], 'scheduled', now() + interval '2 days');
+
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_rel, u_r, ARRAY['facebook'], 'scheduled', now() + interval '3 days');
+
+  -- The retry fixture: a failed TikTok post that reserves the account, so the
+  -- account IS an original destination of its retry.
+  INSERT INTO public.posts (id, user_id, platforms, status, metadata, scheduled_at)
+  VALUES (p_retry, u_r, ARRAY['tiktok'], 'failed',
+          jsonb_build_object('selected_account_ids', jsonb_build_array(acct_r)),
+          now() + interval '1 day');
+
+  -- The backfill fixture: a row the backfill has not reached yet. It is
+  -- written with the triggers off, exactly as the deployment step leaves such
+  -- a row, so its rule version is still NULL.
+  SET LOCAL session_replication_role = replica;
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at)
+  VALUES (p_back, u_r, ARRAY['facebook'], 'scheduled', now(), now() + interval '4 days');
+  SET LOCAL session_replication_role = origin;
+
+  -- The row whose retry adds a NEW destination.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (p_new, u_r, ARRAY['facebook'], 'failed', now() + interval '1 day');
+
+  -- The quota row is recreated NOW, after every fixture post exists, so the
+  -- assertions below are about the edit and not about a row that was never
+  -- written.
+  DELETE FROM public.user_quotas WHERE user_id = u_r;
+  INSERT INTO public.user_quotas (user_id, updated_at, max_posts_per_day, max_posts_per_month)
+  VALUES (u_r, '2000-01-01 00:00:00+00', -1, -1);
+
+  -- -------------------------------------------------------------------------
+  -- The statements that must not touch the quota row.
+  -- -------------------------------------------------------------------------
+  UPDATE public.posts SET caption = 'an edited caption' WHERE id = p_cap;
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R7 a caption edit does not write the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_r),
+    'R8 a caption edit does not lock the quota row';
+
+  -- A pure release: the row stops counting, so no bucket grows.
+  UPDATE public.posts SET status = 'failed' WHERE id = p_rel;
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R9 a pure release does not write the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_r),
+    'R10 a pure release does not lock the quota row';
+
+  -- An original destination of a retry: exempt, so nothing is locked.
+  v_result := public.post_admit_retry_targets(p_retry, u_r, ARRAY[acct_r]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'R11 a retry onto an original destination is accepted: ' || v_result::text;
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R12 a retry onto an original destination does not write the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_r),
+    'R13 a retry onto an original destination does not lock the quota row';
+
+  -- A backfill row: the BEFORE side never counted, so the exemption puts it
+  -- back on the bucket it now occupies and nothing grows.
+  UPDATE public.posts SET caption = 'a caption of an unclassified row' WHERE id = p_back;
+  ASSERT (SELECT reservation_rule_version IS NOT NULL FROM public.posts WHERE id = p_back),
+    'R14 the write classified the backfill row';
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R15 the write of a backfill row does not write the quota row';
+  ASSERT (SELECT xmax::text = '0' FROM public.user_quotas WHERE user_id = u_r),
+    'R16 the write of a backfill row does not lock the quota row';
+
+  -- -------------------------------------------------------------------------
+  -- A lock is not a write.
+  --
+  -- In reservation mode a retry that adds a NEW destination locks the quota
+  -- row, whatever the cap says. With the cap OFF the retry is accepted and
+  -- the row is NOT written: acquiring a row lock and bumping updated_at are
+  -- two different things.
+  -- -------------------------------------------------------------------------
+  UPDATE public.app_settings SET value = '{"enabled":false,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  v_result := public.post_admit_retry_targets(p_new, u_r, ARRAY[acct_r]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'R17 a retry onto a new destination is accepted while the cap is off: ' || v_result::text;
+  ASSERT (SELECT xmax::text <> '0' FROM public.user_quotas WHERE user_id = u_r),
+    'R18 the retry locked the quota row';
+  ASSERT (SELECT updated_at = '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R19 the retry did not write the quota row, because no check was enforced';
+
+  -- The control: the SAME retry with the cap ON writes the row.
+  UPDATE public.app_settings SET value = '{"enabled":true,"limit":10}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  v_result := public.post_admit_retry_targets(p_new, u_r, ARRAY[acct_r]);
+  ASSERT v_result ->> 'status' = 'accepted',
+    'R20 the same retry is accepted with the cap on: ' || v_result::text;
+  ASSERT (SELECT updated_at <> '2000-01-01 00:00:00+00'::timestamptz
+            FROM public.user_quotas WHERE user_id = u_r),
+    'R21 the enforced retry wrote the quota row';
+
+  -- -------------------------------------------------------------------------
+  -- The non-strict claim.
+  --
+  -- The guard is off, so the function is not the strict claim. A caller that
+  -- holds NO expectation still claims an open row; a caller that holds a stale
+  -- one is refused in SQL, the row is never moved to processing, and the
+  -- refusal is written down.
+  -- -------------------------------------------------------------------------
+  UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+   WHERE key = 'post_quota_rollout';
+
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at, publish_requested_at)
+  VALUES (p_claim, u_r, ARRAY['facebook'], 'scheduled', now() + interval '2 days', NULL);
+
+  SELECT scheduled_at INTO v_expected FROM public.posts WHERE id = p_claim;
+
+  -- The stale schedule: the row no longer carries the instant the caller
+  -- selected.
+  v_result := public.claim_post_processing(p_claim, v_expected - interval '1 day', false, NULL);
+  ASSERT v_result ->> 'status' = 'refused',
+    'R22 a stale schedule is refused with the guard off: ' || v_result::text;
+  ASSERT v_result ->> 'reason' = 'not_claimable',
+    'R23 the refusal names the claim condition';
+  ASSERT (SELECT status = 'scheduled' AND processing_started_at IS NULL
+            FROM public.posts WHERE id = p_claim),
+    'R24 the refused claim left the row untouched';
+  ASSERT EXISTS (SELECT 1 FROM public.system_logs l
+                  WHERE l.source = 'claim_post_processing'
+                    AND l.metadata ->> 'post_id' = p_claim::text
+                    AND l.metadata ->> 'reason' = 'not_claimable'
+                    AND l.metadata ->> 'detail' = 'claim_condition_unmet'),
+    'R25 the refusal of a stale schedule is written down';
+
+  -- The stale request stamp.
+  v_result := public.claim_post_processing(p_claim, NULL, false, now());
+  ASSERT v_result ->> 'status' = 'refused',
+    'R26 a stale request stamp is refused with the guard off: ' || v_result::text;
+  ASSERT (SELECT status = 'scheduled' AND processing_started_at IS NULL
+            FROM public.posts WHERE id = p_claim),
+    'R27 the refused claim of a stale request left the row untouched';
+
+  -- The MIXED case: a stale request stamp together with a schedule that
+  -- happens to match. The Edge helper gives the request stamp precedence, and
+  -- so does the database.
+  v_result := public.claim_post_processing(p_claim, v_expected, false, now());
+  ASSERT v_result ->> 'status' = 'refused',
+    'R28 a stale request stamp is refused even when the schedule matches: ' || v_result::text;
+  ASSERT (SELECT status = 'scheduled' AND processing_started_at IS NULL
+            FROM public.posts WHERE id = p_claim),
+    'R29 the refused mixed claim left the row untouched';
+
+  -- The explicit "unscheduled" expectation on a row that is not a review and
+  -- that carries a schedule.
+  v_result := public.claim_post_processing(p_claim, NULL, true, NULL);
+  ASSERT v_result ->> 'status' = 'refused',
+    'R30 an explicit unscheduled expectation is refused on a scheduled row: ' || v_result::text;
+  ASSERT (SELECT status = 'scheduled' AND processing_started_at IS NULL
+            FROM public.posts WHERE id = p_claim),
+    'R31 the refused unscheduled claim left the row untouched';
+
+  -- The positive control: the schedule the caller selected still holds.
+  v_result := public.claim_post_processing(p_claim, v_expected, false, NULL);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'R32 a matching schedule is still claimed: ' || v_result::text;
+  ASSERT (SELECT status = 'processing' AND processing_started_at IS NOT NULL
+            FROM public.posts WHERE id = p_claim),
+    'R33 the claim moved the row to processing';
+
+  -- The legacy caller that holds no expectation at all.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES ('d9000000-0000-4000-8000-000000000009', u_r, ARRAY['facebook'], 'pending', NULL);
+
+  v_result := public.claim_post_processing('d9000000-0000-4000-8000-000000000009', NULL, false, NULL);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'R34 a caller with no expectation still claims an open row: ' || v_result::text;
+
+  -- The request stamp of a row that carries one.
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at, publish_requested_at)
+  VALUES ('d9000000-0000-4000-8000-00000000000a', u_r, ARRAY['facebook'], 'pending',
+          now() + interval '2 days', now() - interval '1 hour');
+
+  SELECT publish_requested_at INTO v_stamp
+    FROM public.posts WHERE id = 'd9000000-0000-4000-8000-00000000000a';
+
+  v_result := public.claim_post_processing(
+                'd9000000-0000-4000-8000-00000000000a', NULL, false, v_stamp);
+  ASSERT v_result ->> 'status' = 'claimed',
+    'R35 a matching request stamp is still claimed: ' || v_result::text;
+
+  -- The missing post: the settings are read AFTER this exit, so the answer is
+  -- still not_found and exactly one refusal row is written.
+  v_result := public.claim_post_processing('d3000000-0000-4000-8000-0000000000f9', NULL, false, NULL);
+  ASSERT v_result ->> 'status' = 'refused' AND v_result ->> 'reason' = 'not_found',
+    'R36 a missing post is still refused as not_found: ' || v_result::text;
+  ASSERT (SELECT count(*) = 1 FROM public.system_logs l
+           WHERE l.source = 'claim_post_processing'
+             AND l.metadata ->> 'post_id' = 'd3000000-0000-4000-8000-0000000000f9'),
+    'R37 the refusal of a missing post is written down exactly once';
+END
+$pr11$;
+
 -- The mode goes back to the inert state before the transaction ends.
 UPDATE public.app_settings SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
  WHERE key = 'post_quota_rollout';

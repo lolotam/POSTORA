@@ -14,26 +14,31 @@
 -- uncommitted rows of this one. The race leaves no row behind: the fixtures
 -- are deleted at the end.
 --
--- THE TWO MODES ARE NOT THE SAME
+-- WHAT PR 1.1 CHANGED HERE
 --
---   The creation-date rule (the mode the deployment runs in) always locks the
---   quota row of the writer and counts the day with a query of its own, so a
---   waiter that blocked for the lock counts the day AGAIN and refuses the
---   post that does not fit. Case A proves it, and it is deterministic.
+--   Cases B and D were MEASUREMENTS: the waiter was admitted in a part of the
+--   runs, so the suite reported what it saw and asserted only an upper bound.
+--   They are ASSERTIONS now: the admission counts the bucket with a fresh
+--   snapshot, so a waiter that blocked for the lock always counts the day
+--   again and always refuses.
 --
---   The reservation rule (the rule of the plan, and the one PR 2 publishes
---   under) does not always refuse the waiter: measured over fifteen runs, the
---   waiter was admitted in roughly a third of them, so the day held two
---   posts of a limit of one. Case B MEASURES that and reports it; it does
---   not assert it, because a measurement of an intermittent behaviour cannot
---   be an assertion. The finding is in the amendment log of PR 2 of the
---   plan, and the reservation mode must stay OFF until it is fixed.
+--   Three transition cases were added, because a fixed limit was never the
+--   failure that mattered: the rule that decides is the rule in force when the
+--   lock is GRANTED, and the cases below change the rule while the waiter is
+--   blocked.
+--     B2  the daily limit falls from 2 to 1 while the waiter is blocked;
+--     D2  the TikTok cap falls from 2 to 1 while the waiter is blocked;
+--     E   the TikTok cap is switched OFF while a retry waits for the lock.
 --
---   The TikTok daily cap (section 4.8) has the SAME defect, on the same
---   cause: it counts the day through public.post_tiktok_daily_usage(), which
---   is STABLE too, so a waiter that blocked for the lock counts the day as it
---   was BEFORE the competing transaction committed. Case D MEASURES that, in
---   the same shape as case B, and it does not assert it either.
+--   Case F covers the timezone: the profile zone changes while the waiter is
+--   blocked, and the bucket the waiter moves a post into is the bucket of the
+--   NEW zone.
+--
+--   The target instant of every reservation case is computed ONCE and handed
+--   to both sessions, so a UTC midnight that ticks during the run cannot put
+--   the two writers in different buckets. The contention is proved with
+--   pg_blocking_pids: the holder is the backend that actually blocks the
+--   contender, not merely a backend that is idle in a transaction.
 --
 -- WHY IT IS A SEPARATE FILE and not part of post_quota_reservation.sql:
 -- this suite COMMITS its fixtures (two dblink sessions have to see them), so
@@ -108,9 +113,15 @@ BEGIN
   DROP FUNCTION IF EXISTS public.post_quota_race_wait(regclass);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold(text, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok(text, uuid, uuid, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_lower_day(text, uuid, uuid, timestamptz, integer);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_lower_cap(text, uuid, uuid, uuid, timestamptz, integer);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_race_hold_lock_tz(text, uuid, text);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_insert(text, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_bulk(text, uuid, text, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_race_try_retry(text, uuid, uuid, uuid);
+  DROP FUNCTION IF EXISTS public.post_quota_race_try_move(text, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_race_wait_lock(text, text);
 
   DROP TABLE IF EXISTS public.post_quota_race_outcomes;
@@ -120,12 +131,14 @@ BEGIN
   DELETE FROM public.posts WHERE user_id IN (
     'e1000000-0000-4000-8000-000000000001',
     'e1000000-0000-4000-8000-000000000002',
-    'e1000000-0000-4000-8000-000000000003');
+    'e1000000-0000-4000-8000-000000000003',
+    'e1000000-0000-4000-8000-000000000004');
 
   DELETE FROM public.user_quotas WHERE user_id IN (
     'e1000000-0000-4000-8000-000000000001',
     'e1000000-0000-4000-8000-000000000002',
-    'e1000000-0000-4000-8000-000000000003');
+    'e1000000-0000-4000-8000-000000000003',
+    'e1000000-0000-4000-8000-000000000004');
 
   DELETE FROM public.social_accounts WHERE id IN (
     'e2000000-0000-4000-8000-000000000001');
@@ -133,7 +146,8 @@ BEGIN
   DELETE FROM auth.users WHERE id IN (
     'e1000000-0000-4000-8000-000000000001',
     'e1000000-0000-4000-8000-000000000002',
-    'e1000000-0000-4000-8000-000000000003');
+    'e1000000-0000-4000-8000-000000000003',
+    'e1000000-0000-4000-8000-000000000004');
 
   -- The two settings the cases drive go back to the values the migration
   -- ships: the mode that runs, the guard off, and the TikTok cap off.
@@ -160,11 +174,13 @@ BEGIN
   IF EXISTS (SELECT 1 FROM public.posts WHERE user_id IN (
               'e1000000-0000-4000-8000-000000000001',
               'e1000000-0000-4000-8000-000000000002',
-              'e1000000-0000-4000-8000-000000000003'))
+              'e1000000-0000-4000-8000-000000000003',
+              'e1000000-0000-4000-8000-000000000004'))
      OR EXISTS (SELECT 1 FROM auth.users WHERE id IN (
               'e1000000-0000-4000-8000-000000000001',
               'e1000000-0000-4000-8000-000000000002',
-              'e1000000-0000-4000-8000-000000000003'))
+              'e1000000-0000-4000-8000-000000000003',
+              'e1000000-0000-4000-8000-000000000004'))
      OR EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'e2000000-0000-4000-8000-000000000001') THEN
     RAISE EXCEPTION 'FAIL: unexpected pre-existing post quota race fixture row';
   END IF;
@@ -176,7 +192,8 @@ END $pqr_precheck$;
 INSERT INTO auth.users (id, email) VALUES
   ('e1000000-0000-4000-8000-000000000001', 'post-quota-race-slot@example.invalid'),
   ('e1000000-0000-4000-8000-000000000002', 'post-quota-race-free@example.invalid'),
-  ('e1000000-0000-4000-8000-000000000003', 'post-quota-race-tiktok@example.invalid');
+  ('e1000000-0000-4000-8000-000000000003', 'post-quota-race-tiktok@example.invalid'),
+  ('e1000000-0000-4000-8000-000000000004', 'post-quota-race-timezone@example.invalid');
 
 -- The user of the last slot: one post a day. The row is written by the
 -- trigger of the signup, so the values are set again here.
@@ -202,6 +219,18 @@ ON CONFLICT (user_id) DO UPDATE SET
   max_posts_per_day = EXCLUDED.max_posts_per_day,
   max_posts_per_month = EXCLUDED.max_posts_per_month,
   max_media_uploads_per_day = EXCLUDED.max_media_uploads_per_day;
+
+-- The user of the timezone case: one post a day, and the profile zone is the
+-- thing the holder changes while the waiter is blocked.
+INSERT INTO public.user_quotas (user_id, max_posts_per_day, max_posts_per_month, max_media_uploads_per_day)
+VALUES ('e1000000-0000-4000-8000-000000000004', 1, -1, -1)
+ON CONFLICT (user_id) DO UPDATE SET
+  max_posts_per_day = EXCLUDED.max_posts_per_day,
+  max_posts_per_month = EXCLUDED.max_posts_per_month,
+  max_media_uploads_per_day = EXCLUDED.max_media_uploads_per_day;
+
+UPDATE public.profiles SET preferred_timezone = 'UTC'
+ WHERE id = 'e1000000-0000-4000-8000-000000000004';
 
 -- The TikTok account of the cap case. The cap counts the reservations of one
 -- CONNECTED ACCOUNT, so the case needs an account of its own: a day that is
@@ -253,40 +282,35 @@ $$;
 --
 -- The race used to be released on a fixed sleep, so the contender was
 -- sometimes released BEFORE it had even reached the lock, and the case then
--- measured the absence of contention instead of the contention. This waits
--- until the contender is ACTIVELY waiting on the lock, so the release always
--- happens while the contender is blocked.
+-- measured the absence of contention instead of the contention.
+--
+-- The wait proves the ACTUAL BLOCKER: the holder must be one of the backends
+-- pg_blocking_pids reports for the contender. A backend that is merely idle in
+-- a transaction is not proof that it is the one holding the contender up.
 --
 -- The wait is bounded (five seconds, in fifty-millisecond steps), so a
 -- contender that never blocks fails the case loudly instead of hanging.
---
--- The wait is not a bare 'is the contender waiting on ANY lock': it proves
--- the contender waits for the TRANSACTION of the holder, which is how a row
--- lock of the quota row is reported: the holder keeps its transaction open,
--- and the contender waits for that transaction to end.
---
--- The wait_event of a waiter for a transaction is 'transactionid', and the
--- holder of the row lock is the session that holds that transaction.
 CREATE FUNCTION public.post_quota_race_wait_lock(p_holder_app text, p_contender_app text)
 RETURNS void
 LANGUAGE plpgsql
 AS $$
 DECLARE
   i integer;
+  v_contender_pid integer;
+  v_holder_pid integer;
 BEGIN
   FOR i IN 1..100 LOOP
-    IF EXISTS (
-      SELECT 1
-        FROM pg_catalog.pg_stat_activity AS c
-       WHERE c.application_name = p_contender_app
-         AND c.wait_event_type = 'Lock'
-         AND c.wait_event = 'transactionid'
-    ) AND EXISTS (
-      SELECT 1
-        FROM pg_catalog.pg_stat_activity AS h
-       WHERE h.application_name = p_holder_app
-         AND h.state IN ('idle in transaction', 'active')
-    ) THEN
+    SELECT c.pid INTO v_contender_pid
+      FROM pg_catalog.pg_stat_activity c
+     WHERE c.application_name = p_contender_app;
+
+    SELECT h.pid INTO v_holder_pid
+      FROM pg_catalog.pg_stat_activity h
+     WHERE h.application_name = p_holder_app
+       AND h.state IN ('idle in transaction', 'active');
+
+    IF v_contender_pid IS NOT NULL AND v_holder_pid IS NOT NULL
+       AND v_holder_pid = ANY (pg_catalog.pg_blocking_pids(v_contender_pid)) THEN
       RETURN;
     END IF;
     PERFORM pg_sleep(0.05);
@@ -329,6 +353,96 @@ BEGIN
   -- The lock of the quota row is held now, and the other session is told.
   PERFORM nextval('public.post_quota_race_hold');
   PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
+-- The holder of the TRANSITION cases: it takes its slot under the limit that
+-- is in force, and then LOWERS the limit while the waiter is blocked. The
+-- waiter must be judged by the limit that is committed when its lock is
+-- granted, not by the one that was in force when its statement began.
+CREATE FUNCTION public.post_quota_race_hold_lower_day(p_label text, p_id uuid, p_user uuid, p_at timestamptz, p_limit integer)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at)
+  VALUES (p_id, p_user, ARRAY['facebook'], 'pending', p_at, p_at);
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.user_quotas SET max_posts_per_day = p_limit WHERE user_id = p_user;
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
+CREATE FUNCTION public.post_quota_race_hold_tiktok_lower_cap(p_label text, p_id uuid, p_user uuid, p_account uuid, p_at timestamptz, p_limit integer)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at, metadata)
+  VALUES (p_id, p_user, ARRAY['tiktok'], 'pending', p_at, p_at,
+          jsonb_build_object('selected_account_ids', jsonb_build_array(p_account)));
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.app_settings
+     SET value = jsonb_build_object('enabled', true, 'limit', p_limit)
+   WHERE key = 'tiktok_daily_post_cap';
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
+-- The holder of the RETRY transition: it takes the slot of the account and
+-- then switches the cap OFF while the retry waits. A retry that read the cap
+-- before the lock must not be refused by a cap that is no longer enforced.
+CREATE FUNCTION public.post_quota_race_hold_tiktok_disable_cap(p_label text, p_id uuid, p_user uuid, p_account uuid, p_at timestamptz)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at, metadata)
+  VALUES (p_id, p_user, ARRAY['tiktok'], 'pending', p_at, p_at,
+          jsonb_build_object('selected_account_ids', jsonb_build_array(p_account)));
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.app_settings SET value = '{"enabled":false,"limit":1}'::jsonb
+   WHERE key = 'tiktok_daily_post_cap';
+
+  INSERT INTO public.post_quota_race_outcomes (label, outcome)
+  VALUES (p_label, 'committed');
+  RETURN 'committed';
+END;
+$$;
+
+-- The holder of the TIMEZONE case: it takes no post at all, it only holds the
+-- quota row of the user and changes the profile zone while the waiter is
+-- blocked on that row.
+CREATE FUNCTION public.post_quota_race_hold_lock_tz(p_label text, p_user uuid, p_tz text)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  PERFORM 1 FROM public.user_quotas WHERE user_id = p_user FOR UPDATE;
+
+  PERFORM nextval('public.post_quota_race_hold');
+  PERFORM public.post_quota_race_wait('public.post_quota_race_release'::regclass);
+
+  UPDATE public.profiles SET preferred_timezone = p_tz WHERE id = p_user;
 
   INSERT INTO public.post_quota_race_outcomes (label, outcome)
   VALUES (p_label, 'committed');
@@ -406,10 +520,53 @@ BEGIN
 END;
 $$;
 
+-- The retry admission of a new destination: it answers with the object the
+-- function returns, so the case can read the reason as the caller sees it.
+CREATE FUNCTION public.post_quota_race_try_retry(p_label text, p_post uuid, p_user uuid, p_account uuid)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  v_result := public.post_admit_retry_targets(p_post, p_user, ARRAY[p_account]);
+  INSERT INTO public.post_quota_race_outcomes (label, outcome) VALUES (p_label, v_result::text);
+  RETURN v_result::text;
+END;
+$$;
+
+-- A reschedule of one row: the case of the timezone.
+CREATE FUNCTION public.post_quota_race_try_move(p_label text, p_post uuid, p_at timestamptz)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_message text;
+  v_outcome text;
+BEGIN
+  BEGIN
+    UPDATE public.posts SET scheduled_at = p_at WHERE id = p_post;
+    v_outcome := 'committed';
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_message = MESSAGE_TEXT;
+    v_outcome := 'refused: ' || SQLSTATE || ' ' || v_message;
+  END;
+  INSERT INTO public.post_quota_race_outcomes (label, outcome) VALUES (p_label, v_outcome);
+  RETURN v_outcome;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.post_quota_race_wait(regclass), public.post_quota_race_hold(text, uuid, uuid, timestamptz),
   public.post_quota_race_hold_tiktok(text, uuid, uuid, uuid, timestamptz),
+  public.post_quota_race_hold_lower_day(text, uuid, uuid, timestamptz, integer),
+  public.post_quota_race_hold_tiktok_lower_cap(text, uuid, uuid, uuid, timestamptz, integer),
+  public.post_quota_race_hold_tiktok_disable_cap(text, uuid, uuid, uuid, timestamptz),
+  public.post_quota_race_hold_lock_tz(text, uuid, text),
   public.post_quota_race_try_insert(text, uuid, uuid, timestamptz), public.post_quota_race_try_bulk(text, uuid, text, timestamptz),
-  public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz), public.post_quota_race_wait_lock(text, text)
+  public.post_quota_race_try_tiktok(text, uuid, uuid, uuid, timestamptz),
+  public.post_quota_race_try_retry(text, uuid, uuid, uuid),
+  public.post_quota_race_try_move(text, uuid, timestamptz),
+  public.post_quota_race_wait_lock(text, text)
   FROM PUBLIC, anon, authenticated, service_role;
 
 -- The fixtures must be visible to the other sessions.
@@ -438,6 +595,15 @@ SELECT CASE
            THEN left(coalesce(current_setting('application_name', true), ''), 58) || '_s2'
          ELSE 'postora_quota_race_s2'
        END AS quota_race_sess2_app \gset
+
+-- THE TARGET INSTANT, COMPUTED ONCE.
+--
+-- Noon of the UTC day after the one this run started in. Both sessions of a
+-- case receive the SAME instant, so a UTC midnight that ticks while the file
+-- runs cannot put the two writers in different buckets, and the bucket is a
+-- day the run cannot leave behind.
+SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + interval '36 hours')::text
+       AS pqr_target \gset
 
 -- The connection string binds BOTH the port and the host explicitly. A
 -- dblink session that falls back to the default socket or the default port
@@ -489,8 +655,7 @@ SELECT extensions.dblink_send_query('quota_race_b',
   'SELECT public.post_quota_race_try_insert(''a-waiter'', ''e3000000-0000-4000-8000-000000000002'', ''e1000000-0000-4000-8000-000000000001'', now())');
 
 -- The contention is DETERMINISTIC: the second writer is released only once
--- it is really waiting on the lock of the first one, so the case never
--- measures the absence of a waiter.
+-- the first one is really the backend that blocks it.
 SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
 
 -- The first writer commits: the second one counts the day again.
@@ -513,12 +678,11 @@ DO $a$ DECLARE v_count integer; v_waiter text; BEGIN
 END; $a$;
 
 -- ---------------------------------------------------------------------------
--- B. The same race under the reservation rule (the measurement of the finding)
+-- B. The same race under the reservation rule
 --
--- The reservation rule is the rule of the plan. The waiter is NOT always
--- refused here, so the case reports what it measured instead of asserting
--- it: an intermittent behaviour cannot be an assertion. The reservation mode
--- must stay OFF until the admission counts the day with a fresh snapshot.
+-- PR 1.1 turns the measurement of PR 2 into an assertion: the counter is
+-- VOLATILE, so the waiter that blocked for the lock counts the day with a
+-- fresh snapshot and the second writer of the last slot is always refused.
 -- ---------------------------------------------------------------------------
 DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
 UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
@@ -528,10 +692,10 @@ ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
 ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
 
 SELECT extensions.dblink_send_query('quota_race_a',
-  'SELECT public.post_quota_race_hold(''b-held'', ''e3000000-0000-4000-8000-000000000003'', ''e1000000-0000-4000-8000-000000000001'', now())');
+  'SELECT public.post_quota_race_hold(''b-held'', ''e3000000-0000-4000-8000-000000000003'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
 SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
 SELECT extensions.dblink_send_query('quota_race_b',
-  'SELECT public.post_quota_race_try_insert(''b-waiter'', ''e3000000-0000-4000-8000-000000000004'', ''e1000000-0000-4000-8000-000000000001'', now())');
+  'SELECT public.post_quota_race_try_insert(''b-waiter'', ''e3000000-0000-4000-8000-000000000004'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
 SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
 SELECT nextval('public.post_quota_race_release');
 
@@ -540,22 +704,82 @@ SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome te
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
 
-DO $b$ DECLARE v_count integer; v_waiter text; BEGIN
+DO $b$ DECLARE v_count integer; v_used integer; v_holder text; v_waiter text; BEGIN
   v_count := (SELECT count(*) FROM public.posts
                WHERE user_id = 'e1000000-0000-4000-8000-000000000001'
                  AND id IN ('e3000000-0000-4000-8000-000000000003', 'e3000000-0000-4000-8000-000000000004'));
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'b-held');
   v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'b-waiter');
-  -- THE MEASUREMENT OF THE FINDING. It is not an assertion: the waiter is
-  -- admitted in a part of the runs, and a part is not a promise. PR 1.1 turns
-  -- this measurement into an ASSERT when public.post_quota_usage() becomes
-  -- VOLATILE.
-  RAISE NOTICE 'B1 the reservation mode admitted % post(s) of a limit of one; the waiter answered %', v_count, v_waiter;
-  -- The row of the waiter must never be more than the day can hold, whether
-  -- the refusal came or not: the day may hold at most two posts of this
-  -- user, and the case refuses to let it hold three.
-  ASSERT v_count <= 2,
-    'B2 the day of the user holds no more posts than the two writers made';
+  -- The bucket of the case, read from the row the holder committed, so
+  -- the assertion does not depend on a psql variable (which is not
+  -- interpolated inside a dollar-quoted block) nor on the clock.
+  v_used := public.post_quota_usage('e1000000-0000-4000-8000-000000000001',
+                                    (SELECT (reservation_at AT TIME ZONE 'UTC')::date
+                                       FROM public.posts
+                                      WHERE id = 'e3000000-0000-4000-8000-000000000003'), 'daily');
+
+  ASSERT v_holder = 'committed',
+    'B1 the holder of the last slot commits: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 23514 %POST_QUOTA_DAILY_EXCEEDED%',
+    'B2 the waiter of the last slot is refused with the daily code: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_count = 1,
+    'B3 the day holds exactly one committed post of a limit of one, and not ' || v_count;
+  ASSERT v_used = 1,
+    'B4 the bucket of the day counts exactly one reservation after both transactions committed, and not ' || v_used;
 END; $b$;
+
+-- ---------------------------------------------------------------------------
+-- B5. The limit falls while the waiter is blocked
+--
+-- The limit is 2 when both writers begin. The holder takes its slot, holds
+-- the quota row, and lowers the limit to 1 while the waiter is blocked on
+-- that row. The waiter must be judged by the limit that is committed when
+-- its lock is GRANTED.
+--
+-- This is the case that reproduced the over-admission before PR 1.1: the
+-- waiter read the limit of its own statement, which began before the holder
+-- committed.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
+UPDATE public.user_quotas SET max_posts_per_day = 2
+ WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_lower_day(''b5-held'', ''e3000000-0000-4000-8000-000000000005'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ', 1)');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_insert(''b5-waiter'', ''e3000000-0000-4000-8000-000000000006'', ''e1000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $b5$ DECLARE v_count integer; v_used integer; v_holder text; v_waiter text; BEGIN
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000001'
+                 AND id IN ('e3000000-0000-4000-8000-000000000005', 'e3000000-0000-4000-8000-000000000006'));
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'b5-held');
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'b5-waiter');
+  v_used := public.post_quota_usage('e1000000-0000-4000-8000-000000000001',
+                                    (SELECT (reservation_at AT TIME ZONE 'UTC')::date
+                                       FROM public.posts
+                                      WHERE id = 'e3000000-0000-4000-8000-000000000005'), 'daily');
+
+  ASSERT v_holder = 'committed',
+    'B5a the holder commits under the limit that was in force when it wrote: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 23514 %POST_QUOTA_DAILY_EXCEEDED%',
+    'B5b the waiter is refused by the limit that fell while it was blocked: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_count = 1,
+    'B5c the day holds one committed post after the limit fell, and not ' || v_count;
+  ASSERT v_used = 1,
+    'B5d the bucket counts one reservation after both transactions committed, and not ' || v_used;
+END; $b5$;
 
 -- ---------------------------------------------------------------------------
 -- C. A bulk write against a single write (test 33)
@@ -595,20 +819,13 @@ END; $c$;
 -- ---------------------------------------------------------------------------
 -- D. The TikTok daily cap under the same race (NF-001)
 --
--- The cap of section 4.8 counts the day through
--- public.post_tiktok_daily_usage(), which is STABLE for the same reason
--- public.post_quota_usage() is: a waiter that blocked for the quota lock
--- reads the snapshot of its calling query, and that snapshot predates the
--- commit of the competing transaction. The waiter therefore counts the day as
--- it was BEFORE the holder reserved the slot, and the cap does not refuse it.
+-- The cap of section 4.8 counts the day of one connected account through
+-- public.post_tiktok_daily_usage(), which PR 1.1 made VOLATILE for the same
+-- reason as the plan counter: a waiter that blocked for the quota lock counts
+-- the day of the account as it stands when the lock is granted.
 --
--- The case MEASURES that, in the same shape as case B: the cap is enabled,
--- its limit is one, and two writers of the last slot of ONE CONNECTED ACCOUNT
--- race for it. The PLAN scopes of the user are unlimited, so the cap of the
--- account is the only limit that can refuse. It does not assert the refusal,
--- because a measurement of an intermittent behaviour cannot be an assertion.
--- PR 1.1 turns this measurement into an ASSERT when
--- public.post_tiktok_daily_usage() becomes VOLATILE.
+-- The PLAN scopes of the user are unlimited, so the cap of the ACCOUNT is the
+-- only limit that can refuse.
 -- ---------------------------------------------------------------------------
 DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000003';
 UPDATE public.app_settings SET value = '{"mode":"reservation","public_guard":true}'::jsonb
@@ -623,12 +840,12 @@ ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
 -- the admission reserves the slot OF THAT ACCOUNT, and it holds the lock of
 -- the quota row while the second writer waits for it.
 SELECT extensions.dblink_send_query('quota_race_a',
-  'SELECT public.post_quota_race_hold_tiktok(''d-held'', ''e3000000-0000-4000-8000-000000000030'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', now())');
+  'SELECT public.post_quota_race_hold_tiktok(''d-held'', ''e3000000-0000-4000-8000-000000000030'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
 SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
 
 -- The second writer waits for the lock of the quota row.
 SELECT extensions.dblink_send_query('quota_race_b',
-  'SELECT public.post_quota_race_try_tiktok(''d-waiter'', ''e3000000-0000-4000-8000-000000000031'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', now())');
+  'SELECT public.post_quota_race_try_tiktok(''d-waiter'', ''e3000000-0000-4000-8000-000000000031'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
 
 SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
 SELECT nextval('public.post_quota_race_release');
@@ -638,22 +855,192 @@ SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome te
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
 SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
 
-DO $d$ DECLARE v_used integer; v_waiter text; BEGIN
+DO $d$ DECLARE v_used integer; v_count integer; v_holder text; v_waiter text; BEGIN
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000003'
+                 AND id IN ('e3000000-0000-4000-8000-000000000030', 'e3000000-0000-4000-8000-000000000031'));
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'd-held');
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'd-waiter');
   v_used := public.post_tiktok_daily_usage(
     'e1000000-0000-4000-8000-000000000003',
     'e2000000-0000-4000-8000-000000000001',
-    (now() AT TIME ZONE 'UTC')::date);
-  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'd-waiter');
-  -- THE MEASUREMENT OF THE TIKTOK CAP. It is not an assertion: the waiter is
-  -- admitted in a part of the runs, and a part is not a promise. PR 1.1 turns
-  -- this measurement into an ASSERT when public.post_tiktok_daily_usage()
-  -- becomes VOLATILE.
-  RAISE NOTICE 'D1 the TikTok cap counted % reservation(s) of a limit of one; the waiter answered %', v_used, v_waiter;
-  -- The cap must never let the account hold more reservations than the two
-  -- writers made, whether the refusal came or not.
-  ASSERT v_used <= 2,
-    'D2 the account holds no more reservations than the two writers made';
+    (SELECT (reservation_at AT TIME ZONE 'UTC')::date
+       FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000030'));
+
+  ASSERT v_holder = 'committed',
+    'D1 the holder of the last slot of the account commits: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 23514 %TIKTOK_DAILY_CAP_EXCEEDED%',
+    'D2 the waiter of the last slot of the account is refused with the cap code: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_count = 1,
+    'D3 exactly one post of the account is committed, and not ' || v_count;
+  ASSERT v_used = 1,
+    'D4 the account counts exactly one reservation after both transactions committed, and not ' || v_used;
 END; $d$;
+
+-- ---------------------------------------------------------------------------
+-- D5. The cap falls while the waiter is blocked
+--
+-- The cap is 2 when both writers begin; the holder lowers it to 1 while the
+-- waiter is blocked. The waiter must be judged by the cap that is committed
+-- when its lock is granted.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000003';
+UPDATE public.app_settings SET value = '{"enabled":true,"limit":2}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_tiktok_lower_cap(''d5-held'', ''e3000000-0000-4000-8000-000000000032'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ', 1)');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_tiktok(''d5-waiter'', ''e3000000-0000-4000-8000-000000000033'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $d5$ DECLARE v_used integer; v_count integer; v_holder text; v_waiter text; BEGIN
+  v_count := (SELECT count(*) FROM public.posts
+               WHERE user_id = 'e1000000-0000-4000-8000-000000000003'
+                 AND id IN ('e3000000-0000-4000-8000-000000000032', 'e3000000-0000-4000-8000-000000000033'));
+  v_holder := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'd5-held');
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'd5-waiter');
+  v_used := public.post_tiktok_daily_usage(
+    'e1000000-0000-4000-8000-000000000003',
+    'e2000000-0000-4000-8000-000000000001',
+    (SELECT (reservation_at AT TIME ZONE 'UTC')::date
+       FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000032'));
+
+  ASSERT v_holder = 'committed',
+    'D5a the holder commits under the cap that was in force when it wrote: ' || coalesce(v_holder, '<none>');
+  ASSERT v_waiter LIKE 'refused: 23514 %TIKTOK_DAILY_CAP_EXCEEDED%',
+    'D5b the waiter is refused by the cap that fell while it was blocked: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_count = 1,
+    'D5c exactly one post of the account is committed after the cap fell, and not ' || v_count;
+  ASSERT v_used = 1,
+    'D5d the account counts one reservation after both transactions committed, and not ' || v_used;
+END; $d5$;
+
+-- ---------------------------------------------------------------------------
+-- E. The cap is switched OFF while a retry waits for the lock
+--
+-- The holder takes the last slot of the account and then disables the cap
+-- while the retry is blocked on the quota row. A retry that read the cap
+-- before the lock would refuse a destination the cap no longer forbids.
+--
+-- The retry adds a NEW destination: the failed post reserves no TikTok
+-- account at all, so the account is not an original destination.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000003';
+UPDATE public.app_settings SET value = '{"enabled":true,"limit":1}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+
+INSERT INTO public.posts (id, user_id, platforms, status)
+VALUES ('e3000000-0000-4000-8000-000000000034',
+        'e1000000-0000-4000-8000-000000000003', ARRAY['facebook'], 'failed');
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_tiktok_disable_cap(''e-held'', ''e3000000-0000-4000-8000-000000000035'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'', ' || quote_literal(:'pqr_target'::timestamptz) || ')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_retry(''e-waiter'', ''e3000000-0000-4000-8000-000000000034'', ''e1000000-0000-4000-8000-000000000003'', ''e2000000-0000-4000-8000-000000000001'')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $e$ DECLARE v_waiter jsonb; v_additions integer; v_cap jsonb; BEGIN
+  v_waiter := (SELECT outcome::jsonb FROM public.post_quota_race_outcomes WHERE label = 'e-waiter');
+  v_additions := (SELECT count(*) FROM public.post_tiktok_retry_additions
+                   WHERE post_id = 'e3000000-0000-4000-8000-000000000034');
+  v_cap := public.post_tiktok_daily_cap_setting();
+
+  ASSERT v_waiter ->> 'status' = 'accepted',
+    'E1 the retry is accepted once the cap is off, and not ' || coalesce(v_waiter::text, '<none>');
+  ASSERT v_additions = 1,
+    'E2 the new destination is recorded once, and not ' || v_additions || ' times';
+  ASSERT (v_cap ->> 'enabled') = 'false',
+    'E3 the cap really is off when the retry is judged';
+END; $e$;
+
+-- ---------------------------------------------------------------------------
+-- F. The timezone changes while the waiter is blocked
+--
+-- The user is in UTC and holds one post a day. Two committed posts sit on
+-- two different UTC days. The waiter moves the post of the earlier day to a
+-- later instant of the SAME UTC day, which is the NEXT day in Asia/Kuwait.
+--
+-- The holder changes the profile zone to Asia/Kuwait while the waiter is
+-- blocked on the quota row. The waiter must recompute its buckets with the
+-- zone that is committed when its lock is granted: the move then lands on
+-- the day that already holds the other post, and the day is full.
+--
+-- Before PR 1.1 the waiter computed its buckets with the zone of its own
+-- statement: the move stayed inside one UTC day, the delta was zero, the
+-- quota row was never locked and the post was admitted.
+-- ---------------------------------------------------------------------------
+DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000004';
+UPDATE public.profiles SET preferred_timezone = 'UTC'
+ WHERE id = 'e1000000-0000-4000-8000-000000000004';
+
+-- The target of this run is noon of the UTC day after the one it started
+-- in. The post of the earlier day sits at 01:00 UTC of that day, and the post
+-- of the later day at noon UTC of the day after it.
+INSERT INTO public.posts (id, user_id, platforms, status, created_at, scheduled_at)
+VALUES ('e3000000-0000-4000-8000-000000000040', 'e1000000-0000-4000-8000-000000000004',
+        ARRAY['facebook'], 'scheduled', now(),
+        (:'pqr_target'::timestamptz - interval '11 hours')),
+       ('e3000000-0000-4000-8000-000000000041', 'e1000000-0000-4000-8000-000000000004',
+        ARRAY['facebook'], 'scheduled', now(),
+        (:'pqr_target'::timestamptz + interval '24 hours'));
+
+-- The schedule the refused move must leave behind, recorded before the race.
+INSERT INTO public.post_quota_race_outcomes (label, outcome)
+SELECT 'f-before', scheduled_at::text
+  FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000040';
+
+ALTER SEQUENCE public.post_quota_race_hold RESTART WITH 1;
+ALTER SEQUENCE public.post_quota_race_release RESTART WITH 1;
+
+SELECT extensions.dblink_send_query('quota_race_a',
+  'SELECT public.post_quota_race_hold_lock_tz(''f-held'', ''e1000000-0000-4000-8000-000000000004'', ''Asia/Kuwait'')');
+SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
+
+-- The move: Day+1 22:30 UTC, the same UTC day, the next Kuwait day.
+SELECT extensions.dblink_send_query('quota_race_b',
+  'SELECT public.post_quota_race_try_move(''f-waiter'', ''e3000000-0000-4000-8000-000000000040'', ' || quote_literal(:'pqr_target'::timestamptz + interval '10 hours 30 minutes') || ')');
+SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
+SELECT nextval('public.post_quota_race_release');
+
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_a') AS drained(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS t(outcome text);
+SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome text);
+
+DO $f$ DECLARE v_waiter text; v_tz text; v_moved text; v_before text; BEGIN
+  v_waiter := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'f-waiter');
+  v_tz := public.post_quota_timezone('e1000000-0000-4000-8000-000000000004');
+  v_moved := (SELECT scheduled_at::text FROM public.posts WHERE id = 'e3000000-0000-4000-8000-000000000040');
+  v_before := (SELECT outcome FROM public.post_quota_race_outcomes WHERE label = 'f-before');
+
+  ASSERT v_tz = 'Asia/Kuwait',
+    'F1 the zone really is Asia/Kuwait when the waiter is judged, and not ' || coalesce(v_tz, '<none>');
+  ASSERT v_waiter LIKE 'refused: 23514 %POST_QUOTA_DAILY_EXCEEDED%',
+    'F2 the move into the full Kuwait day is refused: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_moved = v_before,
+    'F3 the refused move left the schedule of the post untouched: ' || coalesce(v_moved, '<none>');
+END; $f$;
 
 -- ---------------------------------------------------------------------------
 -- The teardown
