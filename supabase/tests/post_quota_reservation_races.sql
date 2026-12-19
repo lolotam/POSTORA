@@ -977,11 +977,21 @@ END; $d5$;
 -- would still accept the retry, and the case would prove nothing.
 -- ---------------------------------------------------------------------------
 DO $pqr_same_day_guard$
+DECLARE
+  v_remaining interval;
 BEGIN
-  WHILE (date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day')
-        - (now() AT TIME ZONE 'UTC') < interval '30 seconds' LOOP
-    PERFORM pg_sleep(0.5);
-  END LOOP;
+  -- now() is frozen at the transaction start of this DO block, so a WHILE
+  -- that compares it twice never observes its own sleeps: entered in the
+  -- last half-minute of the UTC day it can never exit and the statement
+  -- times out. clock_timestamp() advances inside the block, so the remaining
+  -- time to midnight is sampled ONCE and a single bounded sleep waits out
+  -- the rest of the day plus a small margin past the midnight itself.
+  v_remaining := (date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC')
+                  + interval '1 day')
+                 - (clock_timestamp() AT TIME ZONE 'UTC');
+  IF v_remaining < interval '30 seconds' THEN
+    PERFORM pg_sleep(EXTRACT(EPOCH FROM v_remaining) + 2.0);
+  END IF;
 END $pqr_same_day_guard$;
 
 SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
