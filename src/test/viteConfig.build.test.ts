@@ -1,11 +1,32 @@
 // @vitest-environment node
 // The config module pulls in vite/esbuild, whose runtime checks only hold in
 // a plain node environment — this file needs no DOM.
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HtmlTagDescriptor } from "vite";
 import viteConfig, { appVersionPlugin, resolveAppVersion, resolveCommitSha } from "../../vite.config";
 
 type ConfigFactory = (env: { mode: string; command: string }) => unknown;
+
+// The config helpers fall back to ambient process.env when their buildEnv
+// argument is empty. A shell or CI runner that exports VITE_APP_VERSION or a
+// commit sha would otherwise leak into these assertions, so every run starts
+// from a known-empty environment.
+const AMBIENT_BUILD_ENV_KEYS = [
+  "VITE_APP_VERSION",
+  "VITE_APP_COMMIT",
+  "GITHUB_SHA",
+  "SOURCE_COMMIT",
+  "DOKPLOY_COMMIT_SHA",
+  "COMMIT_SHA",
+] as const;
+
+beforeEach(() => {
+  for (const key of AMBIENT_BUILD_ENV_KEYS) vi.stubEnv(key, "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 // Regression guard for the dev-server binding: npm run dev must serve on
 // [::]:8080 for Playwright's webServer and the local Edge Function CORS

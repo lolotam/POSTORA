@@ -56,7 +56,7 @@ export function resolveAppVersion(
   return commit ? `${commit}-${buildEpochMs}` : `build-${buildEpochMs}`;
 }
 
-export function resolveAppBuildInfo(mode: string, buildEnv: Record<string, string>): AppBuildInfo {
+function resolveAppBuildInfo(mode: string, buildEnv: Record<string, string>): AppBuildInfo {
   const commit = resolveCommitSha(buildEnv);
   const buildEpochMs = Date.now();
   return {
