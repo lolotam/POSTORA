@@ -41,6 +41,40 @@ describe("bucketPostsByDay", () => {
     expect(juneThird?.map((p) => p.id)).toEqual(["just-after-midnight", "midday"]);
   });
 
+  it("groups explicit UTC and offset ISO timestamps into one local-day bucket", () => {
+    // utc-0030 and the +02:00 post are the same instant in two ISO spellings;
+    // utc-0045 is 15 minutes later. A local midnight can only fall between
+    // 00:30Z and 00:45Z for a UTC offset of −15 to −45 minutes, which no real
+    // timezone has, so all three share one local day whether the runner sits
+    // east or west of UTC — and equivalent instants can never split apart.
+    const utcFirst = makePost("utc-0030", "2026-06-03T00:30:00Z");
+    const sameInstantOffset = makePost("same-instant-plus2", "2026-06-03T02:30:00+02:00");
+    const utcSecond = makePost("utc-0045", "2026-06-03T00:45:00Z");
+    const buckets = bucketPostsByDay([utcFirst, sameInstantOffset, utcSecond], days);
+
+    const sharedDay = startOfDay(new Date("2026-06-03T00:30:00Z")).getTime();
+    expect(buckets.get(sharedDay)?.map((p) => p.id)).toEqual([
+      "utc-0030",
+      "same-instant-plus2",
+      "utc-0045",
+    ]);
+  });
+
+  it("splits same-wall timestamps with opposite offsets into their own local days", () => {
+    // Identical wall clocks, different offsets: 09:30Z Jun 3 vs 11:30Z Jun 4 —
+    // 26h apart, longer than any local day, so they land in distinct buckets
+    // in every timezone.
+    const plus14 = makePost("same-wall-plus14", "2026-06-03T23:30:00+14:00");
+    const minus12 = makePost("same-wall-minus12", "2026-06-03T23:30:00-12:00");
+    const buckets = bucketPostsByDay([plus14, minus12], days);
+
+    const plus14Day = startOfDay(new Date("2026-06-03T23:30:00+14:00")).getTime();
+    const minus12Day = startOfDay(new Date("2026-06-03T23:30:00-12:00")).getTime();
+    expect(plus14Day).not.toBe(minus12Day);
+    expect(buckets.get(plus14Day)?.map((p) => p.id)).toEqual(["same-wall-plus14"]);
+    expect(buckets.get(minus12Day)?.map((p) => p.id)).toEqual(["same-wall-minus12"]);
+  });
+
   it("ignores posts outside the interval days and posts without a valid timestamp", () => {
     const posts = [
       makePost("before-range", "2026-05-01T10:00:00"),

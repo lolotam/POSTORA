@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
-import { useSocialProfiles, useCreateProfile, useDeleteProfile, useDisconnectAccountFromProfile } from "../useSocialProfiles";
+import { useSocialProfiles, useCreateProfile, useDeleteProfile, useDisconnectAccountFromProfile, useRenameProfile } from "../useSocialProfiles";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactNode } from "react";
 import { supabase } from "@/integrations/supabase/client";
@@ -309,5 +309,74 @@ describe("useDeleteProfile", () => {
 
         const { result } = renderHook(() => useDeleteProfile(), { wrapper: createWrapper() });
         await expect(result.current.mutateAsync("profile-1")).rejects.toBe(refusal);
+    });
+});
+
+// Regression for the History display cache: a rename or delete changes the
+// profile name joined into the social_accounts-derived history_display cache,
+// so both mutations must invalidate that key too — not only social_profiles.
+describe("profile mutations invalidate the History display cache", () => {
+    const from = supabase.from as unknown as Mock;
+    // The exact key shape useHistoryAccounts derives: ["social_accounts",
+    // user.id, "history_display", canonical sorted distinct ids joined by ","].
+    const HISTORY_KEY = ["social_accounts", "test-user-id", "history_display", "acct-1,acct-2"];
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    function seededWrapper() {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        client.setQueryData(["social_profiles", "test-user-id"], [
+            { id: "prof-1", name: "Old Name" },
+        ]);
+        client.setQueryData(HISTORY_KEY, {
+            "acct-1": { username: "one", avatarUrl: null, profileName: "Old Name", tiktokUsername: null },
+            "acct-2": { username: "two", avatarUrl: null, profileName: "Old Name", tiktokUsername: null },
+        });
+        // Unrelated server state the mutations must leave untouched.
+        client.setQueryData(["posts", "test-user-id"], [{ id: "post-1" }]);
+        return {
+            client,
+            wrapper: ({ children }: { children: ReactNode }) => (
+                <QueryClientProvider client={client}>{children}</QueryClientProvider>
+            ),
+        };
+    }
+
+    it("a successful rename invalidates the history_display key, not just social_profiles", async () => {
+        from.mockImplementation(() => ({
+            update: vi.fn(() => ({
+                eq: vi.fn(() => ({
+                    select: vi.fn(() => ({
+                        single: vi.fn(async () => ({ data: { id: "prof-1", name: "New Name" }, error: null })),
+                    })),
+                })),
+            })),
+        }));
+        const { client, wrapper } = seededWrapper();
+
+        const { result } = renderHook(() => useRenameProfile(), { wrapper });
+        await result.current.mutateAsync({ profileId: "prof-1", name: "New Name" });
+
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+        expect(client.getQueryState(["social_profiles", "test-user-id"])?.isInvalidated).toBe(true);
+        expect(client.getQueryState(HISTORY_KEY)?.isInvalidated).toBe(true);
+        expect(client.getQueryState(["posts", "test-user-id"])?.isInvalidated).toBeFalsy();
+    });
+
+    it("a successful delete invalidates the history_display key, not just social_profiles", async () => {
+        from.mockImplementation(() => ({
+            delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) })),
+        }));
+        const { client, wrapper } = seededWrapper();
+
+        const { result } = renderHook(() => useDeleteProfile(), { wrapper });
+        await result.current.mutateAsync("prof-1");
+
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+        expect(client.getQueryState(["social_profiles", "test-user-id"])?.isInvalidated).toBe(true);
+        expect(client.getQueryState(HISTORY_KEY)?.isInvalidated).toBe(true);
+        expect(client.getQueryState(["posts", "test-user-id"])?.isInvalidated).toBeFalsy();
     });
 });

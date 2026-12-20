@@ -147,7 +147,10 @@ describe("usePostsWithResults", () => {
 
   it("splits more than 50 posts into 50-id chunks fetched with at most three in flight", async () => {
     const posts: Post[] = [];
-    for (let i = 0; i < 120; i++) {
+    // 160 posts = exactly 4 chunks (50/50/50/10). Four chunks are deliberate:
+    // with three the bounded and unbounded schedules are indistinguishable,
+    // since both cap at three in flight.
+    for (let i = 0; i < 160; i++) {
       // Distinct descending-created order via index so the sorted order is deterministic.
       const day = 30 - Math.floor(i / 6);
       posts.push(makePost(`post-${i}`, `2026-06-${String(day).padStart(2, "0")}T0${i % 10}:00:00Z`));
@@ -161,12 +164,18 @@ describe("usePostsWithResults", () => {
     const { result } = renderHook(() => usePostsWithResults(), { wrapper: createWrapper() });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    expect(platformBuilders).toHaveLength(3);
+    expect(platformBuilders).toHaveLength(4);
     const sortedIds = result.current.data?.map((post) => post.id) ?? [];
-    expect(sortedIds).toHaveLength(120);
-    const expectedChunks = [sortedIds.slice(0, 50), sortedIds.slice(50, 100), sortedIds.slice(100, 120)];
+    expect(sortedIds).toHaveLength(160);
+    const expectedChunks = [
+      sortedIds.slice(0, 50),
+      sortedIds.slice(50, 100),
+      sortedIds.slice(100, 150),
+      sortedIds.slice(150, 160),
+    ];
     expect(platformBuilders.map((b) => b.inCalls[0]?.[1])).toEqual(expectedChunks);
-    // Three chunks overlapped, never more than three at once.
+    // Three workers overlapped on the first three chunks; the fourth only ran
+    // once one finished, so the peak stays at exactly three, never four.
     expect(maxActiveQueries).toBe(3);
     // Every post got exactly its own result row.
     expect(result.current.data?.every((post, index) =>

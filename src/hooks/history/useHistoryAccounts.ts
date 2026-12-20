@@ -51,7 +51,10 @@ export function useHistoryAccounts(accountIds: ReadonlyArray<string | null | und
   return useQuery({
     queryKey: ["social_accounts", user?.id, "history_display", canonicalIdsKey],
     queryFn: async (): Promise<HistoryAccountsCache> => {
-      if (!user) return {};
+      // refetch() bypasses `enabled`, so the fn itself must refuse the
+      // unauthenticated and empty-id states instead of issuing a request
+      // with an empty `in("id", [])` filter.
+      if (!user || canonicalIds.length === 0) return {};
 
       const { data, error } = await supabase
         .from("social_accounts")

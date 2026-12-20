@@ -326,6 +326,28 @@ describe("useHistoryAccounts (History account cache regression)", () => {
     expect(supabase.from).not.toHaveBeenCalled();
   });
 
+  it("a manual refetch on a disabled query still makes no network request", async () => {
+    // The History page retries a failed accounts fetch with refetch(), and
+    // refetch bypasses `enabled`, so the queryFn itself must refuse the
+    // empty-id and unauthenticated states instead of issuing a request with
+    // an empty `in("id", [])` filter.
+    const empty = renderHook(() => useHistoryAccounts([]), { wrapper: createWrapper(client) });
+    await act(async () => {
+      await empty.result.current.refetch();
+    });
+    expect(supabase.from).not.toHaveBeenCalled();
+    empty.unmount();
+
+    authState.userId = undefined;
+    const anonymous = renderHook(() => useHistoryAccounts(HISTORY_IDS), {
+      wrapper: createWrapper(client),
+    });
+    await act(async () => {
+      await anonymous.result.current.refetch();
+    });
+    expect(supabase.from).not.toHaveBeenCalled();
+  });
+
   it("keeps failures as errors instead of an empty cache", async () => {
     results = [{ data: null, error: { message: "boom", code: "XX000" } }];
 

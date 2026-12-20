@@ -73,7 +73,12 @@ export default function History() {
     return Array.from(ids);
   }, [posts]);
 
-  const { data: accountsCache = {}, error: accountsError } = useHistoryAccounts(allSocialAccountIds);
+  const {
+    data: accountsCache = {},
+    error: accountsError,
+    isFetching: accountsIsFetching,
+    refetch: refetchAccounts,
+  } = useHistoryAccounts(allSocialAccountIds);
 
   // Load media for details dialog using signed URLs (bucket is private)
   useEffect(() => {
@@ -155,6 +160,15 @@ export default function History() {
   const handleFilterChange = (filterFn: () => void) => {
     filterFn();
     setCurrentPage(1);
+  };
+
+  const handleRefresh = () => {
+    refetch();
+    // Retry the account fetch too when it failed, or the amber
+    // "couldn't load account names" alert and missing handles survive every
+    // refresh. A succeeded query is left alone: refetch ignores staleTime and
+    // would defeat the cache reuse across visits.
+    if (accountsError) refetchAccounts();
   };
 
   const exportHistory = (exportFormat: "csv" | "json") => {
@@ -272,8 +286,8 @@ export default function History() {
               onBulkDelete={() => actions.setBulkDeleteDialogOpen(true)}
               onBulkRetry={() => actions.handleBulkRetry(failedPosts as PostWithResults[])}
               onExport={exportHistory}
-              onRefresh={() => refetch()}
-              isRefreshing={isFetching && !isLoading}
+              onRefresh={handleRefresh}
+              isRefreshing={(isFetching || accountsIsFetching) && !isLoading}
               />
             </Reveal>
 
