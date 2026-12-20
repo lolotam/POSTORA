@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 import {
   BarChart,
   Bar,
@@ -36,8 +38,9 @@ interface PlatformSuccessChartProps {
   data: PlatformSuccessRate[];
 }
 
-export function PlatformSuccessChart({ data }: PlatformSuccessChartProps) {
+export const PlatformSuccessChart = memo(function PlatformSuccessChart({ data }: PlatformSuccessChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -74,7 +77,7 @@ export function PlatformSuccessChart({ data }: PlatformSuccessChartProps) {
                   t("charts.successRate", "Success Rate"),
                 ]}
               />
-              <Bar dataKey="successRate" radius={[0, 4, 4, 0]}>
+              <Bar dataKey="successRate" radius={[0, 4, 4, 0]} isAnimationActive={!instantMotion}>
                 {data.map((entry, index) => (
                   <Cell
                     key={`cell-${index}`}
@@ -92,14 +95,15 @@ export function PlatformSuccessChart({ data }: PlatformSuccessChartProps) {
       </div>
     </Card>
   );
-}
+});
 
 interface StatusDistributionChartProps {
   data: StatusData[];
 }
 
-export function StatusDistributionChart({ data }: StatusDistributionChartProps) {
+export const StatusDistributionChart = memo(function StatusDistributionChart({ data }: StatusDistributionChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -126,7 +130,7 @@ export function StatusDistributionChart({ data }: StatusDistributionChartProps) 
                   borderRadius: "8px",
                 }}
               />
-              <Bar dataKey="value" radius={[0, 4, 4, 0]}>
+              <Bar dataKey="value" radius={[0, 4, 4, 0]} isAnimationActive={!instantMotion}>
                 {data.map((entry, index) => (
                   <Cell key={`cell-${index}`} fill={entry.color} />
                 ))}
@@ -141,14 +145,15 @@ export function StatusDistributionChart({ data }: StatusDistributionChartProps) 
       </div>
     </Card>
   );
-}
+});
 
 interface PostingActivityChartProps {
   data: HourData[];
 }
 
-export function PostingActivityChart({ data }: PostingActivityChartProps) {
+export const PostingActivityChart = memo(function PostingActivityChart({ data }: PostingActivityChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -178,10 +183,11 @@ export function PostingActivityChart({ data }: PostingActivityChartProps) {
               fill="hsl(199, 89%, 48%)"
               radius={[4, 4, 0, 0]}
               name={t("charts.postsLabel", "Posts")}
+              isAnimationActive={!instantMotion}
             />
           </BarChart>
         </ResponsiveContainer>
       </div>
     </Card>
   );
-}
+});

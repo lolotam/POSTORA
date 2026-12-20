@@ -1,8 +1,88 @@
-import { defineConfig, loadEnv } from "vite";
+import { execSync } from "node:child_process";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 import { componentTagger } from "lovable-tagger";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
+
+interface AppBuildInfo {
+  version: string;
+  commit: string | null;
+  builtAt: string;
+}
+
+function resolveCommitSha(buildEnv: Record<string, string>): string | null {
+  const fromEnv =
+    buildEnv.VITE_APP_COMMIT ||
+    process.env.VITE_APP_COMMIT ||
+    process.env.GITHUB_SHA ||
+    process.env.SOURCE_COMMIT ||
+    process.env.DOKPLOY_COMMIT_SHA ||
+    process.env.COMMIT_SHA ||
+    "";
+  const trimmed = fromEnv.trim();
+  if (trimmed) return trimmed.slice(0, 8);
+  // Docker builds run without git and without the .git directory, so the
+  // fallback is best-effort and must never fail the build.
+  try {
+    return execSync("git rev-parse --short=8 HEAD", {
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim()
+      .slice(0, 8);
+  } catch {
+    return null;
+  }
+}
+
+// Versions end up in an HTML attribute (meta tag) and a JSON manifest, so a
+// hand-supplied VITE_APP_VERSION must stay markup-free and attribute-safe.
+const SAFE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+function resolveAppVersion(
+  mode: string,
+  buildEnv: Record<string, string>,
+  commit: string | null,
+  buildEpochMs: number,
+): string {
+  if (mode === "test") return "test";
+  if (mode === "development") return "dev";
+
+  const supplied = (buildEnv.VITE_APP_VERSION || process.env.VITE_APP_VERSION || "").trim();
+  if (supplied && SAFE_VERSION_PATTERN.test(supplied)) return supplied;
+  return commit ? `${commit}-${buildEpochMs}` : `build-${buildEpochMs}`;
+}
+
+function resolveAppBuildInfo(mode: string, buildEnv: Record<string, string>): AppBuildInfo {
+  const commit = resolveCommitSha(buildEnv);
+  const buildEpochMs = Date.now();
+  return {
+    version: resolveAppVersion(mode, buildEnv, commit, buildEpochMs),
+    commit,
+    builtAt: new Date().toISOString(),
+  };
+}
+
+function appVersionPlugin(appBuildInfo: AppBuildInfo): Plugin {
+  return {
+    name: "postora-app-version",
+    apply: "build",
+    transformIndexHtml(html) {
+      return html.replace(
+        /<\/head>/i,
+        `    <meta name="app-version" content="${appBuildInfo.version}" />\n  </head>`,
+      );
+    },
+    generateBundle() {
+      this.emitFile({
+        type: "asset",
+        fileName: "version.json",
+        source: `${JSON.stringify(appBuildInfo, null, 2)}\n`,
+      });
+    },
+  };
+}
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
@@ -15,12 +95,16 @@ export default defineConfig(({ mode }) => {
   const sentryOrg = buildEnv.SENTRY_ORG || "lolotam";
   const sentryProject = buildEnv.SENTRY_PROJECT || "postora";
 
+  const appBuildInfo = resolveAppBuildInfo(mode, buildEnv);
+
   return {
-  server: {
-    host: "::",
-    port: 8080,
+  define: {
+    __APP_VERSION__: JSON.stringify(appBuildInfo.version),
+    __APP_COMMIT__: JSON.stringify(appBuildInfo.commit),
+    __APP_BUILT_AT__: JSON.stringify(appBuildInfo.builtAt),
   },
   plugins: [
+    appVersionPlugin(appBuildInfo),
     react(),
     mode === "development" && componentTagger(),
     // Uploads the production source maps to Sentry so stack traces are readable, then

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Send, CheckCircle2, Clock, XCircle } from "lucide-react";
 import { Reveal, Icon3D, GradientRingCard, type GradientKey } from "@/components/fx";
@@ -9,7 +10,7 @@ interface AnalyticsStatCardsProps {
   failedPosts: number;
 }
 
-export function AnalyticsStatCards({
+export const AnalyticsStatCards = memo(function AnalyticsStatCards({
   totalPosts,
   publishedPosts,
   scheduledPosts,
@@ -40,4 +41,4 @@ export function AnalyticsStatCards({
       ))}
     </div>
   );
-}
+});

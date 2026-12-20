@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 import {
   LineChart,
   Line,
@@ -24,8 +26,9 @@ interface PostsOverTimeChartProps {
   data: PostsOverTimeData[];
 }
 
-export function PostsOverTimeChart({ data }: PostsOverTimeChartProps) {
+export const PostsOverTimeChart = memo(function PostsOverTimeChart({ data }: PostsOverTimeChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -57,6 +60,7 @@ export function PostsOverTimeChart({ data }: PostsOverTimeChartProps) {
               strokeWidth={2}
               dot={{ fill: "hsl(199, 89%, 48%)" }}
               name={t("charts.totalPosts", "Total Posts")}
+              isAnimationActive={!instantMotion}
             />
             <Line
               type="monotone"
@@ -65,10 +69,11 @@ export function PostsOverTimeChart({ data }: PostsOverTimeChartProps) {
               strokeWidth={2}
               dot={{ fill: "hsl(142, 76%, 36%)" }}
               name={t("charts.published", "Published")}
+              isAnimationActive={!instantMotion}
             />
           </LineChart>
         </ResponsiveContainer>
       </div>
     </Card>
   );
-}
+});
