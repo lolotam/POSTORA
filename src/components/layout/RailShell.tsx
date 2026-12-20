@@ -226,14 +226,16 @@ export function RailShell({
   const mainColumnRef = useRef<HTMLDivElement | null>(null);
 
   // Sync the displayed workspace panel and close overlays on every route or search navigation
-  // (including alias/child navigations that land on the same activeEntryPath).
+  // (including alias/child navigations that land on the same activeEntryPath). location.key
+  // also fires on a redirect that lands back on the same pathname + search, so a bounced
+  // navigation clears pendingEntryPath instead of leaving the clicked entry stuck highlighted.
   useEffect(() => {
     setSelectedWorkspaceId(activeWorkspaceId);
     setTabletPanelOpen(false);
     setMobileDrawerOpen(false);
     // The router has committed, so the real active entry owns the highlight again.
     setPendingEntryPath(null);
-  }, [activeWorkspaceId, activeEntryPath, location.pathname, location.search]);
+  }, [activeWorkspaceId, activeEntryPath, location.pathname, location.search, location.key]);
 
   // Close transient viewport overlays when crossing breakpoints so rotating back later never reopens them.
   useEffect(() => {

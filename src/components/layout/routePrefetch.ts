@@ -29,11 +29,13 @@ interface NetworkInformationLike {
 }
 
 /**
- * True when the browser reports data saver or a slow link. Warming a chunk there costs the
- * user more than the navigation saves, so intent alone is not enough to prefetch.
+ * True when the browser reports an offline tab, data saver, or a slow link. Warming a chunk
+ * there costs the user more than the navigation saves — offline it is doomed outright — so
+ * intent alone is not enough to prefetch.
  */
 function isConstrainedNetwork(): boolean {
   if (typeof navigator === "undefined") return false;
+  if (navigator.onLine === false) return true;
   const connection = (navigator as Navigator & { connection?: NetworkInformationLike }).connection;
   if (!connection) return false;
   if (connection.saveData === true) return true;
@@ -44,25 +46,35 @@ function isConstrainedNetwork(): boolean {
   );
 }
 
-const warmedRoutes = new Map<PrefetchableRoutePath, Promise<void>>();
+const warmedRoutes = new Set<PrefetchableRoutePath>();
 
 /**
- * Warms one allowlisted route chunk on hover/focus intent.
- *
- * Never throws and never rejects: a failed import is dropped from the warmed set so the
- * next intent retries, while the route's own lazy loader still surfaces the real failure
- * (and its stale-chunk reload) if the user navigates there.
+ * Warms one allowlisted route chunk on hover/focus intent. Offline and constrained
+ * connections are skipped, and the prefetch itself never throws or rejects. In production
+ * Vite builds a chunk fetch failure dispatches `vite:preloadError`, where
+ * `installStaleChunkListener` (src/lib/staleChunk.tsx) shows the reload prompt and calls
+ * `event.preventDefault()`, resolving the dynamic import to `undefined`. Both outcomes — a
+ * rejection and an empty/`undefined` resolution — clear `warmedRoutes` here so a later
+ * intent retries the chunk instead of remembering a route that never warmed.
  */
 export function prefetchRoute(path: string): void {
   if (!isPrefetchableRoute(path)) return;
   if (warmedRoutes.has(path)) return;
   if (isConstrainedNetwork()) return;
 
-  const warmed = routeImportLoaders[path]().then(
-    () => undefined,
+  // Mark warmed before invoking the loader so re-entrant calls cannot start a duplicate import.
+  warmedRoutes.add(path);
+  void routeImportLoaders[path]().then(
+    (mod) => {
+      if (!mod) warmedRoutes.delete(path);
+    },
     () => {
       warmedRoutes.delete(path);
     },
   );
-  warmedRoutes.set(path, warmed);
+}
+
+/** Test-only reset of the warmed-routes set. */
+export function resetWarmedRoutesForTests(): void {
+  warmedRoutes.clear();
 }
