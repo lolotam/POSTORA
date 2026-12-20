@@ -11,7 +11,7 @@ A post admitted under `post_quota_rollout.mode = 'reservation'`, or against `tik
 ## 2. Non-goals
 
 - No enabling of any rollout: `post_quota_rollout` stays `{"mode":"creation_date","public_guard":false}` and `tiktok_daily_post_cap` stays disabled. **PR 3a and PR 3b remain on HOLD.**
-- No change to `creation_date` counting, the TikTok hint (NF-004), the advisory path or allowlist semantics.
+- Keep `creation_date` counting, the TikTok hint rule (NF-004) and allowlist semantics. Leave the advisory RPC definitions in place. Their shared counters can observe a concurrent timezone save, as documented in [#759](https://github.com/lolotam/POSTORA/issues/759).
 - No table, column, trigger, function signature, owner, security attribute, search path or grant change beyond the volatility of two counters.
 - No Edge Function change and no redeploy.
 - No edit to an applied migration; PR 1.1 is one new migration only.
@@ -92,7 +92,7 @@ A caller passing any expectation (schedule, publish request stamp or explicit un
 
 ## 10. Rollout, rollback and HOLD
 
-- Merge requires Waleed's Heavy approval card, green CI on the exact final SHA and a verified independent review.
+- Waleed authorized merge on green for this run. Verify independent review and green CI on the exact final SHA before merging.
 - Applying the migration to Contabo requires a separate approval, a `pg_dump -Fc` snapshot receipt and a clean apply, per the handover and plan.
 - Follow the [PR 1.1 rollback procedure](../superpowers/plans/2026-12-19-post-quota-races-731.md#rollout-and-rollback). Removing PR 1 would drop functions required by the publisher.
 - **HOLD:** PR 3a (`mode = 'reservation'`) and PR 3b (`tiktok_daily_post_cap.enabled = true`) remain on hold until PR 1.1 is merged and applied.

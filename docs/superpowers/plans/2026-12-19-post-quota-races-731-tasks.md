@@ -36,7 +36,7 @@ Status legend: [x] done in the branch, [~] pending orchestrator/reviewer/impleme
 
 - [x] **T016 Push branch and open PR.** [PR #757](https://github.com/lolotam/POSTORA/pull/757) opened on `dce1a403` against `4e721869` for #731, Heavy with no exceptions.
 - [~] **T017 CI and Codex bot rounds.** Max 3 Codex bot rounds (tracked separately from Neon rounds; no reset on push/rebase/rerun); triage CodeRabbit/MergePilot the same way.
-- [~] **T018 Merge gate.** Heavy merge card from Waleed, green CI on exact final SHA, migration version recheck, unresolved P0/P1 block merge. Applying to production remains a separate approval with `pg_dump -Fc` snapshot; PR 3a/3b stay on HOLD.
+- [~] **T018 Merge gate.** Waleed explicitly authorized merge on green for this run. Verify CI on the exact final SHA, migration order and no unresolved P0/P1. Application still requires separate approval and a documented `pg_dump -Fc` snapshot. PR 3a/3b stay on HOLD.
 
 ## Review log
 
@@ -110,3 +110,12 @@ All 17 checks passed on the opening head. Codex code and security reviews comple
 - The implementer ran all three Heavy guards and reported no confirmed blocker. The original PR 1 removal script remains unchanged. The plan now separates full removal from the five-function rollback.
 - The orchestrator repeated the full isolated PostgreSQL harness (240 newer migrations, 142 baseline suites and one isolated suite), five consecutive race runs, 88 Deno tests and 58 Vitest tests. All passed. The original owner retained the failed post after a refused transfer and the destination stayed at one post. Both missing-lock probes refused after three attempts.
 - In a separate rolled-back harness transaction the orchestrator acquired the posts lock and restored the five prior definitions from the PR 1 schema migration. The claim RPC still returned `not_found` for an absent fixture post. The privileges and rollout settings matched the baseline. This smoke test did not use a production snapshot or exercise the deployed publisher.
+
+### PR #757 — Codex bot round 2 of 3 and CodeRabbit triage on `d19b58fe`
+
+Codex reported no findings. All 17 checks passed after the isolated owner browser job was rerun. CodeRabbit rated both findings Minor without a numerical confidence score. The orchestrator confirmed both as P2 and filed separate work before reservation rollout. PR 1.1 covers the five SQL functions only.
+
+| Finding | Reproduction and decision |
+| --- | --- |
+| [Advisory snapshot](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990420963), migration lines 110 and 172 | A second connection saved Asia/Kuwait after the advisory statement acquired its UTC snapshot. For two January 31 reservations at 22:30 UTC, `post_quota_check_service` reported zero daily and monthly usage during the save. Both consistent snapshots reported two. The locked write path serializes the profile change. Track advisory read consistency in [#759](https://github.com/lolotam/POSTORA/issues/759). |
+| [Retry contention](https://github.com/lolotam/POSTORA/pull/757#discussion_r4990420969), migration line 1236 | Case L verifies rollback on `40001 POST_QUOTA_LOCK_UNAVAILABLE`. Injecting that refusal yielded HTTP 500 in the enqueue handler and a generic claim failure in the action path. Neither dispatched a post. Preserve the lock and give callers a retryable result in the separate Edge Function follow-up [#760](https://github.com/lolotam/POSTORA/issues/760). |

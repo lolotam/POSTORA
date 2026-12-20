@@ -53,7 +53,7 @@ Reserved version: `20261219185000`. Before merge: re-fetch, check 14-digit prefi
 
 ## Rollout and rollback
 
-- Merge only after Waleed's Heavy merge card, independent Neon High review, triage of findings, green CI on the exact final SHA, and `waleed-security-reviewer` evidence.
+- Waleed authorized merge on green for this run. Require independent Neon High review, triage of findings, green CI on the exact final SHA, and `waleed-security-reviewer` evidence. Track the two remaining P2 findings in the [review log](2026-12-19-post-quota-races-731-tasks.md) before reservation rollout.
 - Staging/production apply is a separate approval: take a documented `pg_dump -Fc` snapshot first; apply migration; verify settings unchanged (`mode=creation_date`, `public_guard=false`, TikTok cap disabled). PR 3a/3b stay on HOLD.
 **Rolling back PR 1.1 alone.** Keep PR 1 installed. Its [down script](../../../supabase/manual-sql/20261209123000_post_quota_down.sql) removes `claim_post_processing` and other functions the publisher needs. Reserve it for full removal under [§8](2026-12-04-post-quota-by-publish-date.md#8-rollback).
 
