@@ -612,7 +612,7 @@ Before PR 1 is applied, a read-only preflight on production (through `supabase_p
 
 In this order. **A rule is always disabled before the code it depends on is rolled back.**
 
-1. **Disable the rules.** One statement sets `tiktok_daily_post_cap.enabled = false` and `post_quota_rollout` to `{"mode": "creation_date", "public_guard": false}`; rolling back the plan quota always disables the cap with it, so re-enabling later cannot switch both on at once. The legacy trigger enforces today's rule at once. Nothing is dropped, the server-owned columns keep being maintained identically, and re-enabling goes through the full procedure of §4.10 again, audit included.
+1. **Disable the rules.** In one approved transaction set a short local `lock_timeout` and acquire `LOCK TABLE public.posts IN EXCLUSIVE MODE` before changing either setting. Let in-flight writers and row-locking claims finish first. If the lock times out, abort the transaction and retry the entire procedure later. Under the lock, one statement sets `tiktok_daily_post_cap.enabled = false` and `post_quota_rollout` to `{"mode": "creation_date", "public_guard": false}`; rolling back the plan quota always disables the cap with it, so re-enabling later cannot switch both on at once. Commit both changes together before releasing writers. The legacy trigger then enforces the creation-date rule on new inserts. Nothing is dropped, the server-owned columns keep being maintained identically, and re-enabling goes through the full procedure of §4.10 again, audit included.
 2. **Revert PR 2**, only after step 1, if a consumer or the publisher is at fault. The previous edge and web builds work against PR 1's database with the rules off: the wrapper, the message prefixes and the partner RPC's result are unchanged, and the previous publisher uses its own claim. Reverting only one handler is the same: its rule goes off first (the cap before the publisher; the mode before `n8n-api` or `enqueue-post-publish`).
 3. **Revert PR 0** only if the conversion itself is at fault, and only with the mode back at `creation_date`: it is a prerequisite of the reservation rule.
 4. **Remove PR 1's objects** only if they themselves misbehave, with the down script, and only after steps 1 and 2. The down script is generated from, and checked against, this inventory:
@@ -956,3 +956,44 @@ refused.
 - The web writes `user_quotas` no more: the browser does not count posts, so it
   does not reset the counters of the day and does not increment them. The
   reset of the media quota is untouched.
+
+## Amendment log of PR 1.1
+
+PR 1.1 is the fix the finding of PR 2 named: the admission of §4.5 and the
+TikTok cap of §4.8 must count the day with a snapshot that is fresh once the
+quota lock is granted, and the rule that refuses a post must be the rule that
+is in force at the moment the post is admitted. It carries SQL and nothing
+else: one migration,
+`supabase/migrations/20261219185000_post_quota_reservation_races_731.sql`,
+which replaces the bodies of five functions of PR 1 and changes no table, no
+grant, no owner, no security attribute and no search path. It sorts after
+`20261216170000_tiktok_receipt_revalidation.sql` and takes the online slot of
+minute 50 UTC. PR 3a and PR 3b stay on hold until it is merged, and no edge
+function changed, so nothing is redeployed with it.
+
+### What PR 1.1 changed against the plan
+
+| The plan says | PR 1.1 does | Why |
+| --- | --- | --- |
+| The fix is "the count of the admission, or the volatility of `post_quota_usage`" (the finding of PR 2) | It takes the volatility route, for both counters: `public.post_quota_usage` and `public.post_tiktok_daily_usage` become `VOLATILE` | A `STABLE` function reads the snapshot of its calling query, and the calling query of a waiter is the write that began before the competing transaction committed. The count is unchanged; the snapshot it reads is not. |
+| §4.6: the zone of the profile is read through `public.post_quota_timezone()` | Both counters read it with `SELECT ... INTO`, and `public.post_quota_next_local_midnight` keeps its `STABLE` volatility | The two counters are now `VOLATILE` and must read the zone in their own statement; the midnight helper reads no table and no row, so its volatility is not a snapshot problem. |
+| §4.5: the admission takes the lock of the quota row | The lock is taken through a loop of at most three attempts (`INSERT ... ON CONFLICT DO NOTHING`, then `PERFORM ... FOR UPDATE`, `v_locked := FOUND`, `EXIT WHEN v_locked`), and when no attempt finds a row to lock the function raises `POST_QUOTA_LOCK_UNAVAILABLE` with SQLSTATE `40001` | The loop proves the row is really held: an insert that lost to a concurrent insert leaves nothing for the select to lock. A caller gets a typed, retryable refusal instead of a silent admission. |
+| §4.5: the inputs of the rule are re-read after the lock (NF-003) | The mode, the cap, the zone and the admin check are re-read in **one** statement after the lock, and an insert that has skipped the creation-date check must not commit unchecked if the mode changes during the wait | A rule read in four statements can be a rule that changed between two of them; one statement cannot. |
+| §4.5: the bucket of the day is computed once | The prefilter that decides whether to take the lock is **timezone-independent** and reads no setting: it may over-lock, it may never under-lock, and the authoritative bucket is computed once, after the lock | A prefilter that reads the zone or a setting can decide not to lock on a value that is stale by the time the lock is granted. |
+| §4.5: an admitted write bumps `updated_at` of the quota row | Only **enforced growth** writes the quota row: a bucket that grows, or a statement the TikTok cap enforces. A statement that grows nothing takes the lock and writes nothing | Acquiring a row lock and writing the row are two different things, and a neutral edit must not reset the counters of the day. |
+| §4.8: the retry path counts its additions | `public.post_admit_retry_targets` locks on a **superset** of the candidate set (the timezone-dependent exemption is dropped from the prefilter), and only when the mode is `reservation` and the candidate set is not empty. The authoritative addition set is computed once after the lock, and the enforced block needs `mode = reservation`, the cap enabled and a non-empty addition set | The same stale-prefilter defect, on the same cause: the exemption that depends on the zone is exactly the value that can change while the waiter is blocked. |
+| §4.4 d: the claim refuses a caller whose expectation does not match | The non-strict fallback now applies only to a caller that passes **no** expectation at all (`p_expected_scheduled_at IS NULL`, `p_expected_publish_requested_at IS NULL`, `NOT p_expect_unscheduled`). A caller that passes a schedule, a request stamp or an explicit "unscheduled" is refused in SQL, atomically, and the row is never moved to `processing` | The fallback exists for the legacy caller of `origin/main`. A caller that holds an expectation and is refused in the Edge layer after a read is a caller that raced the row it selected. |
+| §4.4 d: the branches of the claim | The request stamp takes precedence over the schedule and over the immediate-review branch, including the mixed case of a stale stamp with a matching schedule | The database must answer what `snapshotMatchesExpectation` of `supabase/functions/_shared/postProcessingClaim.ts` answers, or the Edge and the database disagree about the same row. |
+| §4.4 d: the settings of the claim | The settings are read **after** the `not_found` exit, and `tiktok_allowlist_enforced` is computed from the post-lock values | A `SELECT INTO` always returns a row, so reading it between the row lookup and the `NOT FOUND` test would erase `FOUND`, and a missing post would carry a `strict_guard` that belongs to no row. |
+| Section 5, test 33: the reservation and TikTok-cap cases "measure and report" | Both are strict `ASSERT`s, and the waiter proves the actual blocker with `pg_blocking_pids`. The suite adds B5 (the daily limit falls while the waiter is blocked), D5 (the TikTok cap falls while it is blocked), E (the cap is switched off while a retry waits, and the retry is accepted), E5 (enabling a cap of one on a full day refuses the retry and logs the refusal) and F (the profile zone moves from UTC to `Asia/Kuwait` while the waiter is blocked) | A measurement is not a promise. The new cases are the ones a fresh-snapshot count cannot pass by accident: they change the rule while the waiter holds nothing. |
+| Section 5: the suites of PR 1 | `supabase/tests/post_quota_reservation.sql` gains block R: the catalog (volatility, owner, definer security, search path, effective privileges), the statements that must neither lock nor write the quota row (caption edit, pure release, original retry, backfill row), the non-strict claim, refusal of reassignment into a full day (R38–R42) and refusal on lock exhaustion for admission, retry and multi-owner writes (R43–R56) | The races prove the timing; the unit suite proves what a race cannot: the catalog and the neutral edits. |
+
+### What PR 1.1 did not change
+
+- NF-004 stands: the `creation_date` hint, the advisory path and the allowlist
+  semantics are untouched, and the `creation_date` mode stays lock-free and
+  refusal-free.
+- No owner, grant, signature or API surface changed. The catalog of the five
+  functions is identical to the one PR 1 left, apart from the volatility of the
+  two counters, and block R asserts it.
+- Reserve the PR 1 down script for full removal under §8. For a PR 1.1-only rollback, follow the [function restoration procedure](2026-12-19-post-quota-races-731.md#rollout-and-rollback).
