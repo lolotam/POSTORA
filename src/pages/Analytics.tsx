@@ -4,6 +4,7 @@ import { getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
 import { usePostsWithResults } from "@/hooks/usePosts";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
+import { bucketPostsByDay } from "@/lib/postDayBuckets";
 import { format, subDays, startOfDay, eachDayOfInterval } from "date-fns";
 import {
   AnalyticsHeader,
@@ -63,13 +64,14 @@ export default function Analytics() {
   }));
 
   // Posts over time with success rate
+  //
+  // Both day series below used to re-scan every post per day (twice), an
+  // O(days × posts) pass each render. One shared bucketing pass feeds both.
   const dateInterval = eachDayOfInterval({ start: startDate, end: endDate });
+  const dayBuckets = bucketPostsByDay(filteredPosts, dateInterval);
+
   const postsOverTime = dateInterval.map((date) => {
-    const dayStart = startOfDay(date);
-    const dayPosts = filteredPosts.filter((post) => {
-      const postDate = new Date(post.created_at || "");
-      return startOfDay(postDate).getTime() === dayStart.getTime();
-    });
+    const dayPosts = dayBuckets.get(startOfDay(date).getTime()) ?? [];
     const published = dayPosts.filter((p) => p.status === "completed").length;
     const failed = dayPosts.filter((p) => p.status === "failed").length;
     const dayTotal = published + failed;
@@ -84,11 +86,7 @@ export default function Analytics() {
 
   // Platform performance over time
   const platformPerformanceOverTime = dateInterval.map((date) => {
-    const dayStart = startOfDay(date);
-    const dayPosts = filteredPosts.filter((post) => {
-      const postDate = new Date(post.created_at || "");
-      return startOfDay(postDate).getTime() === dayStart.getTime();
-    });
+    const dayPosts = dayBuckets.get(startOfDay(date).getTime()) ?? [];
 
     const platformCounts: Record<string, number> = {};
     dayPosts.forEach((post) => {

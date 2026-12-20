@@ -120,6 +120,9 @@ export function useRenameProfile() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["social_profiles"] });
+      // A rename changes the profile name joined into every social_accounts-derived
+      // display cache (e.g. History results), so refresh that prefix too.
+      queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
     },
   });
 }
@@ -341,6 +344,9 @@ export function useDeleteProfile() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["social_profiles"] });
+      // Deleting a profile changes (or removes) the profile name joined into
+      // every social_accounts-derived display cache, so refresh that prefix too.
+      queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
     },
   });
 }

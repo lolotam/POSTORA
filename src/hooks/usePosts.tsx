@@ -4,6 +4,7 @@ import { ACTIVE_WHATSAPP_STATUSES } from "@/features/scheduled";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
 import { getPostActivityTimestamp } from "@/lib/postActivity";
+import { mapWithConcurrency } from "@/lib/concurrency";
 
 export interface PostMetadata {
   selected_account_ids?: string[];
@@ -149,20 +150,44 @@ export function usePostsWithResults(limit?: number) {
       // and Kong/PostgREST reject URLs exceeding ~8KB. Chunk size of 50 keeps us
       // well under that limit (50 * ~40 chars = ~2KB per request).
       const CHUNK_SIZE = 50;
-      const allPlatformPosts: PlatformPost[] = [];
+      // Fetch a few chunks in parallel instead of strictly serially; three keeps
+      // the connection count small while cutting the wait roughly threefold.
+      const MAX_CONCURRENT_CHUNKS = 3;
+      const chunks: string[][] = [];
       for (let i = 0; i < postIds.length; i += CHUNK_SIZE) {
-        const chunk = postIds.slice(i, i + CHUNK_SIZE);
-        const { data: chunkData, error: chunkError } = await supabase
-          .from("platform_posts")
-          .select("*")
-          .in("post_id", chunk);
-        if (chunkError) throw chunkError;
-        if (chunkData) allPlatformPosts.push(...(chunkData as PlatformPost[]));
+        chunks.push(postIds.slice(i, i + CHUNK_SIZE));
+      }
+
+      const chunkResults = await mapWithConcurrency(
+        chunks,
+        MAX_CONCURRENT_CHUNKS,
+        async (chunk) => {
+          const { data: chunkData, error: chunkError } = await supabase
+            .from("platform_posts")
+            .select("*")
+            .in("post_id", chunk);
+          if (chunkError) throw chunkError;
+          return (chunkData ?? []) as PlatformPost[];
+        },
+      );
+
+      // Group once into a Map instead of filtering all results per post — the
+      // old per-post `filter` made the join quadratic in practice.
+      const platformPostsByPostId = new Map<string, PlatformPost[]>();
+      for (const chunkRows of chunkResults) {
+        for (const platformPost of chunkRows) {
+          const existing = platformPostsByPostId.get(platformPost.post_id);
+          if (existing) {
+            existing.push(platformPost);
+          } else {
+            platformPostsByPostId.set(platformPost.post_id, [platformPost]);
+          }
+        }
       }
 
       return sortedPosts.map((post) => ({
         ...post,
-        platformResults: allPlatformPosts.filter((pp) => pp.post_id === post.id),
+        platformResults: platformPostsByPostId.get(post.id) ?? [],
       }));
     },
     enabled: !!user,

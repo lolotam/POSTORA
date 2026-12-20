@@ -31,18 +31,14 @@ import {
 } from "@/components/history";
 import { PublishingStatusIndicator } from "@/components/history/PublishingStatusIndicator";
 import { useHistoryActions } from "@/hooks/useHistoryActions";
+import { useHistoryAccounts } from "@/hooks/history/useHistoryAccounts";
 import { resolveMediaPreviewUrl } from "@/lib/mediaUrl";
 import { orderPostMediaFiles } from "../../supabase/functions/_shared/post-media";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { AlertCircle } from "lucide-react";
 
 interface PostWithResults extends Post {
   platformResults: PlatformPost[];
-}
-
-interface AccountInfo {
-  username: string | null;
-  avatarUrl: string | null;
-  profileName: string | null;
-  tiktokUsername?: string | null; // The actual TikTok handle from account_metadata
 }
 
 export default function History() {
@@ -55,7 +51,6 @@ export default function History() {
   const [detailsPost, setDetailsPost] = useState<PostWithResults | null>(null);
   const [detailsMedia, setDetailsMedia] = useState<Array<{ id: string; url: string; kind: "image" | "video" }>>([]);
   const [detailsMediaLoading, setDetailsMediaLoading] = useState(false);
-  const [accountsCache, setAccountsCache] = useState<Record<string, AccountInfo>>({});
 
   const { data: posts = [], isLoading, isFetching, refetch, error } = usePostsWithResults();
   const { publishingPosts } = usePublishing();
@@ -64,7 +59,8 @@ export default function History() {
 
   const actions = useHistoryActions();
 
-  // Fetch account info for avatars
+  // Account info for avatars/handles, cached server-state via React Query so
+  // remounts reuse one fetch instead of refetching every account per visit.
   const allSocialAccountIds = useMemo(() => {
     const ids = new Set<string>();
     posts.forEach((post) => {
@@ -77,48 +73,12 @@ export default function History() {
     return Array.from(ids);
   }, [posts]);
 
-  useEffect(() => {
-    const idsToFetch = allSocialAccountIds.filter((id) => !accountsCache[id]);
-    if (idsToFetch.length === 0) return;
-
-    (async () => {
-      const { data, error } = await supabase
-        .from("social_accounts")
-        .select(`
-          id, 
-          platform,
-          platform_username, 
-          avatar_url,
-          account_metadata,
-          social_profile_id,
-          social_profiles!social_accounts_social_profile_id_fkey (
-            name
-          )
-        `)
-        .in("id", idsToFetch);
-
-      if (!error && data) {
-        const newCache: Record<string, AccountInfo> = { ...accountsCache };
-        data.forEach((acc: any) => {
-          // For TikTok, extract the actual username from account_metadata
-          let tiktokUsername: string | null = null;
-          if (acc.platform === 'tiktok' && acc.account_metadata) {
-            tiktokUsername = acc.account_metadata.tiktok_username || 
-                            acc.account_metadata.creator_username || 
-                            null;
-          }
-          
-          newCache[acc.id] = {
-            username: acc.platform_username ?? null,
-            avatarUrl: acc.avatar_url ?? null,
-            profileName: acc.social_profiles?.name ?? null,
-            tiktokUsername,
-          };
-        });
-        setAccountsCache(newCache);
-      }
-    })();
-  }, [allSocialAccountIds]);
+  const {
+    data: accountsCache = {},
+    error: accountsError,
+    isFetching: accountsIsFetching,
+    refetch: refetchAccounts,
+  } = useHistoryAccounts(allSocialAccountIds);
 
   // Load media for details dialog using signed URLs (bucket is private)
   useEffect(() => {
@@ -200,6 +160,15 @@ export default function History() {
   const handleFilterChange = (filterFn: () => void) => {
     filterFn();
     setCurrentPage(1);
+  };
+
+  const handleRefresh = () => {
+    refetch();
+    // Retry the account fetch too when it failed, or the amber
+    // "couldn't load account names" alert and missing handles survive every
+    // refresh. A succeeded query is left alone: refetch ignores staleTime and
+    // would defeat the cache reuse across visits.
+    if (accountsError) refetchAccounts();
   };
 
   const exportHistory = (exportFormat: "csv" | "json") => {
@@ -317,8 +286,8 @@ export default function History() {
               onBulkDelete={() => actions.setBulkDeleteDialogOpen(true)}
               onBulkRetry={() => actions.handleBulkRetry(failedPosts as PostWithResults[])}
               onExport={exportHistory}
-              onRefresh={() => refetch()}
-              isRefreshing={isFetching && !isLoading}
+              onRefresh={handleRefresh}
+              isRefreshing={(isFetching || accountsIsFetching) && !isLoading}
               />
             </Reveal>
 
@@ -339,6 +308,15 @@ export default function History() {
               }}
               />
             </Reveal>
+
+            {accountsError && (
+              <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                <AlertCircle className="h-4 w-4" />
+                <AlertDescription>
+                  {t("errors.accountInfoFailed", "Couldn't load account names and avatars for these results. Your post history is still shown below.")}
+                </AlertDescription>
+              </Alert>
+            )}
 
             <div className="space-y-4">
               {isLoading ? (
