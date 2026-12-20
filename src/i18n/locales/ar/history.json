@@ -235,5 +235,8 @@
     "retrySubmitted": "تم إرسال طلب إعادة المحاولة",
     "retryRequestsSubmitted": "تم إرسال طلبات إعادة المحاولة",
     "retryRequestsSummary": "اتقبل {{accepted}} طلب و{{failed}} متأكدش. راجع السجل عشان نتايج النشر."
+  },
+  "errors": {
+    "accountInfoFailed": "تعذّر تحميل أسماء الحسابات وصورها لهذه النتائج. سجل النشر لا يزال معروضًا بالأسفل."
   }
 }
