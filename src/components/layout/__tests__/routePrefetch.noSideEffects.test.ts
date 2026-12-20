@@ -46,14 +46,17 @@ describe("routePrefetch allowlist import side effects", () => {
     const paths = Object.keys(routeImportLoaders) as (keyof typeof routeImportLoaders)[];
     expect(paths).toEqual(["/dashboard", "/calendar", "/scheduled", "/history", "/analytics"]);
 
-    const modules = await Promise.all(paths.map((path) => routeImportLoaders[path]()));
-    for (const mod of modules) {
-      expect(typeof mod.default).toBe("function");
+    // Import sequentially: concurrent Promise.all dynamic imports across overlapping
+    // CJS/ESM page graphs hit a Node 22.14 ESM loader race ("Cannot read properties
+    // of undefined (reading 'getStatus')") in CI, and checking after each route also
+    // identifies the offending page immediately if a top-level call is ever added.
+    for (const path of paths) {
+      const mod = await routeImportLoaders[path]();
+      expect(typeof mod.default, `${path} should export a default component`).toBe("function");
+      for (const [name, spy] of Object.entries(supabaseSpies)) {
+        expect(spy, `${path} called supabase.${name} at import time`).not.toHaveBeenCalled();
+      }
+      expect(fetchSpy, `${path} called fetch at import time`).not.toHaveBeenCalled();
     }
-
-    for (const spy of Object.values(supabaseSpies)) {
-      expect(spy).not.toHaveBeenCalled();
-    }
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
