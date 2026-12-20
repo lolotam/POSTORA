@@ -249,10 +249,14 @@ describe("RailShell instant navigation", () => {
       await userEvent.click(panelLink(/^Scheduled/));
 
       // The /scheduled route bounced straight back to /dashboard: same pathname and search,
-      // but a fresh location.key — which must still clear the optimistic highlight.
+      // but a fresh location.key — which must still clear the optimistic highlight. The
+      // rendered highlight is polled here too: router.state.location moves before the
+      // router's React transition commits and RailShell's effect clears pendingEntryPath.
       await waitFor(() => {
         expect(router.state.location.pathname).toBe("/dashboard");
         expect(router.state.location.key).not.toBe(initialKey);
+        expect(isHighlighted(panelLink(/^Scheduled/))).toBe(false);
+        expect(isHighlighted(panelLink("Dashboard"))).toBe(true);
       });
       expect(observedPathnames).not.toContain("/scheduled");
       expect(screen.getByText("Dashboard view")).toBeInTheDocument();

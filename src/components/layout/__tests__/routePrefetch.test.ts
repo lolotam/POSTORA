@@ -123,31 +123,74 @@ describe("routePrefetch", () => {
   });
 
   it("swallows a failed import and lets the next intent retry", async () => {
+    // A deferred loader: the test controls exactly when the first import settles, so the
+    // retry never races the settlement handler that clears warmedRoutes.
+    let rejectFirst!: (reason: unknown) => void;
     const history = vi
       .spyOn(prefetch.routeImportLoaders, "/history")
-      .mockRejectedValueOnce(new Error("chunk load failed"));
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof import("@/pages/History")>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      );
 
-    expect(() => prefetch.prefetchRoute("/history")).not.toThrow();
-    await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(1));
-
-    // The failure cleared the warmed entry, so a later hover tries again instead of
-    // leaving the route permanently un-prefetched.
+    // The first intent starts exactly one import, and a second intent while it is still
+    // in flight is deduplicated instead of starting a duplicate import.
     prefetch.prefetchRoute("/history");
-    await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(2));
+    expect(history).toHaveBeenCalledTimes(1);
+    prefetch.prefetchRoute("/history");
+    expect(history).toHaveBeenCalledTimes(1);
+
+    const firstAttempt = history.mock.results[0].value;
+    rejectFirst(new Error("chunk load failed"));
+    await expect(firstAttempt).rejects.toThrow("chunk load failed");
+
+    // Extra microtask turns guarantee prefetchRoute's settlement handler has cleared
+    // warmedRoutes before the retry — otherwise the dedupe would swallow it and the
+    // count assertion below would fail deterministically.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The failure cleared the warmed entry, so a later hover retries synchronously
+    // instead of leaving the route permanently un-prefetched.
+    prefetch.prefetchRoute("/history");
+    expect(history).toHaveBeenCalledTimes(2);
+    // Await the retry so its import settles inside the test rather than after it.
+    await history.mock.results[1].value;
   });
 
   it("retries after a loader resolves to undefined, as vite:preloadError's preventDefault leaves it", async () => {
     // In production, installStaleChunkListener prevents the vite:preloadError default,
     // which makes the dynamic import resolve to undefined instead of rejecting.
+    let resolveFirst!: (mod: typeof import("@/pages/Analytics")) => void;
     const analytics = vi
       .spyOn(prefetch.routeImportLoaders, "/analytics")
-      .mockResolvedValueOnce(undefined);
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof import("@/pages/Analytics")>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      );
 
     prefetch.prefetchRoute("/analytics");
-    await vi.waitFor(() => expect(analytics).toHaveBeenCalledTimes(1));
+    expect(analytics).toHaveBeenCalledTimes(1);
+    // A second intent while the first is still in flight starts no duplicate import.
+    prefetch.prefetchRoute("/analytics");
+    expect(analytics).toHaveBeenCalledTimes(1);
+
+    const firstAttempt = analytics.mock.results[0].value;
+    resolveFirst(undefined);
+    await firstAttempt;
+
+    // Extra microtask turns guarantee prefetchRoute's settlement handler has cleared
+    // warmedRoutes before the retry.
+    await Promise.resolve();
+    await Promise.resolve();
 
     // The empty resolution cleared the warmed entry, so a later hover warms the real chunk.
     prefetch.prefetchRoute("/analytics");
-    await vi.waitFor(() => expect(analytics).toHaveBeenCalledTimes(2));
+    expect(analytics).toHaveBeenCalledTimes(2);
+    await analytics.mock.results[1].value;
   });
 });
