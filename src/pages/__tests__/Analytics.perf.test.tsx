@@ -45,8 +45,13 @@ const ACCOUNTS = [
   { id: "a3", platform: "pinterest", platform_username: "pins" },
 ];
 
+// The rolling-window tests swap in a post pinned to the 7-day window edge;
+// each of them restores this default fixture in its finally block so sibling
+// tests keep rendering the exact counts they assert.
+let postsFixture: typeof POSTS = POSTS;
+
 vi.mock("@/hooks/usePosts", () => ({
-  usePostsWithResults: () => ({ data: POSTS, error: null }),
+  usePostsWithResults: () => ({ data: postsFixture, error: null }),
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
@@ -153,6 +158,60 @@ function renderPage(withInstantMotion: boolean) {
     );
   });
   return rendered!;
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+// jsdom keeps `visibilityState` as a getter on Document.prototype and never
+// flips it, so tests override that descriptor and the returned function puts
+// the original back.
+function setVisibilityState(state: "visible" | "hidden"): () => void {
+  const target: object = Object.prototype.hasOwnProperty.call(document, "visibilityState")
+    ? document
+    : Document.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(target, "visibilityState");
+  Object.defineProperty(target, "visibilityState", { configurable: true, get: () => state });
+  return () => {
+    if (descriptor) Object.defineProperty(target, "visibilityState", descriptor);
+    else delete (document as { visibilityState?: string }).visibilityState;
+  };
+}
+
+// Mounting 30s before local midnight makes the one-minute tick cross the day
+// boundary — the scenario the review found broken.
+function midnightBoundary(base: Date): Date {
+  const boundary = new Date(base);
+  boundary.setHours(23, 59, 30, 0);
+  return boundary;
+}
+
+// A completed post sitting 30s inside the 7-day window edge: still counted at
+// the boundary instant, aged out once the clock advances a full minute.
+function windowEdgePost(boundary: Date) {
+  return {
+    id: "p-window-edge",
+    status: "completed" as const,
+    platforms: ["facebook"],
+    created_at: new Date(boundary.getTime() - SEVEN_DAYS_MS + 30_000).toISOString(),
+    platformResults: [{ id: "r-window-edge", platform: "facebook", status: "success" as const }],
+  };
+}
+
+function renderWindowAtMidnightBoundary(): Date {
+  const boundary = midnightBoundary(NOW);
+  postsFixture = [...POSTS, windowEdgePost(boundary)];
+  vi.useFakeTimers();
+  vi.setSystemTime(boundary);
+  renderPage(true);
+  expect(screen.getByText("Total Posts")).toBeInTheDocument();
+  expect(statValue("Total Posts")).toBe("5");
+  expect(computeMock).toHaveBeenCalledTimes(1);
+  return boundary;
+}
+
+function restoreWindowTestState(): void {
+  postsFixture = POSTS;
+  vi.useRealTimers();
 }
 
 // Imported after the mocks so the page pulls in the mocked hooks and recharts.
@@ -265,6 +324,75 @@ describe("Analytics page runtime performance", () => {
       for (const node of screen.getAllByTestId(`recharts-${name}`)) {
         expect(node).toHaveAttribute("data-is-animation-active", "true");
       }
+    }
+  });
+
+  it("recomputes the summary when a visible tab crosses midnight so an aged post drops out", () => {
+    const restoreVisibility = setVisibilityState("visible");
+    try {
+      const boundary = renderWindowAtMidnightBoundary();
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+
+      expect(computeMock).toHaveBeenCalledTimes(2);
+      expect(computeMock.mock.calls[1]?.[2]).toEqual(new Date(boundary.getTime() + 60_000));
+      expect(statValue("Total Posts")).toBe("4");
+    } finally {
+      restoreVisibility();
+      restoreWindowTestState();
+    }
+  });
+
+  it("defers the window refresh while hidden and refreshes immediately on return to visibility", () => {
+    const restoreVisibility = setVisibilityState("hidden");
+    try {
+      const boundary = renderWindowAtMidnightBoundary();
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(computeMock).toHaveBeenCalledTimes(1);
+      expect(statValue("Total Posts")).toBe("5");
+
+      act(() => {
+        restoreVisibility();
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      expect(computeMock).toHaveBeenCalledTimes(2);
+      expect(computeMock.mock.calls[1]?.[2]).toEqual(new Date(boundary.getTime() + 60_000));
+      expect(statValue("Total Posts")).toBe("4");
+    } finally {
+      restoreVisibility();
+      restoreWindowTestState();
+    }
+  });
+
+  it("keeps unrelated re-renders within the same minute from recomputing the summary", () => {
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      const { rerender } = renderPage(true);
+      expect(computeMock).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      act(() => {
+        rerender(
+          <QueryClientProvider client={new QueryClient()}>
+            <ShellInstantMotionProvider value>
+              <AnalyticsPage />
+            </ShellInstantMotionProvider>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(computeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

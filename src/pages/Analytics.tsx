@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
@@ -29,17 +29,39 @@ const EMPTY_POSTS: AnalyticsPosts = [];
 type AnalyticsAccounts = NonNullable<ReturnType<typeof useSocialAccounts>["data"]>;
 const EMPTY_ACCOUNTS: AnalyticsAccounts = [];
 
+// `computeAnalyticsSummary` derives its rolling window from the Date it is
+// handed, so a page left mounted across midnight (or any long stretch) needs a
+// coarse clock anchor to hand it a fresh one — without recomputing on every
+// unrelated render.
+const ANALYTICS_WINDOW_REFRESH_MS = 60_000;
+
 export default function Analytics() {
   const { t } = useTranslation("analytics");
   const [timeRange, setTimeRange] = useState("7");
+  const [windowAnchor, setWindowAnchor] = useState<number>(() => Date.now());
   const { data: posts = EMPTY_POSTS, error: postsError } = usePostsWithResults();
   const { data: accounts = EMPTY_ACCOUNTS, error: accountsError } = useSocialAccounts();
 
+  useEffect(() => {
+    const refreshWindow = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      setWindowAnchor((prev) => (now - prev >= ANALYTICS_WINDOW_REFRESH_MS ? now : prev));
+    };
+    const intervalId = window.setInterval(refreshWindow, ANALYTICS_WINDOW_REFRESH_MS);
+    document.addEventListener("visibilitychange", refreshWindow);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", refreshWindow);
+    };
+  }, []);
+
   // One pure pass over the posts feeds every chart. It reruns only when the
-  // data or the range changes — not on unrelated re-renders.
+  // data, the range or the rolling window anchor changes — not on unrelated
+  // re-renders.
   const summary = useMemo(
-    () => computeAnalyticsSummary(posts, parseInt(timeRange, 10)),
-    [posts, timeRange],
+    () => computeAnalyticsSummary(posts, parseInt(timeRange, 10), new Date(windowAnchor)),
+    [posts, timeRange, windowAnchor],
   );
 
   const platformData = useMemo(
