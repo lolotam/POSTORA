@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
@@ -68,15 +68,19 @@ export function usePostDelete() {
     } finally { setIsDeleting(false); setDeletePost(null); }
   };
 
-  const togglePostSelection = (postId: string) => {
-    const newSelection = new Set(selectedPosts);
-    if (newSelection.has(postId)) newSelection.delete(postId);
-    else newSelection.add(postId);
-    setSelectedPosts(newSelection);
-  };
+  // Stable identity keeps React.memo(HistoryTable) and the memoized deps
+  // fed from these callbacks from re-rendering on unrelated state changes.
+  const togglePostSelection = useCallback((postId: string) => {
+    setSelectedPosts((prev) => {
+      const newSelection = new Set(prev);
+      if (newSelection.has(postId)) newSelection.delete(postId);
+      else newSelection.add(postId);
+      return newSelection;
+    });
+  }, []);
 
-  const selectAllPosts = (postIds: string[]) => setSelectedPosts(new Set(postIds));
-  const deselectAllPosts = () => setSelectedPosts(new Set());
+  const selectAllPosts = useCallback((postIds: string[]) => setSelectedPosts(new Set(postIds)), []);
+  const deselectAllPosts = useCallback(() => setSelectedPosts(new Set()), []);
 
   const handleBulkDelete = async (posts: PostWithResults[]) => {
     if (selectedPosts.size === 0) return;

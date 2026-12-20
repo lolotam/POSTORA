@@ -10,3 +10,4 @@ export {
   PostingActivityChart,
 } from "./AnalyticsCharts";
 export { ConnectedAccountsSummary } from "./ConnectedAccountsSummary";
+export { DeferredChartSlot } from "./DeferredChartSlot";

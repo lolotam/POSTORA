@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 import {
   AreaChart,
   Area,
@@ -20,11 +22,12 @@ interface PlatformPerformanceChartProps {
   platforms: string[];
 }
 
-export function PlatformPerformanceChart({
+export const PlatformPerformanceChart = memo(function PlatformPerformanceChart({
   data,
   platforms,
 }: PlatformPerformanceChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -60,6 +63,7 @@ export function PlatformPerformanceChart({
                   fill={PLATFORM_COLORS[platform] || CHART_COLORS[idx % CHART_COLORS.length]}
                   fillOpacity={0.6}
                   name={getPlatformName(platform as Platform)}
+                  isAnimationActive={!instantMotion}
                 />
               ))}
             </AreaChart>
@@ -72,4 +76,4 @@ export function PlatformPerformanceChart({
       </div>
     </Card>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { usePostsWithResults, Post, PlatformPost } from "@/hooks/usePosts";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { Platform } from "@/lib/types";
@@ -27,19 +27,35 @@ import {
   BulkDeleteDialog,
   RetryAccountDialog,
   RetryMediaDialog,
-  MediaOperationsHistory,
 } from "@/components/history";
 import { PublishingStatusIndicator } from "@/components/history/PublishingStatusIndicator";
 import { useHistoryActions } from "@/hooks/useHistoryActions";
-import { useHistoryAccounts } from "@/hooks/history/useHistoryAccounts";
+import { useHistoryAccounts, type HistoryAccountsCache } from "@/hooks/history/useHistoryAccounts";
 import { resolveMediaPreviewUrl } from "@/lib/mediaUrl";
 import { orderPostMediaFiles } from "../../supabase/functions/_shared/post-media";
+import { filterHistoryPosts, getFailedHistoryPosts } from "@/lib/historyFilters";
+import { lazyWithRetry } from "@/lib/lazyWithRetry";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { AlertCircle } from "lucide-react";
 
 interface PostWithResults extends Post {
   platformResults: PlatformPost[];
 }
+
+// Referentially stable query defaults: a fresh `= []` / `= {}` literal per
+// render would defeat React.memo on HistoryTable and every memoized dep that
+// takes these values. They reuse the queries' own data types.
+type HistoryPosts = NonNullable<ReturnType<typeof usePostsWithResults>["data"]>;
+const EMPTY_POSTS: HistoryPosts = [];
+const EMPTY_ACCOUNTS_CACHE: HistoryAccountsCache = {};
+
+// The media operations view (its own table, filters and dialog) is only needed
+// on the "media" tab, so it is fetched on first switch instead of shipping and
+// mounting on every /history visit.
+const MediaOperationsHistory = lazyWithRetry(
+  () => import("@/components/history/MediaOperationsHistory").then((m) => ({ default: m.MediaOperationsHistory })),
+  "MediaOperationsHistory",
+);
 
 export default function History() {
   const [search, setSearch] = useState("");
@@ -48,16 +64,26 @@ export default function History() {
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
+  const [activeTab, setActiveTab] = useState<"posts" | "media">("posts");
   const [detailsPost, setDetailsPost] = useState<PostWithResults | null>(null);
   const [detailsMedia, setDetailsMedia] = useState<Array<{ id: string; url: string; kind: "image" | "video" }>>([]);
   const [detailsMediaLoading, setDetailsMediaLoading] = useState(false);
 
-  const { data: posts = [], isLoading, isFetching, refetch, error } = usePostsWithResults();
+  const { data: posts = EMPTY_POSTS, isLoading, isFetching, refetch, error } = usePostsWithResults();
   const { publishingPosts } = usePublishing();
   const { toast } = useToast();
   const { t } = useTranslation("history");
 
   const actions = useHistoryActions();
+  const {
+    selectAllPosts,
+    handleRetryFailed: retryFailedPost,
+    openRetryMediaDialog,
+    setDeletePost,
+    isTikTokMediaError,
+    handleBulkRetry: bulkRetryFailed,
+    handleBulkDelete: bulkDeletePosts,
+  } = actions;
 
   // Account info for avatars/handles, cached server-state via React Query so
   // remounts reuse one fetch instead of refetching every account per visit.
@@ -74,7 +100,7 @@ export default function History() {
   }, [posts]);
 
   const {
-    data: accountsCache = {},
+    data: accountsCache = EMPTY_ACCOUNTS_CACHE,
     error: accountsError,
     isFetching: accountsIsFetching,
     refetch: refetchAccounts,
@@ -136,42 +162,38 @@ export default function History() {
     return () => { cancelled = true; };
   }, [detailsPost?.id]);
 
-  // Filtering
-  const filteredHistory = posts.filter((post) => {
-    const matchesSearch = (post.caption || "").toLowerCase().includes(search.toLowerCase());
-    const matchesStatus = selectedFilter === "all" || post.status === selectedFilter;
-    const postSource = (post as PostWithResults & { source?: string }).source || "manual";
-    const matchesSource = sourceFilter === "all" || postSource === sourceFilter;
-    const matchesPlatform = platformFilter === "all" || post.platforms.includes(platformFilter);
-    return matchesSearch && matchesStatus && matchesSource && matchesPlatform;
-  });
-
-  const failedPosts = posts.filter((post) =>
-    post.platformResults?.some((r) => r.status === "failed")
+  // Filtering and pagination rerun only when the inputs change.
+  const filteredHistory = useMemo(
+    () => filterHistoryPosts(posts, { search, status: selectedFilter, source: sourceFilter, platform: platformFilter }),
+    [posts, search, selectedFilter, sourceFilter, platformFilter],
   );
 
-  // Pagination
+  const failedPosts = useMemo(() => getFailedHistoryPosts(posts), [posts]);
+
   const totalItems = filteredHistory.length;
   const totalPages = Math.ceil(totalItems / itemsPerPage);
   const startIndex = (currentPage - 1) * itemsPerPage;
   const endIndex = startIndex + itemsPerPage;
-  const paginatedHistory = filteredHistory.slice(startIndex, endIndex);
+  const paginatedHistory = useMemo(
+    () => filteredHistory.slice(startIndex, endIndex),
+    [filteredHistory, startIndex, endIndex],
+  );
 
-  const handleFilterChange = (filterFn: () => void) => {
+  const handleFilterChange = useCallback((filterFn: () => void) => {
     filterFn();
     setCurrentPage(1);
-  };
+  }, []);
 
-  const handleRefresh = () => {
+  const handleRefresh = useCallback(() => {
     refetch();
     // Retry the account fetch too when it failed, or the amber
     // "couldn't load account names" alert and missing handles survive every
     // refresh. A succeeded query is left alone: refetch ignores staleTime and
     // would defeat the cache reuse across visits.
     if (accountsError) refetchAccounts();
-  };
+  }, [refetch, refetchAccounts, accountsError]);
 
-  const exportHistory = (exportFormat: "csv" | "json") => {
+  const exportHistory = useCallback((exportFormat: "csv" | "json") => {
     const exportData = filteredHistory.map((post) => ({
       id: post.id,
       caption: post.caption || "",
@@ -236,7 +258,58 @@ export default function History() {
         format: exportFormat.toUpperCase(),
       }),
     });
-  };
+  }, [filteredHistory, toast, t]);
+
+  const handleSelectAll = useCallback(() => {
+    selectAllPosts(paginatedHistory.map((p) => p.id));
+  }, [selectAllPosts, paginatedHistory]);
+
+  const handleViewDetails = useCallback(async (p: PostWithResults) => {
+    const post = p;
+    // Refetch platform_posts to ensure fresh data
+    try {
+      const { data: freshPlatformPosts } = await supabase
+        .from("platform_posts")
+        .select("*")
+        .eq("post_id", post.id);
+      setDetailsPost({
+        ...post,
+        platformResults: (freshPlatformPosts || []) as PlatformPost[],
+      });
+    } catch {
+      setDetailsPost(post);
+    }
+  }, []);
+
+  const handleRetryFailed = useCallback(
+    (p: PostWithResults) => retryFailedPost(p),
+    [retryFailedPost],
+  );
+
+  const handleRetryWithMedia = useCallback(
+    (p: PostWithResults) => openRetryMediaDialog(p),
+    [openRetryMediaDialog],
+  );
+
+  const handleDelete = useCallback(
+    (p: PostWithResults) => setDeletePost(p),
+    [setDeletePost],
+  );
+
+  const checkTikTokMediaError = useCallback(
+    (p: PostWithResults) => isTikTokMediaError(p),
+    [isTikTokMediaError],
+  );
+
+  const handleBulkRetry = useCallback(
+    () => bulkRetryFailed(failedPosts as PostWithResults[]),
+    [bulkRetryFailed, failedPosts],
+  );
+
+  const handleBulkDeleteSelected = useCallback(
+    () => bulkDeletePosts(posts as PostWithResults[]),
+    [bulkDeletePosts, posts],
+  );
 
   return (
     <>
@@ -244,7 +317,7 @@ export default function History() {
         {/* Live Publishing Status */}
         <PublishingStatusIndicator publishingPosts={publishingPosts} />
 
-        <Tabs defaultValue="posts" className="w-full">
+        <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as "posts" | "media")} className="w-full">
           <Reveal>
             <TabsList className="flex flex-nowrap h-auto gap-2 bg-transparent p-0 mb-2 overflow-x-auto scrollbar-hide">
               <TabsTrigger
@@ -281,10 +354,10 @@ export default function History() {
               isAllSelected={actions.selectedPosts.size === paginatedHistory.length && paginatedHistory.length > 0}
               bulkRetrying={actions.bulkRetrying}
               bulkRetryProgress={actions.bulkRetryProgress}
-              onSelectAll={() => actions.selectAllPosts(paginatedHistory.map((p) => p.id))}
+              onSelectAll={handleSelectAll}
               onDeselectAll={actions.deselectAllPosts}
               onBulkDelete={() => actions.setBulkDeleteDialogOpen(true)}
-              onBulkRetry={() => actions.handleBulkRetry(failedPosts as PostWithResults[])}
+              onBulkRetry={handleBulkRetry}
               onExport={exportHistory}
               onRefresh={handleRefresh}
               isRefreshing={(isFetching || accountsIsFetching) && !isLoading}
@@ -361,33 +434,18 @@ export default function History() {
                     <GradientRingCard variant="emerald" padded={false} innerClassName="overflow-hidden">
                       <HistoryTable
                         posts={paginatedHistory as PostWithResults[]}
-                    selectedPosts={actions.selectedPosts}
-                    retryingPostId={actions.retryingPostId}
-                    accountsCache={accountsCache}
-                    isRefetching={isFetching && !isLoading}
-                    onToggleSelection={actions.togglePostSelection}
-                    onSelectAll={() => actions.selectAllPosts(paginatedHistory.map((p) => p.id))}
-                    onDeselectAll={actions.deselectAllPosts}
-                    onViewDetails={async (p) => {
-                      const post = p as PostWithResults;
-                      // Refetch platform_posts to ensure fresh data
-                      try {
-                        const { data: freshPlatformPosts } = await supabase
-                          .from("platform_posts")
-                          .select("*")
-                          .eq("post_id", post.id);
-                        setDetailsPost({
-                          ...post,
-                          platformResults: (freshPlatformPosts || []) as PlatformPost[],
-                        });
-                      } catch {
-                        setDetailsPost(post);
-                      }
-                    }}
-                    onRetryFailed={(p) => actions.handleRetryFailed(p as PostWithResults)}
-                    onRetryWithMedia={(p) => actions.openRetryMediaDialog(p as PostWithResults)}
-                    onDelete={(p) => actions.setDeletePost(p as PostWithResults)}
-                    isTikTokMediaError={(p) => actions.isTikTokMediaError(p as PostWithResults)}
+                        selectedPosts={actions.selectedPosts}
+                        retryingPostId={actions.retryingPostId}
+                        accountsCache={accountsCache}
+                        isRefetching={isFetching && !isLoading}
+                        onToggleSelection={actions.togglePostSelection}
+                        onSelectAll={handleSelectAll}
+                        onDeselectAll={actions.deselectAllPosts}
+                        onViewDetails={handleViewDetails}
+                        onRetryFailed={handleRetryFailed}
+                        onRetryWithMedia={handleRetryWithMedia}
+                        onDelete={handleDelete}
+                        isTikTokMediaError={checkTikTokMediaError}
                       />
                     </GradientRingCard>
                   </Reveal>
@@ -448,57 +506,78 @@ export default function History() {
 
           <TabsContent value="media">
             <Reveal>
-              <MediaOperationsHistory />
+              {activeTab === "media" && (
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center py-16">
+                      <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
+                    </div>
+                  }
+                >
+                  <MediaOperationsHistory />
+                </Suspense>
+              )}
             </Reveal>
           </TabsContent>
         </Tabs>
       </div>
 
-      {/* Dialogs */}
-      <PostDetailsDialog
-        post={detailsPost as any}
-        onClose={() => setDetailsPost(null)}
-        media={detailsMedia}
-        mediaLoading={detailsMediaLoading}
-        accountsCache={accountsCache}
-        onRetrySinglePlatform={actions.handleRetrySinglePlatform}
-        retryingPostId={actions.retryingPostId}
-        onDeletePlatformPost={actions.handleDeletePlatformPost}
-      />
+      {/* Dialogs — mounted only while open, so none of their hooks or
+          realtime subscriptions run on a plain /history visit */}
+      {detailsPost && (
+        <PostDetailsDialog
+          post={detailsPost}
+          onClose={() => setDetailsPost(null)}
+          media={detailsMedia}
+          mediaLoading={detailsMediaLoading}
+          accountsCache={accountsCache}
+          onRetrySinglePlatform={actions.handleRetrySinglePlatform}
+          retryingPostId={actions.retryingPostId}
+          onDeletePlatformPost={actions.handleDeletePlatformPost}
+        />
+      )}
 
-      <DeletePostDialog
-        open={!!actions.deletePost}
-        onClose={() => actions.setDeletePost(null)}
-        onConfirm={actions.handleDeletePost}
-        isDeleting={actions.isDeleting}
-      />
+      {actions.deletePost && (
+        <DeletePostDialog
+          open
+          onClose={() => actions.setDeletePost(null)}
+          onConfirm={actions.handleDeletePost}
+          isDeleting={actions.isDeleting}
+        />
+      )}
 
-      <BulkDeleteDialog
-        open={actions.bulkDeleteDialogOpen}
-        onClose={() => actions.setBulkDeleteDialogOpen(false)}
-        onConfirm={() => actions.handleBulkDelete(posts as any)}
-        isDeleting={actions.isBulkDeleting}
-        count={actions.selectedPosts.size}
-      />
+      {actions.bulkDeleteDialogOpen && (
+        <BulkDeleteDialog
+          open
+          onClose={() => actions.setBulkDeleteDialogOpen(false)}
+          onConfirm={handleBulkDeleteSelected}
+          isDeleting={actions.isBulkDeleting}
+          count={actions.selectedPosts.size}
+        />
+      )}
 
-      <RetryAccountDialog
-        post={actions.retryDialogPost as any}
-        onClose={() => actions.setRetryDialogPost(null)}
-        selectedAccountIds={actions.retrySelectedAccountIds}
-        onToggleAccount={actions.toggleRetryAccountSelection}
-        onRetry={actions.handleRetryWithAccounts}
-        isLoading={actions.retryLoading}
-        accountsCache={accountsCache}
-      />
+      {actions.retryDialogPost && (
+        <RetryAccountDialog
+          post={actions.retryDialogPost}
+          onClose={() => actions.setRetryDialogPost(null)}
+          selectedAccountIds={actions.retrySelectedAccountIds}
+          onToggleAccount={actions.toggleRetryAccountSelection}
+          onRetry={actions.handleRetryWithAccounts}
+          isLoading={actions.retryLoading}
+          accountsCache={accountsCache}
+        />
+      )}
 
-      <RetryMediaDialog
-        post={actions.retryMediaDialogPost as any}
-        onClose={() => actions.setRetryMediaDialogPost(null)}
-        mediaFiles={actions.retryMediaFiles}
-        onMediaChange={actions.setRetryMediaFiles}
-        onRetry={actions.handleRetryWithNewMedia}
-        isUploading={actions.retryMediaUploading}
-      />
+      {actions.retryMediaDialogPost && (
+        <RetryMediaDialog
+          post={actions.retryMediaDialogPost}
+          onClose={() => actions.setRetryMediaDialogPost(null)}
+          mediaFiles={actions.retryMediaFiles}
+          onMediaChange={actions.setRetryMediaFiles}
+          onRetry={actions.handleRetryWithNewMedia}
+          isUploading={actions.retryMediaUploading}
+        />
+      )}
     </>
   );
 }

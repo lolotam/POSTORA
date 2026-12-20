@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 import {
   AreaChart,
   Area,
@@ -21,8 +23,9 @@ interface SuccessRateChartProps {
   overallSuccessRate: number;
 }
 
-export function SuccessRateChart({ data, overallSuccessRate }: SuccessRateChartProps) {
+export const SuccessRateChart = memo(function SuccessRateChart({ data, overallSuccessRate }: SuccessRateChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -70,10 +73,11 @@ export function SuccessRateChart({ data, overallSuccessRate }: SuccessRateChartP
               strokeWidth={2}
               fill="url(#successGradient)"
               connectNulls
+              isAnimationActive={!instantMotion}
             />
           </AreaChart>
         </ResponsiveContainer>
       </div>
     </Card>
   );
-}
+});

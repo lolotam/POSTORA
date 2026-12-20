@@ -1,11 +1,10 @@
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
 import { usePostsWithResults } from "@/hooks/usePosts";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
-import { bucketPostsByDay } from "@/lib/postDayBuckets";
-import { format, subDays, startOfDay, eachDayOfInterval } from "date-fns";
+import { computeAnalyticsSummary } from "@/lib/analyticsSummary";
 import {
   AnalyticsHeader,
   AnalyticsStatCards,
@@ -17,146 +16,93 @@ import {
   StatusDistributionChart,
   PostingActivityChart,
   ConnectedAccountsSummary,
+  DeferredChartSlot,
 } from "@/components/analytics";
 import { AlertCircle } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
+// Referentially stable query defaults: a fresh `= []` literal per render would
+// defeat every memoized dep fed from these queries on unrelated re-renders.
+// They reuse the queries' own data types.
+type AnalyticsPosts = NonNullable<ReturnType<typeof usePostsWithResults>["data"]>;
+const EMPTY_POSTS: AnalyticsPosts = [];
+type AnalyticsAccounts = NonNullable<ReturnType<typeof useSocialAccounts>["data"]>;
+const EMPTY_ACCOUNTS: AnalyticsAccounts = [];
+
+// `computeAnalyticsSummary` derives its rolling window from the Date it is
+// handed, so a page left mounted across midnight (or any long stretch) needs a
+// coarse clock anchor to hand it a fresh one — without recomputing on every
+// unrelated render.
+const ANALYTICS_WINDOW_REFRESH_MS = 60_000;
+
 export default function Analytics() {
   const { t } = useTranslation("analytics");
   const [timeRange, setTimeRange] = useState("7");
-  const { data: posts = [], error: postsError } = usePostsWithResults();
-  const { data: accounts = [], error: accountsError } = useSocialAccounts();
+  const [windowAnchor, setWindowAnchor] = useState<number>(() => Date.now());
+  const { data: posts = EMPTY_POSTS, error: postsError } = usePostsWithResults();
+  const { data: accounts = EMPTY_ACCOUNTS, error: accountsError } = useSocialAccounts();
 
-  // Calculate date range
-  const endDate = new Date();
-  const startDate = subDays(endDate, parseInt(timeRange));
-
-  // Filter posts by date range
-  const filteredPosts = posts.filter((post) => {
-    const postDate = new Date(post.created_at || "");
-    return postDate >= startDate && postDate <= endDate;
-  });
-
-  // Calculate stats
-  const totalPosts = filteredPosts.length;
-  const publishedPosts = filteredPosts.filter((p) => p.status === "completed").length;
-  const scheduledPosts = filteredPosts.filter((p) => (p.status === "pending" || p.status === "scheduled") && p.scheduled_at).length;
-  const failedPosts = filteredPosts.filter((p) => p.status === "failed").length;
-
-  // Calculate success rate
-  const processedPosts = filteredPosts.filter((p) => p.status === "completed" || p.status === "failed");
-  const successRate = processedPosts.length > 0
-    ? Math.round((publishedPosts / processedPosts.length) * 100)
-    : 0;
-
-  // Posts by platform
-  const platformStats = filteredPosts.reduce((acc, post) => {
-    post.platforms.forEach((platform) => {
-      acc[platform] = (acc[platform] || 0) + 1;
-    });
-    return acc;
-  }, {} as Record<string, number>);
-
-  const platformData = Object.entries(platformStats).map(([platform, count]) => ({
-    name: getPlatformName(platform as Platform),
-    platform,
-    value: count,
-  }));
-
-  // Posts over time with success rate
-  //
-  // Both day series below used to re-scan every post per day (twice), an
-  // O(days × posts) pass each render. One shared bucketing pass feeds both.
-  const dateInterval = eachDayOfInterval({ start: startDate, end: endDate });
-  const dayBuckets = bucketPostsByDay(filteredPosts, dateInterval);
-
-  const postsOverTime = dateInterval.map((date) => {
-    const dayPosts = dayBuckets.get(startOfDay(date).getTime()) ?? [];
-    const published = dayPosts.filter((p) => p.status === "completed").length;
-    const failed = dayPosts.filter((p) => p.status === "failed").length;
-    const dayTotal = published + failed;
-    return {
-      date: format(date, "MMM dd"),
-      posts: dayPosts.length,
-      published,
-      failed,
-      successRate: dayTotal > 0 ? Math.round((published / dayTotal) * 100) : null,
+  useEffect(() => {
+    const refreshWindow = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      setWindowAnchor((prev) => (now - prev >= ANALYTICS_WINDOW_REFRESH_MS ? now : prev));
     };
-  });
-
-  // Platform performance over time
-  const platformPerformanceOverTime = dateInterval.map((date) => {
-    const dayPosts = dayBuckets.get(startOfDay(date).getTime()) ?? [];
-
-    const platformCounts: Record<string, number> = {};
-    dayPosts.forEach((post) => {
-      post.platforms.forEach((platform) => {
-        platformCounts[platform] = (platformCounts[platform] || 0) + 1;
-      });
-    });
-
-    return {
-      date: format(date, "MMM dd"),
-      ...platformCounts,
+    const intervalId = window.setInterval(refreshWindow, ANALYTICS_WINDOW_REFRESH_MS);
+    document.addEventListener("visibilitychange", refreshWindow);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", refreshWindow);
     };
-  });
+  }, []);
 
-  // Get unique platforms for the chart
-  const uniquePlatforms = [...new Set(filteredPosts.flatMap((p) => p.platforms))];
+  // One pure pass over the posts feeds every chart. It reruns only when the
+  // data, the range or the rolling window anchor changes — not on unrelated
+  // re-renders.
+  const summary = useMemo(
+    () => computeAnalyticsSummary(posts, parseInt(timeRange, 10), new Date(windowAnchor)),
+    [posts, timeRange, windowAnchor],
+  );
 
-  // Success rate by platform
-  const platformSuccessRates = uniquePlatforms.map((platform) => {
-    const platformPosts = filteredPosts.filter((p) => p.platforms.includes(platform as Platform));
-    let successCount = 0;
-    let totalAttempts = 0;
+  const platformData = useMemo(
+    () =>
+      Object.entries(summary.platformCounts).map(([platform, count]) => ({
+        name: getPlatformName(platform as Platform),
+        platform,
+        value: count,
+      })),
+    [summary.platformCounts],
+  );
 
-    platformPosts.forEach((post) => {
-      const result = post.platformResults?.find((r) => r.platform === platform);
-      if (result) {
-        totalAttempts++;
-        if (result.status === "success") successCount++;
-      }
-    });
+  const platformSuccessRates = useMemo(
+    () =>
+      summary.platformSuccessRates.map((rate) => ({
+        ...rate,
+        name: getPlatformName(rate.platform as Platform),
+      })),
+    [summary.platformSuccessRates],
+  );
 
-    return {
-      platform,
-      name: getPlatformName(platform as Platform),
-      successRate: totalAttempts > 0 ? Math.round((successCount / totalAttempts) * 100) : 0,
-      total: totalAttempts,
-      successful: successCount,
-    };
-  });
+  const statusData = useMemo(
+    () =>
+      [
+        { id: "published", name: t("stats.published", "Published"), value: summary.publishedPosts, color: "hsl(142, 76%, 36%)" },
+        { id: "scheduled", name: t("stats.scheduled", "Scheduled"), value: summary.scheduledPosts, color: "hsl(199, 89%, 48%)" },
+        { id: "failed", name: t("common:status.failed", "Failed"), value: summary.failedPosts, color: "hsl(0, 72%, 51%)" },
+        {
+          id: "pending",
+          name: t("common:status.pending", "Pending"),
+          value: summary.pendingPosts,
+          color: "hsl(215, 20%, 55%)",
+        },
+      ].filter((s) => s.value > 0),
+    [t, summary.publishedPosts, summary.scheduledPosts, summary.failedPosts, summary.pendingPosts],
+  );
 
-  // Status distribution
-  const statusData = [
-    { id: "published", name: t("stats.published", "Published"), value: publishedPosts, color: "hsl(142, 76%, 36%)" },
-    { id: "scheduled", name: t("stats.scheduled", "Scheduled"), value: scheduledPosts, color: "hsl(199, 89%, 48%)" },
-    { id: "failed", name: t("common:status.failed", "Failed"), value: failedPosts, color: "hsl(0, 72%, 51%)" },
-    {
-      id: "pending",
-      name: t("common:status.pending", "Pending"),
-      value: totalPosts - publishedPosts - scheduledPosts - failedPosts,
-      color: "hsl(215, 20%, 55%)",
-    },
-  ].filter((s) => s.value > 0);
-
-  // Best posting times (hour of day)
-  const hourStats = filteredPosts.reduce((acc, post) => {
-    if (post.posted_at || post.scheduled_at) {
-      const hour = new Date(post.posted_at || post.scheduled_at || "").getHours();
-      acc[hour] = (acc[hour] || 0) + 1;
-    }
-    return acc;
-  }, {} as Record<number, number>);
-
-  const hourData = Array.from({ length: 24 }, (_, hour) => ({
-    hour: `${hour.toString().padStart(2, "0")}:00`,
-    posts: hourStats[hour] || 0,
-  }));
-
-  const getPostCountForPlatform = (platform: string) => {
-    return filteredPosts.filter((p) => p.platforms.includes(platform as Platform)).length;
-  };
+  const getPostCountForPlatform = useCallback(
+    (platform: string) => summary.platformCounts[platform] ?? 0,
+    [summary.platformCounts],
+  );
 
   return (
     <>
@@ -175,31 +121,41 @@ export default function Analytics() {
         )}
 
         <AnalyticsStatCards
-          totalPosts={totalPosts}
-          publishedPosts={publishedPosts}
-          scheduledPosts={scheduledPosts}
-          failedPosts={failedPosts}
+          totalPosts={summary.totalPosts}
+          publishedPosts={summary.publishedPosts}
+          scheduledPosts={summary.scheduledPosts}
+          failedPosts={summary.failedPosts}
         />
 
-        {/* Charts Row */}
+        {/* Charts Row 1 — eager, above the fold */}
         <div className="grid lg:grid-cols-2 gap-6">
-          <PostsOverTimeChart data={postsOverTime} />
+          <PostsOverTimeChart data={summary.postsOverTime} />
           <PlatformPieChart data={platformData} />
         </div>
 
         {/* Success Rate Over Time & Platform Performance */}
         <div className="grid lg:grid-cols-2 gap-6">
-          <SuccessRateChart data={postsOverTime} overallSuccessRate={successRate} />
-          <PlatformPerformanceChart data={platformPerformanceOverTime} platforms={uniquePlatforms} />
+          <DeferredChartSlot staggerIndex={1} title={t("charts.successOverTime", "Success Rate Over Time")}>
+            <SuccessRateChart data={summary.postsOverTime} overallSuccessRate={summary.successRate} />
+          </DeferredChartSlot>
+          <DeferredChartSlot staggerIndex={2} title={t("charts.platformOverTime", "Posts by Platform Over Time")}>
+            <PlatformPerformanceChart data={summary.platformPerformanceOverTime} platforms={summary.uniquePlatforms} />
+          </DeferredChartSlot>
         </div>
 
         {/* Platform Success Rates */}
-        <PlatformSuccessChart data={platformSuccessRates} />
+        <DeferredChartSlot staggerIndex={3} title={t("charts.successByPlatform", "Success Rate by Platform")}>
+          <PlatformSuccessChart data={platformSuccessRates} />
+        </DeferredChartSlot>
 
         {/* Status & Hour Distribution */}
         <div className="grid lg:grid-cols-2 gap-6">
-          <StatusDistributionChart data={statusData} />
-          <PostingActivityChart data={hourData} />
+          <DeferredChartSlot staggerIndex={4} title={t("charts.statusDistribution", "Status Distribution")}>
+            <StatusDistributionChart data={statusData} />
+          </DeferredChartSlot>
+          <DeferredChartSlot staggerIndex={5} title={t("charts.postsByHour", "Posting Activity by Hour")}>
+            <PostingActivityChart data={summary.hourData} />
+          </DeferredChartSlot>
         </div>
 
         {/* Connected Accounts Summary */}

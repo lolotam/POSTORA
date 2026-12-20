@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -178,7 +179,7 @@ function postTypeBadgeClass(type: string): string {
   }
 }
 
-export function HistoryTable({
+export const HistoryTable = memo(function HistoryTable({
   posts,
   selectedPosts,
   retryingPostId,
@@ -209,17 +210,18 @@ export function HistoryTable({
   };
 
   return (
-    <div className="relative rounded-lg border border-border overflow-hidden">
-      {/* Subtle refetching overlay */}
-      {isRefetching && (
-        <div className="absolute inset-0 bg-background z-10 flex items-center justify-center pointer-events-none">
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-background/90 rounded-full border border-border shadow-sm">
-            <Loader2 className="w-4 h-4 animate-spin text-primary" />
-            <span className="text-xs text-muted-foreground">{t("table.updating", "Updating...")}</span>
+    <TooltipProvider>
+      <div className="relative rounded-lg border border-border overflow-hidden">
+        {/* Subtle refetching overlay */}
+        {isRefetching && (
+          <div className="absolute inset-0 bg-background z-10 flex items-center justify-center pointer-events-none">
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-background/90 rounded-full border border-border shadow-sm">
+              <Loader2 className="w-4 h-4 animate-spin text-primary" />
+              <span className="text-xs text-muted-foreground">{t("table.updating", "Updating...")}</span>
+            </div>
           </div>
-        </div>
-      )}
-      <Table>
+        )}
+        <Table>
         <TableHeader>
           <TableRow className="bg-muted/50 hover:bg-muted/50">
             <TableHead className="w-12">
@@ -283,25 +285,7 @@ export function HistoryTable({
                 });
               }
               return acc;
-            }, [] as Array<{ id: string; username: string | null; avatarUrl: string | null; profileName: string | null; platform: string }>) || [];
-
-            // Get unique profile names
-            const uniqueProfileNames = [...new Set(uniqueAccounts.map(a => a.profileName).filter(Boolean))];
-
-            // Get first successful post link
-            const successfulResult = post.platformResults?.find((r) => r.status === "success");
-            const accountInfo = successfulResult?.social_account_id
-              ? accountsCache[successfulResult.social_account_id]
-              : null;
-            const postUrl = successfulResult
-              ? buildPostUrl(
-                  successfulResult.platform,
-                  successfulResult.platform_post_id,
-                  successfulResult.platform_post_url,
-                  accountInfo?.username,
-                  accountInfo?.tiktokUsername
-                )
-              : null;
+              }, [] as Array<{ id: string; username: string | null; avatarUrl: string | null; profileName: string | null; platform: string }>) || [];
 
             return (
               <TableRow
@@ -335,28 +319,26 @@ export function HistoryTable({
                   {uniqueAccounts.length > 0 ? (
                     <div className="flex items-center gap-1.5">
                       {uniqueAccounts.slice(0, 2).map((account) => (
-                        <TooltipProvider key={account.id}>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <div className="flex items-center gap-1.5">
-                                {account.avatarUrl ? (
-                                  <img
-                                    src={account.avatarUrl}
-                                    alt={account.username || "Account"}
-                                    className="w-5 h-5 rounded-full object-cover border border-border"
-                                  />
-                                ) : (
-                                  <div className="w-5 h-5 rounded-full bg-muted flex items-center justify-center">
-                                    <PlatformIcon platform={account.platform as Platform} size="xs" />
-                                  </div>
-                                )}
-                              </div>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              <p className="text-xs">{account.username || t("table.unknownAccount", "Unknown account")}</p>
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
+                        <Tooltip key={account.id}>
+                          <TooltipTrigger asChild>
+                            <div className="flex items-center gap-1.5">
+                              {account.avatarUrl ? (
+                                <img
+                                  src={account.avatarUrl}
+                                  alt={account.username || "Account"}
+                                  className="w-5 h-5 rounded-full object-cover border border-border"
+                                />
+                              ) : (
+                                <div className="w-5 h-5 rounded-full bg-muted flex items-center justify-center">
+                                  <PlatformIcon platform={account.platform as Platform} size="xs" />
+                                </div>
+                              )}
+                            </div>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            <p className="text-xs">{account.username || t("table.unknownAccount", "Unknown account")}</p>
+                          </TooltipContent>
+                        </Tooltip>
                       ))}
                       {uniqueAccounts.length > 2 && (
                         <span className="text-xs text-muted-foreground">+{uniqueAccounts.length - 2}</span>
@@ -395,20 +377,18 @@ export function HistoryTable({
                   })()}
                 </TableCell>
                 <TableCell className="max-w-[200px]">
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <p className="text-sm truncate cursor-help">
-                          {post.caption || <span className="text-muted-foreground italic">{t("common:noCaption", "No caption")}</span>}
-                        </p>
-                      </TooltipTrigger>
-                      {post.caption && post.caption.length > 30 && (
-                        <TooltipContent className="max-w-xs">
-                          <p className="text-sm">{post.caption.slice(0, 100)}...</p>
-                        </TooltipContent>
-                      )}
-                    </Tooltip>
-                  </TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <p className="text-sm truncate cursor-help">
+                        {post.caption || <span className="text-muted-foreground italic">{t("common:noCaption", "No caption")}</span>}
+                      </p>
+                    </TooltipTrigger>
+                    {post.caption && post.caption.length > 30 && (
+                      <TooltipContent className="max-w-xs">
+                        <p className="text-sm">{post.caption.slice(0, 100)}...</p>
+                      </TooltipContent>
+                    )}
+                  </Tooltip>
                 </TableCell>
                 <TableCell>
                   <span
@@ -459,21 +439,19 @@ export function HistoryTable({
                           );
                         } else if (result.status === "failed") {
                           return (
-                            <TooltipProvider key={result.id}>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span className="flex items-center gap-1 text-xs text-destructive cursor-help">
-                                    <PlatformIcon platform={result.platform as Platform} size="xs" />
-                                    <span className="truncate max-w-[100px]">
-                                      {result.error_message?.slice(0, 20) || t("common:status.failed", "Failed")}
-                                    </span>
+                            <Tooltip key={result.id}>
+                              <TooltipTrigger asChild>
+                                <span className="flex items-center gap-1 text-xs text-destructive cursor-help">
+                                  <PlatformIcon platform={result.platform as Platform} size="xs" />
+                                  <span className="truncate max-w-[100px]">
+                                    {result.error_message?.slice(0, 20) || t("common:status.failed", "Failed")}
                                   </span>
-                                </TooltipTrigger>
-                                <TooltipContent className="max-w-xs">
-                                  <p>{result.error_message || t("table.postingFailed", "Posting failed")}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent className="max-w-xs">
+                                <p>{result.error_message || t("table.postingFailed", "Posting failed")}</p>
+                              </TooltipContent>
+                            </Tooltip>
                           );
                         } else if (result.status === "pending" || result.status === "pending_inbox") {
                           return (
@@ -562,6 +540,7 @@ export function HistoryTable({
           })}
         </TableBody>
       </Table>
-    </div>
+      </div>
+    </TooltipProvider>
   );
-}
+});

@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
+import { useShellInstantMotion } from "@/components/fx/shellMotion";
 import {
   PieChart,
   Pie,
@@ -20,8 +22,9 @@ interface PlatformPieChartProps {
   data: PlatformData[];
 }
 
-export function PlatformPieChart({ data }: PlatformPieChartProps) {
+export const PlatformPieChart = memo(function PlatformPieChart({ data }: PlatformPieChartProps) {
   const { t } = useTranslation("analytics");
+  const instantMotion = useShellInstantMotion();
   return (
     <Card className="p-6 bg-card/50 border-border">
       <div className="flex items-center gap-2 mb-6">
@@ -43,6 +46,7 @@ export function PlatformPieChart({ data }: PlatformPieChartProps) {
                 label={({ name, percent }) =>
                   `${name} ${(percent * 100).toFixed(0)}%`
                 }
+                isAnimationActive={!instantMotion}
               >
                 {data.map((entry, index) => (
                   <Cell
@@ -68,4 +72,4 @@ export function PlatformPieChart({ data }: PlatformPieChartProps) {
       </div>
     </Card>
   );
-}
+});

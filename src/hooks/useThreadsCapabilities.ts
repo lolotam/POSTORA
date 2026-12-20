@@ -56,13 +56,16 @@ function tri(val: unknown): boolean | null {
  * Read Threads capability flags for the current user.
  * If `accountId` is provided, reads that specific account's caps.
  * Otherwise falls back to the most-recently-connected active Threads account.
+ *
+ * Pass `options.enabled: false` while the consumer is hidden (e.g. a closed
+ * dialog) to keep the `social_accounts` query from firing at all.
  */
-export function useThreadsCapabilities(accountId?: string) {
+export function useThreadsCapabilities(accountId?: string, options?: { enabled?: boolean }) {
   const { user } = useAuth();
 
   return useQuery({
     queryKey: ["threads-capabilities", user?.id, accountId ?? "latest"],
-    enabled: !!user?.id,
+    enabled: (options?.enabled ?? true) && !!user?.id,
     queryFn: async (): Promise<ThreadsCapabilities> => {
       let query = supabase
         .from("social_accounts")

@@ -113,7 +113,7 @@ export function PostDetailsDialog({
   const { toast } = useToast();
   const navigate = useNavigate();
   const { flags } = useFeatureFlags();
-  const { data: threadsCaps } = useThreadsCapabilities();
+  const { data: threadsCaps } = useThreadsCapabilities(undefined, { enabled: !!post });
   const canDeleteThreadsPosts = threadsCaps?.canDeleteThreadsPosts ?? null;
   const [downloading, setDownloading] = useState(false);
   const [retryingPlatformId, setRetryingPlatformId] = useState<string | null>(null);

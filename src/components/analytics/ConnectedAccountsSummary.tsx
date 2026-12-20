@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card } from "@/components/ui/card";
 import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
@@ -14,7 +15,7 @@ interface ConnectedAccountsSummaryProps {
   getPostCountForPlatform: (platform: string) => number;
 }
 
-export function ConnectedAccountsSummary({
+export const ConnectedAccountsSummary = memo(function ConnectedAccountsSummary({
   accounts,
   getPostCountForPlatform,
 }: ConnectedAccountsSummaryProps) {
@@ -50,4 +51,4 @@ export function ConnectedAccountsSummary({
       </div>
     </Card>
   );
-}
+});
