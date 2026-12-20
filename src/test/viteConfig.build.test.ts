@@ -2,6 +2,7 @@
 // The config module pulls in vite/esbuild, whose runtime checks only hold in
 // a plain node environment — this file needs no DOM.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "vite";
 import type { HtmlTagDescriptor } from "vite";
 import viteConfig, { appVersionPlugin, resolveAppVersion, resolveCommitSha } from "../../vite.config";
 
@@ -90,5 +91,43 @@ describe("appVersionPlugin", () => {
     expect(transform("<html><head><title>Postora</title></head><body></body></html>")).toEqual([
       { tag: "meta", attrs: { name: "app-version", content: "v9.9.9" }, injectTo: "head" },
     ]);
+  });
+});
+
+// Regression: a programmatic Vite server started with `configFile: false`
+// (e2e/fixtures/instagramReleaseLifecycle.ts does exactly this) never applies
+// vite.config.ts's `define` block, so appVersion.ts used to hit a boot-time
+// `ReferenceError: __APP_VERSION__ is not defined` in the canonical
+// Instagram-auth CI job. The typeof guards in getAppBuildInfo must keep the
+// module loadable — with dev/null fallbacks — in a truly define-less runtime.
+describe("getAppBuildInfo without vite.config.ts defines", () => {
+  it("loads and falls back to dev build info on a define-less Vite server", async () => {
+    // Vitest 4 injects the config's `define` block onto the worker's globalThis
+    // (observed here as version "test", commit <HEAD>, a timestamp), which would
+    // satisfy the module's bare identifiers and mask the regression. Delete those
+    // globals for the duration so the module below runs raw, exactly as the
+    // fixture's configFile:false server serves it to the browser.
+    type DefineGlobals = Partial<Record<"__APP_VERSION__" | "__APP_COMMIT__" | "__APP_BUILT_AT__", unknown>>;
+    const defineGlobals = ["__APP_VERSION__", "__APP_COMMIT__", "__APP_BUILT_AT__"] as const;
+    const injected = defineGlobals
+      .filter((key) => Object.prototype.hasOwnProperty.call(globalThis, key))
+      .map((key) => ({ key, value: (globalThis as unknown as DefineGlobals)[key] }));
+
+    for (const { key } of injected) delete (globalThis as unknown as DefineGlobals)[key];
+
+    let server: Awaited<ReturnType<typeof createServer>> | null = null;
+    try {
+      server = await createServer({
+        configFile: false,
+        envFile: false,
+        server: { middlewareMode: true },
+        appType: "custom",
+      });
+      const { getAppBuildInfo } = (await server.ssrLoadModule("/src/lib/appVersion.ts")) as typeof import("../lib/appVersion");
+      expect(getAppBuildInfo()).toEqual({ version: "dev", commit: null, builtAt: null });
+    } finally {
+      if (server) await server.close();
+      for (const { key, value } of injected) (globalThis as unknown as DefineGlobals)[key] = value;
+    }
   });
 });

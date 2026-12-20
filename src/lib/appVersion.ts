@@ -4,12 +4,18 @@ export interface AppBuildInfo {
   builtAt: string | null;
 }
 
-/** The build info baked into this bundle by vite.config.ts's `define`. */
+/**
+ * The build info baked into this bundle by vite.config.ts's `define`.
+ * Programmatic Vite servers run with `configFile: false` (e.g.
+ * e2e/fixtures/instagramReleaseLifecycle.ts) skip those defines, so `typeof`
+ * guards prevent a boot-time ReferenceError and fall back to "dev" (keeping
+ * `installVersionUpdateChecker` inert).
+ */
 export function getAppBuildInfo(): AppBuildInfo {
   return {
-    version: __APP_VERSION__,
-    commit: __APP_COMMIT__,
-    builtAt: __APP_BUILT_AT__,
+    version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "dev",
+    commit: typeof __APP_COMMIT__ !== "undefined" ? __APP_COMMIT__ : null,
+    builtAt: typeof __APP_BUILT_AT__ !== "undefined" ? __APP_BUILT_AT__ : null,
   };
 }
 
