@@ -21,11 +21,19 @@ import {
 import { AlertCircle } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
+// Referentially stable query defaults: a fresh `= []` literal per render would
+// defeat every memoized dep fed from these queries on unrelated re-renders.
+// They reuse the queries' own data types.
+type AnalyticsPosts = NonNullable<ReturnType<typeof usePostsWithResults>["data"]>;
+const EMPTY_POSTS: AnalyticsPosts = [];
+type AnalyticsAccounts = NonNullable<ReturnType<typeof useSocialAccounts>["data"]>;
+const EMPTY_ACCOUNTS: AnalyticsAccounts = [];
+
 export default function Analytics() {
   const { t } = useTranslation("analytics");
   const [timeRange, setTimeRange] = useState("7");
-  const { data: posts = [], error: postsError } = usePostsWithResults();
-  const { data: accounts = [], error: accountsError } = useSocialAccounts();
+  const { data: posts = EMPTY_POSTS, error: postsError } = usePostsWithResults();
+  const { data: accounts = EMPTY_ACCOUNTS, error: accountsError } = useSocialAccounts();
 
   // One pure pass over the posts feeds every chart. It reruns only when the
   // data or the range changes — not on unrelated re-renders.

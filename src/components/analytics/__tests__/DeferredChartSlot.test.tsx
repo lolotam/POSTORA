@@ -62,6 +62,8 @@ function setWindowIntersectionObserver(value: unknown): void {
   (window as unknown as { IntersectionObserver: unknown }).IntersectionObserver = value;
 }
 
+const originalIntersectionObserver = window.IntersectionObserver;
+
 describe("DeferredChartSlot", () => {
   beforeEach(() => {
     FakeIntersectionObserver.instances = [];
@@ -70,7 +72,8 @@ describe("DeferredChartSlot", () => {
   });
 
   afterEach(() => {
-    setWindowIntersectionObserver(undefined);
+    setWindowIntersectionObserver(originalIntersectionObserver);
+    vi.unstubAllGlobals();
     rafQueue = [];
   });
 

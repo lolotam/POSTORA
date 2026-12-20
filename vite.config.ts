@@ -11,7 +11,12 @@ interface AppBuildInfo {
   builtAt: string;
 }
 
-function resolveCommitSha(buildEnv: Record<string, string>): string | null {
+// Versions end up in an HTML attribute (meta tag) and a JSON manifest, so a
+// hand-supplied VITE_APP_VERSION or commit sha must stay markup-free and
+// attribute-safe.
+const SAFE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+export function resolveCommitSha(buildEnv: Record<string, string>): string | null {
   const fromEnv =
     buildEnv.VITE_APP_COMMIT ||
     process.env.VITE_APP_COMMIT ||
@@ -20,27 +25,24 @@ function resolveCommitSha(buildEnv: Record<string, string>): string | null {
     process.env.DOKPLOY_COMMIT_SHA ||
     process.env.COMMIT_SHA ||
     "";
-  const trimmed = fromEnv.trim();
-  if (trimmed) return trimmed.slice(0, 8);
+  const trimmed = fromEnv.trim().slice(0, 8);
+  if (trimmed && SAFE_VERSION_PATTERN.test(trimmed)) return trimmed;
   // Docker builds run without git and without the .git directory, so the
   // fallback is best-effort and must never fail the build.
   try {
-    return execSync("git rev-parse --short=8 HEAD", {
+    const fromGit = execSync("git rev-parse --short=8 HEAD", {
       stdio: ["ignore", "pipe", "ignore"],
     })
       .toString()
       .trim()
       .slice(0, 8);
+    return fromGit && SAFE_VERSION_PATTERN.test(fromGit) ? fromGit : null;
   } catch {
     return null;
   }
 }
 
-// Versions end up in an HTML attribute (meta tag) and a JSON manifest, so a
-// hand-supplied VITE_APP_VERSION must stay markup-free and attribute-safe.
-const SAFE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-
-function resolveAppVersion(
+export function resolveAppVersion(
   mode: string,
   buildEnv: Record<string, string>,
   commit: string | null,
@@ -54,25 +56,28 @@ function resolveAppVersion(
   return commit ? `${commit}-${buildEpochMs}` : `build-${buildEpochMs}`;
 }
 
-function resolveAppBuildInfo(mode: string, buildEnv: Record<string, string>): AppBuildInfo {
+export function resolveAppBuildInfo(mode: string, buildEnv: Record<string, string>): AppBuildInfo {
   const commit = resolveCommitSha(buildEnv);
   const buildEpochMs = Date.now();
   return {
     version: resolveAppVersion(mode, buildEnv, commit, buildEpochMs),
     commit,
-    builtAt: new Date().toISOString(),
+    builtAt: new Date(buildEpochMs).toISOString(),
   };
 }
 
-function appVersionPlugin(appBuildInfo: AppBuildInfo): Plugin {
+export function appVersionPlugin(appBuildInfo: AppBuildInfo): Plugin {
   return {
     name: "postora-app-version",
     apply: "build",
-    transformIndexHtml(html) {
-      return html.replace(
-        /<\/head>/i,
-        `    <meta name="app-version" content="${appBuildInfo.version}" />\n  </head>`,
-      );
+    transformIndexHtml() {
+      return [
+        {
+          tag: "meta",
+          attrs: { name: "app-version", content: appBuildInfo.version },
+          injectTo: "head",
+        },
+      ];
     },
     generateBundle() {
       this.emitFile({
@@ -98,6 +103,10 @@ export default defineConfig(({ mode }) => {
   const appBuildInfo = resolveAppBuildInfo(mode, buildEnv);
 
   return {
+  server: {
+    host: "::",
+    port: 8080,
+  },
   define: {
     __APP_VERSION__: JSON.stringify(appBuildInfo.version),
     __APP_COMMIT__: JSON.stringify(appBuildInfo.commit),

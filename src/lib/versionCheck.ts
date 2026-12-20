@@ -1,12 +1,10 @@
 import { getCurrentAppVersion, parseVersionManifest } from "@/lib/appVersion";
 import { promptForNewVersion } from "@/lib/staleChunk";
 
-export type VersionCheckStatus = "current" | "update-available" | "unavailable";
-
-export interface VersionCheckResult {
-  status: VersionCheckStatus;
-  remoteVersion: string | null;
-}
+export type VersionCheckResult =
+  | { status: "current"; remoteVersion: string }
+  | { status: "update-available"; remoteVersion: string }
+  | { status: "unavailable"; remoteVersion: null };
 
 export interface CheckForAppUpdateOptions {
   currentVersion: string;
@@ -133,17 +131,21 @@ export function installVersionUpdateChecker(
     if (result.status === "update-available") {
       // One prompt, then stop: a stale tab is told once, not nagged.
       dispose();
-      onUpdateAvailable(result.remoteVersion as string);
+      onUpdateAvailable(result.remoteVersion);
     }
   };
 
+  const isOnline = () => (navigatorOverride ? navigatorOverride.onLine : window.navigator.onLine);
+
+  // Returning to a visible but offline tab must skip the probe without
+  // burning the cooldown `lastCheckAt`, so the first check after the
+  // connection returns fires immediately.
   const handleVisibilityChange = () => {
-    if (document.visibilityState === "visible") void runCheck();
+    if (document.visibilityState === "visible" && isOnline()) void runCheck();
   };
 
   const intervalId = setInterval(() => {
-    const online = navigatorOverride ? navigatorOverride.onLine : window.navigator.onLine;
-    if (document.visibilityState === "visible" && online) void runCheck();
+    if (document.visibilityState === "visible" && isOnline()) void runCheck();
   }, checkIntervalMs);
 
   document.addEventListener("visibilitychange", handleVisibilityChange);

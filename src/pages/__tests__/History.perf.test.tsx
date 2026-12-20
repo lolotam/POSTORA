@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
 import type { PlatformPost, Post } from "@/hooks/usePosts";
+import { useThreadsCapabilities } from "@/hooks/useThreadsCapabilities";
 import History from "@/pages/History";
 import { HistoryTable } from "@/components/history";
 import { PostDetailsDialog } from "@/components/history/dialogs/PostDetailsDialog";
@@ -33,11 +34,6 @@ vi.mock("@/hooks/use-toast", () => ({
 // must keep it off the mount path entirely.
 vi.mock("@/hooks/useFeatureFlags", () => ({
   useFeatureFlags: () => ({ flags: {} }),
-}));
-
-const useThreadsCapabilitiesMock = vi.hoisted(() => vi.fn(() => ({ data: null, isLoading: false })));
-vi.mock("@/hooks/useThreadsCapabilities", () => ({
-  useThreadsCapabilities: useThreadsCapabilitiesMock,
 }));
 
 const noop = () => {};
@@ -98,8 +94,10 @@ vi.mock("@/components/ui/tooltip", async (importOriginal) => {
 
 interface FakeBuilder {
   table: string;
+  eqCalls: Array<[string, unknown]>;
   inCalls: Array<[string, unknown]>;
   then: (resolve: (value: unknown) => void, reject?: (error: unknown) => void) => Promise<unknown>;
+  maybeSingle: () => Promise<SupabaseResult>;
 }
 
 type SupabaseResult = { data: unknown; error: unknown };
@@ -148,10 +146,34 @@ const ACCOUNT_ROWS = [
 
 const POSTS_RESULT: SupabaseResult = { data: [POST_ROW], error: null };
 
+// A realistic connected-Threads row, so useThreadsCapabilities' capability
+// mapping is exercised through the mocked supabase boundary, not a hook mock.
+const THREADS_ACCOUNT_ROW = {
+  platform_username: "waleed.threads",
+  account_metadata: {
+    capabilities: { canPublish: true, canViewInsights: false, canDeleteThreadsPosts: true },
+    granted_scopes: ["threads_basic", "threads_delete"],
+    capability_probed_at: "2026-12-20T00:00:00.000Z",
+  },
+};
+
+let fromCalls: FakeBuilder[] = [];
+
+/** Every `social_accounts` query that filters on platform = "threads". */
+function threadsCapabilityQueries(): FakeBuilder[] {
+  return fromCalls.filter(
+    (builder) =>
+      builder.table === "social_accounts" &&
+      builder.eqCalls.some(([column, value]) => column === "platform" && value === "threads"),
+  );
+}
+
 function installSupabaseMock(): void {
+  fromCalls = [];
   (supabase.from as Mock).mockImplementation((table: string) => {
     const builder: FakeBuilder = {
       table,
+      eqCalls: [],
       inCalls: [],
       then: (resolve, reject) => {
         if (table === "posts") {
@@ -169,16 +191,26 @@ function installSupabaseMock(): void {
         }
         return Promise.resolve({ data: [], error: null }).then(resolve, reject);
       },
+      maybeSingle: () => {
+        return Promise.resolve({
+          data: table === "social_accounts" ? THREADS_ACCOUNT_ROW : null,
+          error: null,
+        });
+      },
     };
     const returnThis = () => builder;
     (builder as unknown as { select: Mock }).select = vi.fn(returnThis);
-    (builder as unknown as { eq: Mock }).eq = vi.fn(returnThis);
+    (builder as unknown as { eq: Mock }).eq = vi.fn((column: string, value: unknown) => {
+      builder.eqCalls.push([column, value]);
+      return builder;
+    });
     (builder as unknown as { order: Mock }).order = vi.fn(returnThis);
     (builder as unknown as { limit: Mock }).limit = vi.fn(returnThis);
     (builder as unknown as { in: Mock }).in = vi.fn((column: string, value: unknown) => {
       builder.inCalls.push([column, value]);
       return builder;
     });
+    fromCalls.push(builder);
     return builder;
   });
 }
@@ -211,20 +243,22 @@ describe("History page runtime performance", () => {
 
     expect(await screen.findByTestId("post-row")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(useThreadsCapabilitiesMock).not.toHaveBeenCalled();
+    expect(threadsCapabilityQueries()).toHaveLength(0);
   });
 
   it("mounts the details dialog on demand and enables the threads capabilities query only then", async () => {
     renderPage();
     await screen.findByTestId("post-row");
-    expect(useThreadsCapabilitiesMock).not.toHaveBeenCalled();
+    expect(threadsCapabilityQueries()).toHaveLength(0);
 
     await openPostMenu();
     fireEvent.click(screen.getByTestId("post-menu-view-details"));
 
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toBeInTheDocument();
-    expect(useThreadsCapabilitiesMock).toHaveBeenCalledWith(undefined, { enabled: true });
+    await waitFor(() => expect(threadsCapabilityQueries()).toHaveLength(1));
+    const [builder] = threadsCapabilityQueries();
+    expect(builder.eqCalls).toEqual(expect.arrayContaining([["platform", "threads"]]));
   });
 
   it("lazy-loads MediaOperationsHistory only after switching to the media tab", async () => {
@@ -308,7 +342,7 @@ describe("History page runtime performance", () => {
     expect(onToggleSelection).toHaveBeenCalledWith("p1");
   });
 
-  it("passes enabled: false to useThreadsCapabilities while the details dialog has no post", () => {
+  it("keeps the threads capabilities query off while the details dialog has no post", () => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter>
@@ -317,7 +351,30 @@ describe("History page runtime performance", () => {
       </QueryClientProvider>,
     );
 
-    expect(useThreadsCapabilitiesMock).toHaveBeenCalledWith(undefined, { enabled: false });
+    expect(threadsCapabilityQueries()).toHaveLength(0);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("useThreadsCapabilities queries social_accounts for threads by default and maps the probe", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useThreadsCapabilities(), {
+      wrapper: ({ children }: { children?: React.ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    const [builder] = threadsCapabilityQueries();
+    expect(builder).toBeDefined();
+    expect(builder.table).toBe("social_accounts");
+    expect(builder.eqCalls).toEqual(expect.arrayContaining([["platform", "threads"]]));
+    expect(result.current.data).toMatchObject({
+      connected: true,
+      username: "waleed.threads",
+      canPublish: true,
+      canViewInsights: false,
+      canDeleteThreadsPosts: true,
+    });
   });
 });

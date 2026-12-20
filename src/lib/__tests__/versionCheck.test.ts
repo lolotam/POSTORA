@@ -33,6 +33,7 @@ describe("parseVersionManifest", () => {
     ["a number", 42],
     ["an array", ["version"]],
     ["an object with an empty version", { version: "" }],
+    ["an object with a whitespace-only version", { version: "   " }],
     ["an object with a non-string version", { version: 7 }],
     ["an HTML document as the version", { version: "<!DOCTYPE html>" }],
   ])("rejects %s", (_name, payload) => {
@@ -187,16 +188,35 @@ describe("installVersionUpdateChecker", () => {
   });
 
   it("does not start a second probe while one is in flight", async () => {
-    fetchMock.mockImplementation(
-      () => new Promise(() => {}) as unknown as Response,
+    // The throttle is disabled (minCheckIntervalMs: 0) so the second
+    // visibility event is only held back by the in-flight guard — the old
+    // version ran both dispatches inside the 5-minute throttle and never
+    // exercised `inFlight` at all.
+    let releaseFirstFetch: ((response: Response) => void) | null = null;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseFirstFetch = resolve;
+        }),
     );
-    const checker = installVersionUpdateChecker({ enabled: true, currentVersion: "v1" });
+    const checker = installVersionUpdateChecker({
+      enabled: true,
+      currentVersion: "v1",
+      minCheckIntervalMs: 0,
+    });
 
     dispatchVisibility();
     await settle();
     dispatchVisibility();
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    releaseFirstFetch!(jsonResponse({ version: "v1" }));
+    await settle();
+
+    dispatchVisibility();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     checker.dispose();
   });
@@ -233,6 +253,28 @@ describe("installVersionUpdateChecker", () => {
 
     navigatorState.onLine = true;
     await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    checker.dispose();
+  });
+
+  it("skips visibility probes while offline and probes immediately once back online", async () => {
+    const navigatorState = { onLine: false };
+    const checker = installVersionUpdateChecker({
+      enabled: true,
+      currentVersion: "v1",
+      navigator: navigatorState,
+    });
+
+    // Offline: the visibility probe is skipped without burning the 5-minute
+    // cooldown, so going back online must not wait for it.
+    dispatchVisibility();
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    navigatorState.onLine = true;
+    dispatchVisibility();
+    await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     checker.dispose();

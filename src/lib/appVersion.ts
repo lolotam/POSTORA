@@ -28,7 +28,7 @@ export function parseVersionManifest(payload: unknown): AppBuildInfo | null {
   const record = payload as Record<string, unknown>;
 
   const version = record.version;
-  if (typeof version !== "string" || version.length === 0) return null;
+  if (typeof version !== "string" || version.trim().length === 0) return null;
   if (version.includes("<") || version.includes(">")) return null;
 
   const commit = typeof record.commit === "string" && record.commit.length > 0 ? record.commit : null;

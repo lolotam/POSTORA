@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { usePostQuotaMessages } from "@/features/post-quota";
-import { useState, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { buildPostoraFileName } from "@/lib/postoraFileName";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
@@ -29,6 +29,18 @@ export function isInvalidMediaRetryError(error: unknown): error is InvalidMediaR
 }
 
 /**
+ * Pure TikTok media-error policy, hoisted to module scope so the hook can hand
+ * out one stable reference that survives re-renders (React.memo deps).
+ */
+const isTikTokMediaError = (post: PostWithResults) =>
+  post.platformResults?.some(
+    (r) => r.status === "failed" && r.platform === "tiktok" && r.error_message &&
+      (r.error_message.includes("picture_size_check_failed") || r.error_message.includes("video dimensions") || r.error_message.includes("resolution"))
+  ) || post.platformResults?.some(
+    (r) => r.status === "failed" && /Post media is unavailable|Only photo or video can be accepted as media type/i.test(r.error_message || "")
+  );
+
+/**
  * Removes uploaded objects from storage and reports whether the removal was
  * confirmed. A caller that does not get a confirmation must keep the library
  * rows that still point at a live object instead of claiming a clean rollback.
@@ -52,7 +64,11 @@ export function usePostRetry() {
   const { toast } = useToast();
   const { t } = useTranslation("history");
   const { formatMessage: formatQuotaMessage } = usePostQuotaMessages();
-  const submitRetry = async (postId: string, accountIds?: string[], replacementMediaIds?: string[]) => {
+  // Stable identity keeps React.memo(HistoryTable) and the memoized deps fed
+  // from these callbacks from re-rendering on unrelated state changes. `toast`
+  // is a module-level function and `formatQuotaMessage` is memoized on the
+  // active language, so both are already referentially stable.
+  const submitRetry = useCallback(async (postId: string, accountIds?: string[], replacementMediaIds?: string[]) => {
     const acceptance = await enqueuePostPublish({ postId, mode: "retry", accountIds, replacementMediaIds });
     if (acceptance.accepted === false) {
       if (acceptance.reason === "invalid_media") {
@@ -69,12 +85,12 @@ export function usePostRetry() {
       }
       throw new Error(t("common:publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."));
     }
-  };
-  const notifyRetrySubmitted = (platforms?: Platform[]) => toast({
+  }, [formatQuotaMessage, t]);
+  const notifyRetrySubmitted = useCallback((platforms?: Platform[]) => toast({
     platforms,
     title: t("toast.retrySubmitted", "Retry submitted"),
     description: t("common:publishing.submitted", "Submitted, publishing"),
-  });
+  }), [toast, t]);
   const queryClient = useQueryClient();
 
   const [retryingPostId, setRetryingPostId] = useState<string | null>(null);
@@ -93,24 +109,16 @@ export function usePostRetry() {
   const retryMediaInputRef = useRef<HTMLInputElement>(null);
   const uploadedRetryMedia = useRef<{ postId: string; files: File[]; ids: string[] } | null>(null);
 
-  const isTikTokMediaError = (post: PostWithResults) =>
-    post.platformResults?.some(
-      (r) => r.status === "failed" && r.platform === "tiktok" && r.error_message &&
-        (r.error_message.includes("picture_size_check_failed") || r.error_message.includes("video dimensions") || r.error_message.includes("resolution"))
-    ) || post.platformResults?.some(
-      (r) => r.status === "failed" && /Post media is unavailable|Only photo or video can be accepted as media type/i.test(r.error_message || "")
-    );
-
-  const openRetryDialog = (post: PostWithResults) => {
+  const openRetryDialog = useCallback((post: PostWithResults) => {
     setRetrySelectedAccountIds(failedRetryTargets(post.platformResults).accountIds);
     setRetryDialogPost(post);
-  };
+  }, []);
 
-  const openRetryMediaDialog = (post: PostWithResults) => {
+  const openRetryMediaDialog = useCallback((post: PostWithResults) => {
     uploadedRetryMedia.current = null;
     setRetryMediaDialogPost(post);
     setRetryMediaFiles([]);
-  };
+  }, []);
 
   const handleRetrySinglePlatform = async (postId: string, platformPostId: string, platform: string, accountId?: string | null) => {
     // Without an account, process-post would publish to every selected account on the platform.
@@ -141,7 +149,7 @@ export function usePostRetry() {
     } finally { setRetryingPostId(null); }
   };
 
-  const handleRetryFailed = async (post: PostWithResults) => {
+  const handleRetryFailed = useCallback(async (post: PostWithResults) => {
     const failedRows = post.platformResults?.filter((r) => r.status === "failed") ?? [];
     if (failedRows.length === 0) { toast({ title: "No failed platforms", description: "This post has no failed platforms to retry." }); return; }
 
@@ -173,7 +181,7 @@ export function usePostRetry() {
       console.error("Retry error:", error);
       toast({ title: "Retry failed", description: error instanceof Error ? error.message : "Failed to retry post", variant: "destructive" });
     } finally { setRetryingPostId(null); }
-  };
+  }, [toast, openRetryDialog, submitRetry, notifyRetrySubmitted, queryClient]);
 
   const handleRetryWithAccounts = async () => {
     if (!retryDialogPost || retrySelectedAccountIds.length === 0) return;

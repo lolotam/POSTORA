@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { usePostsWithResults, Post, PlatformPost } from "@/hooks/usePosts";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { Platform } from "@/lib/types";
@@ -30,7 +30,7 @@ import {
 } from "@/components/history";
 import { PublishingStatusIndicator } from "@/components/history/PublishingStatusIndicator";
 import { useHistoryActions } from "@/hooks/useHistoryActions";
-import { useHistoryAccounts } from "@/hooks/history/useHistoryAccounts";
+import { useHistoryAccounts, type HistoryAccountsCache } from "@/hooks/history/useHistoryAccounts";
 import { resolveMediaPreviewUrl } from "@/lib/mediaUrl";
 import { orderPostMediaFiles } from "../../supabase/functions/_shared/post-media";
 import { filterHistoryPosts, getFailedHistoryPosts } from "@/lib/historyFilters";
@@ -41,6 +41,13 @@ import { AlertCircle } from "lucide-react";
 interface PostWithResults extends Post {
   platformResults: PlatformPost[];
 }
+
+// Referentially stable query defaults: a fresh `= []` / `= {}` literal per
+// render would defeat React.memo on HistoryTable and every memoized dep that
+// takes these values. They reuse the queries' own data types.
+type HistoryPosts = NonNullable<ReturnType<typeof usePostsWithResults>["data"]>;
+const EMPTY_POSTS: HistoryPosts = [];
+const EMPTY_ACCOUNTS_CACHE: HistoryAccountsCache = {};
 
 // The media operations view (its own table, filters and dialog) is only needed
 // on the "media" tab, so it is fetched on first switch instead of shipping and
@@ -62,7 +69,7 @@ export default function History() {
   const [detailsMedia, setDetailsMedia] = useState<Array<{ id: string; url: string; kind: "image" | "video" }>>([]);
   const [detailsMediaLoading, setDetailsMediaLoading] = useState(false);
 
-  const { data: posts = [], isLoading, isFetching, refetch, error } = usePostsWithResults();
+  const { data: posts = EMPTY_POSTS, isLoading, isFetching, refetch, error } = usePostsWithResults();
   const { publishingPosts } = usePublishing();
   const { toast } = useToast();
   const { t } = useTranslation("history");
@@ -93,7 +100,7 @@ export default function History() {
   }, [posts]);
 
   const {
-    data: accountsCache = {},
+    data: accountsCache = EMPTY_ACCOUNTS_CACHE,
     error: accountsError,
     isFetching: accountsIsFetching,
     refetch: refetchAccounts,

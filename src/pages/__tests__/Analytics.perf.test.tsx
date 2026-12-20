@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShellInstantMotionProvider } from "@/components/fx/shellMotion";
 import { computeAnalyticsSummary } from "@/lib/analyticsSummary";
 
@@ -114,15 +114,13 @@ let rafQueue: Array<() => void> = [];
 
 function stubFrameClock(): void {
   rafQueue = [];
-  (window as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = (
-    cb: FrameRequestCallback,
-  ) => {
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
     rafQueue.push(() => cb(performance.now()));
     return rafQueue.length;
-  };
-  (window as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = () => {
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {
     rafQueue = [];
-  };
+  });
 }
 
 function flushFrames(times = 6): void {
@@ -160,12 +158,19 @@ function renderPage(withInstantMotion: boolean) {
 // Imported after the mocks so the page pulls in the mocked hooks and recharts.
 import AnalyticsPage from "@/pages/Analytics";
 
+const originalIntersectionObserver = window.IntersectionObserver;
+
 describe("Analytics page runtime performance", () => {
   beforeEach(() => {
     FakeIntersectionObserver.instances = [];
     computeMock.mockClear();
     stubFrameClock();
     setWindowIntersectionObserver(FakeIntersectionObserver);
+  });
+
+  afterEach(() => {
+    setWindowIntersectionObserver(originalIntersectionObserver);
+    vi.unstubAllGlobals();
   });
 
   it("renders exact stat and account counts from a single memoized summary pass", async () => {
