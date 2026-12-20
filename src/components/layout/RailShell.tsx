@@ -40,7 +40,8 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { NavEntry, NavWorkspace } from "@/components/layout/navTree";
-import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import { isModifiedClick, useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import { prefetchRoute } from "@/components/layout/routePrefetch";
 
 export type ViewportMode = "phone" | "tablet" | "desktop";
 
@@ -212,6 +213,10 @@ export function RailShell({
   const [tabletPanelOpen, setTabletPanelOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [finderOpen, setFinderOpen] = useState(false);
+  // Entry clicked while its route chunk is still loading. A data-router navigation is a
+  // transition, so location (and therefore activeEntryPath) only commits once the lazy page
+  // resolves; without this the panel stayed on the old highlight for the whole chunk load.
+  const [pendingEntryPath, setPendingEntryPath] = useState<string | null>(null);
 
   const drawerOpenerRef = useRef<HTMLElement | null>(null);
   const finderOpenerRef = useRef<HTMLElement | null>(null);
@@ -221,12 +226,16 @@ export function RailShell({
   const mainColumnRef = useRef<HTMLDivElement | null>(null);
 
   // Sync the displayed workspace panel and close overlays on every route or search navigation
-  // (including alias/child navigations that land on the same activeEntryPath).
+  // (including alias/child navigations that land on the same activeEntryPath). location.key
+  // also fires on a redirect that lands back on the same pathname + search, so a bounced
+  // navigation clears pendingEntryPath instead of leaving the clicked entry stuck highlighted.
   useEffect(() => {
     setSelectedWorkspaceId(activeWorkspaceId);
     setTabletPanelOpen(false);
     setMobileDrawerOpen(false);
-  }, [activeWorkspaceId, activeEntryPath, location.pathname, location.search]);
+    // The router has committed, so the real active entry owns the highlight again.
+    setPendingEntryPath(null);
+  }, [activeWorkspaceId, activeEntryPath, location.pathname, location.search, location.key]);
 
   // Close transient viewport overlays when crossing breakpoints so rotating back later never reopens them.
   useEffect(() => {
@@ -419,14 +428,26 @@ export function RailShell({
     }
 
     const active = activeEntryPath === entry.path;
+    const highlighted = (pendingEntryPath ?? activeEntryPath) === entry.path;
     const hidden = isCanvasHiddenFromUsers(entry.path);
+    const handleEntryClick = (event: MouseEvent<HTMLAnchorElement>) => {
+      // A modified or already-cancelled click is not ours to navigate, so it gets no highlight.
+      if (isModifiedClick(event)) return;
+      // A guard-blocked click stays on the current page until the user discards, so it gets
+      // none either: the pending highlight would promise a navigation that may never happen.
+      guardLinkClick(event, () => navigate(entry.path), onNavigate, entry.path);
+      if (!event.defaultPrevented) setPendingEntryPath(active ? null : entry.path);
+    };
     return (
       <Link
         key={entry.path}
         to={entry.path}
-        onClick={(event) => guardLinkClick(event, () => navigate(entry.path), onNavigate, entry.path)}
+        onClick={handleEntryClick}
+        onMouseEnter={() => prefetchRoute(entry.path)}
+        onFocus={() => prefetchRoute(entry.path)}
+        // aria-current keeps following the committed route; only the visual highlight is optimistic.
         aria-current={active ? "page" : undefined}
-        className={cn(entryItemClass(active), hidden && "border border-dashed border-amber-500/50")}
+        className={cn(entryItemClass(highlighted), pendingEntryPath && "transition-none", hidden && "border border-dashed border-amber-500/50")}
       >
         <entry.icon className="h-4 w-4 shrink-0" />
         <span className="flex-1 truncate">{entry.label}</span>
