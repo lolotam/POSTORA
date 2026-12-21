@@ -297,19 +297,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // Realtime updates for publishing progress (from context)
   const { trackPublishingPost, clearPublishingPost } = usePublishing();
 
-  // Unsplash attribution management
-  const {
-    requiredAttribution: unsplashAttribution,
-    isAttributionValid,
-    validationError: unsplashValidationError,
-    hasUnsplashImages,
-  } = useUnsplashAttribution({
-    files,
-    caption,
-    setCaption,
-    autoAppend: true, // Auto-append attribution when Unsplash images are added
-  });
-
   // The copy every platform publishes instead of the master copy.
   //
   // The copy written for the platform wins, then the legacy metadata field the
@@ -337,6 +324,27 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       platformSettings.facebookPostTypes,
     ],
   );
+
+  // Unsplash attribution management
+  //
+  // The overrides are resolved first, so the credit status is derived from
+  // the caption each selected platform actually publishes.
+  const {
+    requiredAttribution: unsplashAttribution,
+    isAttributionValid,
+    validationError: unsplashValidationError,
+    hasUnsplashImages,
+    captionCreditStatus,
+    isMasterCaptionValid,
+  } = useUnsplashAttribution({
+    files,
+    caption,
+    setCaption,
+    autoAppend: true, // Auto-append attribution when Unsplash images are added
+    selectedPlatforms,
+    copyOverrides,
+    setPlatformCaption: platformSettings.setPlatformCaption,
+  });
 
   const composerReadiness = useMemo(() => computeComposerReadiness({
     selectedPlatforms,
@@ -1889,7 +1897,8 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   aiModel={profile?.ai_model}
                   showSuccessToast={showSuccessToast}
                   unsplashAttribution={unsplashAttribution}
-                  isAttributionValid={isAttributionValid}
+                  masterAttributionValid={isMasterCaptionValid}
+                  captionCreditStatus={captionCreditStatus}
                   platformSettingsProps={platformSettingsProps}
                   isPosting={isPosting}
                 />

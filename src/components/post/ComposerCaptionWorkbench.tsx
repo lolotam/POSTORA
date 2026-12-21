@@ -29,7 +29,10 @@ interface ComposerCaptionWorkbenchProps {
   aiModel?: string;
   showSuccessToast: (title: string, description: string) => void;
   unsplashAttribution?: UnsplashAttributionData | null;
-  isAttributionValid?: boolean;
+  /** Whether the master copy itself carries the credit. */
+  masterAttributionValid?: boolean;
+  /** Whether the effective caption of each selected platform carries the credit. */
+  captionCreditStatus?: Partial<Record<Platform, boolean>>;
   /** The settings of the platform, shown under the copy of the platform. */
   platformSettingsProps?: PlatformSettingsSectionProps;
   isPosting?: boolean;
@@ -46,6 +49,8 @@ interface ComposerPlatformCaptionPanelProps {
   twitterUnlimited: boolean;
   aiModel?: string;
   showSuccessToast: (title: string, description: string) => void;
+  unsplashAttribution?: UnsplashAttributionData | null;
+  /** Whether the caption this platform publishes carries the credit. */
   isAttributionValid: boolean;
 }
 
@@ -64,6 +69,7 @@ function ComposerPlatformCaptionPanel({
   twitterUnlimited,
   aiModel,
   showSuccessToast,
+  unsplashAttribution,
   isAttributionValid,
 }: ComposerPlatformCaptionPanelProps) {
   const { t } = useTranslation("post");
@@ -122,7 +128,7 @@ function ComposerPlatformCaptionPanel({
           twitterUnlimited={platform === "twitter" && twitterUnlimited}
           aiModel={aiModel}
           showSuccessToast={showSuccessToast}
-          unsplashAttribution={null}
+          unsplashAttribution={unsplashAttribution}
           isAttributionValid={isAttributionValid}
         />
       ) : null}
@@ -220,7 +226,8 @@ export function ComposerCaptionWorkbench({
   aiModel,
   showSuccessToast,
   unsplashAttribution,
-  isAttributionValid = true,
+  masterAttributionValid = true,
+  captionCreditStatus = {},
   platformSettingsProps,
   isPosting = false,
 }: ComposerCaptionWorkbenchProps) {
@@ -307,7 +314,7 @@ export function ComposerCaptionWorkbench({
             aiModel={aiModel}
             showSuccessToast={showSuccessToast}
             unsplashAttribution={unsplashAttribution}
-            isAttributionValid={isAttributionValid}
+            isAttributionValid={masterAttributionValid}
           />
         </div>
       ) : (
@@ -321,7 +328,8 @@ export function ComposerCaptionWorkbench({
             twitterUnlimited={twitterUnlimited}
             aiModel={aiModel}
             showSuccessToast={showSuccessToast}
-            isAttributionValid={isAttributionValid}
+            unsplashAttribution={unsplashAttribution}
+            isAttributionValid={captionCreditStatus[activePlatform] ?? true}
           />
 
           {platformSettingsProps ? (

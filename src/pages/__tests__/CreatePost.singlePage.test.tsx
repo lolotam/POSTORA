@@ -7,7 +7,7 @@
  */
 import { Suspense, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { createInstance } from "i18next";
@@ -70,17 +70,33 @@ vi.mock("@/components/post/PlatformSettingsSection", () => ({
   PlatformSettingsSection: ({
     inlinePlatform,
     platformSettings,
+    setCaption,
     onTiktokSettingsChange,
     onYoutubeSettingsChange,
   }: {
     inlinePlatform?: string | null;
-    platformSettings: { selectedPinterestBoard?: string };
+    platformSettings: { selectedPinterestBoard?: string; hasTiktokDraft?: boolean; loadTiktokDraft?: () => { caption: string; tiktokSettings: { title?: string } } | null };
+    setCaption: (caption: string) => void;
     onTiktokSettingsChange: (changes: Record<string, unknown>) => void;
     onYoutubeSettingsChange: (changes: Record<string, unknown>) => void;
   }) => (
     <div>
       <span data-testid="platform-settings-tab">{inlinePlatform ?? ""}</span>
       <span data-testid="platform-settings-board">{platformSettings.selectedPinterestBoard ?? ""}</span>
+      {platformSettings.hasTiktokDraft ? (
+        <button
+          type="button"
+          data-testid="load-tiktok-draft"
+          onClick={() => {
+            // The real handler of the composer restores the draft, so the
+            // test exercises the same code the creator clicks.
+            const draft = platformSettings.loadTiktokDraft?.() ?? null;
+            if (typeof draft?.caption === "string") setCaption(draft.caption);
+          }}
+        >
+          Load TikTok Draft
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={() => onTiktokSettingsChange({ privacyLevel: "SELF_ONLY", consentAgreed: true })}
@@ -187,11 +203,51 @@ function wrapper() {
 
 beforeEach(() => {
   sessionStorage.clear();
+  localStorage.clear();
   postInsertSpy.mockClear();
 });
 
 function captionTabs() {
   return within(screen.getByRole("heading", { name: /CAPTION WORKBENCH/i }).closest("section")!);
+}
+
+// An Unsplash image reaches the composer through the restored draft, so the
+// attribution rules run with real media instead of a mocked hook.
+function seedComposerDraftWithUnsplash(masterCaption: string) {
+  sessionStorage.setItem(
+    "postora_post_draft",
+    JSON.stringify({
+      draftVersion: "draft-738",
+      caption: masterCaption,
+      selectedAccountIds: [],
+      scheduledAt: null,
+      scheduleEnabled: false,
+      scheduleTimezone: "",
+      uploadMethod: "local",
+      fileMetadata: [
+        {
+          id: "unsplash-1",
+          previewUrl: "https://images.unsplash.com/photo-738",
+          fileType: "image",
+          storagePath: "unsplash-1",
+          uploaded: true,
+          mediaSource: "unsplash",
+          photographerName: "Ada Lovelace",
+          photographerUrl: "https://unsplash.com/@ada",
+          unsplashUrl: "https://unsplash.com/photos/738",
+        },
+      ],
+      savedAt: Date.now(),
+    }),
+  );
+}
+
+// The automatic credit write is a delayed effect: let it settle before the
+// test drives the composer, so the assertions see a steady state.
+async function settlePendingAttribution() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  });
 }
 
 describe("the single-page composer", () => {
@@ -542,5 +598,137 @@ describe("the single-page composer", () => {
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     expect(postInsertSpy).not.toHaveBeenCalled();
+  });
+
+  it("restores a saved TikTok draft title into the outgoing override", async () => {
+    localStorage.setItem(
+      "tiktok_draft",
+      JSON.stringify({
+        caption: "Draft caption",
+        platforms: ["tiktok"],
+        tiktokSettings: { title: "Draft title" },
+        savedAt: new Date().toISOString(),
+      }),
+    );
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tt_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Stale TikTok copy" } });
+    await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
+    await user.click(screen.getByTestId("load-tiktok-draft"));
+
+    // The override of the open tab shows the restored title.
+    expect(screen.getByLabelText("Caption")).toHaveValue("Draft title");
+
+    // The saved master copy is restored as well.
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
+    expect(screen.getByLabelText("Caption")).toHaveValue("Draft caption");
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as { metadata: Record<string, unknown> };
+    expect(inserted.metadata.platform_captions).toEqual({ tiktok: "Draft title" });
+    expect(inserted.metadata.tiktok_title).toBe("Draft title");
+  });
+
+  it("clears the stale TikTok override when the draft saved an empty title", async () => {
+    localStorage.setItem(
+      "tiktok_draft",
+      JSON.stringify({
+        caption: "Draft caption",
+        platforms: ["tiktok"],
+        tiktokSettings: { title: "" },
+        savedAt: new Date().toISOString(),
+      }),
+    );
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tt_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Stale TikTok copy" } });
+    await user.click(screen.getByRole("button", { name: "Answer TikTok" }));
+    await user.click(screen.getByTestId("load-tiktok-draft"));
+
+    // The stale override is gone: the tab edits an empty override again.
+    expect(screen.getByLabelText("Caption")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
+    expect(screen.getByLabelText("Caption")).toHaveValue("Draft caption");
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as { metadata: Record<string, unknown> };
+    expect(inserted.metadata.platform_captions ?? {}).not.toHaveProperty("tiktok");
+    expect(inserted.metadata.tiktok_title).toBeNull();
+  });
+
+  it("restores a saved empty master caption as empty", async () => {
+    localStorage.setItem(
+      "tiktok_draft",
+      JSON.stringify({
+        caption: "",
+        platforms: ["tiktok"],
+        tiktokSettings: { title: "" },
+        savedAt: new Date().toISOString(),
+      }),
+    );
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+
+    await user.click(screen.getByText("tt_fixture"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Old text" } });
+    await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
+    await user.click(screen.getByTestId("load-tiktok-draft"));
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("");
+  });
+
+  it("blocks the post while a selected override lacks the Unsplash credit and lets the repair through", async () => {
+    seedComposerDraftWithUnsplash("Master copy\n\n📷 Photo by Ada Lovelace on Unsplash");
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+    await settlePendingAttribution();
+
+    await user.click(screen.getByText("ig_fixture"));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Custom IG copy" } });
+
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText("Caption"), {
+      target: { value: "Custom IG copy\n\n📷 Photo by Ada Lovelace on Unsplash" },
+    });
+
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
+  });
+
+  it("lets a credited override selection publish an unused uncredited master copy", async () => {
+    seedComposerDraftWithUnsplash("Master copy");
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+    await settlePendingAttribution();
+
+    await user.click(screen.getByText("ig_fixture"));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    fireEvent.change(screen.getByLabelText("Caption"), {
+      target: { value: "Custom IG copy\n\n📷 Photo by Ada Lovelace on Unsplash" },
+    });
+    await user.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), {
+      target: { value: "Custom FB copy\n\n📷 Photo by Ada Lovelace on Unsplash" },
+    });
+
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
+    const inserted = postInsertSpy.mock.calls[0][0] as { caption: string | null };
+    expect(inserted.caption).toBe("Master copy");
   });
 });

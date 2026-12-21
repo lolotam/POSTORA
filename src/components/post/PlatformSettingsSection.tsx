@@ -28,6 +28,7 @@ import { PinterestPinPreview } from "./PinterestPinPreview";
 import { RedditPostPreview } from "./RedditPostPreview";
 import { ThreadsPostPreview } from "./ThreadsPostPreview";
 import { BlueskyPostPreview } from "./BlueskyPostPreview";
+import { resolveYouTubeVideoTitle } from "../../../supabase/functions/_shared/youtubeVideoTitle";
 
 interface MediaFile {
   id?: string;
@@ -355,7 +356,11 @@ export function PlatformSettingsSection({
                   hasDraft={platformSettings.hasTiktokDraft}
                   onLoadDraft={() => {
                     const draft = platformSettings.loadTiktokDraft();
-                    if (draft?.caption) setCaption(draft.caption);
+                    // A restored draft owns the master copy: an explicitly
+                    // empty saved caption restores as empty, so the prior
+                    // master text never survives the load. A malformed saved
+                    // caption is never treated as copy.
+                    if (typeof draft?.caption === "string") setCaption(draft.caption);
                     toast({ title: t("section.toastDraftLoadedTitle", "Draft loaded"), description: t("section.toastDraftLoadedDesc", "Your TikTok draft has been restored.") });
                   }}
                   onSaveDraft={() => {
@@ -545,7 +550,11 @@ export function PlatformSettingsSection({
 
                     {youtubeSettingsState.videoType === "short" && hasVideo && (
                       <YouTubeShortsPreview
-                        title={youtubeSettingsState.title || caption}
+                        title={resolveYouTubeVideoTitle({
+                          title: youtubeSettingsState.title,
+                          caption,
+                          videoType: "short",
+                        })}
                         description={youtubeSettingsState.description}
                         mediaFile={youtubeVideoFile ? { previewUrl: youtubeVideoFile.previewUrl, fileType: "video" } : undefined}
                         username={getAccountForPlatform("youtube")?.platform_username || t("section.yourChannelDefault", "Your Channel")}

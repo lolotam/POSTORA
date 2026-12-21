@@ -278,33 +278,6 @@ export function usePlatformSettings(
     }
   }, []);
 
-  // Load TikTok draft
-  const loadTiktokDraft = () => {
-    const draftStr = localStorage.getItem('tiktok_draft');
-    if (!draftStr) return null;
-
-    try {
-      const draft = JSON.parse(draftStr);
-      if (draft.tiktokSettings) {
-        if (draft.tiktokSettings.privacyLevel) setTiktokPrivacyLevel(draft.tiktokSettings.privacyLevel);
-        if (draft.tiktokSettings.allowComment !== undefined) setTiktokAllowComment(draft.tiktokSettings.allowComment);
-        if (draft.tiktokSettings.allowDuet !== undefined) setTiktokAllowDuet(draft.tiktokSettings.allowDuet);
-        if (draft.tiktokSettings.allowStitch !== undefined) setTiktokAllowStitch(draft.tiktokSettings.allowStitch);
-        if (draft.tiktokSettings.title) setTiktokTitle(draft.tiktokSettings.title);
-        if (draft.tiktokSettings.discloseContent !== undefined) setTiktokDiscloseContent(draft.tiktokSettings.discloseContent);
-        if (draft.tiktokSettings.aiGenerated !== undefined) setTiktokAiGenerated(draft.tiktokSettings.aiGenerated);
-        if (draft.tiktokSettings.yourBrand !== undefined) setTiktokYourBrand(draft.tiktokSettings.yourBrand);
-        if (draft.tiktokSettings.brandedContent !== undefined) setTiktokBrandedContent(draft.tiktokSettings.brandedContent);
-      }
-      localStorage.removeItem('tiktok_draft');
-      setHasTiktokDraft(false);
-      return draft;
-    } catch (e) {
-      console.error("Failed to load draft:", e);
-      return null;
-    }
-  };
-
   // Save TikTok draft
   const saveTiktokDraft = (caption: string, platforms: Platform[]) => {
     const draft = {
@@ -335,24 +308,63 @@ export function usePlatformSettings(
    * both, which publishes the master copy again.
    *
    * The identity never changes: it only writes state, so an effect that
-   * restores a draft does not re-run on every render.
+   * restores a draft does not re-run on every render. An updater form is
+   * accepted as well, so a delayed write can check the latest text before it
+   * appends.
    */
-  const setPlatformCaption = useCallback((platform: Platform, value: string) => {
+  const setPlatformCaption = useCallback((platform: Platform, value: string | ((previous: string) => string)) => {
+    const resolveValue = (previous: string) =>
+      typeof value === "function" ? value(previous) : value;
     setPlatformCaptions((previous) => {
       const next = { ...previous };
-      if (value.trim().length === 0) {
+      const resolved = resolveValue(previous[platform] ?? "");
+      if (resolved.trim().length === 0) {
         delete next[platform];
       } else {
-        next[platform] = value;
+        next[platform] = resolved;
       }
       return next;
     });
-    if (platform === "tiktok") setTiktokTitle(value);
-    if (platform === "youtube") setYoutubeDescription(value);
-    if (platform === "twitter") setTwitterCustomTitle(value);
-    if (platform === "linkedin") setLinkedinDescription(value);
-    if (platform === "facebook") setFacebookReelDescription(value);
+    if (platform === "tiktok") setTiktokTitle(resolveValue);
+    if (platform === "youtube") setYoutubeDescription(resolveValue);
+    if (platform === "twitter") setTwitterCustomTitle(resolveValue);
+    if (platform === "linkedin") setLinkedinDescription(resolveValue);
+    if (platform === "facebook") setFacebookReelDescription(resolveValue);
   }, []);
+
+  // Load TikTok draft
+  const loadTiktokDraft = () => {
+    const draftStr = localStorage.getItem('tiktok_draft');
+    if (!draftStr) return null;
+
+    try {
+      const draft = JSON.parse(draftStr);
+      if (draft.tiktokSettings) {
+        if (draft.tiktokSettings.privacyLevel) setTiktokPrivacyLevel(draft.tiktokSettings.privacyLevel);
+        if (draft.tiktokSettings.allowComment !== undefined) setTiktokAllowComment(draft.tiktokSettings.allowComment);
+        if (draft.tiktokSettings.allowDuet !== undefined) setTiktokAllowDuet(draft.tiktokSettings.allowDuet);
+        if (draft.tiktokSettings.allowStitch !== undefined) setTiktokAllowStitch(draft.tiktokSettings.allowStitch);
+        // The title is restored through the same synchronized writer as a
+        // normal edit, so the platform copy map and the legacy metadata field
+        // agree with what the publisher resolves. An explicitly empty or
+        // whitespace saved title clears the prior override, and a malformed
+        // title is never treated as valid copy.
+        if (typeof draft.tiktokSettings.title === "string") {
+          setPlatformCaption("tiktok", draft.tiktokSettings.title);
+        }
+        if (draft.tiktokSettings.discloseContent !== undefined) setTiktokDiscloseContent(draft.tiktokSettings.discloseContent);
+        if (draft.tiktokSettings.aiGenerated !== undefined) setTiktokAiGenerated(draft.tiktokSettings.aiGenerated);
+        if (draft.tiktokSettings.yourBrand !== undefined) setTiktokYourBrand(draft.tiktokSettings.yourBrand);
+        if (draft.tiktokSettings.brandedContent !== undefined) setTiktokBrandedContent(draft.tiktokSettings.brandedContent);
+      }
+      localStorage.removeItem('tiktok_draft');
+      setHasTiktokDraft(false);
+      return draft;
+    } catch (e) {
+      console.error("Failed to load draft:", e);
+      return null;
+    }
+  };
 
   /** The copy of every platform, replacing what was written before. */
   const replacePlatformCaptions = useCallback(
