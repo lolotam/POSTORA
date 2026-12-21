@@ -94,3 +94,26 @@ Neon reviewed `210f831c...86a7d6cc` and ran 117 tests plus typecheck. Scoped ESL
 | GR2-004 P2, high | **Accept P2 test gaps.** `composerCaptionCredit.test.tsx` lines 441–529 only exercise empty descriptions. Commit the whitespace Reel case from OR-2 and assert the worker fallback and null serialized description. `usePlatformSettings.draft.test.tsx` line 70 trims away the very difference GR-008 fixed. Assert an exact empty string. |
 | GR2-005 note, high | **No current defect.** The truthy fallback at `usePlatformSettings.tsx` lines 363–368 is never asked to credit a whitespace Reel description. Target selection already routes this to the Facebook copy, and restored map entries pass through `readPlatformCaptions`, which filters blank strings. OR-2 probes confirm the result. |
 | GR2-006 note, medium | **Out of scope.** `src/lib/unsplashAttribution.ts` lines 62–73 contain an older extraction pattern. No callers use `extractAttribution` in the repository. The affected runtime path calls `removeAttribution`. |
+
+### Orchestrator checks on `fe72d614`
+
+The 170 focused tests in 13 suites and all 25 publishing contract tests passed. The page fixture now exercises a 200 ms pause after the first letter. Nine independent hook checks passed, including typing before and after the timer, changing selection quickly, adding media last and re-rendering every 40 ms. Attaching the photo after restoring each legacy title also confirmed that the worker receives the collection and community links from OR-4 and exactly one photographer credit in the OR-5 cases. The original six Facebook feed and Reel cases passed with the copy in place before attaching the photo.
+
+Three additional probes exposed incorrect writes.
+
+| ID and priority | Evidence and decision |
+| --- | --- |
+| OR-6 P2, confirmed | In the page test at `CreatePost.singlePage.test.tsx` lines 697–728, type the uncredited Instagram override, then deselect Facebook and allow the pending write to settle. The Instagram text gained a credit and Post Now became enabled. At `useUnsplashAttribution.ts` lines 420–447 any change to the selection string queues all uncredited sources. The hook reproduced the same rewrite on reordering accounts and adding a sibling. Queue only newly selected destinations or surfaces for a selection change. Keep existing manual text untouched and validation blocked. A new photographer or an enabled credit requirement still applies to every source in use. |
+| OR-7 P1, confirmed | With a TikTok override of `Find your next photo by searching for sunsets on Unsplash`, attach a photo by Ada. The worker received only `Find your next` and Ada's credit. `src/lib/unsplashAttribution.ts` line 111 strips any matching sentence fragment at the end of a caption, even on first attachment. Preserve ordinary prose and remove only identifiable credit lines. Verify the worker receives the complete sentence and one credit. |
+| OR-8 P2, confirmed | At line 86 of the same file, a creator's `https://unsplash.com/@otto/collections` or `https://unsplash.com?s=sea` directly below an old credit disappeared from the worker text. The pattern accepts every path under a handle and every root query. Retain unrelated links. Match genuine profile and photo URLs and the app's referral URL narrowly. |
+
+Full Vitest on `fe72d614` passed 5,665 tests across 580 suites. Fifteen tests were skipped. The independent probes above cover cases outside this run.
+
+## Neon High round 3 of 3
+
+Neon reviewed `210f831c...fe72d614`. It verified 119 focused tests, scoped lint and the diff. It cancelled typecheck during the review. The implementation run passed typecheck and build. No P0. The two review findings overlap OR-6 and OR-8, leaving three distinct repairs including OR-7. This is the last local review round. Verify its repairs before opening the PR.
+
+| ID, original rating and confidence | Orchestrator decision and evidence |
+| --- | --- |
+| GR3-001 P1 candidate, high | **Accept P1, upgrading OR-6.** In the page fixture on `fe72d614`, type `C` on Instagram, uncheck Facebook, allow the timer to fire, return to the Instagram field and type `ustom IG copy`. Post Now became enabled after just the first letter. The final text contained the credit between the two parts of the word. The sweep in `useUnsplashAttribution.ts` lines 420–447 must skip sources already in use, including a master reached via reset and a Facebook copy shared between feed and Reel. Cover unrelated additions, removals, reordering and surface changes. Preserve the full text and block submission until the creator fixes the credit. |
+| GR3-002 note, high | **Accept P2 with OR-8.** Independent checks on `src/lib/unsplashAttribution.ts` line 86 confirmed that a blog subdomain and `?ref=myblog` were lost and a Postora referral with a slash before the query remained. Keep unrelated addresses and handle both spellings of the app referral, alongside genuine profile and photo URLs. |
