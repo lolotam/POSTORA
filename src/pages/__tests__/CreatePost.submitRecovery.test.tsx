@@ -8,13 +8,14 @@
  */
 import { Suspense, useEffect, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProcessingJobsProvider } from "@/contexts/ProcessingJobsContext";
+import { canonicalIntentJson, fingerprintYoutubeSettings } from "@/features/publishing/domain/submissionFingerprint";
 import CreatePost from "../CreatePost";
 
 const fixture = vi.hoisted(() => ({
@@ -370,5 +371,171 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     expect(fixture.toasts.join(" ")).not.toMatch(/Could not confirm/i);
     expect(screen.queryByText(/could not be confirmed/i)).toBeNull();
     expect(screen.queryByText("Post saved")).toBeNull();
+  });
+});
+
+describe("CreatePost recovery of a submission an older client accepted", () => {
+  // The state an older browser left behind: it accepted a credited master and
+  // a PLAIN Instagram override (allowed before the strict per-caption credit
+  // policy), the insert committed with the server stamp, and the response was
+  // lost. The draft, the stable submit id and the immutable intent snapshot
+  // survive the reload.
+  const MASTER = "Master copy\n\n📷 Photo by Ada on Unsplash";
+  const IG_PLAIN = "IG copy";
+  const IG_CREDITED = `${IG_PLAIN}\n\n📷 Photo by Ada on Unsplash`;
+  const SUBMIT_KEY = "youtube-stage3-submit:owner:new";
+  const INTENT_KEY = "youtube-stage3-intent:owner:new";
+  const TRANSPORT_MARKERS = ["submit_id", "submit_fingerprint", "schedule_timezone"];
+
+  const legacyDraft = () => JSON.stringify({
+    draftVersion: "old",
+    caption: MASTER,
+    selectedAccountIds: ["account"],
+    scheduledAt: null,
+    scheduleEnabled: false,
+    scheduleTimezone: "",
+    uploadMethod: "local",
+    fileMetadata: [{
+      id: "u1",
+      previewUrl: "https://images.unsplash.com/photo-738",
+      fileType: "image",
+      storagePath: "u1",
+      uploaded: true,
+      mediaSource: "unsplash",
+      photographerName: "Ada",
+    }],
+    savedAt: Date.now(),
+  });
+
+  /**
+   * Commits a real submission through the page (the only way to obtain the
+   * exact persisted intent shape and its fingerprint), then rewrites the
+   * persisted copy the way an older client left it: the Instagram override
+   * carries no credit. The fingerprint over that legacy intent is computed
+   * with the same domain helpers the composer compares with.
+   */
+  async function seedLegacyAcceptedSubmission() {
+    sessionStorage.setItem("postora_post_draft", legacyDraft());
+    const user = userEvent.setup();
+    const first = render(<CreatePost />, { wrapper: wrapper() });
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.type(screen.getByLabelText("Caption"), IG_CREDITED);
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserted).toHaveLength(1));
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/network lost|failed/i));
+    first.unmount();
+
+    const submitId = String(fixture.inserted[0].id);
+    const legacyMetadata = JSON.parse(JSON.stringify(fixture.inserted[0].metadata)) as Record<string, unknown>;
+    const legacyIntent = JSON.parse(JSON.stringify(fixture.inserted[0].metadata)) as Record<string, unknown>;
+    // The older client accepted the override without a credit; the new client
+    // would have appended one. Rewrite BOTH the row's intent and the snapshot
+    // so the reload faces the persisted text the original submission carried.
+    legacyMetadata.platform_captions = { instagram: IG_PLAIN };
+    legacyIntent.platform_captions = { instagram: IG_PLAIN };
+    for (const marker of TRANSPORT_MARKERS) delete legacyIntent[marker];
+    const legacyFingerprint = canonicalIntentJson({
+      platforms: ["instagram"],
+      accountIds: ["account"],
+      localMediaIds: ["u1"],
+      intake: { uploadMethod: "local", urlMediaType: "images", imageUrls: "", videoUrl: "" },
+      caption: MASTER.trim(),
+      scheduledAt: null,
+      // The blank draft zone hydrates from the profile, exactly as both the
+      // original submit and the reload resolve it.
+      scheduleTimezone: "UTC",
+      youtube: fingerprintYoutubeSettings(legacyIntent),
+    });
+
+    sessionStorage.setItem(SUBMIT_KEY, submitId);
+    sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+      fingerprint: legacyFingerprint,
+      youtubeSettings: legacyIntent,
+      scheduleRequested: false,
+      intake: { uploadMethod: "local", urlMediaType: "images", imageUrls: "", videoUrl: "" },
+    }));
+    sessionStorage.setItem("postora_post_draft", legacyDraft());
+    fixture.stored = {
+      id: submitId,
+      user_id: "owner",
+      status: "pending",
+      publish_requested_at: "2026-11-22T10:00:00.000Z",
+      metadata: {
+        ...legacyMetadata,
+        submit_id: submitId,
+        submit_fingerprint: legacyFingerprint,
+        schedule_timezone: null,
+      },
+    };
+    fixture.toasts = [];
+    fixture.enqueue.mockClear();
+    fixture.inserted = [];
+    return { submitId };
+  }
+
+  /** Lets any automatic rewrite a pre-fix client performs run to completion. */
+  const settleReload = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+
+  it("returns the accepted receipt without rewriting the restored plain override", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+
+    // The restored text is the accepted intent, exactly as persisted: the
+    // current credit policy never appended to it.
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    expect(screen.getByLabelText("Caption")).toHaveValue(IG_PLAIN);
+
+    // The receipt stays reachable although the restored text fails the
+    // current credit rules: the button is not blocked before the comparison.
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await user.click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
+    // Exactly the original insert: no second row, no second enqueue, and the
+    // recovered row is the one the first browser committed.
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(fixture.stored?.id).toBe(submitId);
+    expect(fixture.stored?.publish_requested_at).toBeTruthy();
+    second.unmount();
+  });
+
+  it("refuses a changed intent with the invalid credit instead of reusing the row", async () => {
+    await seedLegacyAcceptedSubmission();
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.type(screen.getByLabelText("Caption"), " changed");
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Submission changed/i));
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
+  it("inserts nothing when only the storage keys survive without a server row", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    // A storage key pair alone never proves acceptance: with no row behind
+    // it, the retry is a NEW submission and must pass fresh validation —
+    // which the restored uncredited text cannot.
+    fixture.stored = null;
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await userEvent.setup().click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(SUBMIT_KEY)).toBe(submitId);
+    second.unmount();
   });
 });

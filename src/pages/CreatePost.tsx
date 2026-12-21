@@ -343,6 +343,31 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     ],
   );
 
+  // A deliberate submission owns one stable id. A lost acknowledgement or a
+  // reload reuses it, so the posts primary key rejects the second insert
+  // instead of putting a second video on the channel.
+  const submitStorageKey = `youtube-stage3-submit:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
+  // The immutable source intent is persisted with the submit id so a reload
+  // can restore the EXACT YouTube settings and external source inputs before
+  // it compares intent with the stored row. Without this, a customized draft
+  // reloads blank and its changed fingerprint is rejected as a new intent.
+  const intentSnapshotKey = `youtube-stage3-intent:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
+  // A pending submission survives a reload as this key PAIR: the stable id
+  // and the persisted intent. Their presence marks a possible retry of the
+  // same submission — neither key alone qualifies, and neither proves
+  // acceptance; only the owner-scoped server row can do that. While the pair
+  // exists, the restored copy is the accepted intent and must reach the
+  // comparison untouched, so the automatic crediting stands down.
+  const [pendingRecovery] = useState(() => {
+    if (editPostId) return false;
+    try {
+      return sessionStorage.getItem(submitStorageKey) !== null
+        && sessionStorage.getItem(intentSnapshotKey) !== null;
+    } catch {
+      return false;
+    }
+  });
+
   // Unsplash attribution management
   //
   // The overrides are resolved first, so the credit status is derived from
@@ -358,7 +383,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     files,
     caption,
     setCaption,
-    autoAppend: true, // Auto-append attribution when Unsplash images are added
+    // A pending recovery restores text an older client accepted. Appending
+    // a credit the original submission never carried would change the intent
+    // and turn the retry into a refusal, so the writes stay off until the
+    // receipt is resolved. Fresh drafts and edits are unaffected.
+    autoAppend: !pendingRecovery,
     selectedPlatforms,
     copyOverrides,
     setPlatformCaption: platformSettings.setPlatformCaption,
@@ -518,15 +547,9 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     },
   }), []);
 
-  // A deliberate submission owns one stable id. A lost acknowledgement or a
-  // reload reuses it, so the posts primary key rejects the second insert
-  // instead of putting a second video on the channel.
-  const submitStorageKey = `youtube-stage3-submit:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
-  // The immutable source intent is persisted with the submit id so a reload
-  // can restore the EXACT YouTube settings and external source inputs before
-  // it compares intent with the stored row. Without this, a customized draft
-  // reloads blank and its changed fingerprint is rejected as a new intent.
-  const intentSnapshotKey = `youtube-stage3-intent:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
+  // A stored metadata field that carries text.
+  const storedText = (value: unknown): string =>
+    typeof value === "string" ? value : "";
   const [restoredIntent] = useState<{
     youtubeSettings?: Partial<YouTubeSettingsState> & Record<string, unknown>;
     scheduleRequested?: boolean;
@@ -544,9 +567,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       return null;
     }
   });
-  // A stored metadata field that carries text.
-  const storedText = (value: unknown): string =>
-    typeof value === "string" ? value : "";
 
   const getOrCreateSubmitId = () => {
     let id = sessionStorage.getItem(submitStorageKey);
@@ -1622,6 +1642,18 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             description: t("toast.publishedAlreadyDesc", "This post was already submitted. Check History for its status."),
           });
         } else {
+          // A recovered row the server has not stamped is still an unaccepted
+          // submission. Enqueuing it with a caption the composer itself
+          // refuses would publish text the credit rules reject. The row and
+          // its identity stay untouched, so the owner can repair the copy or
+          // check History instead of an enqueue going out behind their back.
+          if (hasUnsplashImages && !isAttributionValid) {
+            showErrorToast(
+              t("toast.attributionRequiredTitle", "Attribution required"),
+              unsplashValidationError ?? "",
+            );
+            return;
+          }
         // Track this post for realtime updates
         trackPublishingPost(post.id, platformsForInsert);
 
@@ -1999,7 +2031,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
               previewOpen={previewOpen}
               setPreviewOpen={setPreviewOpen}
               onPost={handlePost}
-              hasAttributionError={hasUnsplashImages && !isAttributionValid}
+              // The receipt of a pending recovery must stay clickable even
+              // when the restored text no longer satisfies the current credit
+              // rules: the owner-scoped lookup and the immutable intent
+              // comparison inside handlePost decide what the click may do.
+              hasAttributionError={hasUnsplashImages && !isAttributionValid && !pendingRecovery}
             />
           }
         />

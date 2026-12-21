@@ -233,6 +233,21 @@ describe("the Shorts preview title", () => {
     expect(screen.getByTestId("shorts-preview-title")).toHaveTextContent("New Video #Shorts");
   });
 
+  it("trims the master before the Shorts cut, matching the saved caption", () => {
+    // The publisher saves caption.trim(), so 90 published letters are 90
+    // letters of trimmed text: leading whitespace must not consume the cut.
+    renderShorts(
+      { videoType: "short", title: "", description: "" },
+      "   " + "a".repeat(90) + "trailing",
+    );
+    expect(screen.getByTestId("shorts-preview-title").textContent).toBe("a".repeat(90) + " #Shorts");
+  });
+
+  it("falls back to the native title when the master is whitespace only", () => {
+    renderShorts({ videoType: "short", title: "", description: "" }, "   ");
+    expect(screen.getByTestId("shorts-preview-title").textContent).toBe("New Video #Shorts");
+  });
+
   it("keeps an ordinary video without a Shorts preview", () => {
     renderShorts({ videoType: "video", title: "", description: "" }, "Master caption");
     expect(screen.queryByTestId("shorts-preview-title")).not.toBeInTheDocument();

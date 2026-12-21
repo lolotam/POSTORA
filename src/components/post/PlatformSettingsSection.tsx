@@ -552,7 +552,9 @@ export function PlatformSettingsSection({
                       <YouTubeShortsPreview
                         title={resolveYouTubeVideoTitle({
                           title: youtubeSettingsState.title,
-                          caption,
+                          // The publisher saves the trimmed master, so the
+                          // preview must cut the same text it will publish.
+                          caption: caption.trim() || null,
                           videoType: "short",
                         })}
                         description={youtubeSettingsState.description}
