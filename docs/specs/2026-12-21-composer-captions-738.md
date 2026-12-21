@@ -14,11 +14,13 @@ Edit TikTok text, then load a saved draft with different copy. The editor, previ
 2. Remove credit from a selected override while Master Copy is valid. The affected tab shows the missing credit and submission is blocked. A valid sibling tab still reports valid. Reverse the case with an uncredited inherited caption and a valid override. Submission must still be blocked.
 3. When every selected platform has credited custom text, an unused uncredited master cannot block publishing. Unselected overrides neither block submission nor receive edits. Resetting an override must immediately follow the master again.
 4. Changing the selection, editing, restoring or removing a photo while credit is pending must never replace newer text or resurrect discarded copy. Repeated renders or an existing credit must not duplicate credit. Later manual edits are validated without forcing credit back on each keystroke.
-5. Preserve existing behavior for media without Unsplash credit requirements, the first required photographer rule, existing character limits and saved metadata. The readiness display, submit control and final validation must agree.
+5. Preserve existing behavior for media without Unsplash credit requirements, the first required photographer rule, existing character limits and saved metadata. For fresh submissions, the readiness display, submit control and final validation must agree.
+6. If a creator removes the credit from a caption already credited for this photographer, keep the edit when that caption comes back into use. For example, after removing the unused master credit and selecting TikTok, the creator must restore the required credit manually. Show the missing credit and block new publication until then.
+7. If a previous version saved a post and the response was lost, let the creator recover the original receipt after reload. Keep the submitted text intact during recovery. Confirm the signed-in owner, submission identity and unchanged intent before recognizing an accepted row. A missing row still requires current validation before a new submission.
 
 ### US3 — Preview the actual Shorts title (P3)
 
-With a video marked as a Short, show the same title used by native publishing for explicit titles, long master text, blank titles, empty text and mixed-case existing #Shorts. A custom YouTube description must never become the title fallback. Keep standard video behavior unchanged.
+With a video marked as a Short, show the same title used by native publishing for explicit titles, long master text, blank titles, empty text and mixed-case existing #Shorts. Trim the master text as the save path does before applying the title fallback and truncation. A custom YouTube description must never become the title fallback. Keep standard video behavior unchanged.
 
 ## Boundaries and quality checklist
 

@@ -26,6 +26,10 @@ These probes isolate the underlying values. T002 still needs committed regressio
 
 Keep master and override text as the only editable sources. Derive per-tab credit status from the effective caption and aggregate only selected recipients for submission. An inherited caption shares one master write. Update distinct selected overrides through synchronized writes without copying master text to an override or collapsing distinct legacy text. Respect the current auto-append opt-in and handle media changes without stale delayed writes. A later edit missing credit must be repairable and must fail validation until repaired. Keep presentation in the workbench and orchestration in the hook. No database, API, RLS, dependency or worker change.
 
+## PR review follow-up
+
+Preserve the immutable caption inputs on a restored submission in `CreatePost.tsx`. Let the existing owner-scoped lookup check the receipt before applying fresh-draft credit rules. Keep the full intent comparison, rejection of changed drafts, read errors, acceptance stamp and duplicate protection intact. A browser snapshot alone cannot prove acceptance. Exercise the lost-response, changed-intent and missing-row cases in `CreatePost.submitRecovery.test.tsx`. In `PlatformSettingsSection.tsx`, pass the same trimmed master used at save into the Shorts title resolver. Assert the exact preview string for whitespace-only and padded long input.
+
 ## Verification and release
 
 Use the scenarios in the spec as a local rehearsal with synthetic files. Capture failing focused regressions before implementation, rerun them, then run `npx vitest run src/pages/__tests__/CreatePost src/features/publishing/domain/composerReadiness.test.ts`, all added tests, `npm run typecheck`, scoped ESLint and `npm run build`. Run the Medium guards and review the scoped diff. Follow the [delivery workflow](../../decisions/2026-11-19-delivery-tiers.md#current-workflow) for review, CI and merge. Ship via the normal frontend release. Roll back by reverting this change and rebuilding the frontend. No stored data rewrite or Edge Function deployment.
