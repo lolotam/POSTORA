@@ -29,6 +29,7 @@ const fixture = vi.hoisted(() => ({
   forceDuplicate: false,
   acknowledgeInsert: false,
   location: { pathname: "", search: "" },
+  structuredWarn: vi.fn(),
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
@@ -61,6 +62,11 @@ vi.mock("@/features/publishing/infrastructure/enqueuePostPublish", () => ({
   enqueuePostPublish: (input: unknown) => fixture.enqueue(input),
 }));
 vi.mock("@/features/media-upload", () => ({ useMediaUploadLimits: () => ({}), uploadLargeMedia: vi.fn() }));
+// The structured log sink is a factory mock, so @sentry/react never loads in
+// tests and no real telemetry can leave. The real helper still runs against it.
+vi.mock("@/lib/sentry", () => ({
+  Sentry: { logger: { warn: (...args: unknown[]) => fixture.structuredWarn(...args) } },
+}));
 vi.mock("@/components/layout/DashboardLayout", () => ({ DashboardLayout: ({ children }: { children: ReactNode }) => <div>{children}</div> }));
 vi.mock("@/components/post/CaptionSection", () => ({
   CaptionSection: ({ caption, setCaption }: { caption: string; setCaption: (value: string) => void }) => (
@@ -192,6 +198,7 @@ beforeEach(() => {
   fixture.forceDuplicate = false;
   fixture.acknowledgeInsert = false;
   fixture.location = { pathname: "/post", search: "" };
+  fixture.structuredWarn.mockReset();
 });
 
 describe("CreatePost lost acknowledgement recovery", () => {
@@ -499,6 +506,8 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     // recovered row is the one the first browser committed.
     expect(fixture.inserted).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
+    // An accepted receipt is not a refusal: nothing is recorded.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
     expect(fixture.stored?.id).toBe(submitId);
     expect(fixture.stored?.publish_requested_at).toBeTruthy();
     second.unmount();
@@ -517,6 +526,9 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Submission changed/i));
     expect(fixture.inserted).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
+    // The conflict refusal happens before any recovered row is accepted; the
+    // changed intent is the owner's decision, not a diagnostic event.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
     second.unmount();
   });
 
@@ -536,6 +548,62 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));    expect(fixture.inserted).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(SUBMIT_KEY)).toBe(submitId);
+    // With no row behind the storage keys there is nothing recovered and
+    // nothing refused: fresh validation answers alone.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
+  it("records one structured warning when the unstamped recovery is refused for attribution", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    // The row the older client committed was never stamped: recovery sees a
+    // pending, UNACCEPTED submission and must refuse instead of enqueueing.
+    fixture.stored = { ...fixture.stored!, publish_requested_at: null };
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await user.click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(fixture.inserted).toHaveLength(0);
+    // Exactly one structured record, and ONLY the fixed event, the fixed
+    // reason and the server-verified row id: no caption, photographer, URL,
+    // fingerprint, account detail or raw error may join it.
+    await waitFor(() => expect(fixture.structuredWarn).toHaveBeenCalledTimes(1));
+    expect(fixture.structuredWarn).toHaveBeenCalledWith(
+      "composer.recovered_submission_refused",
+      { reason: "attribution_required", post_id: submitId },
+    );
+    const [, attributes] = fixture.structuredWarn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(Object.keys(attributes).sort()).toEqual(["post_id", "reason"]);
+    second.unmount();
+  });
+
+  it("keeps the same refusal when the structured log sink throws", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    fixture.stored = { ...fixture.stored!, publish_requested_at: null };
+    fixture.structuredWarn.mockImplementation(() => {
+      throw new Error("log sink unavailable");
+    });
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    // The broken sink must not turn the refusal into a crash, a "Post failed"
+    // toast or a publish: the same toast fires and the row stays untouched.
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));
+    expect(fixture.toasts.join(" ")).not.toMatch(/Post failed/i);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.stored?.id).toBe(submitId);
     second.unmount();
   });
 });

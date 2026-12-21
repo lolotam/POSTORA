@@ -15,6 +15,7 @@ import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
 import { supabase } from "@/integrations/supabase/client";
 import { MEDIA_REQUIRED_PLATFORMS, TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
+import { logRecoveredSubmissionRefused } from "@/features/publishing/infrastructure/recoveryRefusalLog";
 import {
   canonicalIntentJson,
   fingerprintYoutubeSettings,
@@ -1648,6 +1649,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           // its identity stay untouched, so the owner can repair the copy or
           // check History instead of an enqueue going out behind their back.
           if (hasUnsplashImages && !isAttributionValid) {
+            // The refusal is diagnostic and must outlive the toast: one
+            // structured record with only the fixed codes and the verified
+            // row id, sent before the owner is told.
+            logRecoveredSubmissionRefused(post.id);
             showErrorToast(
               t("toast.attributionRequiredTitle", "Attribution required"),
               unsplashValidationError ?? "",
