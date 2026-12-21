@@ -731,11 +731,28 @@ describe("the single-page composer", () => {
       target: { value: "Custom FB copy\n\n📷 Photo by Ada Lovelace on Unsplash" },
     });
 
+    // Whatever the delayed credit write did while the overrides were being
+    // entered — including crediting the master both platforms inherited at
+    // first — the master is made uncredited here, after both overrides hold
+    // credited custom text. A text edit is never a new caption, so the
+    // master stays exactly as written below.
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Master copy" } });
+
+    // The unused uncredited master cannot block an all-custom selection.
+    expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
     expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
 
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     await waitFor(() => expect(postInsertSpy).toHaveBeenCalledTimes(1));
-    const inserted = postInsertSpy.mock.calls[0][0] as { caption: string | null };
+    const inserted = postInsertSpy.mock.calls[0][0] as {
+      caption: string | null;
+      metadata: Record<string, unknown>;
+    };
     expect(inserted.caption).toBe("Master copy");
+    expect(inserted.metadata.platform_captions).toEqual({
+      instagram: "Custom IG copy\n\n📷 Photo by Ada Lovelace on Unsplash",
+      facebook: "Custom FB copy\n\n📷 Photo by Ada Lovelace on Unsplash",
+    });
   });
 });

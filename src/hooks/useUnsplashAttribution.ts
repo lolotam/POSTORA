@@ -105,11 +105,21 @@ interface AttributionState {
  * The distinct captions the current selection publishes.
  *
  * The master copy is owed a credit when a selected platform inherits it, and
- * every selected platform's own copy is owed one on its own. A platform that
+ * every selected platform's own copy is owed one on its own. A Facebook Reel
+ * with a blank description publishes the Facebook copy, so that copy is owed
+ * the Reel's credit without becoming a Reel-specific value. A platform that
  * is not selected is owed nothing and receives nothing.
  */
 function computeCreditTargets(state: AttributionState): CreditTarget[] {
   const targets: CreditTarget[] = [];
+  const pushedKeys = new Set<string>();
+  const push = (target: CreditTarget) => {
+    // One caption in use is owed one credit: when two Facebook surfaces
+    // publish the same source, a single target serves them both.
+    if (pushedKeys.has(target.key)) return;
+    pushedKeys.add(target.key);
+    targets.push(target);
+  };
   const surfaces = state.facebookSurfaces;
   const inheritsMaster = (platform: Platform): boolean => {
     if (platform === "facebook" && surfaces) {
@@ -126,20 +136,26 @@ function computeCreditTargets(state: AttributionState): CreditTarget[] {
     return !isNotBlank(state.copyOverrides[platform]);
   };
   if (state.selectedPlatforms.some(inheritsMaster)) {
-    targets.push({ key: "master", platform: null });
+    push({ key: "master", platform: null });
   }
   for (const platform of state.selectedPlatforms) {
     if (platform === "facebook" && surfaces) {
       if (surfaces.feedSelected && isNotBlank(surfaces.feedOwnText)) {
-        targets.push({ key: "feed:facebook", platform: "facebook", surface: "own" });
+        push({ key: "feed:facebook", platform: "facebook", surface: "own" });
       }
       if (surfaces.reelSelected && isNotBlank(surfaces.reelDescription)) {
-        targets.push({ key: "reel:facebook", platform: "facebook", surface: "legacy" });
+        push({ key: "reel:facebook", platform: "facebook", surface: "legacy" });
+      } else if (surfaces.reelSelected && isNotBlank(surfaces.feedOwnText)) {
+        // A blank Reel description falls through to the Facebook copy, the
+        // same source the worker resolves the Reel to. Credit that copy for
+        // the Reel instead of creating a Reel-specific value for an
+        // inheritance the publish resolves on its own.
+        push({ key: "feed:facebook", platform: "facebook", surface: "own" });
       }
       continue;
     }
     if (isNotBlank(state.copyOverrides[platform])) {
-      targets.push({ key: `override:${platform}`, platform });
+      push({ key: `override:${platform}`, platform });
     }
   }
   return targets;

@@ -75,12 +75,37 @@ export function extractAttribution(caption: string): string | null {
 }
 
 /**
- * Remove attribution from caption (for replacement or editing)
+ * A known attribution link, the one line a credit replacement may also take:
+ * the Unsplash profile or photo URL an attribution carries. Any other line
+ * after a credit — words, a CTA, hashtags, an arbitrary URL — is the
+ * creator's own text and is never removed.
+ */
+const ATTRIBUTION_LINK_LINE = String.raw`\nhttps?:\/\/(?:[a-z0-9-]+\.)*unsplash\.com\S*(?=\n|$)`;
+
+/** The credit line, and the known attribution link it may carry. */
+const CREDIT_WITH_LEAD_IN = new RegExp(
+  String.raw`\n\n?📷?\s*Photo by [^\n]*? on Unsplash(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
+  "gi",
+);
+const CREDIT_AT_CAPTION_START = new RegExp(
+  String.raw`^📷?\s*Photo by [^\n]*? on Unsplash(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
+  "i",
+);
+
+/**
+ * Remove attribution from caption (for replacement or editing).
+ *
+ * Only the identifiable credit line goes, with the blank lines that
+ * introduced it and the known attribution link it carries. The credit can sit
+ * above the creator's own text, so the match is not anchored to the end of
+ * the caption: replacing a stale credit must never consume what follows it.
  */
 export function removeAttribution(caption: string): string {
   return caption
-    .replace(/\n\n?📷?\s*Photo by .+? on Unsplash(?:\n.+)?$/i, '')
-    .replace(/Photo by .+? on Unsplash$/i, '')
+    .replace(CREDIT_WITH_LEAD_IN, "")
+    .replace(CREDIT_AT_CAPTION_START, "")
+    // A credit inside the caption's final line, without a line of its own.
+    .replace(/Photo by [^\n]*? on Unsplash$/i, "")
     .trim();
 }
 

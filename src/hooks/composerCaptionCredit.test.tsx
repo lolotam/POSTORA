@@ -33,17 +33,21 @@ vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: vi.fn() }) }));
 
 const CREDIT = "\n\n📷 Photo by Ada Lovelace on Unsplash";
 
-function unsplashFile(): UploadedFile {
+function photographerFile(name: string, id: string): UploadedFile {
   return {
-    id: "u1",
+    id,
     previewUrl: "https://images.unsplash.com/photo-1",
     fileType: "image",
     uploaded: true,
     mediaSource: "unsplash",
-    photographerName: "Ada Lovelace",
-    photographerUrl: "https://unsplash.com/@ada",
+    photographerName: name,
+    photographerUrl: `https://unsplash.com/@${name.toLowerCase().replace(/\s+/g, "-")}`,
     unsplashUrl: "https://unsplash.com/photos/1",
   } as unknown as UploadedFile;
+}
+
+function unsplashFile(): UploadedFile {
+  return photographerFile("Ada Lovelace", "u1");
 }
 
 type Settings = ReturnType<typeof usePlatformSettings>;
@@ -58,6 +62,7 @@ interface Exposed {
   replaceMaster: (value: string) => void;
   setSelectedPlatforms: (platforms: Platform[]) => void;
   setFacebookPostTypes: (types: ("feed" | "story" | "reel")[]) => void;
+  setFiles: (files: UploadedFile[]) => void;
 }
 
 const exposed = {} as Exposed;
@@ -79,6 +84,7 @@ interface FixtureProps {
 function ComposerFixture(props: FixtureProps) {
   const [caption, setCaption] = useState(props.initialMaster);
   const [selectedPlatforms, setSelectedPlatforms] = useState(props.initialSelected);
+  const [files, setFiles] = useState(props.files);
   const [facebookPostTypes, setFacebookPostTypes] = useState<("feed" | "story" | "reel")[]>(
     props.facebookPostTypes ?? ["feed", "reel"],
   );
@@ -103,7 +109,7 @@ function ComposerFixture(props: FixtureProps) {
     settings.setPlatformCaption(platform, value, options);
 
   const attribution = useUnsplashAttribution({
-    files: props.files,
+    files,
     caption,
     setCaption: props.freshSetters ? unstableSetCaption : setCaption,
     autoAppend: props.autoAppend ?? true,
@@ -125,6 +131,7 @@ function ComposerFixture(props: FixtureProps) {
   exposed.replaceMaster = (value: string) => setCaption(value);
   exposed.setSelectedPlatforms = setSelectedPlatforms;
   exposed.setFacebookPostTypes = setFacebookPostTypes;
+  exposed.setFiles = setFiles;
   return null;
 }
 
@@ -382,5 +389,141 @@ describe("the captions a credit is owed to", () => {
 
     expect(exposed.caption).toBe("Master copy");
     expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+});
+
+describe("replacing a photographer keeps the creator's words (OR-1)", () => {
+  it("rewrites an override credit without deleting the line the creator added under it", () => {
+    mountFixture({
+      files: [photographerFile("Otto", "u-otto")],
+      initialMaster: "legacy words",
+      initialSelected: ["tiktok"],
+    });
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.caption).toBe("legacy words\n\n📷 Photo by Otto on Unsplash");
+
+    // The creator gives TikTok its own copy, the credit follows it onto the
+    // override, and the creator adds their own line under the credit. Then
+    // the required photographer changes to Ada.
+    act(() => exposed.settings.setPlatformCaption("tiktok", "legacy words"));
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.settings.platformCaptions.tiktok).toBe(
+      "legacy words\n\n📷 Photo by Otto on Unsplash",
+    );
+
+    act(() =>
+      exposed.settings.setPlatformCaption(
+        "tiktok",
+        (prev) => prev + "\nBook by Friday #weekend",
+      ),
+    );
+    act(() => exposed.setFiles([unsplashFile()]));
+    act(() => vi.advanceTimersByTime(150));
+
+    const expected =
+      "legacy words\nBook by Friday #weekend\n\n📷 Photo by Ada Lovelace on Unsplash";
+    expect(exposed.settings.platformCaptions.tiktok).toBe(expected);
+    expect(exposed.settings.tiktokTitle).toBe(expected);
+
+    const metadata = metadataOf();
+    const published = workerCaption("tiktok", exposed.caption, metadata);
+    expect(published).toBe(expected);
+    expect(published).toContain("Book by Friday #weekend");
+    expect((published.match(/Photo by Otto/g) ?? []).length).toBe(0);
+    expect(creditCount(published)).toBe(1);
+  });
+});
+
+describe("the Facebook copy a Reel publishes (OR-2)", () => {
+  it("credits the Facebook copy a Reel inherits when only the Reel is selected", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["reel"],
+    });
+    // The Reel has no description of its own; the Facebook copy is what the
+    // worker's Reel resolution falls through to.
+    act(() => exposed.settings.replacePlatformCaptions({ facebook: "Just feed" }));
+    act(() => vi.advanceTimersByTime(150));
+
+    const expected = "Just feed" + CREDIT;
+    expect(exposed.settings.platformCaptions.facebook).toBe(expected);
+    // The inheritance is preserved: no Reel-specific value is created.
+    expect(exposed.settings.facebookReelDescription).toBe("");
+    expect(exposed.caption).toBe("Master copy");
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+
+    const metadata = metadataOf();
+    expect(metadata.facebook_reel_description).toBeNull();
+    const published = workerCaption("facebook", exposed.caption, metadata, {
+      facebookMediaKind: "reel",
+    });
+    expect(published).toBe(expected);
+    expect(creditCount(published)).toBe(1);
+  });
+
+  it("manual crediting reaches the Facebook copy a Reel inherits too", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["reel"],
+      autoAppend: false,
+    });
+    act(() => exposed.settings.replacePlatformCaptions({ facebook: "Just feed" }));
+
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+    act(() => exposed.attribution.addAttribution());
+
+    const expected = "Just feed" + CREDIT;
+    expect(exposed.settings.platformCaptions.facebook).toBe(expected);
+    expect(exposed.settings.facebookReelDescription).toBe("");
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+  });
+
+  it("credits the shared copy once when the feed and the Reel both publish it", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["feed", "reel"],
+    });
+    act(() => exposed.settings.replacePlatformCaptions({ facebook: "Shared copy" }));
+    act(() => vi.advanceTimersByTime(150));
+
+    const expected = "Shared copy" + CREDIT;
+    expect(exposed.settings.platformCaptions.facebook).toBe(expected);
+    expect(exposed.settings.facebookReelDescription).toBe("");
+    expect(exposed.caption).toBe("Master copy");
+
+    const metadata = metadataOf();
+    expect(metadata.facebook_reel_description).toBeNull();
+    expect(creditCount(workerCaption("facebook", exposed.caption, metadata, { facebookMediaKind: "feed" }))).toBe(1);
+    expect(creditCount(workerCaption("facebook", exposed.caption, metadata, { facebookMediaKind: "reel" }))).toBe(1);
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+  });
+
+  it("keeps the Reel inheriting the master when neither surface has its own text", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["reel"],
+    });
+    act(() => vi.advanceTimersByTime(150));
+
+    const expected = "Master copy" + CREDIT;
+    expect(exposed.caption).toBe(expected);
+    expect(exposed.settings.platformCaptions.facebook).toBeUndefined();
+    expect(exposed.settings.facebookReelDescription).toBe("");
+
+    const metadata = metadataOf();
+    expect(metadata.facebook_reel_description).toBeNull();
+    expect(
+      (metadata.platform_captions as Record<string, string> | null)?.facebook,
+    ).toBeUndefined();
+    expect(workerCaption("facebook", exposed.caption, metadata, { facebookMediaKind: "reel" })).toBe(expected);
+    expect(exposed.attribution.isAttributionValid).toBe(true);
   });
 });
