@@ -8,13 +8,14 @@
  */
 import { Suspense, useEffect, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProcessingJobsProvider } from "@/contexts/ProcessingJobsContext";
+import { canonicalIntentJson, fingerprintYoutubeSettings } from "@/features/publishing/domain/submissionFingerprint";
 import CreatePost from "../CreatePost";
 
 const fixture = vi.hoisted(() => ({
@@ -28,6 +29,7 @@ const fixture = vi.hoisted(() => ({
   forceDuplicate: false,
   acknowledgeInsert: false,
   location: { pathname: "", search: "" },
+  structuredWarn: vi.fn(),
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
@@ -60,6 +62,11 @@ vi.mock("@/features/publishing/infrastructure/enqueuePostPublish", () => ({
   enqueuePostPublish: (input: unknown) => fixture.enqueue(input),
 }));
 vi.mock("@/features/media-upload", () => ({ useMediaUploadLimits: () => ({}), uploadLargeMedia: vi.fn() }));
+// The structured log sink is a factory mock, so @sentry/react never loads in
+// tests and no real telemetry can leave. The real helper still runs against it.
+vi.mock("@/lib/sentry", () => ({
+  Sentry: { logger: { warn: (...args: unknown[]) => fixture.structuredWarn(...args) } },
+}));
 vi.mock("@/components/layout/DashboardLayout", () => ({ DashboardLayout: ({ children }: { children: ReactNode }) => <div>{children}</div> }));
 vi.mock("@/components/post/CaptionSection", () => ({
   CaptionSection: ({ caption, setCaption }: { caption: string; setCaption: (value: string) => void }) => (
@@ -191,6 +198,7 @@ beforeEach(() => {
   fixture.forceDuplicate = false;
   fixture.acknowledgeInsert = false;
   fixture.location = { pathname: "/post", search: "" };
+  fixture.structuredWarn.mockReset();
 });
 
 describe("CreatePost lost acknowledgement recovery", () => {
@@ -370,5 +378,232 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     expect(fixture.toasts.join(" ")).not.toMatch(/Could not confirm/i);
     expect(screen.queryByText(/could not be confirmed/i)).toBeNull();
     expect(screen.queryByText("Post saved")).toBeNull();
+  });
+});
+
+describe("CreatePost recovery of a submission an older client accepted", () => {
+  // The state an older browser left behind: it accepted a credited master and
+  // a PLAIN Instagram override (allowed before the strict per-caption credit
+  // policy), the insert committed with the server stamp, and the response was
+  // lost. The draft, the stable submit id and the immutable intent snapshot
+  // survive the reload.
+  const MASTER = "Master copy\n\n📷 Photo by Ada on Unsplash";
+  const IG_PLAIN = "IG copy";
+  const IG_CREDITED = `${IG_PLAIN}\n\n📷 Photo by Ada on Unsplash`;
+  const SUBMIT_KEY = "youtube-stage3-submit:owner:new";
+  const INTENT_KEY = "youtube-stage3-intent:owner:new";
+  const TRANSPORT_MARKERS = ["submit_id", "submit_fingerprint", "schedule_timezone"];
+
+  const legacyDraft = () => JSON.stringify({
+    draftVersion: "old",
+    caption: MASTER,
+    selectedAccountIds: ["account"],
+    scheduledAt: null,
+    scheduleEnabled: false,
+    scheduleTimezone: "",
+    uploadMethod: "local",
+    fileMetadata: [{
+      id: "u1",
+      previewUrl: "https://images.unsplash.com/photo-738",
+      fileType: "image",
+      storagePath: "u1",
+      uploaded: true,
+      mediaSource: "unsplash",
+      photographerName: "Ada",
+    }],
+    savedAt: Date.now(),
+  });
+
+  /**
+   * Commits a real submission through the page (the only way to obtain the
+   * exact persisted intent shape and its fingerprint), then rewrites the
+   * persisted copy the way an older client left it: the Instagram override
+   * carries no credit. The fingerprint over that legacy intent is computed
+   * with the same domain helpers the composer compares with.
+   */
+  async function seedLegacyAcceptedSubmission() {
+    sessionStorage.setItem("postora_post_draft", legacyDraft());
+    const user = userEvent.setup();
+    const first = render(<CreatePost />, { wrapper: wrapper() });
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.type(screen.getByLabelText("Caption"), IG_CREDITED);
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserted).toHaveLength(1));
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/network lost|failed/i));
+    first.unmount();
+
+    const submitId = String(fixture.inserted[0].id);
+    const legacyMetadata = JSON.parse(JSON.stringify(fixture.inserted[0].metadata)) as Record<string, unknown>;
+    const legacyIntent = JSON.parse(JSON.stringify(fixture.inserted[0].metadata)) as Record<string, unknown>;
+    // The older client accepted the override without a credit; the new client
+    // would have appended one. Rewrite BOTH the row's intent and the snapshot
+    // so the reload faces the persisted text the original submission carried.
+    legacyMetadata.platform_captions = { instagram: IG_PLAIN };
+    legacyIntent.platform_captions = { instagram: IG_PLAIN };
+    for (const marker of TRANSPORT_MARKERS) delete legacyIntent[marker];
+    const legacyFingerprint = canonicalIntentJson({
+      platforms: ["instagram"],
+      accountIds: ["account"],
+      localMediaIds: ["u1"],
+      intake: { uploadMethod: "local", urlMediaType: "images", imageUrls: "", videoUrl: "" },
+      caption: MASTER.trim(),
+      scheduledAt: null,
+      // The blank draft zone hydrates from the profile, exactly as both the
+      // original submit and the reload resolve it.
+      scheduleTimezone: "UTC",
+      youtube: fingerprintYoutubeSettings(legacyIntent),
+    });
+
+    sessionStorage.setItem(SUBMIT_KEY, submitId);
+    sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+      fingerprint: legacyFingerprint,
+      youtubeSettings: legacyIntent,
+      scheduleRequested: false,
+      intake: { uploadMethod: "local", urlMediaType: "images", imageUrls: "", videoUrl: "" },
+    }));
+    sessionStorage.setItem("postora_post_draft", legacyDraft());
+    fixture.stored = {
+      id: submitId,
+      user_id: "owner",
+      status: "pending",
+      publish_requested_at: "2026-11-22T10:00:00.000Z",
+      metadata: {
+        ...legacyMetadata,
+        submit_id: submitId,
+        submit_fingerprint: legacyFingerprint,
+        schedule_timezone: null,
+      },
+    };
+    fixture.toasts = [];
+    fixture.enqueue.mockClear();
+    fixture.inserted = [];
+    return { submitId };
+  }
+
+  /** Lets any automatic rewrite a pre-fix client performs run to completion. */
+  const settleReload = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+
+  it("returns the accepted receipt without rewriting the restored plain override", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+
+    // The restored text is the accepted intent, exactly as persisted: the
+    // current credit policy never appended to it.
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    expect(screen.getByLabelText("Caption")).toHaveValue(IG_PLAIN);
+
+    // The receipt stays reachable although the restored text fails the
+    // current credit rules: the button is not blocked before the comparison.
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await user.click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
+    // Exactly the original insert: no second row, no second enqueue, and the
+    // recovered row is the one the first browser committed.
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    // An accepted receipt is not a refusal: nothing is recorded.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
+    expect(fixture.stored?.id).toBe(submitId);
+    expect(fixture.stored?.publish_requested_at).toBeTruthy();
+    second.unmount();
+  });
+
+  it("refuses a changed intent with the invalid credit instead of reusing the row", async () => {
+    await seedLegacyAcceptedSubmission();
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.type(screen.getByLabelText("Caption"), " changed");
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Submission changed/i));
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    // The conflict refusal happens before any recovered row is accepted; the
+    // changed intent is the owner's decision, not a diagnostic event.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
+  it("inserts nothing when only the storage keys survive without a server row", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    // A storage key pair alone never proves acceptance: with no row behind
+    // it, the retry is a NEW submission and must pass fresh validation —
+    // which the restored uncredited text cannot.
+    fixture.stored = null;
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await userEvent.setup().click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(SUBMIT_KEY)).toBe(submitId);
+    // With no row behind the storage keys there is nothing recovered and
+    // nothing refused: fresh validation answers alone.
+    expect(fixture.structuredWarn).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
+  it("records one structured warning when the unstamped recovery is refused for attribution", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    // The row the older client committed was never stamped: recovery sees a
+    // pending, UNACCEPTED submission and must refuse instead of enqueueing.
+    fixture.stored = { ...fixture.stored!, publish_requested_at: null };
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    const postNow = screen.getByRole("button", { name: "Post Now" });
+    expect(postNow).not.toBeDisabled();
+    await user.click(postNow);
+
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(fixture.inserted).toHaveLength(0);
+    // Exactly one structured record, and ONLY the fixed event, the fixed
+    // reason and the server-verified row id: no caption, photographer, URL,
+    // fingerprint, account detail or raw error may join it.
+    await waitFor(() => expect(fixture.structuredWarn).toHaveBeenCalledTimes(1));
+    expect(fixture.structuredWarn).toHaveBeenCalledWith(
+      "composer.recovered_submission_refused",
+      { reason: "attribution_required", post_id: submitId },
+    );
+    const [, attributes] = fixture.structuredWarn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(Object.keys(attributes).sort()).toEqual(["post_id", "reason"]);
+    second.unmount();
+  });
+
+  it("keeps the same refusal when the structured log sink throws", async () => {
+    const { submitId } = await seedLegacyAcceptedSubmission();
+    fixture.stored = { ...fixture.stored!, publish_requested_at: null };
+    fixture.structuredWarn.mockImplementation(() => {
+      throw new Error("log sink unavailable");
+    });
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await settleReload();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+
+    // The broken sink must not turn the refusal into a crash, a "Post failed"
+    // toast or a publish: the same toast fires and the row stays untouched.
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Attribution required/i));
+    expect(fixture.toasts.join(" ")).not.toMatch(/Post failed/i);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    expect(fixture.inserted).toHaveLength(0);
+    expect(fixture.stored?.id).toBe(submitId);
+    second.unmount();
   });
 });

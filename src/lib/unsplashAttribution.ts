@@ -75,13 +75,84 @@ export function extractAttribution(caption: string): string | null {
 }
 
 /**
- * Remove attribution from caption (for replacement or editing)
+ * A credit line on its own: the optional camera marker, the words, and the
+ * photographer, with nothing else on the line. Horizontal spaces around the
+ * line are ignored; anything else sharing the line is the creator's own
+ * text, even when it ends with the credit words.
+ */
+const CREDIT_LINE_PATTERN = /^📷?\s*Photo by .* on Unsplash$/iu;
+
+/**
+ * A known attribution link, the one line a credit replacement may also take:
+ * the Unsplash profile or photo URL an attribution carries, or the Unsplash
+ * referral URL this app appends. The line must be the link alone — the URL
+ * parser would otherwise silently encode the prose beside it into the path —
+ * the host must be exactly `unsplash.com` (or its `www` form), the path must
+ * be a profile or a photo page, and a bare-host query must be exactly the
+ * app's two referral parameters — no other or repeated parameters and no
+ * fragment. Any other line after a credit — words, a CTA, hashtags, a
+ * collection, a blog subdomain, a lookalike host, an arbitrary query or
+ * another Unsplash page such as a `unsplash.community` address — is the
+ * creator's own text and is never removed.
+ */
+function isAttributionLinkLine(line: string): boolean {
+  const candidate = line.trim();
+  if (!/^https?:\/\//i.test(candidate)) return false;
+  if (/\s/.test(candidate)) return false;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== "unsplash.com" && host !== "www.unsplash.com") return false;
+  if (/^\/@[^/]+$/.test(url.pathname) || /^\/photos\/[^/]+$/.test(url.pathname)) {
+    return true;
+  }
+  return (
+    (url.pathname === "/" || url.pathname === "") &&
+    url.hash === "" &&
+    Array.from(url.searchParams.keys()).length === 2 &&
+    url.searchParams.get("utm_source") === "postora" &&
+    url.searchParams.get("utm_medium") === "referral"
+  );
+}
+
+/**
+ * Remove attribution from caption (for replacement or editing).
+ *
+ * Only the identifiable credit lines go, each with the blank line that
+ * introduced it and the known attribution link it carries. The credit can
+ * sit above the creator's own text, so the removal is line-based: replacing
+ * a stale credit must never consume the prose around it.
  */
 export function removeAttribution(caption: string): string {
-  return caption
-    .replace(/\n\n?📷?\s*Photo by .+? on Unsplash(?:\n.+)?$/i, '')
-    .replace(/Photo by .+? on Unsplash$/i, '')
-    .trim();
+  const kept: string[] = [];
+  let afterCredit = false;
+  for (const line of caption.split("\n")) {
+    const content = line.replace(/\r$/, "");
+    if (afterCredit && isAttributionLinkLine(content)) {
+      // The link line the credit carried goes with it.
+      afterCredit = false;
+      continue;
+    }
+    afterCredit = false;
+    if (CREDIT_LINE_PATTERN.test(content.trim())) {
+      // The blank line that introduced the credit goes with it, and the
+      // line terminator before the credit loses its CR with it.
+      if (kept.length > 0 && kept[kept.length - 1].trim() === "") {
+        kept.pop();
+      }
+      if (kept.length > 0) {
+        kept[kept.length - 1] = kept[kept.length - 1].replace(/\r$/, "");
+      }
+      afterCredit = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
 }
 
 /**
