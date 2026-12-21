@@ -15,7 +15,9 @@
 ## Delivery
 
 - [x] T007 Run the [verification sequence](2026-12-21-composer-captions-738.md#verification-and-release), Medium guards and scoped diff check. Commit only the issue files.
-- [ ] T008 Orchestrator verifies the result, gets independent Neon review, triages findings and manages the PR through CI and bot review.
+- [x] T008 Verify the implementation, complete independent Neon review and resolve accepted findings.
+
+The pull request tracks CI, the separate Codex bot review count and the merge decision.
 
 ## Orchestrator verification of `8217fd9c`
 
@@ -123,3 +125,9 @@ Neon reviewed `210f831c...fe72d614`. It verified 119 focused tests, scoped lint 
 All 189 focused tests and 25 publishing contract tests passed. The seven additional selection probes passed, including six that failed before the fix. The nine earlier timing probes also passed. GR3-001 and OR-7 are fixed. The publisher kept both the interrupted word and the full sentence ending in “on Unsplash”. The original OR-8 collection and search links survived and a standalone profile link was removed.
 
 **GR3-002 and OR-8 need a correction before delivery.** The orchestrator reproduced P1 text loss with `https://unsplash.com/@otto Book by Friday #weekend` or `https://unsplash.com/photos/abc — visit my studio` on the line after Otto's credit. The whole line disappeared from the worker's TikTok caption when the required photographer changed to Ada. At `src/lib/unsplashAttribution.ts` lines 96–114, the URL parser encodes embedded spaces and accepts the prose as part of a profile or photo path. Preserve any line containing more than a standalone link. The same check also discarded a root referral URL carrying the extra query parameter `s=sea` because it checked only two parameters. Keep additional user parameters on root links. Preserve the existing standalone profile, photo and exact Postora referral cases.
+
+### Final local verification on `c5aea088`
+
+GR3-002 and OR-8 passed the original reproductions. The worker received the full line beside each profile or photo URL, kept the extra search parameter and included Ada's credit once. A standalone profile link belonging to the old credit was removed. To avoid deleting creator text, the replacement only recognizes a credit on its own line. A creator who wrote an old credit inside a sentence may need to edit that sentence when changing photos.
+
+All three Neon rounds are complete. No accepted local findings remain open. Vitest passed 5,692 tests across 580 suites and skipped 15 tests in two suites. The 25 Deno publishing contract tests passed. Typecheck, build and the Medium guards passed. The lint and translation comparison against `210f831c` found no regressions. Existing lint and translation errors remain in the baseline.
