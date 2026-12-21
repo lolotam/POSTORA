@@ -728,6 +728,108 @@ describe("the single-page composer", () => {
     expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
   });
 
+  it("does not inject the credit while typing across a deselection", async () => {
+    seedComposerDraftWithUnsplash("Master copy\n\n📷 Photo by Ada Lovelace on Unsplash");
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+    await settlePendingAttribution();
+
+    await user.click(screen.getByText("ig_fixture"));
+    await user.click(screen.getByText("fb_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await settlePendingAttribution();
+
+    await user.click(screen.getByLabelText("Caption"));
+    await user.keyboard("C");
+    // Deselecting Facebook is a selection change, never a reason to touch
+    // the caption the creator started typing.
+    await user.click(screen.getByTestId("composer-target-button-facebook"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    await user.click(screen.getByLabelText("Caption"));
+    await user.keyboard("ustom IG copy");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("Custom IG copy");
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+
+    // The creator's repair unblocks the post.
+    fireEvent.change(screen.getByLabelText("Caption"), {
+      target: { value: "Custom IG copy\n\n📷 Photo by Ada Lovelace on Unsplash" },
+    });
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeEnabled();
+  });
+
+  it("does not touch a started override when a sibling joins the selection", async () => {
+    seedComposerDraftWithUnsplash("Master copy\n\n📷 Photo by Ada Lovelace on Unsplash");
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper() });
+    await settlePendingAttribution();
+
+    await user.click(screen.getByText("ig_fixture"));
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await settlePendingAttribution();
+
+    await user.click(screen.getByLabelText("Caption"));
+    await user.keyboard("C");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    // The sibling inherits the credited master, so adding it owes nothing
+    // the started override would be swept into.
+    await user.click(screen.getByText("fb_fixture"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    await user.click(screen.getByTestId("composer-caption-tab-instagram"));
+    await user.click(screen.getByLabelText("Caption"));
+    await user.keyboard("ustom IG copy");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("Custom IG copy");
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+  });
+
+  it("does not credit the master a reset revived when a sibling leaves", async () => {
+    seedComposerDraftWithUnsplash("Master copy");
+    render(<CreatePost />, { wrapper: wrapper() });
+    await settlePendingAttribution();
+
+    // Both overrides are typed synchronously before the delayed write can
+    // fire, so the write drops the master and the master is never
+    // auto-credited.
+    fireEvent.click(screen.getByText("ig_fixture"));
+    fireEvent.click(screen.getByText("fb_fixture"));
+    fireEvent.click(screen.getByTestId("composer-caption-tab-instagram"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "C" } });
+    fireEvent.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "F" } });
+    await settlePendingAttribution();
+
+    // Resetting both overrides puts the uncredited master back in use.
+    fireEvent.click(screen.getByTestId("composer-caption-tab-instagram"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("composer-caption-tab-facebook"));
+    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+
+    // The deselection must not credit the master the reset revived.
+    fireEvent.click(screen.getByTestId("composer-target-button-facebook"));
+    await settlePendingAttribution();
+
+    fireEvent.click(screen.getByRole("button", { name: "Master Copy" }));
+    expect(screen.getByLabelText("Caption")).toHaveValue("Master copy");
+    expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
+  });
+
   it("lets a credited override selection publish an unused uncredited master copy", async () => {
     seedComposerDraftWithUnsplash("Master copy");
     const user = userEvent.setup();

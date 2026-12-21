@@ -75,41 +75,79 @@ export function extractAttribution(caption: string): string | null {
 }
 
 /**
+ * A credit line on its own: the optional camera marker, the words, and the
+ * photographer, with nothing else on the line. Horizontal spaces around the
+ * line are ignored; anything else sharing the line is the creator's own
+ * text, even when it ends with the credit words.
+ */
+const CREDIT_LINE_PATTERN = /^📷?\s*Photo by .* on Unsplash$/iu;
+
+/**
  * A known attribution link, the one line a credit replacement may also take:
  * the Unsplash profile or photo URL an attribution carries, or the Unsplash
- * referral URL this app appends. The host must end exactly at `unsplash.com`
- * and the path must be a profile or photo path, so any other line after a
- * credit — words, a CTA, hashtags, an arbitrary URL, another Unsplash page
- * such as a collection, a `unsplash.community` address or a lookalike host —
- * is the creator's own text and is never removed.
+ * referral URL this app appends. The host must be exactly `unsplash.com` (or
+ * its `www` form), the path must be a profile or a photo page, and a
+ * bare-host query must be the app's referral parameters — so any other line
+ * after a credit — words, a CTA, hashtags, a collection, a blog subdomain, a
+ * lookalike host, an arbitrary query or another Unsplash page such as a
+ * `unsplash.community` address — is the creator's own text and is never
+ * removed.
  */
-const ATTRIBUTION_LINK_LINE = String.raw`\r?\nhttps?:\/\/(?:[a-z0-9-]+\.)*unsplash\.com(?:\/(?:@|photos\/)[^\s]*|\?[^\s]*)[ \t]*\r?(?=\n|$)`;
-
-/** The credit line, and the known attribution link it may carry. */
-const CREDIT_WITH_LEAD_IN = new RegExp(
-  String.raw`(?:\r?\n){1,2}📷?[ \t]*Photo by [^\n]*? on Unsplash[ \t]*\r?(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
-  "giu",
-);
-const CREDIT_AT_CAPTION_START = new RegExp(
-  String.raw`^📷?[ \t]*Photo by [^\n]*? on Unsplash[ \t]*\r?(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
-  "iu",
-);
+function isAttributionLinkLine(line: string): boolean {
+  const candidate = line.trim();
+  if (!/^https?:\/\//i.test(candidate)) return false;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== "unsplash.com" && host !== "www.unsplash.com") return false;
+  if (/^\/@[^/]+$/.test(url.pathname) || /^\/photos\/[^/]+$/.test(url.pathname)) {
+    return true;
+  }
+  return (
+    (url.pathname === "/" || url.pathname === "") &&
+    url.searchParams.get("utm_source") === "postora" &&
+    url.searchParams.get("utm_medium") === "referral"
+  );
+}
 
 /**
  * Remove attribution from caption (for replacement or editing).
  *
- * Only the identifiable credit line goes, with the blank lines that
- * introduced it and the known attribution link it carries. The credit can sit
- * above the creator's own text, so the match is not anchored to the end of
- * the caption: replacing a stale credit must never consume what follows it.
+ * Only the identifiable credit lines go, each with the blank line that
+ * introduced it and the known attribution link it carries. The credit can
+ * sit above the creator's own text, so the removal is line-based: replacing
+ * a stale credit must never consume the prose around it.
  */
 export function removeAttribution(caption: string): string {
-  return caption
-    .replace(CREDIT_WITH_LEAD_IN, "")
-    .replace(CREDIT_AT_CAPTION_START, "")
-    // A credit inside the caption's final line, without a line of its own.
-    .replace(/Photo by [^\n]*? on Unsplash$/i, "")
-    .trim();
+  const kept: string[] = [];
+  let afterCredit = false;
+  for (const line of caption.split("\n")) {
+    const content = line.replace(/\r$/, "");
+    if (afterCredit && isAttributionLinkLine(content)) {
+      // The link line the credit carried goes with it.
+      afterCredit = false;
+      continue;
+    }
+    afterCredit = false;
+    if (CREDIT_LINE_PATTERN.test(content.trim())) {
+      // The blank line that introduced the credit goes with it, and the
+      // line terminator before the credit loses its CR with it.
+      if (kept.length > 0 && kept[kept.length - 1].trim() === "") {
+        kept.pop();
+      }
+      if (kept.length > 0) {
+        kept[kept.length - 1] = kept[kept.length - 1].replace(/\r$/, "");
+      }
+      afterCredit = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
 }
 
 /**

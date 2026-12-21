@@ -102,6 +102,46 @@ interface AttributionState {
 }
 
 /**
+ * The destinations of a selection, compared structurally: which platforms are
+ * selected and which Facebook surfaces are on. The captions' text is
+ * deliberately absent — an edit is never a selection change.
+ */
+interface SelectionShape {
+  platforms: Platform[];
+  feedSelected: boolean;
+  reelSelected: boolean;
+}
+
+function selectionShapeOf(state: AttributionState): SelectionShape {
+  return {
+    platforms: state.selectedPlatforms,
+    feedSelected: state.facebookSurfaces?.feedSelected ?? false,
+    reelSelected: state.facebookSurfaces?.reelSelected ?? false,
+  };
+}
+
+/** The same set of destinations, in any order. */
+function isSameSelection(a: SelectionShape, b: SelectionShape): boolean {
+  if (a.feedSelected !== b.feedSelected || a.reelSelected !== b.reelSelected) return false;
+  if (a.platforms.length !== b.platforms.length) return false;
+  const present = new Set(b.platforms);
+  return a.platforms.every((platform) => present.has(platform));
+}
+
+/** The credit targets a selection holds, resolved against the current text. */
+function targetsOfSelection(state: AttributionState, shape: SelectionShape): Set<string> {
+  return new Set(
+    computeCreditTargets({
+      ...state,
+      selectedPlatforms: shape.platforms,
+      facebookSurfaces: state.facebookSurfaces
+        ? { ...state.facebookSurfaces, feedSelected: shape.feedSelected, reelSelected: shape.reelSelected }
+        : undefined,
+    }).map((target) => target.key),
+  );
+}
+
+/**
  * The distinct captions the current selection publishes.
  *
  * The master copy is owed a credit when a selected platform inherits it, and
@@ -248,10 +288,12 @@ export function useUnsplashAttribution({
   const pendingKeysRef = useRef<Set<string>>(new Set());
   // The inputs a credit write may follow: a new photographer, auto-append
   // turning on, and a new selection of destinations or Facebook surfaces.
-  // The caption text is deliberately absent: an edit is never a transition.
+  // The selection is kept structurally, so a transition can queue only what
+  // the newly added destinations bring into use. The caption text is
+  // deliberately absent: an edit is never a transition.
   const lastPhotographerRef = useRef<string | null>(null);
   const lastAutoAppendRef = useRef(false);
-  const lastSelectionRef = useRef<string | null>(null);
+  const lastSelectionRef = useRef<SelectionShape | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const writeCreditFor = useCallback((target: CreditTarget, photographer: string) => {
@@ -395,7 +437,11 @@ export function useUnsplashAttribution({
   // owes a credit: a new photographer, auto-append turning on, or a newly
   // selected destination or Facebook surface. An edit alone is never a new
   // caption, a recreated setter never brings a removed credit back, and an
-  // unrelated render never postpones the pending write.
+  // unrelated render never postpones the pending write. A selection change
+  // queues only what the newly added destinations bring into use: a caption
+  // that was already in use immediately before the transition — an override
+  // the creator typed, a master a reset revived, a feed copy a joining Reel
+  // shares — keeps its text, and a pure removal or reorder queues nothing.
   useEffect(() => {
     const state = stateRef.current;
     if (!state.autoAppend || !state.photographerName) {
@@ -417,15 +463,13 @@ export function useUnsplashAttribution({
       }
       return;
     }
-    const selection = [
-      state.selectedPlatforms.join(","),
-      state.facebookSurfaces?.feedSelected ? "feed" : "-",
-      state.facebookSurfaces?.reelSelected ? "reel" : "-",
-    ].join("|");
     const isNewPhotographer = lastPhotographerRef.current !== state.photographerName;
     const isAutoAppendOn = !lastAutoAppendRef.current;
-    const isNewSelection = lastSelectionRef.current !== selection;
-    if (!isNewPhotographer && !isAutoAppendOn && !isNewSelection) {
+    const previousSelection = lastSelectionRef.current;
+    const currentSelection = selectionShapeOf(state);
+    const isSelectionChange =
+      previousSelection === null || !isSameSelection(previousSelection, currentSelection);
+    if (!isNewPhotographer && !isAutoAppendOn && !isSelectionChange) {
       // A text edit or an unrelated render: nothing new is owed, and the
       // armed write keeps its time.
       ensureTimer();
@@ -433,14 +477,27 @@ export function useUnsplashAttribution({
     }
     lastPhotographerRef.current = state.photographerName;
     lastAutoAppendRef.current = true;
-    lastSelectionRef.current = selection;
+    lastSelectionRef.current = currentSelection;
     if (isNewPhotographer) {
       // A new requirement re-credits every caption in use, replacing the
       // stale credit of the previous photographer.
       creditedKeysRef.current = new Set();
       pendingKeysRef.current = new Set();
     }
-    for (const target of computeCreditTargets(state)) {
+    let owedTargets: CreditTarget[];
+    if (isNewPhotographer || isAutoAppendOn || previousSelection === null) {
+      // A new photographer or a newly enabled auto-append applies to every
+      // source in use. The first settled render has no prior selection to
+      // compare against, so it is one of these too.
+      owedTargets = computeCreditTargets(state);
+    } else {
+      // A selection-only transition queues the sources the newly added
+      // destinations or surfaces bring into use, compared with the sources
+      // the prior selection held under the current text.
+      const priorKeys = targetsOfSelection(state, previousSelection);
+      owedTargets = computeCreditTargets(state).filter((target) => !priorKeys.has(target.key));
+    }
+    for (const target of owedTargets) {
       if (creditedKeysRef.current.has(target.key)) continue;
       pendingKeysRef.current.add(target.key);
     }

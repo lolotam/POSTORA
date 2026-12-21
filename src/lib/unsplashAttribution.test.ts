@@ -49,6 +49,15 @@ describe("removeAttribution keeps the creator's own text", () => {
       "My favorite Photo by John on Unsplash shot",
     );
   });
+
+  it("keeps ordinary prose that ends with the credit words (OR-7)", () => {
+    const prose = "Find your next photo by searching for sunsets on Unsplash";
+    expect(removeAttribution(prose)).toBe(prose);
+    // First attachment: the whole sentence survives and one credit follows it.
+    expect(appendAttribution(prose, "Ada Lovelace")).toBe(
+      prose + "\n\n📷 Photo by Ada Lovelace on Unsplash",
+    );
+  });
 });
 
 describe("removeAttribution takes only an identifiable stale credit (GR2-002)", () => {
@@ -81,10 +90,33 @@ describe("removeAttribution takes only an identifiable stale credit (GR2-002)", 
   });
 
   it.each([
+    ["a path below a profile", "https://unsplash.com/@otto/collections"],
+    ["a bare root query", "https://unsplash.com?s=sea"],
+    ["a user query that looks like a referral", "https://unsplash.com?ref=myblog"],
+    ["a blog subdomain", "https://blog.unsplash.com?p=123"],
+    ["the bare host", "https://unsplash.com"],
+  ])("keeps %s under an old credit (OR-8)", (_category, url) => {
+    expect(
+      removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nRead on`),
+    ).toBe(`Copy\n${url}\nRead on`);
+  });
+
+  it.each([
     ["a profile link", "https://unsplash.com/@otto"],
     ["a photo link", "https://unsplash.com/photos/abc123"],
     ["the referral link", "https://unsplash.com?utm_source=postora&utm_medium=referral"],
   ])("takes the known attribution link %s", (_category, url) => {
+    expect(
+      removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nVisit my studio`),
+    ).toBe("Copy\nVisit my studio");
+  });
+
+  it.each([
+    ["a profile link with app tracking params", "https://unsplash.com/@otto?utm_source=postora&utm_medium=referral"],
+    ["a photo link with app tracking params", "https://unsplash.com/photos/abc123?utm_source=postora&utm_medium=referral"],
+    ["a www profile link", "https://www.unsplash.com/@otto"],
+    ["the referral link with a slash before the query", "https://unsplash.com/?utm_source=postora&utm_medium=referral"],
+  ])("takes the known attribution link %s (OR-8)", (_category, url) => {
     expect(
       removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nVisit my studio`),
     ).toBe("Copy\nVisit my studio");

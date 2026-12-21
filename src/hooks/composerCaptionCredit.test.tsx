@@ -15,6 +15,9 @@
  * same-batch reset wins over a stale write, the manual append follows the
  * same target policy as the automatic one, and recreated callbacks never
  * bring a removed credit back.
+ * OR-6: a selection change queues only what the newly added destinations and
+ * surfaces bring into use, never a caption that was already in use.
+ * OR-7: a first attachment keeps ordinary prose and adds exactly one credit.
  */
 import { act, render } from "@testing-library/react";
 import { useState } from "react";
@@ -615,5 +618,142 @@ describe("the transitions a credit write may follow (GR2-001/GR2-003)", () => {
 
     expect(exposed.caption).toBe("Master copy" + CREDIT);
     expect(exposed.attribution.isAttributionValid).toBe(true);
+  });
+});
+
+describe("the selection changes a credit write may follow (OR-6)", () => {
+  it("never credits an override a deselection leaves behind", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["instagram", "facebook"],
+    });
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+
+    // Deselecting Facebook removes a destination; it brings no source into
+    // use, so the caption the creator started must not be swept up.
+    act(() => exposed.setSelectedPlatforms(["instagram"]));
+    act(() => vi.advanceTimersByTime(200));
+
+    act(() => exposed.settings.setPlatformCaption("instagram", (prev) => prev + "ustom IG copy"));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.settings.platformCaptions.instagram).toBe("Custom IG copy");
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+
+  it("credits only what a newly added sibling brings into use", () => {
+    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["instagram"] });
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+
+    // The sibling inherits the credited master: nothing new is owed, and the
+    // override the creator started keeps its words.
+    act(() => exposed.setSelectedPlatforms(["instagram", "tiktok"]));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+
+  it("queues nothing when the selection is only reordered", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy",
+      initialSelected: ["instagram", "tiktok"],
+    });
+    act(() => vi.advanceTimersByTime(150));
+
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+
+    act(() => exposed.setSelectedPlatforms(["tiktok", "instagram"]));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+
+  it("does not rewrite the shared feed copy when a Reel joins or leaves", () => {
+    mountFixture({
+      files: [unsplashFile()],
+      initialMaster: "Master copy" + CREDIT,
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["feed"],
+    });
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.settings.platformCaptions.facebook).toBeUndefined();
+
+    act(() => exposed.settings.setPlatformCaption("facebook", "C"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.facebook).toBe("C");
+
+    // The Reel publishes the same feed copy: the source is already in use,
+    // so neither toggle may rewrite it.
+    act(() => exposed.setFacebookPostTypes(["feed", "reel"]));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.facebook).toBe("C");
+
+    act(() => exposed.setFacebookPostTypes(["feed"]));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.facebook).toBe("C");
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+
+  it("does not resurrect a credit behind a reset override after a deselection", () => {
+    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: [] });
+
+    // Both overrides are typed before the first delayed write fires, so the
+    // write drops the master and the master is never auto-credited.
+    act(() => exposed.setSelectedPlatforms(["instagram", "tiktok"]));
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => exposed.settings.setPlatformCaption("tiktok", "T"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.caption).toBe("Master copy");
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+    expect(exposed.settings.platformCaptions.tiktok).toBe("T");
+
+    // Resetting both overrides puts the uncredited master back in use.
+    act(() => exposed.settings.setPlatformCaption("instagram", ""));
+    act(() => exposed.settings.setPlatformCaption("tiktok", ""));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+
+    // The deselection must not credit the master the reset revived.
+    act(() => exposed.setSelectedPlatforms(["instagram"]));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.caption).toBe("Master copy");
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+});
+
+describe("the credit a first attachment appends (OR-7)", () => {
+  it("keeps ordinary prose that ends with the credit words and adds one credit", () => {
+    const prose = "Find your next photo by searching for sunsets on Unsplash";
+    mountFixture({ files: [], initialMaster: prose, initialSelected: ["tiktok"] });
+    act(() => exposed.setFiles([unsplashFile()]));
+    act(() => vi.advanceTimersByTime(150));
+
+    expect(exposed.caption).toBe(prose + CREDIT);
+
+    const metadata = metadataOf();
+    const published = workerCaption("tiktok", exposed.caption, metadata);
+    expect(published).toBe(prose + CREDIT);
+    expect(published).toContain("searching for sunsets");
+    expect(creditCount(published)).toBe(1);
   });
 });
