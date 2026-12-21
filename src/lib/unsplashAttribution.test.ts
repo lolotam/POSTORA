@@ -51,6 +51,46 @@ describe("removeAttribution keeps the creator's own text", () => {
   });
 });
 
+describe("removeAttribution takes only an identifiable stale credit (GR2-002)", () => {
+  it("removes a CRLF credit above the creator's CTA", () => {
+    expect(
+      removeAttribution("Words\r\n\r\n📷 Photo by Otto on Unsplash\r\nBook a shoot today!"),
+    ).toBe("Words\nBook a shoot today!");
+  });
+
+  it("removes a credit carrying horizontal trailing spaces", () => {
+    expect(
+      removeAttribution("Copy\n\n📷 Photo by Otto on Unsplash   \nCTA line"),
+    ).toBe("Copy\nCTA line");
+  });
+
+  it("removes a plain credit line above a known attribution link", () => {
+    expect(
+      removeAttribution("Copy\n\nPhoto by Otto on Unsplash\nhttps://unsplash.com/@otto\nVisit my studio"),
+    ).toBe("Copy\nVisit my studio");
+  });
+
+  it.each([
+    ["an Unsplash community URL", "https://unsplash.community/events"],
+    ["an Unsplash collections URL", "https://unsplash.com/collections/42/weekend"],
+    ["a lookalike host", "https://unsplash.com.example.com/book"],
+  ])("keeps %s under an old credit", (_category, url) => {
+    expect(
+      removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nRead on`),
+    ).toBe(`Copy\n${url}\nRead on`);
+  });
+
+  it.each([
+    ["a profile link", "https://unsplash.com/@otto"],
+    ["a photo link", "https://unsplash.com/photos/abc123"],
+    ["the referral link", "https://unsplash.com?utm_source=postora&utm_medium=referral"],
+  ])("takes the known attribution link %s", (_category, url) => {
+    expect(
+      removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nVisit my studio`),
+    ).toBe("Copy\nVisit my studio");
+  });
+});
+
 describe("appendAttribution replaces a stale credit once", () => {
   it("swaps the photographer and keeps the creator's line under the old credit", () => {
     const caption = `legacy words${OTTO_CREDIT}\nBook by Friday #weekend`;

@@ -309,4 +309,24 @@ describe("appending the missing credit to the captions in use", () => {
     expect(harness.state.master).toBe("Master copy");
     expect(harness.view.result.current.isAttributionValid).toBe(false);
   });
+
+  it("credits the captions in use when auto-append turns on", () => {
+    const harness = makeAttributionHarness({
+      files: [unsplashFile()],
+      master: "Master copy",
+      selectedPlatforms: ["instagram"],
+      autoAppend: false,
+    });
+    act(() => vi.advanceTimersByTime(300));
+    expect(harness.state.master).toBe("Master copy");
+
+    act(() => {
+      harness.state.autoAppend = true;
+      harness.rerender();
+    });
+    act(() => vi.advanceTimersByTime(150));
+
+    expect(harness.state.master).toBe("Master copy" + CREDIT);
+    expect(harness.view.result.current.isAttributionValid).toBe(true);
+  });
 });

@@ -703,8 +703,22 @@ describe("the single-page composer", () => {
     await user.click(screen.getByText("ig_fixture"));
     await user.click(screen.getByText("fb_fixture"));
     await user.click(screen.getByTestId("composer-caption-tab-instagram"));
-    fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Custom IG copy" } });
+    await settlePendingAttribution();
 
+    // The creator starts typing after the selection has settled. A first
+    // letter is an edit, never a new destination: no credit may be inserted
+    // between the two fragments while the post stays blocked.
+    await user.click(screen.getByLabelText("Caption"));
+    await user.keyboard("C");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await user.keyboard("ustom IG copy");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    expect(screen.getByLabelText("Caption")).toHaveValue("Custom IG copy");
     expect(screen.getByRole("button", { name: "Post Now" })).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText("Caption"), {

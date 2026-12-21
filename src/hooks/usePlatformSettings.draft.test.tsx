@@ -65,9 +65,10 @@ describe("restoring a TikTok draft keeps every copy field in step", () => {
     act(() => result.current.loadTiktokDraft());
 
     // The override is gone, so the master copy wins again; the legacy field
-    // mirrors the synchronized write and serializes as null.
+    // mirrors the synchronized write and serializes as null. The field is
+    // exactly empty — the difference GR-008 fixed — not merely blank.
     expect(result.current.platformCaptions.tiktok).toBeUndefined();
-    expect(result.current.tiktokTitle.trim()).toBe("");
+    expect(result.current.tiktokTitle).toBe("");
   });
 
   it("never treats a malformed saved title as valid copy", () => {

@@ -76,20 +76,23 @@ export function extractAttribution(caption: string): string | null {
 
 /**
  * A known attribution link, the one line a credit replacement may also take:
- * the Unsplash profile or photo URL an attribution carries. Any other line
- * after a credit — words, a CTA, hashtags, an arbitrary URL — is the
- * creator's own text and is never removed.
+ * the Unsplash profile or photo URL an attribution carries, or the Unsplash
+ * referral URL this app appends. The host must end exactly at `unsplash.com`
+ * and the path must be a profile or photo path, so any other line after a
+ * credit — words, a CTA, hashtags, an arbitrary URL, another Unsplash page
+ * such as a collection, a `unsplash.community` address or a lookalike host —
+ * is the creator's own text and is never removed.
  */
-const ATTRIBUTION_LINK_LINE = String.raw`\nhttps?:\/\/(?:[a-z0-9-]+\.)*unsplash\.com\S*(?=\n|$)`;
+const ATTRIBUTION_LINK_LINE = String.raw`\r?\nhttps?:\/\/(?:[a-z0-9-]+\.)*unsplash\.com(?:\/(?:@|photos\/)[^\s]*|\?[^\s]*)[ \t]*\r?(?=\n|$)`;
 
 /** The credit line, and the known attribution link it may carry. */
 const CREDIT_WITH_LEAD_IN = new RegExp(
-  String.raw`\n\n?📷?\s*Photo by [^\n]*? on Unsplash(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
-  "gi",
+  String.raw`(?:\r?\n){1,2}📷?[ \t]*Photo by [^\n]*? on Unsplash[ \t]*\r?(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
+  "giu",
 );
 const CREDIT_AT_CAPTION_START = new RegExp(
-  String.raw`^📷?\s*Photo by [^\n]*? on Unsplash(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
-  "i",
+  String.raw`^📷?[ \t]*Photo by [^\n]*? on Unsplash[ \t]*\r?(?=\n|$)(?:${ATTRIBUTION_LINK_LINE})?`,
+  "iu",
 );
 
 /**

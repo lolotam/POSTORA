@@ -167,13 +167,13 @@ afterEach(() => {
 
 describe("the synchronized caption writer keeps the creator's words", () => {
   it("preserves legacy-only TikTok copy when the credit timer runs", () => {
-    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["tiktok"] });
-    act(() => vi.advanceTimersByTime(150));
-    expect(exposed.caption).toBe("Master copy" + CREDIT);
+    mountFixture({ files: [], initialMaster: "Master copy", initialSelected: ["tiktok"] });
 
     // The divergence the review reproduced: the legacy field holds the words,
-    // the platform copy map holds nothing.
+    // the platform copy map holds nothing. Seeded before the photo arrives,
+    // the way a restored draft stands when its creator attaches one.
     act(() => exposed.settings.setTiktokTitle("Legacy text"));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const expected = "Legacy text" + CREDIT;
@@ -189,11 +189,12 @@ describe("the synchronized caption writer keeps the creator's words", () => {
   });
 
   it("preserves map-only LinkedIn copy when the credit timer runs", () => {
-    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["linkedin"] });
-    act(() => vi.advanceTimersByTime(150));
+    mountFixture({ files: [], initialMaster: "Master copy", initialSelected: ["linkedin"] });
 
-    // The restore paths write the platform copy map without the legacy field.
+    // The restore paths write the platform copy map without the legacy field,
+    // seeded before the photo arrives.
     act(() => exposed.settings.replacePlatformCaptions({ linkedin: "Map text" }));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const expected = "Map text" + CREDIT;
@@ -206,10 +207,9 @@ describe("the synchronized caption writer keeps the creator's words", () => {
   });
 
   it("credits a map-only Facebook copy without creating a credit-only Reel description", () => {
-    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["facebook"] });
-    act(() => vi.advanceTimersByTime(150));
-
+    mountFixture({ files: [], initialMaster: "Master copy", initialSelected: ["facebook"] });
     act(() => exposed.settings.replacePlatformCaptions({ facebook: "FB map caption" }));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const expected = "FB map caption" + CREDIT;
@@ -227,11 +227,12 @@ describe("the synchronized caption writer keeps the creator's words", () => {
   });
 
   it("credits the Reel description and the inherited feed text as distinct captions", () => {
-    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["facebook"] });
-    act(() => vi.advanceTimersByTime(150));
+    mountFixture({ files: [], initialMaster: "Master copy", initialSelected: ["facebook"] });
 
-    // Only a Reel description exists: the feed inherits the master copy.
+    // Only a Reel description exists, seeded before the photo arrives: the
+    // feed inherits the master copy.
     act(() => exposed.settings.setFacebookReelDescription("Reel desc"));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const reel = "Reel desc" + CREDIT;
@@ -334,11 +335,12 @@ describe("the captions a credit is owed to", () => {
 
   it("does not revive a reset override when the manual append follows in the same batch", () => {
     mountFixture({
-      files: [unsplashFile()],
+      files: [],
       initialMaster: "Master copy" + CREDIT,
       initialSelected: ["tiktok"],
     });
     act(() => exposed.settings.setPlatformCaption("tiktok", "Custom TT"));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
     expect(exposed.settings.platformCaptions.tiktok).toBe("Custom TT" + CREDIT);
 
@@ -395,28 +397,27 @@ describe("the captions a credit is owed to", () => {
 describe("replacing a photographer keeps the creator's words (OR-1)", () => {
   it("rewrites an override credit without deleting the line the creator added under it", () => {
     mountFixture({
-      files: [photographerFile("Otto", "u-otto")],
+      files: [],
       initialMaster: "legacy words",
       initialSelected: ["tiktok"],
     });
-    act(() => vi.advanceTimersByTime(150));
-    expect(exposed.caption).toBe("legacy words\n\n📷 Photo by Otto on Unsplash");
 
-    // The creator gives TikTok its own copy, the credit follows it onto the
-    // override, and the creator adds their own line under the credit. Then
-    // the required photographer changes to Ada.
+    // The creator gives TikTok its own copy and adds their own line under
+    // where the credit will sit, seeded before the photo arrives.
     act(() => exposed.settings.setPlatformCaption("tiktok", "legacy words"));
-    act(() => vi.advanceTimersByTime(150));
-    expect(exposed.settings.platformCaptions.tiktok).toBe(
-      "legacy words\n\n📷 Photo by Otto on Unsplash",
-    );
-
     act(() =>
       exposed.settings.setPlatformCaption(
         "tiktok",
         (prev) => prev + "\nBook by Friday #weekend",
       ),
     );
+    act(() => exposed.setFiles([photographerFile("Otto", "u-otto")]));
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.settings.platformCaptions.tiktok).toBe(
+      "legacy words\nBook by Friday #weekend\n\n📷 Photo by Otto on Unsplash",
+    );
+
+    // Then the required photographer changes to Ada.
     act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
@@ -437,14 +438,15 @@ describe("replacing a photographer keeps the creator's words (OR-1)", () => {
 describe("the Facebook copy a Reel publishes (OR-2)", () => {
   it("credits the Facebook copy a Reel inherits when only the Reel is selected", () => {
     mountFixture({
-      files: [unsplashFile()],
+      files: [],
       initialMaster: "Master copy",
       initialSelected: ["facebook"],
       facebookPostTypes: ["reel"],
     });
     // The Reel has no description of its own; the Facebook copy is what the
-    // worker's Reel resolution falls through to.
+    // worker's Reel resolution falls through to, seeded before the photo.
     act(() => exposed.settings.replacePlatformCaptions({ facebook: "Just feed" }));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const expected = "Just feed" + CREDIT;
@@ -484,12 +486,13 @@ describe("the Facebook copy a Reel publishes (OR-2)", () => {
 
   it("credits the shared copy once when the feed and the Reel both publish it", () => {
     mountFixture({
-      files: [unsplashFile()],
+      files: [],
       initialMaster: "Master copy",
       initialSelected: ["facebook"],
       facebookPostTypes: ["feed", "reel"],
     });
     act(() => exposed.settings.replacePlatformCaptions({ facebook: "Shared copy" }));
+    act(() => exposed.setFiles([unsplashFile()]));
     act(() => vi.advanceTimersByTime(150));
 
     const expected = "Shared copy" + CREDIT;
@@ -524,6 +527,93 @@ describe("the Facebook copy a Reel publishes (OR-2)", () => {
       (metadata.platform_captions as Record<string, string> | null)?.facebook,
     ).toBeUndefined();
     expect(workerCaption("facebook", exposed.caption, metadata, { facebookMediaKind: "reel" })).toBe(expected);
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+  });
+
+  it("falls back to the credited Facebook copy for a whitespace-only Reel description (GR2-004)", () => {
+    mountFixture({
+      files: [],
+      initialMaster: "Master copy",
+      initialSelected: ["facebook"],
+      facebookPostTypes: ["reel"],
+    });
+    act(() => exposed.settings.replacePlatformCaptions({ facebook: "Just feed" }));
+    // Whitespace is no copy either: the Reel falls through to the Facebook
+    // copy exactly as it does for an empty description.
+    act(() => exposed.settings.setFacebookReelDescription("   "));
+    act(() => exposed.setFiles([unsplashFile()]));
+    act(() => vi.advanceTimersByTime(150));
+
+    const expected = "Just feed" + CREDIT;
+    expect(exposed.settings.platformCaptions.facebook).toBe(expected);
+    // The whitespace description was never turned into a Reel override, and
+    // it serializes as absent.
+    expect(exposed.settings.facebookReelDescription).toBe("   ");
+    expect(exposed.caption).toBe("Master copy");
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+
+    const metadata = metadataOf();
+    expect(metadata.facebook_reel_description).toBeNull();
+    const published = workerCaption("facebook", exposed.caption, metadata, {
+      facebookMediaKind: "reel",
+    });
+    expect(published).toBe(expected);
+    expect(creditCount(published)).toBe(1);
+  });
+});
+
+describe("the transitions a credit write may follow (GR2-001/GR2-003)", () => {
+  it("never mistakes an edit into a blank override for a new destination", () => {
+    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: ["instagram"] });
+    act(() => vi.advanceTimersByTime(150));
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
+
+    // The creator starts typing while the selection has settled: a first
+    // letter is an edit, never a new caption to credit.
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => vi.advanceTimersByTime(200));
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+
+    act(() => exposed.settings.setPlatformCaption("instagram", (prev) => prev + "ustom IG copy"));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.settings.platformCaptions.instagram).toBe("Custom IG copy");
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+
+    // The creator's repair is served once and unblocks publishing.
+    act(() => exposed.attribution.addAttribution());
+    expect(exposed.settings.platformCaptions.instagram).toBe("Custom IG copy" + CREDIT);
+    expect(exposed.attribution.captionCreditStatus.instagram).toBe(true);
+    expect(exposed.attribution.isAttributionValid).toBe(true);
+  });
+
+  it("leaves an override typed before the pending credit write alone", () => {
+    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: [] });
+
+    act(() => exposed.setSelectedPlatforms(["instagram"]));
+    // The master inherited at the selection is owed a credit, but the creator
+    // takes the caption over before the delayed write fires.
+    act(() => exposed.settings.setPlatformCaption("instagram", "C"));
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(exposed.settings.platformCaptions.instagram).toBe("C");
+    expect(exposed.caption).toBe("Master copy");
+    expect(exposed.attribution.captionCreditStatus.instagram).toBe(false);
+    expect(exposed.attribution.isAttributionValid).toBe(false);
+  });
+
+  it("credits the master although equivalent re-renders recreate the selection", () => {
+    mountFixture({ files: [unsplashFile()], initialMaster: "Master copy", initialSelected: [] });
+    act(() => exposed.setSelectedPlatforms(["instagram"]));
+
+    // Six recreated selections at 40 ms intervals: every render sees the same
+    // selection, so none of them may move the pending write later in time.
+    for (let step = 0; step < 6; step++) {
+      act(() => exposed.setSelectedPlatforms(["instagram"]));
+      act(() => vi.advanceTimersByTime(40));
+    }
+
+    expect(exposed.caption).toBe("Master copy" + CREDIT);
     expect(exposed.attribution.isAttributionValid).toBe(true);
   });
 });

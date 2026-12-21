@@ -238,13 +238,21 @@ export function useUnsplashAttribution({
   const settersRef = useRef({ setCaption, setPlatformCaption });
   settersRef.current = { setCaption, setPlatformCaption };
 
-  // The captions already credited for the current photographer, and the
-  // captions that were in use when the last run happened. A caption is
+  // The captions already credited for the current photographer. A caption is
   // credited when it first enters use; one that was credited and left use —
   // through a reset, a deselection or a manual edit — is never written again.
   const creditedKeysRef = useRef<Set<string>>(new Set());
-  const previousShapeRef = useRef<Set<string>>(new Set());
-  const previousPhotographerRef = useRef<string | null>(null);
+  // The captions a recognized transition put in use that have not been
+  // written yet. A delayed write may touch only these keys, so an override
+  // the creator types in the meantime is never swept up by it.
+  const pendingKeysRef = useRef<Set<string>>(new Set());
+  // The inputs a credit write may follow: a new photographer, auto-append
+  // turning on, and a new selection of destinations or Facebook surfaces.
+  // The caption text is deliberately absent: an edit is never a transition.
+  const lastPhotographerRef = useRef<string | null>(null);
+  const lastAutoAppendRef = useRef(false);
+  const lastSelectionRef = useRef<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const writeCreditFor = useCallback((target: CreditTarget, photographer: string) => {
     const { setCaption: writeMaster, setPlatformCaption: writeOverride } = settersRef.current;
@@ -265,6 +273,45 @@ export function useUnsplashAttribution({
     };
     writeOverride?.(target.platform, creditField, target.surface ? { surface: target.surface } : undefined);
   }, []);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  // The delayed write fires once. It reads the composer's current state,
+  // serves only the captions still in use and still owed a credit, and reads
+  // their latest text through the functional setters — a caption that left
+  // use before it fired is dropped, never written.
+  const flushPendingCredits = useCallback(() => {
+    timerRef.current = null;
+    const current = stateRef.current;
+    if (!current.autoAppend || !current.photographerName) return;
+    const targets = new Map(
+      computeCreditTargets(current).map((target) => [target.key, target]),
+    );
+    for (const key of [...pendingKeysRef.current]) {
+      pendingKeysRef.current.delete(key);
+      const target = targets.get(key);
+      if (!target) continue;
+      writeCreditFor(target, current.photographerName);
+      creditedKeysRef.current.add(key);
+    }
+  }, [writeCreditFor]);
+
+  // One timer for the whole pending batch. An unrelated render never moves
+  // it: equivalent recreated inputs cannot postpone the write.
+  const ensureTimer = useCallback(() => {
+    if (pendingKeysRef.current.size === 0 || timerRef.current !== null) return;
+    timerRef.current = setTimeout(flushPendingCredits, 100);
+  }, [flushPendingCredits]);
+
+  // Stop the pending write when the hook unmounts. A StrictMode replay
+  // re-arms it, because the transition effect below runs again and the owed
+  // captions are still pending.
+  useEffect(() => clearTimer, [clearTimer]);
 
   // The two Facebook surfaces, resolved the way the worker resolves them.
   const surfaceViews = useMemo(
@@ -332,49 +379,72 @@ export function useUnsplashAttribution({
     const state = stateRef.current;
     if (!state.photographerName) return;
     // The same targets the automatic write serves: the captions in use, and
-    // never an unused master copy or an unselected override.
+    // never an unused master copy or an unselected override. They count as
+    // credited, so no later transition rewrites a credit the creator may
+    // remove again.
     for (const target of computeCreditTargets(state)) {
       writeCreditFor(target, state.photographerName);
+      creditedKeysRef.current.add(target.key);
+      pendingKeysRef.current.delete(target.key);
     }
   }, [writeCreditFor]);
 
   // Auto-append the credit to each distinct caption when it first enters use.
   // The effect reads every changing input through refs and has no dependency
-  // array, so it runs on every render and compares the captions in use
-  // against the previous run: a text edit alone is never a new caption, and a
-  // recreated setter never brings a removed credit back.
+  // array, so it runs on every render — but only a recognized transition
+  // owes a credit: a new photographer, auto-append turning on, or a newly
+  // selected destination or Facebook surface. An edit alone is never a new
+  // caption, a recreated setter never brings a removed credit back, and an
+  // unrelated render never postpones the pending write.
   useEffect(() => {
     const state = stateRef.current;
     if (!state.autoAppend || !state.photographerName) {
-      // The requirement is gone: forget what was credited, so a photo added
-      // later starts fresh.
-      previousPhotographerRef.current = null;
-      creditedKeysRef.current = new Set();
-      previousShapeRef.current = new Set();
+      // The requirement is gone: forget what was credited and drop any
+      // pending write, so a photo added later starts fresh.
+      if (
+        lastPhotographerRef.current !== null ||
+        lastSelectionRef.current !== null ||
+        creditedKeysRef.current.size > 0 ||
+        pendingKeysRef.current.size > 0 ||
+        timerRef.current !== null
+      ) {
+        clearTimer();
+        lastPhotographerRef.current = null;
+        lastAutoAppendRef.current = false;
+        lastSelectionRef.current = null;
+        creditedKeysRef.current = new Set();
+        pendingKeysRef.current = new Set();
+      }
       return;
     }
-    const isNewPhotographer = previousPhotographerRef.current !== state.photographerName;
-    previousPhotographerRef.current = state.photographerName;
-    if (isNewPhotographer) {
-      creditedKeysRef.current = new Set();
-      previousShapeRef.current = new Set();
+    const selection = [
+      state.selectedPlatforms.join(","),
+      state.facebookSurfaces?.feedSelected ? "feed" : "-",
+      state.facebookSurfaces?.reelSelected ? "reel" : "-",
+    ].join("|");
+    const isNewPhotographer = lastPhotographerRef.current !== state.photographerName;
+    const isAutoAppendOn = !lastAutoAppendRef.current;
+    const isNewSelection = lastSelectionRef.current !== selection;
+    if (!isNewPhotographer && !isAutoAppendOn && !isNewSelection) {
+      // A text edit or an unrelated render: nothing new is owed, and the
+      // armed write keeps its time.
+      ensureTimer();
+      return;
     }
-
-    const timer = setTimeout(() => {
-      const current = stateRef.current;
-      if (!current.autoAppend || !current.photographerName) return;
-      const photographer = current.photographerName;
-      const targets = computeCreditTargets(current);
-      for (const target of targets) {
-        if (creditedKeysRef.current.has(target.key)) continue;
-        if (!isNewPhotographer && previousShapeRef.current.has(target.key)) continue;
-        writeCreditFor(target, photographer);
-        creditedKeysRef.current.add(target.key);
-      }
-      previousShapeRef.current = new Set(targets.map((target) => target.key));
-    }, 100);
-
-    return () => clearTimeout(timer);
+    lastPhotographerRef.current = state.photographerName;
+    lastAutoAppendRef.current = true;
+    lastSelectionRef.current = selection;
+    if (isNewPhotographer) {
+      // A new requirement re-credits every caption in use, replacing the
+      // stale credit of the previous photographer.
+      creditedKeysRef.current = new Set();
+      pendingKeysRef.current = new Set();
+    }
+    for (const target of computeCreditTargets(state)) {
+      if (creditedKeysRef.current.has(target.key)) continue;
+      pendingKeysRef.current.add(target.key);
+    }
+    ensureTimer();
   });
 
   return {
