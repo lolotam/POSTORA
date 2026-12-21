@@ -55,17 +55,16 @@ No tooling checks this. The architecture hook only prints a reminder on `Edit`/`
 
 ---
 
-## Delivery tiers (Light / Medium / Heavy Implementation Pipeline)
+## Unified delivery pipeline v1.0
 
-Owner rule from Waleed, 2026-11-19 (reference: PosPay PP-195, `lolotam/PayPos.systems#1085`). The decision record with his words is `docs/decisions/2026-11-19-delivery-tiers.md`. It applies to every task in this project, side tasks and follow-up issues included. Existing project gates and rules stay in force unless a tier below explicitly replaces them. Production, server, secrets and HOLD decisions stay Waleed's.
+Read the [binding delivery policy](docs/delivery-pipeline.md) before starting. The manager selects and starts Light, Medium or Heavy automatically. Medium and Heavy require an independent test author and at most three shared Neon High and Codex Bot rounds. Further rounds need owner approval. P0/P1 block merge. Track safely deferred P2/P3 in GitHub.
 
-1. **Tier card before every new task.** Ask Waleed with an `AskUserQuestion` card, in Arabic, with 3 options and the recommended one first, marked «(المقترح)»: the tier, the recommendation, a one-line reason, and an exception option (for example an extra review or step on top). Do not start before the answer. Put the tier and the exception in the delegation brief and in the PR body. Fix rounds inside a running task need no new card.
-2. **LIGHT** covers docs, specs, plans, ADRs, roadmap or status files, i18n and small CSS/UI changes up to about 150 lines. Exclude money, permissions/auth, database/migrations, API and new dependencies. The orchestrator handles documentation directly. Merge on green CI without waiting for bots. Ship with the next deploy.
-3. **MEDIUM** follows the full implementation and review workflow below. Batch staging deployments daily.
-4. **HEAVY** covers migrations, money, permissions/auth, security and long background jobs. Follow the full workflow. Migration, money and permissions/auth PRs require Waleed's merge card after all other gates pass. The orchestrator merges other Heavy work after all gates pass. Deploy to staging separately after merge with a documented database snapshot before applying any migration. Respect separate application approvals and HOLDs.
-5. **Mandatory workflow.** Read [the current delivery decision](docs/decisions/2026-11-19-delivery-tiers.md#current-workflow) before starting. Every implementation and fix is assigned to OpenCode GLM 5.3 Flash at high effort (in `delegate_task`, `target` = `{"providerInstanceId":"opencode","model":"zai-coding-plan/glm-5.3-flash"}`); if that target is unavailable or out of quota, pause the affected implementation and report the blocker to Waleed without switching models. Follow its [rebase and migration checks](docs/decisions/2026-11-19-delivery-tiers.md#start-from-current-main), [Codex Spec Kit planning, GLM 5.3 Flash High implementation and Neon High review](docs/decisions/2026-11-19-delivery-tiers.md#assignments), [orchestrator triage](docs/decisions/2026-11-19-delivery-tiers.md#decide-which-findings-to-fix) and [separate limits of 3 Neon rounds and 3 Codex bot rounds](docs/decisions/2026-11-19-delivery-tiers.md#two-independent-review-limits). Follow the [final conflict and CI checks](docs/decisions/2026-11-19-delivery-tiers.md#before-merge) before merging.
-6. **Plan summary after every merge**, in three parts: «ما تم» (main tasks done, with PR numbers), «الباقي» (each remaining main task with its sub-tasks underneath and their status), «التوصية». Side tasks are folded into the plan under their main task, and any roadmap or status file is kept in sync. Every report ends with these headings exactly: «المطلوب منك»، «الخطوة الجاية اللي أنصح بيها»، «ملاحظة» (write «مفيش» when there is nothing).
-7. **Opening sessions.** Every session the manager opens for work (implementer or reviewer) is opened with `delegate_task`, because `delegate_task` notifies the manager automatically when the work finishes. If another tool is ever unavoidable, the brief must say "message me when done" with the manager thread's link. Never poll a running session (`task_status`, `sleep`, watchers): its completion wakes the manager. Waleed, 2026-11-20.
+Managers may merge all tiers after green CI and required reviews, including existing automatic deployment on merge. Preserve local checks and holds. Manual deployments and production migrations need separate approval. This policy replaces earlier tier-selection, staffing, review-count and routine merge instructions.
+
+Keep [release checks and migration reservations](docs/decisions/2026-11-19-delivery-tiers.md#start-from-current-main).
+
+- **Plan summary after every merge**, in three parts: «ما تم» (main tasks done, with PR numbers), «الباقي» (each remaining main task with its sub-tasks underneath and their status), «التوصية». Side tasks are folded into the plan under their main task, and any roadmap or status file is kept in sync. Every report ends with these headings exactly: «المطلوب منك»، «الخطوة الجاية اللي أنصح بيها»، «ملاحظة» (write «مفيش» when there is nothing).
+- **Opening sessions.** Every session the manager opens for work (implementer or reviewer) is opened with `delegate_task`, because `delegate_task` notifies the manager automatically when the work finishes. If another tool is ever unavoidable, the brief must say "message me when done" with the manager thread's link. Never poll a running session (`task_status`, `sleep`, watchers): its completion wakes the manager. Waleed, 2026-11-20.
 
 ## Project Overview
 
@@ -88,7 +87,7 @@ Follow these steps for every task, in order.
 
 ### Before starting any task
 1. **Recall prior history** — search the `mem0` MCP (`search_memories` with `user_id="HP"`, `app_id="lolotam-postora"`) for previous fixes/debugging of the same feature or bug. Old solutions and gotchas are stored there — use them before re-deriving.
-2. **Define the work.** For implementation, the orchestrator writes the specification and plan using the [Spec Kit workflow](docs/decisions/2026-11-19-delivery-tiers.md#assignments).
+2. **Define the work.** For implementation, the orchestrator coordinates the specification and plan using the [Spec Kit workflow](docs/decisions/2026-11-19-delivery-tiers.md#assignments).
 3. **Confirm root cause with evidence** before writing any fix. No speculative patches — reproduce, inspect DB state / logs / code paths, and state the proven cause first.
 
 ### While working
