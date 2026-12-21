@@ -325,6 +325,24 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     ],
   );
 
+  // The two Facebook surfaces the post publishes, resolved separately: the
+  // feed publishes the Facebook copy or the master copy, and a Reel publishes
+  // its dedicated description first. The attribution rules check them as the
+  // two distinct captions they are.
+  const facebookSurfaces = useMemo(
+    () => ({
+      feedSelected: platformSettings.facebookPostTypes.includes("feed"),
+      reelSelected: platformSettings.facebookPostTypes.includes("reel"),
+      feedOwnText: platformSettings.platformCaptions.facebook ?? "",
+      reelDescription: platformSettings.facebookReelDescription,
+    }),
+    [
+      platformSettings.facebookPostTypes,
+      platformSettings.platformCaptions,
+      platformSettings.facebookReelDescription,
+    ],
+  );
+
   // Unsplash attribution management
   //
   // The overrides are resolved first, so the credit status is derived from
@@ -344,6 +362,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     selectedPlatforms,
     copyOverrides,
     setPlatformCaption: platformSettings.setPlatformCaption,
+    facebookSurfaces,
   });
 
   const composerReadiness = useMemo(() => computeComposerReadiness({

@@ -87,12 +87,13 @@ vi.mock("@/components/post/PlatformSettingsSection", () => ({
         <button
           type="button"
           data-testid="load-tiktok-draft"
-          onClick={() => {
-            // The real handler of the composer restores the draft, so the
-            // test exercises the same code the creator clicks.
-            const draft = platformSettings.loadTiktokDraft?.() ?? null;
-            if (typeof draft?.caption === "string") setCaption(draft.caption);
-          }}
+        onClick={() => {
+          // A mirror of the composer's load handler, not the handler itself:
+          // loadTiktokDraft is the hook's real method, and the caption write
+          // copies what PlatformSettingsSection's onLoadDraft does.
+          const draft = platformSettings.loadTiktokDraft?.() ?? null;
+          if (typeof draft?.caption === "string") setCaption(draft.caption);
+        }}
         >
           Load TikTok Draft
         </button>
@@ -681,9 +682,15 @@ describe("the single-page composer", () => {
 
     await user.click(screen.getByText("tt_fixture"));
     fireEvent.change(screen.getByLabelText("Caption"), { target: { value: "Old text" } });
+
+    // The old master copy is on screen before the load, so the assertion
+    // after the load cannot pass on a tab whose override was already empty.
+    expect(screen.getByLabelText("Caption")).toHaveValue("Old text");
     await user.click(screen.getByTestId("composer-caption-tab-tiktok"));
     await user.click(screen.getByTestId("load-tiktok-draft"));
 
+    // The restored draft owns the copy: the master is empty again.
+    await user.click(screen.getByRole("button", { name: "Master Copy" }));
     expect(screen.getByLabelText("Caption")).toHaveValue("");
   });
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Platform } from "@/lib/types";
 import { useToast } from "@/hooks/use-toast";
@@ -233,6 +233,21 @@ export function usePlatformSettings(
   // the worker publishes exactly what the composer shows.
   const [platformCaptions, setPlatformCaptions] = useState<Partial<Record<Platform, string>>>({});
 
+  // Mirrors of the two copy sources, so a write can resolve the text a
+  // platform publishes before React applies the state update. The platform
+  // copy map and the legacy field it mirrors can disagree before a write (a
+  // restore fills only one of them), and both destinations of one write must
+  // still receive the same words.
+  const platformCaptionsRef = useRef<Partial<Record<Platform, string>>>({});
+  const legacyCopyRef = useRef<Partial<Record<Platform, string>>>({});
+  legacyCopyRef.current = {
+    tiktok: tiktokTitle,
+    youtube: youtubeDescription,
+    twitter: twitterCustomTitle,
+    linkedin: linkedinDescription,
+    facebook: facebookReelDescription,
+  };
+
   // Threads settings
   const [threadsReplyControl, setThreadsReplyControl] = useState<"everyone" | "followers" | "following" | "mentioned">("everyone");
   const [threadsHideFromFeed, setThreadsHideFromFeed] = useState(false);
@@ -301,36 +316,73 @@ export function usePlatformSettings(
   };
 
   /**
+   * The legacy metadata field that mirrors a platform's own copy.
+   *
+   * The worker reads this field, so it is kept in step with the copy the
+   * composer shows. A blank value clears it, which publishes the master copy.
+   */
+  const writeLegacyCopyField = useCallback((platform: Platform, value: string) => {
+    if (platform === "tiktok") setTiktokTitle(value);
+    if (platform === "youtube") setYoutubeDescription(value);
+    if (platform === "twitter") setTwitterCustomTitle(value);
+    if (platform === "linkedin") setLinkedinDescription(value);
+    if (platform === "facebook") setFacebookReelDescription(value);
+    legacyCopyRef.current = { ...legacyCopyRef.current, [platform]: value };
+  }, []);
+
+  /**
    * The copy of a platform.
    *
-   * Writing it also writes the legacy metadata field the platform owns, so the
-   * worker publishes the same text the composer shows. An empty copy clears
-   * both, which publishes the master copy again.
+   * By default it also writes the legacy metadata field the platform owns, so
+   * the worker publishes the same text the composer shows. The text is resolved
+   * once against the copy the platform publishes right now — its own copy, or
+   * the legacy field when only that holds words — and both destinations
+   * receive the same result, so an existing caption is never replaced by a
+   * credit-only shadow of itself.
+   *
+   * An empty copy clears both, which publishes the master copy again.
    *
    * The identity never changes: it only writes state, so an effect that
    * restores a draft does not re-run on every render. An updater form is
    * accepted as well, so a delayed write can check the latest text before it
    * appends.
+   *
+   * `surface` scopes a Facebook write to one of its two publishing surfaces,
+   * each resolved the way the worker resolves it: `"own"` reads the Facebook
+   * copy the feed publishes, `"legacy"` reads the Reel description with the
+   * Facebook copy behind it. Neither surface ever absorbs the other's text.
    */
-  const setPlatformCaption = useCallback((platform: Platform, value: string | ((previous: string) => string)) => {
-    const resolveValue = (previous: string) =>
-      typeof value === "function" ? value(previous) : value;
-    setPlatformCaptions((previous) => {
-      const next = { ...previous };
-      const resolved = resolveValue(previous[platform] ?? "");
-      if (resolved.trim().length === 0) {
+  const setPlatformCaption = useCallback((
+    platform: Platform,
+    value: string | ((previous: string) => string),
+    options?: { surface?: "own" | "legacy" },
+  ) => {
+    const surface = options?.surface;
+    const own = platformCaptionsRef.current[platform] ?? "";
+    const legacy = legacyCopyRef.current[platform] ?? "";
+    const previous =
+      surface === "own"
+        ? own
+        : surface === "legacy"
+          ? (legacy || own)
+          : (own || legacy);
+    const resolved = typeof value === "function" ? value(previous) : value;
+    const resolvedIsBlank = resolved.trim().length === 0;
+
+    if (surface !== "legacy") {
+      const next = { ...platformCaptionsRef.current };
+      if (resolvedIsBlank) {
         delete next[platform];
       } else {
         next[platform] = resolved;
       }
-      return next;
-    });
-    if (platform === "tiktok") setTiktokTitle(resolveValue);
-    if (platform === "youtube") setYoutubeDescription(resolveValue);
-    if (platform === "twitter") setTwitterCustomTitle(resolveValue);
-    if (platform === "linkedin") setLinkedinDescription(resolveValue);
-    if (platform === "facebook") setFacebookReelDescription(resolveValue);
-  }, []);
+      platformCaptionsRef.current = next;
+      setPlatformCaptions(next);
+    }
+    if (surface !== "own") {
+      writeLegacyCopyField(platform, resolvedIsBlank ? "" : resolved);
+    }
+  }, [writeLegacyCopyField]);
 
   // Load TikTok draft
   const loadTiktokDraft = () => {
@@ -369,6 +421,7 @@ export function usePlatformSettings(
   /** The copy of every platform, replacing what was written before. */
   const replacePlatformCaptions = useCallback(
     (captions: Partial<Record<Platform, string>>) => {
+      platformCaptionsRef.current = { ...captions };
       setPlatformCaptions(captions);
     },
     [],

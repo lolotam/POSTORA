@@ -10,6 +10,22 @@ import {
 import { resolveComposerCaption } from "@/features/publishing/domain/composerReadiness";
 import type { UploadedFile } from "@/hooks/usePostForm";
 
+/**
+ * The two Facebook surfaces of a post, resolved separately.
+ *
+ * The feed publishes the Facebook copy or the master copy; a Reel publishes
+ * its dedicated description first, then the Facebook copy, then the master
+ * copy — the same rule the worker resolves with.
+ */
+interface FacebookSurfacesInput {
+  feedSelected: boolean;
+  reelSelected: boolean;
+  /** The copy written for Facebook (metadata.platform_captions.facebook). */
+  feedOwnText: string;
+  /** The dedicated Reel description (metadata.facebook_reel_description). */
+  reelDescription: string;
+}
+
 interface UseUnsplashAttributionOptions {
   files: UploadedFile[];
   caption: string;
@@ -31,7 +47,14 @@ interface UseUnsplashAttributionOptions {
   setPlatformCaption?: (
     platform: Platform,
     value: string | ((prev: string) => string),
+    options?: { surface?: "own" | "legacy" },
   ) => void;
+  /**
+   * The Facebook surfaces, when Facebook is a target. Passed, the Facebook
+   * feed and the Reel are credited and validated as the two distinct captions
+   * they publish; omitted, Facebook behaves like every other platform.
+   */
+  facebookSurfaces?: FacebookSurfacesInput;
 }
 
 interface UseUnsplashAttributionReturn {
@@ -58,14 +81,108 @@ function isNotBlank(value: string | undefined): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+/** One distinct caption a credit can be owed to. */
+interface CreditTarget {
+  /** The identity of the caption's source, stable across text edits. */
+  key: string;
+  /** The field the caption lives in, null for the master copy. */
+  platform: Platform | null;
+  /** The Facebook surface the caption lives in, when it has two. */
+  surface?: "own" | "legacy";
+}
+
+/** Everything the crediting decisions read, kept fresh in a ref. */
+interface AttributionState {
+  caption: string;
+  copyOverrides: Partial<Record<Platform, string>>;
+  selectedPlatforms: Platform[];
+  facebookSurfaces?: FacebookSurfacesInput;
+  autoAppend: boolean;
+  photographerName: string | null;
+}
+
+/**
+ * The distinct captions the current selection publishes.
+ *
+ * The master copy is owed a credit when a selected platform inherits it, and
+ * every selected platform's own copy is owed one on its own. A platform that
+ * is not selected is owed nothing and receives nothing.
+ */
+function computeCreditTargets(state: AttributionState): CreditTarget[] {
+  const targets: CreditTarget[] = [];
+  const surfaces = state.facebookSurfaces;
+  const inheritsMaster = (platform: Platform): boolean => {
+    if (platform === "facebook" && surfaces) {
+      if (surfaces.feedSelected && !isNotBlank(surfaces.feedOwnText)) return true;
+      if (
+        surfaces.reelSelected &&
+        !isNotBlank(surfaces.reelDescription) &&
+        !isNotBlank(surfaces.feedOwnText)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return !isNotBlank(state.copyOverrides[platform]);
+  };
+  if (state.selectedPlatforms.some(inheritsMaster)) {
+    targets.push({ key: "master", platform: null });
+  }
+  for (const platform of state.selectedPlatforms) {
+    if (platform === "facebook" && surfaces) {
+      if (surfaces.feedSelected && isNotBlank(surfaces.feedOwnText)) {
+        targets.push({ key: "feed:facebook", platform: "facebook", surface: "own" });
+      }
+      if (surfaces.reelSelected && isNotBlank(surfaces.reelDescription)) {
+        targets.push({ key: "reel:facebook", platform: "facebook", surface: "legacy" });
+      }
+      continue;
+    }
+    if (isNotBlank(state.copyOverrides[platform])) {
+      targets.push({ key: `override:${platform}`, platform });
+    }
+  }
+  return targets;
+}
+
+/** One Facebook surface's published text and whether it carries the credit. */
+interface FacebookSurfaceView {
+  key: "feed:facebook" | "reel:facebook";
+  text: string;
+  valid: boolean;
+}
+
+function facebookSurfaceViews(
+  caption: string,
+  photographerName: string | null,
+  surfaces: FacebookSurfacesInput | undefined,
+): FacebookSurfaceView[] {
+  if (!surfaces || !photographerName) return [];
+  const views: FacebookSurfaceView[] = [];
+  if (surfaces.feedSelected) {
+    const text = isNotBlank(surfaces.feedOwnText) ? surfaces.feedOwnText : caption;
+    views.push({ key: "feed:facebook", text, valid: hasValidAttribution(text, photographerName) });
+  }
+  if (surfaces.reelSelected) {
+    const text = isNotBlank(surfaces.reelDescription)
+      ? surfaces.reelDescription
+      : isNotBlank(surfaces.feedOwnText)
+        ? surfaces.feedOwnText
+        : caption;
+    views.push({ key: "reel:facebook", text, valid: hasValidAttribution(text, photographerName) });
+  }
+  return views;
+}
+
 /**
  * Hook to manage Unsplash attribution requirements for post captions.
  *
  * When Unsplash images are selected, every caption a selected platform
  * publishes must carry the credit: the master copy for the platforms that
- * inherit it, and each distinct override on its own.
- * - Automatically appends the credit to each distinct caption in use (if
- *   autoAppend is true)
+ * inherit it, each distinct override on its own, and the two Facebook
+ * surfaces separately. The credit is appended when a caption first enters
+ * use (if autoAppend is true), never a second time: a later edit that
+ * removes it is validated, not silently undone.
  * - Tracks credit per platform and aggregates it for submission
  * - Provides validation state for form submission
  */
@@ -77,6 +194,7 @@ export function useUnsplashAttribution({
   selectedPlatforms = [],
   copyOverrides = {},
   setPlatformCaption,
+  facebookSurfaces,
 }: UseUnsplashAttributionOptions): UseUnsplashAttributionReturn {
 
   // Check for Unsplash images and get attribution data
@@ -87,24 +205,78 @@ export function useUnsplashAttribution({
   const photographerName = requiredAttribution?.photographerName ?? null;
   const hasUnsplashImages = requiredAttribution !== null;
 
-  // The copy each selected platform publishes: its own, or the master copy.
-  const effectiveCaptions = useMemo(() => {
-    const captions: Partial<Record<Platform, string>> = {};
-    for (const platform of selectedPlatforms) {
-      captions[platform] = resolveComposerCaption(platform, caption, copyOverrides);
-    }
-    return captions;
-  }, [selectedPlatforms, caption, copyOverrides]);
+  // The latest state, so a delayed write reads what the composer holds when
+  // it fires and never revives copy the creator replaced in the meantime.
+  const stateRef = useRef<AttributionState>({
+    caption,
+    copyOverrides,
+    selectedPlatforms,
+    facebookSurfaces,
+    autoAppend,
+    photographerName,
+  });
+  stateRef.current = { caption, copyOverrides, selectedPlatforms, facebookSurfaces, autoAppend, photographerName };
 
-  // Per-editor status: the effective caption of each selected platform.
+  // The setters, kept out of the effect dependencies: recreated callbacks
+  // must not trigger new writes.
+  const settersRef = useRef({ setCaption, setPlatformCaption });
+  settersRef.current = { setCaption, setPlatformCaption };
+
+  // The captions already credited for the current photographer, and the
+  // captions that were in use when the last run happened. A caption is
+  // credited when it first enters use; one that was credited and left use —
+  // through a reset, a deselection or a manual edit — is never written again.
+  const creditedKeysRef = useRef<Set<string>>(new Set());
+  const previousShapeRef = useRef<Set<string>>(new Set());
+  const previousPhotographerRef = useRef<string | null>(null);
+
+  const writeCreditFor = useCallback((target: CreditTarget, photographer: string) => {
+    const { setCaption: writeMaster, setPlatformCaption: writeOverride } = settersRef.current;
+    if (!target.platform) {
+      // The master copy is credited even when it is blank: a post whose only
+      // text is the credit line still attributes the photograph.
+      writeMaster((prev) =>
+        hasValidAttribution(prev, photographer) ? prev : appendAttribution(prev, photographer),
+      );
+      return;
+    }
+    // A field target is credited only while it holds words: appending to a
+    // cleared slot would create a credit-only shadow of the caption the
+    // platform inherits instead.
+    const creditField = (prev: string) => {
+      if (prev.trim().length === 0) return prev;
+      return hasValidAttribution(prev, photographer) ? prev : appendAttribution(prev, photographer);
+    };
+    writeOverride?.(target.platform, creditField, target.surface ? { surface: target.surface } : undefined);
+  }, []);
+
+  // The two Facebook surfaces, resolved the way the worker resolves them.
+  const surfaceViews = useMemo(
+    () => facebookSurfaceViews(caption, photographerName, facebookSurfaces),
+    [caption, photographerName, facebookSurfaces],
+  );
+
+  // Per-editor status: the effective caption of each selected platform. With
+  // Facebook surfaces, the Facebook editor reports both of its surfaces.
   const captionCreditStatus = useMemo(() => {
     const status: Partial<Record<Platform, boolean>> = {};
     if (!photographerName) return status;
     for (const platform of selectedPlatforms) {
-      status[platform] = hasValidAttribution(effectiveCaptions[platform] ?? "", photographerName);
+      if (platform === "facebook" && facebookSurfaces) {
+        // A selection that publishes neither surface (a Story-only post)
+        // publishes no caption, so it owes no credit.
+        status[platform] = surfaceViews.length === 0
+          ? true
+          : surfaceViews.every((view) => view.valid);
+        continue;
+      }
+      status[platform] = hasValidAttribution(
+        resolveComposerCaption(platform, caption, copyOverrides),
+        photographerName,
+      );
     }
     return status;
-  }, [selectedPlatforms, effectiveCaptions, photographerName]);
+  }, [selectedPlatforms, caption, copyOverrides, photographerName, facebookSurfaces, surfaceViews]);
 
   // The master editor reports the master copy itself.
   const isMasterCaptionValid = useMemo(
@@ -123,59 +295,71 @@ export function useUnsplashAttribution({
   // Get validation error message
   const validationError = useMemo(() => {
     if (isAttributionValid) return null;
-    const firstInvalid = selectedPlatforms.find(
-      (platform) => captionCreditStatus[platform] === false,
-    );
-    const checkedCaption = firstInvalid !== undefined ? effectiveCaptions[firstInvalid] : caption;
-    return validateCaptionAttribution(checkedCaption ?? caption, files);
-  }, [isAttributionValid, selectedPlatforms, captionCreditStatus, effectiveCaptions, caption, files]);
-
-  // The latest state, so a delayed write reads what the composer holds when
-  // it fires and never revives copy the creator replaced in the meantime.
-  const latestStateRef = useRef({ caption, copyOverrides, selectedPlatforms });
-  latestStateRef.current = { caption, copyOverrides, selectedPlatforms };
+    for (const platform of selectedPlatforms) {
+      if (platform === "facebook" && facebookSurfaces) {
+        const failing = surfaceViews.find((view) => !view.valid);
+        if (failing) return validateCaptionAttribution(failing.text, files);
+        continue;
+      }
+      if (captionCreditStatus[platform] === false) {
+        return validateCaptionAttribution(
+          resolveComposerCaption(platform, caption, copyOverrides),
+          files,
+        );
+      }
+    }
+    return validateCaptionAttribution(caption, files);
+  }, [isAttributionValid, selectedPlatforms, captionCreditStatus, surfaceViews, facebookSurfaces, caption, copyOverrides, files]);
 
   // Function to manually add attribution
   const addAttribution = useCallback(() => {
-    if (!requiredAttribution) return;
-    const photographer = requiredAttribution.photographerName;
-    setCaption(prev => appendAttribution(prev, photographer));
-    for (const platform of latestStateRef.current.selectedPlatforms) {
-      if (isNotBlank(latestStateRef.current.copyOverrides[platform])) {
-        setPlatformCaption?.(platform, prev => appendAttribution(prev, photographer));
-      }
+    const state = stateRef.current;
+    if (!state.photographerName) return;
+    // The same targets the automatic write serves: the captions in use, and
+    // never an unused master copy or an unselected override.
+    for (const target of computeCreditTargets(state)) {
+      writeCreditFor(target, state.photographerName);
     }
-  }, [requiredAttribution, setCaption, setPlatformCaption]);
+  }, [writeCreditFor]);
 
-  // Auto-append attribution to each distinct caption in use when Unsplash
-  // images are added. Only the appearance of a new photographer triggers it:
-  // a later edit that removes the credit is validated, not silently undone.
+  // Auto-append the credit to each distinct caption when it first enters use.
+  // The effect reads every changing input through refs and has no dependency
+  // array, so it runs on every render and compares the captions in use
+  // against the previous run: a text edit alone is never a new caption, and a
+  // recreated setter never brings a removed credit back.
   useEffect(() => {
-    if (!autoAppend || !photographerName) return;
-    const photographer = photographerName;
+    const state = stateRef.current;
+    if (!state.autoAppend || !state.photographerName) {
+      // The requirement is gone: forget what was credited, so a photo added
+      // later starts fresh.
+      previousPhotographerRef.current = null;
+      creditedKeysRef.current = new Set();
+      previousShapeRef.current = new Set();
+      return;
+    }
+    const isNewPhotographer = previousPhotographerRef.current !== state.photographerName;
+    previousPhotographerRef.current = state.photographerName;
+    if (isNewPhotographer) {
+      creditedKeysRef.current = new Set();
+      previousShapeRef.current = new Set();
+    }
 
-    // Only auto-append if attribution is missing
     const timer = setTimeout(() => {
-      const { caption: master, copyOverrides: overrides, selectedPlatforms: selected } = latestStateRef.current;
-      // The master is credited only when a selected platform inherits it.
-      const masterInUse = selected.some(
-        (platform) => !isNotBlank(overrides[platform]),
-      );
-      if (masterInUse) {
-        setCaption(prev =>
-          hasValidAttribution(prev, photographer) ? prev : appendAttribution(prev, photographer)
-        );
+      const current = stateRef.current;
+      if (!current.autoAppend || !current.photographerName) return;
+      const photographer = current.photographerName;
+      const targets = computeCreditTargets(current);
+      for (const target of targets) {
+        if (creditedKeysRef.current.has(target.key)) continue;
+        if (!isNewPhotographer && previousShapeRef.current.has(target.key)) continue;
+        writeCreditFor(target, photographer);
+        creditedKeysRef.current.add(target.key);
       }
-      for (const platform of selected) {
-        if (!isNotBlank(overrides[platform])) continue;
-        setPlatformCaption?.(platform, prev =>
-          hasValidAttribution(prev, photographer) ? prev : appendAttribution(prev, photographer)
-        );
-      }
+      previousShapeRef.current = new Set(targets.map((target) => target.key));
     }, 100);
 
     return () => clearTimeout(timer);
-  }, [photographerName, autoAppend, setCaption, setPlatformCaption]);
+  });
 
   return {
     requiredAttribution,

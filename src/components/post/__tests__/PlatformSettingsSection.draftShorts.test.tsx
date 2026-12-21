@@ -227,4 +227,15 @@ describe("the Shorts preview title", () => {
     expect(title).not.toContain("custom description");
     expect(screen.getByTestId("shorts-preview-description")).toHaveTextContent("A custom description");
   });
+
+  it("resolves the native fallback when the title and the caption are both empty", () => {
+    renderShorts({ videoType: "short", title: "", description: "" }, "");
+    expect(screen.getByTestId("shorts-preview-title")).toHaveTextContent("New Video #Shorts");
+  });
+
+  it("keeps an ordinary video without a Shorts preview", () => {
+    renderShorts({ videoType: "video", title: "", description: "" }, "Master caption");
+    expect(screen.queryByTestId("shorts-preview-title")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("shorts-preview-description")).not.toBeInTheDocument();
+  });
 });

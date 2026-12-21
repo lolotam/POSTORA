@@ -3,18 +3,18 @@
 ## Preparation
 
 - [x] T001 Check active work, inspect the publisher and composer, and document the [three scenarios](../../specs/2026-12-21-composer-captions-738.md).
-- [ ] T002 Establish failing regressions using the test fixtures in `src/pages/__tests__/CreatePost.singlePage.test.tsx` and focused hook or component tests for paths those fixtures mock.
+- [x] T002 Establish failing regressions using the test fixtures in `src/pages/__tests__/CreatePost.singlePage.test.tsx` and focused hook or component tests for paths those fixtures mock.
 
 ## Stories
 
-- [ ] T003 [US1] Restore draft copy in `src/hooks/usePlatformSettings.tsx` and the load handler in `src/components/post/PlatformSettingsSection.tsx`. Verify previously edited and cleared values in the outgoing metadata.
-- [ ] T004 [US2] Derive selected caption credit status and apply missing credit in `src/hooks/useUnsplashAttribution.ts`. Test mixed inheritance, legacy fields, selection changes, edits, reset, removal and idempotence.
-- [ ] T005 [US2] Connect readiness and submission in `src/pages/CreatePost.tsx` and per-editor status in `src/components/post/ComposerCaptionWorkbench.tsx`. Verify both directions of master and override mismatch and the all-custom case.
-- [ ] T006 [US3] Use the shared title resolver in `src/components/post/PlatformSettingsSection.tsx`. Verify the rendered Shorts title with explicit, long, blank and already-tagged inputs.
+- [x] T003 [US1] Restore draft copy in `src/hooks/usePlatformSettings.tsx` and the load handler in `src/components/post/PlatformSettingsSection.tsx`. Verify previously edited and cleared values in the outgoing metadata.
+- [x] T004 [US2] Derive selected caption credit status and apply missing credit in `src/hooks/useUnsplashAttribution.ts`. Test mixed inheritance, legacy fields, selection changes, edits, reset, removal and idempotence.
+- [x] T005 [US2] Connect readiness and submission in `src/pages/CreatePost.tsx` and per-editor status in `src/components/post/ComposerCaptionWorkbench.tsx`. Verify both directions of master and override mismatch and the all-custom case.
+- [x] T006 [US3] Use the shared title resolver in `src/components/post/PlatformSettingsSection.tsx`. Verify the rendered Shorts title with explicit, long, blank and already-tagged inputs.
 
 ## Delivery
 
-- [ ] T007 Run the [verification sequence](2026-12-21-composer-captions-738.md#verification-and-release), Medium guards and scoped diff check. Commit only the issue files.
+- [x] T007 Run the [verification sequence](2026-12-21-composer-captions-738.md#verification-and-release), Medium guards and scoped diff check. Commit only the issue files.
 - [ ] T008 Orchestrator verifies the result, gets independent Neon review, triages findings and manages the PR through CI and bot review.
 
 ## Orchestrator verification of `8217fd9c`
@@ -42,3 +42,21 @@ Neon reviewed `210f831c...8217fd9c` and reported all findings below as confirmed
 | GR-007 P2/nit | **Accept cleanup within GR-002.** The destructured master at `useUnsplashAttribution.ts` line 159 is unused. No separate runtime bug. |
 | GR-008 P2/nit | **Accept P2 UI and coverage.** A whitespace-only saved title still counts toward the UI length in `TikTokPreviewDialog.tsx` lines 417–424. Normalize only blank draft titles on load. Add the missing empty title and caption case and ordinary video case in `PlatformSettingsSection.draftShorts.test.tsx` lines 194–229. Parameterizing existing tests is optional. |
 | GR-009 Note | **Accept documentation update.** Keep T002–T007 open until the fixes and verification pass. T008 tracks the entire review and delivery stage. |
+
+## Fix round for Neon round 1
+
+Implemented on `fix/composer-captions-738` after `31639005`. The regressions live in `src/hooks/composerCaptionCredit.test.tsx`: they wire the real settings hook and the real attribution hook the way the composer does and inspect the serialized metadata plus the worker's `resolvePlatformCaption`. Eleven of the twelve failed on the pre-fix code, in the modes the triage reproduced; the twelfth guards the feed-only Reel description.
+
+| Finding | Resolution |
+| --- | --- |
+| GR-001 P1 | `setPlatformCaption` resolves the text once against what the platform publishes right now — its own copy, or the legacy field when only that holds words — and writes the same result to both destinations, so a legacy-only, map-only or synchronized copy gains the credit exactly once and never becomes a credit-only shadow. Facebook writes can be scoped to one surface (`surface: "own"` for the feed copy, `"legacy"` for the Reel description), so the two stay distinct. |
+| GR-002 P1 | The attribution hook credits a caption when it first enters use: media added before a destination exists is credited when the destination is selected, and an inherited master or pre-existing override entering an all-custom selection is credited too. Text edits alone are never a new caption, and a caption that left use is never written again. |
+| GR-003 P2 test defect | The page test now asserts the old master copy before the load and switches back to Master Copy afterwards, and the mock's comment describes the mirror honestly. |
+| GR-004 P2 | The manual append computes the same targets as the automatic write, a cleared slot refuses a credit-only write, and a reset in the same batch wins over a stale delayed write. |
+| GR-005 P2 | The feed and the Reel are validated as two surfaces when both are selected, including a feed that inherits an uncredited master; the worker's two Facebook resolutions are asserted separately. |
+| GR-006 P2 hook defect | The setters live in refs, the effect has no dependency list, and `addAttribution` is stable: recreated callbacks cannot trigger new writes or restore a removed credit. |
+| GR-007 P2/nit | The unused destructured master is gone with the rewritten effect. |
+| GR-008 P2/nit | Blank saved titles normalize to an empty write through the synchronized writer, and the draftShorts suite gained the empty title and caption case plus the ordinary video case. |
+| GR-009 Note | T002–T007 closed after the verification sequence passed; T008 stays open. |
+
+Verification: 142 focused tests across 12 suites, `npm run typecheck`, `npm run build`, scoped ESLint (CreatePost keeps only its pre-existing `no-explicit-any` findings) and `git diff --check` all pass.
