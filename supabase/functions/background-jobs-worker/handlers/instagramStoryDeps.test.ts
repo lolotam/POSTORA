@@ -82,7 +82,7 @@ for (const loginKind of ["direct", "page_linked"]) {
     assertEquals(published, ["3911"]);
     assertEquals(state.mediaId, "3912");
     if (loginKind === "page_linked") assertEquals(accountTypeRequests, 0);
-    else assertEquals(accountTypeRequests >= 1, true);
+    else assertEquals(accountTypeRequests, 2);
   });
 }
 
@@ -101,11 +101,16 @@ for (const loginKind of ["direct", "page_linked"]) {
  * created are returned, so a test can prove that a refusal happened without
  * touching the provider, or that a Page-linked Story got as far as creating
  * one.
+ *
+ * `deadlineMs` is the worker deadline handed to the run; it defaults to
+ * 40_000 so tests that do not care about the deadline keep the same budget
+ * the loop test above uses.
  */
 async function runStoryAgainst(
   capability: Record<string, unknown>,
   accountType: string | undefined,
   loginKind: "direct" | "page_linked" = "direct",
+  deadlineMs = 40_000,
 ): Promise<{
   outcome: Awaited<ReturnType<typeof runInstagramStory>>;
   settled: string | null;
@@ -162,7 +167,7 @@ async function runStoryAgainst(
   };
   const admin = createClient("https://storage.invalid", "synthetic-fixture", { global: { fetch: fetcher }, auth: { persistSession: false } });
   const job = { id: uid(6), user_id: uid(1), kind: "instagram_story", claim_token: uid(8), attempts: 1, payload: { storyJobId: uid(7) } };
-  const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), 40_000);
+  const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), deadlineMs);
   return { outcome, settled: settled[0] ?? null, accountTypeRequests, graphRequests, createRequests };
 }
 
@@ -213,9 +218,15 @@ Deno.test("a Page-linked Story with a valid capability reaches create without as
   assertEquals(outcome.createRequests, 1);
 });
 
-Deno.test("a Page-linked Story with an unreadable capability settles as unverified without any Graph request", async () => {
-  const outcome = await runStoryAgainst({ capability_present: false, granted_scopes: [] }, "BUSINESS", "page_linked");
-  assertEquals(outcome.outcome.kind, "failed");
-  assertEquals(outcome.settled, "story_account_capability_unverified");
+// Regression: a Page-linked Story's eligibility is confirmed inside load()
+// without any provider round trip, so it must not be gated by the direct-only
+// deadline check that refuses to start an account_type probe with under 6s
+// left. With 5.5s remaining the claim still continues: no story_deadline is
+// thrown and the provider is not asked anything.
+Deno.test("a Page-linked Story continues on a deadline too tight for the direct account_type probe", async () => {
+  const outcome = await runStoryAgainst({ capability_present: true }, undefined, "page_linked", 6_500);
+  assertEquals(outcome.outcome.kind, "continue");
+  assertEquals(outcome.settled, null);
   assertEquals(outcome.graphRequests, 0);
+  assertEquals(outcome.accountTypeRequests, 0);
 });

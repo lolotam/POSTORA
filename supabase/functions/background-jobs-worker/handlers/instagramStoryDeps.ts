@@ -53,7 +53,8 @@ const NON_BUSINESS_ACCOUNT_TYPES = new Set(["MEDIA_CREATOR", "CREATOR", "PERSONA
  * rather than refused, so the owner is told to reconnect the connection
  * instead of being told the account cannot publish Stories.
  *
- * Null means the permission is confirmed. The account type decides the rest.
+ * Null confirms the permission. A `direct` login is then gated on the
+ * account type; a `page_linked` login is eligible without that probe.
  */
 function storyCapabilityRefusal(
   capability: InstagramAccountCapability,

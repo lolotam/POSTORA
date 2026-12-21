@@ -63,7 +63,7 @@ const errorPatterns: ErrorPattern[] = [
     },
   },
   {
-    // Written before the two reasons were told apart, mostly for a permission
+    // Written before the refusal reasons were told apart, mostly for a permission
     // that could not be read, so its advice stays neutral.
     pattern: /^story_account_not_eligible$/,
     platform: "instagram",
