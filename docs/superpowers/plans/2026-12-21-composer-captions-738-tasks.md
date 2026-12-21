@@ -60,3 +60,13 @@ Implemented on `fix/composer-captions-738` after `31639005`. The regressions liv
 | GR-009 Note | T002–T007 closed after the verification sequence passed; T008 stays open. |
 
 Verification: 142 focused tests across 12 suites, `npm run typecheck`, `npm run build`, scoped ESLint (CreatePost keeps only its pre-existing `no-explicit-any` findings) and `git diff --check` all pass.
+
+### Orchestrator checks on `1eadb6e3` before the second independent review
+
+All 142 focused tests passed again. Real-hook probes now preserve legacy-only text, respect a reset and manual removal, credit a late selection, and leave an unused master alone. Distinct Facebook feed and Reel texts retained their words. Three additional cases require corrections.
+
+| Finding | Evidence and decision |
+| --- | --- |
+| OR-1, P1, confirmed | Switching the required photographer from Otto to Ada on a TikTok caption containing a credit followed by `Book by Friday #weekend` silently removed that last line. The new override path in `useUnsplashAttribution.ts` line 248 calls `removeAttribution` via `appendAttribution` in `src/lib/unsplashAttribution.ts` lines 80–102. The old expression consumes an arbitrary line after the credit. Preserve user text when replacing a credit. Assert the outgoing caption and exactly one current credit. |
+| OR-2, P2, confirmed | With only a Facebook Reel selected, a blank description and `platform_captions.facebook` set to `Just feed`, the worker used that text. Automatic and manual crediting both skipped it. `computeCreditTargets` lines 133–139 requires a selected feed for that field, while `facebookSurfaceViews` lines 166–172 correctly follows the Reel fallback. Credit the actual source once without creating a Reel override. Test blank and whitespace descriptions and combined destinations. |
+| OR-3, P2, confirmed test race | The page test at `CreatePost.singlePage.test.tsx` lines 717–739 assumes Master Copy stayed unused. Introducing a 250 ms pause after selecting Instagram reproduced a failure at the final assertion. The inherited master legitimately received credit before the overrides were entered. Explicitly make the master uncredited after both overrides are present and verify the submitted payload regardless of timing. |
