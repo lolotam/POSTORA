@@ -130,20 +130,28 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       }
       context.mediaValid = /^https:\/\//.test(mediaUrl);
       video = file.mime_type.startsWith("video/");
-      if (deadline - now() < 6000) throw new Error("story_deadline");
-      const identity = await request(`${account}?fields=account_type`, Math.min(10_000, deadline - now() - 5000));
-      // The permission is confirmed now, so the account type decides. Only a
-      // type Meta names as not Business is a definite refusal; a missing or
-      // unrecognised answer stays unknown, never a confirmed "no".
-      // Eligibility needs Meta's exact value; case folding is used only to
-      // recognise a refusal, never to admit an account.
-      context.eligible = identity.account_type === "BUSINESS";
-      if (!context.eligible) {
-        // ASCII only: Unicode case folding (a dotless i) must not turn an
-        // unknown value into a recognised refusal.
-        const raw = identity.account_type;
-        const accountType = typeof raw === "string" && /^[A-Za-z_]+$/.test(raw) ? raw.toUpperCase() : "";
-        context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "capability_unverified";
+      // Meta answers account_type only on graph.instagram.com (direct). The
+      // IGUser node on graph.facebook.com (page_linked) has no account_type
+      // field and refuses it with HTTP 400 (#100 nonexisting field), so asking
+      // there failed every Page-linked Story. For page_linked the capability
+      // read above is the whole eligibility check and eligibility stays
+      // confirmed without any provider round trip.
+      if (capability.loginKind === "direct") {
+        if (deadline - now() < 6000) throw new Error("story_deadline");
+        const identity = await request(`${account}?fields=account_type`, Math.min(10_000, deadline - now() - 5000));
+        // The permission is confirmed now, so the account type decides. Only a
+        // type Meta names as not Business is a definite refusal; a missing or
+        // unrecognised answer stays unknown, never a confirmed "no".
+        // Eligibility needs Meta's exact value; case folding is used only to
+        // recognise a refusal, never to admit an account.
+        context.eligible = identity.account_type === "BUSINESS";
+        if (!context.eligible) {
+          // ASCII only: Unicode case folding (a dotless i) must not turn an
+          // unknown value into a recognised refusal.
+          const raw = identity.account_type;
+          const accountType = typeof raw === "string" && /^[A-Za-z_]+$/.test(raw) ? raw.toUpperCase() : "";
+          context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "account_type_unverified";
+        }
       }
       return { work, context };
     },
