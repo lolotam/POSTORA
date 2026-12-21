@@ -85,17 +85,20 @@ const CREDIT_LINE_PATTERN = /^📷?\s*Photo by .* on Unsplash$/iu;
 /**
  * A known attribution link, the one line a credit replacement may also take:
  * the Unsplash profile or photo URL an attribution carries, or the Unsplash
- * referral URL this app appends. The host must be exactly `unsplash.com` (or
- * its `www` form), the path must be a profile or a photo page, and a
- * bare-host query must be the app's referral parameters — so any other line
- * after a credit — words, a CTA, hashtags, a collection, a blog subdomain, a
- * lookalike host, an arbitrary query or another Unsplash page such as a
- * `unsplash.community` address — is the creator's own text and is never
- * removed.
+ * referral URL this app appends. The line must be the link alone — the URL
+ * parser would otherwise silently encode the prose beside it into the path —
+ * the host must be exactly `unsplash.com` (or its `www` form), the path must
+ * be a profile or a photo page, and a bare-host query must be exactly the
+ * app's two referral parameters — no other or repeated parameters and no
+ * fragment. Any other line after a credit — words, a CTA, hashtags, a
+ * collection, a blog subdomain, a lookalike host, an arbitrary query or
+ * another Unsplash page such as a `unsplash.community` address — is the
+ * creator's own text and is never removed.
  */
 function isAttributionLinkLine(line: string): boolean {
   const candidate = line.trim();
   if (!/^https?:\/\//i.test(candidate)) return false;
+  if (/\s/.test(candidate)) return false;
   let url: URL;
   try {
     url = new URL(candidate);
@@ -109,6 +112,8 @@ function isAttributionLinkLine(line: string): boolean {
   }
   return (
     (url.pathname === "/" || url.pathname === "") &&
+    url.hash === "" &&
+    Array.from(url.searchParams.keys()).length === 2 &&
     url.searchParams.get("utm_source") === "postora" &&
     url.searchParams.get("utm_medium") === "referral"
   );

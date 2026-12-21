@@ -95,6 +95,9 @@ describe("removeAttribution takes only an identifiable stale credit (GR2-002)", 
     ["a user query that looks like a referral", "https://unsplash.com?ref=myblog"],
     ["a blog subdomain", "https://blog.unsplash.com?p=123"],
     ["the bare host", "https://unsplash.com"],
+    ["a root referral with an extra user parameter", "https://unsplash.com?utm_source=postora&utm_medium=referral&s=sea"],
+    ["a root referral with a repeated parameter", "https://unsplash.com?utm_source=postora&utm_medium=referral&utm_source=postora"],
+    ["a root referral with a fragment", "https://unsplash.com/?utm_source=postora&utm_medium=referral#top"],
   ])("keeps %s under an old credit (OR-8)", (_category, url) => {
     expect(
       removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nRead on`),
@@ -116,6 +119,8 @@ describe("removeAttribution takes only an identifiable stale credit (GR2-002)", 
     ["a photo link with app tracking params", "https://unsplash.com/photos/abc123?utm_source=postora&utm_medium=referral"],
     ["a www profile link", "https://www.unsplash.com/@otto"],
     ["the referral link with a slash before the query", "https://unsplash.com/?utm_source=postora&utm_medium=referral"],
+    ["the referral link with the parameters in the other order", "https://unsplash.com/?utm_medium=referral&utm_source=postora"],
+    ["the referral link without a slash in the other order", "https://unsplash.com?utm_medium=referral&utm_source=postora"],
   ])("takes the known attribution link %s (OR-8)", (_category, url) => {
     expect(
       removeAttribution(`Copy\n\n📷 Photo by Otto on Unsplash\n${url}\nVisit my studio`),
@@ -128,6 +133,17 @@ describe("appendAttribution replaces a stale credit once", () => {
     const caption = `legacy words${OTTO_CREDIT}\nBook by Friday #weekend`;
     expect(appendAttribution(caption, "Ada Lovelace")).toBe(
       `legacy words\nBook by Friday #weekend${ADA_CREDIT}`,
+    );
+  });
+
+  it.each([
+    ["a profile URL with prose beside it", "https://unsplash.com/@otto Book by Friday #weekend"],
+    ["a photo URL with prose beside it", "https://unsplash.com/photos/abc — visit my studio"],
+    ["a URL with text after a tab", "https://unsplash.com/@otto\tBook by Friday"],
+  ])("keeps a line holding %s whole, with one new credit (GR3-002)", (_category, mixedLine) => {
+    const caption = `Words${OTTO_CREDIT}\n${mixedLine}\nSee you`;
+    expect(appendAttribution(caption, "Ada Lovelace")).toBe(
+      `Words\n${mixedLine}\nSee you${ADA_CREDIT}`,
     );
   });
 });
