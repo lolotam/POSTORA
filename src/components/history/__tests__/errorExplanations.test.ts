@@ -40,4 +40,23 @@ describe("Instagram Story refusals", () => {
     expect(unverified?.icon).toBe("permission");
     expect(unverified?.title).toBe("Story permission not confirmed");
   });
+
+  it("tells an unconfirmed account type apart from both other refusals", () => {
+    const type = getErrorExplanation("story_account_type_unverified", "instagram");
+    const unverified = getErrorExplanation("story_account_capability_unverified", "instagram");
+    const notBusiness = getErrorExplanation("story_account_not_business", "instagram");
+    expect(type).not.toBeNull();
+    expect(type?.title).not.toBe(unverified?.title);
+    expect(type?.title).not.toBe(notBusiness?.title);
+    expect(type?.explanation).not.toBe(unverified?.explanation);
+    expect(type?.explanation).not.toBe(notBusiness?.explanation);
+  });
+
+  it("treats an unconfirmed account type as unknown, with the Business setting as the fix", () => {
+    const type = getErrorExplanation("story_account_type_unverified", "instagram");
+    expect(type?.explanation).not.toContain("not a Business account");
+    expect(type?.recommendation).not.toMatch(/reconnect the instagram account/i);
+    expect(type?.recommendation).toContain("if the Story is already there, do nothing");
+    expect(type?.icon).toBe("permission");
+  });
 });

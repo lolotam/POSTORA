@@ -14,22 +14,27 @@ export interface StoryWork {
 }
 
 /**
- * WHY A STORY REFUSAL HAS TWO REASONS
+ * WHY A STORY REFUSAL HAS THREE REASONS
  *
- * "This account may not publish Stories" is two different facts:
+ * "This account may not publish Stories" is three different facts:
  *
  *   * `capability_unverified` - Postora could not read back an authoritative
  *     Story permission for the connection. The account may well be able to
  *     publish; the answer is unknown, not negative. The owner reconnects the
  *     account (or waits for the connection to heal) and tries again.
- *   * `account_not_business` - the account was verified and it is not a
+ *   * `account_type_unverified` - the Story permission was confirmed, but
+ *     Meta's answer about the account type was missing or unrecognised, so
+ *     Postora cannot say whether the account is a Business account. The owner
+ *     checks the account's Business setting and retries; reconnecting is not
+ *     required.
+ *   * `account_not_business` - the account type was confirmed and it is not a
  *     Business account. No retry and no reconnect changes that.
  *
- * Reporting one code for both tells a Business account that it is not
+ * Reporting one code for all three tells a Business account that it is not
  * eligible, which is what the owner sees when the capability row is simply
  * missing.
  */
-export type StoryIneligibility = "capability_unverified" | "account_not_business";
+export type StoryIneligibility = "capability_unverified" | "account_type_unverified" | "account_not_business";
 
 export interface StoryContext {
   /** Derived from stored post/account ownership and persisted consent, never caller assertions. */
@@ -95,13 +100,16 @@ export async function runInstagramStory(job: ClaimedJob, ports: InstagramStoryPo
   if (!context.authorized) return fail("story_consent_or_owner_changed", work.phase === "publishing");
   if (ports.now() >= work.giveUpAt) return fail(work.phase === "publishing" ? "story_publish_unconfirmed" : "story_processing_timeout", work.phase === "publishing");
   if (!context.primarySucceeded) return again();
-  // Two different refusals, two different codes. An account whose Story
+  // Three different refusals, three different codes. An account whose Story
   // permission could not be read is unknown, not ineligible, and the owner has
-  // to reconnect it. Both refusals stay terminal with the same retry
-  // semantics; only the reason changes.
+  // to reconnect it; an account whose type Meta did not confirm is unknown
+  // too, and the owner checks the Business setting instead. All refusals stay
+  // terminal with the same retry semantics; only the reason changes.
   if (!context.eligible) {
     const failureCode = context.ineligibleReason === "capability_unverified"
       ? "story_account_capability_unverified"
+      : context.ineligibleReason === "account_type_unverified"
+      ? "story_account_type_unverified"
       : context.ineligibleReason === "account_not_business"
       ? "story_account_not_business"
       : "story_account_not_eligible";

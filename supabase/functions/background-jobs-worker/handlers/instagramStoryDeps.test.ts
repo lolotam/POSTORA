@@ -6,6 +6,9 @@ import { runInstagramStory } from "./instagramStory.ts";
 const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const media = { id: uid(5), user_id: uid(1), file_path: "https://media.invalid/story.jpg", storage_bucket: "openinary",
   mime_type: "image/jpeg", file_size: 1024, scan_state: "available", metadata: { width: 1080, height: 1920 } };
+// Meta's IGUser node on graph.facebook.com has no account_type field; this is
+// how it refuses a request for it.
+const PAGE_LINKED_ACCOUNT_TYPE_REFUSAL = { error: { code: 100, message: "(#100) Tried accessing nonexisting field (account_type) on node type (IGUser)" } };
 
 Deno.test("Story media refuses missing dimensions/duration, oversized and non-Story formats", () => {
   assertEquals(validStoryMedia(media), true);
@@ -30,11 +33,19 @@ for (const loginKind of ["direct", "page_linked"]) {
       consentVersion: "version", giveUpAt: 100_000, phase: "queued", containerId: null, mediaId: null,
       mediaFileId: uid(5), authorized: true, primarySucceeded: true };
     const published: string[] = [];
+    let accountTypeRequests = 0;
     const host = loginKind === "direct" ? "graph.instagram.com" : "graph.facebook.com";
     const fetcher: typeof fetch = async (input, init) => {
       const req = new Request(input, init); const url = new URL(req.url);
       if (url.hostname === host) {
-        if (req.method === "GET" && url.searchParams.get("fields") === "account_type") return Response.json({ account_type: "BUSINESS" });
+        if (req.method === "GET" && url.searchParams.get("fields") === "account_type") {
+          accountTypeRequests += 1;
+          if (loginKind === "page_linked") {
+            // Meta's IGUser node here has no account_type field, so it refuses with #100.
+            return Response.json(PAGE_LINKED_ACCOUNT_TYPE_REFUSAL, { status: 400 });
+          }
+          return Response.json({ account_type: "BUSINESS" });
+        }
         if (req.method === "GET" && url.searchParams.get("fields") === "status_code") return Response.json({ status_code: "FINISHED" });
         const body = await req.json();
         if (url.pathname.endsWith("/media")) { assertEquals(body.media_type, "STORIES"); return Response.json({ id: "3911" }); }
@@ -70,37 +81,67 @@ for (const loginKind of ["direct", "page_linked"]) {
     assertEquals((await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), 40_000)).kind, "done");
     assertEquals(published, ["3911"]);
     assertEquals(state.mediaId, "3912");
+    if (loginKind === "page_linked") assertEquals(accountTypeRequests, 0);
+    else assertEquals(accountTypeRequests, 2);
   });
 }
 
 /**
  * Runs one Story step against a fake provider and a fake database.
  *
- * `capability` is what the capability read answers with, `accountType` is
- * what the provider answers for the account, and `loginKind` picks the host
- * the Story path talks to. The settled error is returned so a test can read
- * which refusal the owner is told about. The number of `account_type`
- * requests is returned too: a refusal that never reached the provider proves
- * nothing about the provider's answer, and the Page-linked host and the
- * missing field produce the same refusal code as an unreadable capability.
+ * `capability` is what the capability read answers with, `accountType` is what
+ * the provider answers for the account type on the direct host, and
+ * `loginKind` picks the host the Story path talks to. The Page-linked host
+ * mirrors Meta: its IGUser node has no account_type field, so an account_type
+ * request there is refused with HTTP 400 (#100) instead of answering, which
+ * makes any code path that still asks there fail loudly.
+ *
+ * The outcome, the settled error, the number of account_type requests, the
+ * number of provider requests in total, and whether a Story container was
+ * created are returned, so a test can prove that a refusal happened without
+ * touching the provider, or that a Page-linked Story got as far as creating
+ * one.
+ *
+ * `deadlineMs` is the worker deadline handed to the run; it defaults to
+ * 40_000 so tests that do not care about the deadline keep the same budget
+ * the loop test above uses.
  */
 async function runStoryAgainst(
   capability: Record<string, unknown>,
   accountType: string | undefined,
   loginKind: "direct" | "page_linked" = "direct",
-): Promise<{ settled: string | null; accountTypeRequests: number }> {
+  deadlineMs = 40_000,
+): Promise<{
+  outcome: Awaited<ReturnType<typeof runInstagramStory>>;
+  settled: string | null;
+  accountTypeRequests: number;
+  graphRequests: number;
+  createRequests: number;
+}> {
   const state: Record<string, unknown> = { id: uid(7), postId: uid(2), accountId: uid(3), resultId: uid(4), generation: 1,
     consentVersion: "version", giveUpAt: 100_000, phase: "queued", containerId: null, mediaId: null,
     mediaFileId: uid(5), authorized: true, primarySucceeded: true };
   const settled: Array<string | null> = [];
   const host = loginKind === "direct" ? "graph.instagram.com" : "graph.facebook.com";
   let accountTypeRequests = 0;
+  let graphRequests = 0;
+  let createRequests = 0;
   const fetcher: typeof fetch = async (input, init) => {
     const req = new Request(input, init); const url = new URL(req.url);
     if (url.hostname === host) {
+      graphRequests += 1;
       if (req.method === "GET" && url.searchParams.get("fields") === "account_type") {
         accountTypeRequests += 1;
+        if (loginKind === "page_linked") {
+          return Response.json(PAGE_LINKED_ACCOUNT_TYPE_REFUSAL, { status: 400 });
+        }
         return Response.json({ account_type: accountType });
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/media")) {
+        createRequests += 1;
+        const body = await req.json();
+        assertEquals(body.media_type, "STORIES");
+        return Response.json({ id: "3911" });
       }
       throw new Error("unexpected provider operation");
     }
@@ -113,6 +154,9 @@ async function runStoryAgainst(
         scopes_authoritative: true, granted_scopes: [loginKind === "direct" ? "instagram_business_content_publish" : "instagram_content_publish"],
         scopes_read_at: "2026-11-08T00:00:00Z", credential_generation: 0, has_protected_credential: false, ...capability,
       });
+      if (path === "rpc/checkpoint_instagram_story") {
+        state.phase = args.p_phase; state.containerId = args.p_container_id; state.mediaId = args.p_media_id; return Response.json(true);
+      }
       if (path === "rpc/settle_instagram_story") { settled.push(args.p_error ?? null); return Response.json(true); }
       throw new Error(`unexpected RPC ${path}`);
     }
@@ -123,9 +167,8 @@ async function runStoryAgainst(
   };
   const admin = createClient("https://storage.invalid", "synthetic-fixture", { global: { fetch: fetcher }, auth: { persistSession: false } });
   const job = { id: uid(6), user_id: uid(1), kind: "instagram_story", claim_token: uid(8), attempts: 1, payload: { storyJobId: uid(7) } };
-  const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), 40_000);
-  assertEquals(outcome.kind, "failed");
-  return { settled: settled[0] ?? null, accountTypeRequests };
+  const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), deadlineMs);
+  return { outcome, settled: settled[0] ?? null, accountTypeRequests, graphRequests, createRequests };
 }
 
 for (const unreadable of [
@@ -134,34 +177,56 @@ for (const unreadable of [
   { what: "a permission read that did not finish", capability: { permission_read_state: "unknown", scopes_authoritative: false } },
   { what: "a publish scope that was not granted", capability: { granted_scopes: [] } },
 ]) {
-  Deno.test(`${unreadable.what} is reported as an unverified permission, not as an ineligible account`, async () => {
-    assertEquals((await runStoryAgainst(unreadable.capability, "BUSINESS")).settled, "story_account_capability_unverified");
-  });
+  for (const loginKind of ["direct", "page_linked"] as const) {
+    Deno.test(`${unreadable.what} is an unverified permission on ${loginKind}, settled without touching the provider`, async () => {
+      const outcome = await runStoryAgainst(unreadable.capability, "BUSINESS", loginKind);
+      assertEquals(outcome.outcome.kind, "failed");
+      assertEquals(outcome.settled, "story_account_capability_unverified");
+      assertEquals(outcome.graphRequests, 0);
+      assertEquals(outcome.accountTypeRequests, 0);
+    });
+  }
 }
 
 for (const accountType of ["MEDIA_CREATOR", "creator", "PERSONAL"]) {
   Deno.test(`a verified ${accountType} account is reported as not a Business account`, async () => {
-    assertEquals((await runStoryAgainst({ capability_present: true }, accountType)).settled, "story_account_not_business");
+    const outcome = await runStoryAgainst({ capability_present: true }, accountType);
+    assertEquals(outcome.outcome.kind, "failed");
+    assertEquals(outcome.settled, "story_account_not_business");
+    assertEquals(outcome.accountTypeRequests, 1);
   });
 }
 
 for (const accountType of [undefined, "SOMETHING_NEW", "business", "BUSıNESS", "PERSONAıL", "medıa_creator"]) {
-  Deno.test(`an account type of ${accountType ?? "missing"} is unknown, never a confirmed refusal`, async () => {
-    assertEquals((await runStoryAgainst({ capability_present: true }, accountType)).settled, "story_account_capability_unverified");
+  Deno.test(`an account type of ${accountType ?? "missing"} is unconfirmed, reported as its own reason`, async () => {
+    const outcome = await runStoryAgainst({ capability_present: true }, accountType);
+    assertEquals(outcome.outcome.kind, "failed");
+    assertEquals(outcome.settled, "story_account_type_unverified");
+    assertEquals(outcome.accountTypeRequests, 1);
   });
 }
 
-// The Page-linked host is the one the backfill touches. Meta does not promise
-// it answers `account_type` there, and a missing field must stay an unknown
-// permission, never a confirmed "not a Business account".
-Deno.test("a Page-linked host that answers without account_type is an unverified permission, not a confirmed refusal", async () => {
+// Regression: a Page-linked Story must get as far as creating its container
+// without ever asking for account_type. The fixture's Page-linked host
+// refuses that field with HTTP 400 (#100), mirroring Meta, so a request here
+// would fail the run instead of answering.
+Deno.test("a Page-linked Story with a valid capability reaches create without asking for account_type", async () => {
   const outcome = await runStoryAgainst({ capability_present: true }, undefined, "page_linked");
-  assertEquals(outcome.accountTypeRequests, 1);
-  assertEquals(outcome.settled, "story_account_capability_unverified");
+  assertEquals(outcome.outcome.kind, "continue");
+  assertEquals(outcome.settled, null);
+  assertEquals(outcome.accountTypeRequests, 0);
+  assertEquals(outcome.createRequests, 1);
 });
 
-Deno.test("a Page-linked host that names a type Meta calls not Business is a confirmed refusal", async () => {
-  const outcome = await runStoryAgainst({ capability_present: true }, "MEDIA_CREATOR", "page_linked");
-  assertEquals(outcome.accountTypeRequests, 1);
-  assertEquals(outcome.settled, "story_account_not_business");
+// Regression: a Page-linked Story's eligibility is confirmed inside load()
+// without any provider round trip, so it must not be gated by the direct-only
+// deadline check that refuses to start an account_type probe with under 6s
+// left. With 5.5s remaining the claim still continues: no story_deadline is
+// thrown and the provider is not asked anything.
+Deno.test("a Page-linked Story continues on a deadline too tight for the direct account_type probe", async () => {
+  const outcome = await runStoryAgainst({ capability_present: true }, undefined, "page_linked", 6_500);
+  assertEquals(outcome.outcome.kind, "continue");
+  assertEquals(outcome.settled, null);
+  assertEquals(outcome.graphRequests, 0);
+  assertEquals(outcome.accountTypeRequests, 0);
 });

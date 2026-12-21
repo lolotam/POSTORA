@@ -43,6 +43,16 @@ const errorPatterns: ErrorPattern[] = [
     },
   },
   {
+    pattern: /^story_account_type_unverified$/,
+    platform: "instagram",
+    result: {
+      title: "Story account type not confirmed",
+      explanation: "Postora confirmed this Instagram connection's permissions, but Meta did not confirm whether it is a Business account. The published Reel is unchanged.",
+      recommendation: "First check the Instagram account: if the Story is already there, do nothing. Otherwise confirm the account is set to a Business account in Instagram, then retry the Story.",
+      icon: "permission",
+    },
+  },
+  {
     pattern: /^story_account_not_business$/,
     platform: "instagram",
     result: {
@@ -53,7 +63,7 @@ const errorPatterns: ErrorPattern[] = [
     },
   },
   {
-    // Written before the two reasons were told apart, mostly for a permission
+    // Written before the refusal reasons were told apart, mostly for a permission
     // that could not be read, so its advice stays neutral.
     pattern: /^story_account_not_eligible$/,
     platform: "instagram",
