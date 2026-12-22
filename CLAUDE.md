@@ -70,6 +70,12 @@ Save links for five comparable successful first-attempt code PR runs before roll
 
 ## Unified delivery pipeline v1.0
 
+Before starting or accepting a handoff, every manager, implementer, test author and reviewer
+must read the [project constitution](.specify/memory/constitution.md). Include its path and
+applicable constraints in delegated briefs. Reply to the owner in Arabic throughout, including
+progress, questions, decision cards and reports. Use English only for technical terms and
+exact identifiers.
+
 Read the [binding delivery policy](docs/delivery-pipeline.md) before starting. The manager selects and starts Light, Medium or Heavy automatically. Medium and Heavy require an independent test author and at most three shared Neon High and Codex Bot rounds. Further rounds need owner approval. P0/P1 block merge. Track safely deferred P2/P3 in GitHub.
 
 Managers may merge all tiers after green CI and required reviews, including existing automatic deployment on merge. Preserve local checks and holds. Manual deployments and production migrations need separate approval. This policy replaces earlier tier-selection, staffing, review-count and routine merge instructions.
