@@ -4,7 +4,7 @@ Date: 2026-11-19. Decided by Waleed. Relayed by the PosPay manager thread (refer
 
 ## Current workflow
 
-Waleed approved this workflow on 2026-12-19 for new tasks and the remaining stages of [#731](https://github.com/lolotam/POSTORA/issues/731). Keep completed work. Use the new assignments at the next handoff. This decision supersedes the earlier model order, Heavy planning debate and final Claude review. The tier card, scoped commits, ownership of production decisions and release approvals still apply.
+The [unified policy](../delivery-pipeline.md) governs assignments, review rounds and merge authority. Keep the project controls below.
 
 ### Start from current main
 
@@ -19,20 +19,11 @@ For each new migration, the orchestrator and implementer agree on a unique versi
 
 ### Assignments
 
-| Stage | Owner | Required output |
-| --- | --- | --- |
-| Specification and plan | Codex, the orchestrator | Use `speckit-specify` for scope and testable acceptance criteria, then `speckit-plan` for the implementation plan and `speckit-tasks` for ordered work and verification. Include dependencies, affected files, rollout and rollback where relevant. |
-| Implementation and every fix | OpenCode GLM 5.3 Flash, **high** effort (`zai-coding-plan/glm-5.3-flash`) | Implement the agreed tasks, add regression tests, run the tier guards and return a scoped commit with verification results. |
-| Independent review | Antigravity Neon, **high** effort (`gemini-4-neon`) | Run `waleed_general_reviewer` on the complete change against its base. Report evidence, impact, test coverage and skipped checks. Leave edits to GLM. |
-| Decisions and delivery | Codex, the orchestrator | Verify findings, assign priorities, dispatch accepted fixes to GLM, check results, open the PR and manage CI and reviews through the tier gates. |
-
-Use the project-local skills in `.agents/skills/`. Check the Spec Kit templates, scripts and prerequisites in the working checkout before planning. If a model, effort setting or skill is unavailable, report the gap and continue independent work. Get Waleed's direction before substituting a model. Never claim an unavailable check ran.
-
-The orchestrator handles Light documentation directly without a separate skill or review requirement. For implementation work, follow the assignments above. Medium requires GLM to run `clean-code-guard` and `test-guard` after testing. Heavy also requires `waleed-security-reviewer`. Include the tier, any exception, the base commit, relevant architecture sections and verification commands in every delegation.
+Apply the [role order](../delivery-pipeline.md#people-and-models). Preserve independent test ownership. Use local Spec Kit prerequisites. Include tier, exceptions, base revision, relevant architecture and verification commands in every brief. Run the code and test guards for implementation, documentation guard for documentation and the project security review for Heavy.
 
 ### Decide which findings to fix
 
-Codex checks each Neon, Codex bot and other review finding against the current diff and the affected path **before** sending work to GLM. Record the source, file and line, trigger, expected and observed behavior, and the decision. Preserve the reviewer's original severity and confidence alongside the delivery priority.
+The manager checks each Neon, Codex bot and other review finding against the current diff and the affected path **before** assigning fixes. Record the source, file and line, trigger, expected and observed behavior, and the decision. Preserve the reviewer's original severity and confidence alongside the delivery priority.
 
 | Decision | Evidence and action |
 | --- | --- |
@@ -41,23 +32,19 @@ Codex checks each Neon, Codex bot and other review finding against the current d
 | P2 | Confirmed lower-impact defect. Send it for repair within the budget and track any remainder in a linked issue. |
 | Rejected or unconfirmed | Explain the counterevidence, duplicate, obsolete code, preference or missing reproduction. Investigate uncertainty before dispatch. A speculative report alone does not justify an edit. |
 
-Send GLM only accepted defects, with evidence and a regression check for each. Verify the resulting diff and targeted tests. Record what was fixed, rejected or deferred and why.
+Send the appropriate author only accepted defects, with evidence and a regression check for each. Verify the resulting diff and targeted tests. Record what was fixed, rejected or deferred and why.
 
-### Two independent review limits
+### Shared review limit
 
-For implementation work, count reviews separately from CI checks. The Light documentation path keeps its green-CI merge rule.
-
-1. **Before the PR, at most 3 Neon review rounds.** Each round covers one independent review, Codex triage, GLM fixes where needed and verification. Stop early when clear. Open the PR after local review and verification, including the tier, exceptions, remaining findings and test results.
-2. **On the PR, at most 3 Codex bot rounds.** Run CI and check the GitHub Codex review for the current head. For each round, triage the findings, send confirmed bugs to GLM, verify the fixes and push the updated head. Rerun CI after changes. Diagnose CI failures and send reproducible code or test defects to GLM. Track CodeRabbit and MergePilot findings through the same triage. For Medium and Heavy, report any of those two bots skipped after being stuck for more than an hour.
-3. Track the two counts separately in the PR. A fix push, rebase or CI rerun does not reset either count. At either cap, unresolved P0/P1 findings block merge and go to Waleed. File linked issues for outstanding P2 findings. Never start a fourth round.
+Apply [one shared three-round limit](../delivery-pipeline.md#review-and-merge). Include CodeRabbit and MergePilot findings in triage. Report advisory bots unavailable for more than an hour. Keep CI and approval requirements independent of the round count.
 
 ### Before merge
 
-Fetch and rebase again if main advanced. Resolve conflicts on the task branch first, preserving both intended changes. Have GLM repair code conflicts. Review the rebased commits with `git range-diff`, run `git diff --check origin/main...HEAD` and rerun affected tests. When updating a previously pushed rebased branch, check for collaborators' commits and use `--force-with-lease=refs/heads/<branch>:<verified-sha>` only on the task branch. Stop if the lease fails and reconcile the new commits. Recheck mergeability, migration versions and green CI on the exact final SHA. If main advances again, repeat the check. Apply all tier-specific approval, snapshot and HOLD rules.
+Fetch and rebase again if main advanced. Resolve conflicts on the task branch first, preserving both intended changes. Have the implementer repair code conflicts. Review the rebased commits with `git range-diff`, run `git diff --check origin/main...HEAD` and rerun affected tests. When updating a previously pushed rebased branch, check for collaborators' commits and use `--force-with-lease=refs/heads/<branch>:<verified-sha>` only on the task branch. Stop if the lease fails and reconcile the new commits. Recheck mergeability, migration versions and green CI on the exact final SHA. If main advances again, repeat the check. Apply all tier-specific approval, snapshot and HOLD rules.
 
 ## Historical decisions
 
-The dated notes below describe the previous workflow. The current workflow above takes precedence, including the decision to assign Neon to review.
+The dated notes below describe the previous workflow. The current workflow above takes precedence.
 
 ### Owner words (verbatim)
 
