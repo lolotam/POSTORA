@@ -26,7 +26,37 @@ Use the first available approved option for each role. Check provider access, ex
 | All Medium and Heavy tests | Gemini Helium Medium → GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 via the implementation providers in order. Use the same fallback effort as implementation. Exclude every model that implemented this task, even under a different provider. Keep a separate session. |
 | Review | Neon High independently reviews the diff. Codex Bot reviews the PR. The manager verifies evidence and coordinates corrections. |
 
-Use Spec Kit in proportion to Medium scope. For Heavy use specify → clarify → plan → tasks → analyze → implement. Check the project constitution first. If tooling is missing, record which step is blocked. The independent test author starts from the specification and acceptance criteria, owns all test changes including regressions and fixes, and verifies expected failure and success where reproducible. The implementer owns production code only. Preserve this separation on escalation.
+## Project constitution
+
+Read the [project constitution](../.specify/memory/constitution.md) at the start of every
+task or handoff. Apply the approved version. Use `speckit-constitution` for adoption
+or an approved amendment. Include the link in every delegation brief and check the
+applicable principles when planning and reviewing.
+
+## Medium in three stages
+
+For ordinary Medium work with Spec Kit available, the manager coordinates three stages.
+1. **Specify.** Use `speckit-specify`. Run `speckit-clarify` when ambiguity affects
+   behavior, scope or acceptance. Resolve those questions before planning.
+2. **Plan.** Run `speckit-plan`, then automatically run `speckit-tasks` in the same
+   assignment. Verify `plan.md` and `tasks.md` cover the current `spec.md` and its
+   acceptance criteria. Use `speckit-analyze` when dependencies overlap, artifacts
+   disagree or a project rule requires it. Repair gaps before implementation.
+3. **Implement.** Use `speckit-implement` with the verified task list. Regenerate stale
+   or missing tasks first. Keep test ownership independent throughout.
+
+These stages describe the manager's work. A constitution file alone does not install
+Spec Kit or run its commands. When tooling is missing, record the gap and use the
+existing proportionate Medium process. Do not report an unrun command as successful.
+
+## Heavy and independent tests
+
+For Heavy use specify → clarify → plan → tasks → analyze → implement. Keep the independent
+plan debate and all project checks. If tooling is missing, record which step is blocked.
+The independent test author starts from the specification and acceptance criteria, owns
+all test changes including regressions and fixes, and verifies expected failure and
+success where reproducible. The implementer owns production code only. Preserve this
+separation on escalation.
 
 ## Review and merge
 
