@@ -88,6 +88,18 @@ jobs:
           docker exec -e HARNESS_DB_NAME="$PROOF_DB_NAME" "$PG_CONTAINER" \
             bash -c "cd /repo && bash scripts/db-harness.sh 'postgres://supabase_admin:postgres@localhost:5432/postgres'"
 
+      - name: Print the catalog of the quota functions
+        # The same SELECT as CATALOG_SQL of scripts/deploy/post-quota-pr1-1-release.sh,
+        # with the identity of each function in front. The manifest of a forward
+        # migration takes the hash of a function from this output: on main it is
+        # the state before such a migration, on a branch that adds one it is the
+        # state after.
+        run: |
+          set -o pipefail
+          docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' "$PG_CONTAINER" \
+            psql -U postgres -d "$PROOF_DB_NAME" -X -v ON_ERROR_STOP=1 -q -At -F '|' -c "select regexp_replace(p.oid::regprocedure::text, '^(public\\.)?', 'public.'), p.oid, p.prosecdef, pg_get_userbyid(p.proowner), (select string_agg(replace(v, 'search_path=', ''), ', ') from unnest(p.proconfig) v where v like 'search_path=%'), array_to_string(p.proacl, ','), p.provolatile, md5(pg_get_functiondef(p.oid)), (select count(*) from pg_proc q where q.proname = p.proname and q.pronamespace = p.pronamespace) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in ('claim_post_processing','post_admit_retry_targets','posts_admit_reservations','post_quota_usage','post_tiktok_daily_usage','post_quota_check_service','post_quota_check_self','post_quota_status') order by p.proname" \
+            | tee "$RUNNER_TEMP/post-quota-catalog.txt"
+
       - name: Configure authenticator and attempt counter
         run: |
           docker exec -i "$PG_CONTAINER" psql -U supabase_admin -d "$PROOF_DB_NAME" -X -v ON_ERROR_STOP=1 <<'SQL'
@@ -175,7 +187,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: post-quota-transport-proof-receipt
-          path: ${{ runner.temp }}/post-quota-transport-proof.receipt.log
+          path: |
+            ${{ runner.temp }}/post-quota-transport-proof.receipt.log
+            ${{ runner.temp }}/post-quota-catalog.txt
           if-no-files-found: warn
           retention-days: 7
 

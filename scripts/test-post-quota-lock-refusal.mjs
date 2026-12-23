@@ -366,6 +366,14 @@ function setupFixture(config, ids) {
     INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
     VALUES (${sqlLit(ids.accountId)}, ${sqlLit(ids.userId)}, 'tiktok', ${sqlLit(`tt-proof-${ids.accountId}`)}, 'proof_tiktok', 'fixture-token', true);
 
+    -- The destination of the retry. It has no platform_posts row, so the
+    -- admission reads it as a NEW destination of the user, which is what
+    -- takes the quota row. A retry onto the original destination takes no
+    -- lock: the third CI run answered it with 200 in one attempt while the
+    -- row was held.
+    INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+    VALUES (${sqlLit(ids.retryAccountId)}, ${sqlLit(ids.userId)}, 'tiktok', ${sqlLit(`tt-proof-${ids.retryAccountId}`)}, 'proof_tiktok_retry', 'fixture-token', true);
+
     INSERT INTO public.media_files (id, user_id, file_path, file_type, mime_type)
     VALUES
       (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.userId)}, ${sqlLit(`proof/${ids.originalMediaId}.jpg`)}, 'image', 'image/jpeg'),
@@ -430,7 +438,7 @@ function cleanupFixture(config, ids, priorSettings) {
     `DELETE FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)};`,
     `DELETE FROM public.posts WHERE id = ${sqlLit(ids.postId)} AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.media_files WHERE id IN (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.replacementMediaId)}) AND user_id = ${sqlLit(ids.userId)};`,
-    `DELETE FROM public.social_accounts WHERE id = ${sqlLit(ids.accountId)} AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.social_accounts WHERE id IN (${sqlLit(ids.accountId)}, ${sqlLit(ids.retryAccountId)}) AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.system_logs WHERE user_id = ${sqlLit(ids.userId)} OR (metadata ->> 'post_id') = ${sqlLit(ids.postId)};`,
     `DELETE FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.profiles WHERE id = ${sqlLit(ids.userId)};`,
@@ -818,6 +826,7 @@ async function runProof() {
   const ids = {
     userId: randomUUID(),
     accountId: randomUUID(),
+    retryAccountId: randomUUID(),
     originalMediaId: randomUUID(),
     replacementMediaId: randomUUID(),
     postId: randomUUID(),
@@ -848,7 +857,7 @@ async function runProof() {
       config,
       jwt,
       "request_post_retry",
-      { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.accountId] },
+      { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.retryAccountId] },
       holderApp,
       { abortOnSecondIncrement },
     );
@@ -863,7 +872,7 @@ async function runProof() {
         p_post_id: ids.postId,
         p_user_id: ids.userId,
         p_media_ids: [ids.replacementMediaId],
-        p_account_ids: [ids.accountId],
+        p_account_ids: [ids.retryAccountId],
       },
       holderApp,
       { abortOnSecondIncrement },
@@ -908,7 +917,7 @@ async function runProof() {
         config,
         jwt,
         "request_post_retry",
-        { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.accountId] },
+        { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.retryAccountId] },
         holderApp,
         { abortOnSecondIncrement: false },
       );
@@ -925,7 +934,7 @@ async function runProof() {
           p_post_id: ids.postId,
           p_user_id: ids.userId,
           p_media_ids: [ids.replacementMediaId],
-          p_account_ids: [ids.accountId],
+          p_account_ids: [ids.retryAccountId],
         },
         holderApp,
         { abortOnSecondIncrement: false },
