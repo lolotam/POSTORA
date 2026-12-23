@@ -241,6 +241,34 @@ Deno.test("process-post action claim retryable post quota lock refusal (#760)", 
         account_metadata: {},
       }]);
     }
+    if (table === "rpc/enroll_post_notification_recovery") {
+      writes.push("RPC enroll_post_notification_recovery");
+      const payload = await request.json() as Record<string, unknown>;
+      assertEquals(payload.p_post_id, POST);
+      assertEquals(payload.p_expected_processing_started_at, "2026-12-23T12:00:00.123456+00:00");
+      assertEquals(payload.p_target_account_ids, [ACCOUNT]);
+      return Response.json({
+        enrolled: true,
+        candidate_id: "c1000000-0000-4000-8000-000000000041",
+        requires_image_fanout_closure: false,
+      });
+    }
+    if (table === "rpc/close_post_fanout") {
+      writes.push("RPC close_post_fanout");
+      const payload = await request.json() as Record<string, unknown>;
+      assertEquals(payload.p_post_id, POST);
+      assertEquals(payload.p_expected_processing_started_at, "2026-12-23T12:00:00.123456+00:00");
+      const exactIds = [...(payload.p_exact_platform_post_ids as string[] ?? [])];
+      const scoped = rows.filter((r) => exactIds.includes(r.id));
+      const finalStatus = scoped.some((r) => r.status === "success") ? "completed" : "failed";
+      post.status = finalStatus;
+      return Response.json({
+        closed: true,
+        ready: true,
+        status: finalStatus,
+        authorized_platform_post_ids: exactIds,
+      });
+    }
     if (table === "rpc/partner_settle_platform_post") {
       writes.push("RPC partner_settle_platform_post");
       const body = await request.json() as Record<string, unknown>;
