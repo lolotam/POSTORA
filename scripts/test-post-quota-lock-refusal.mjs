@@ -1,0 +1,1055 @@
+#!/usr/bin/env node
+/**
+ * Transport proof for #760: verifies whether a PostgREST 12.2.11 caller sees
+ * POST_QUOTA_LOCK_UNAVAILABLE as a single HTTP 409/PT409 conflict or whether
+ * PostgREST retries the 40001 transaction in a loop.
+ *
+ * Uses only Node 22 built-ins. Never creates or drops databases.
+ * Run `--selftest` to verify pure helpers without Docker.
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHmac, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+
+const REQUIRED_ENV = [
+  "PROOF_REST_URL",
+  "PROOF_JWT_SECRET",
+  "PROOF_PG_CONTAINER",
+  "PROOF_DB_NAME",
+  "PROOF_EXPECT",
+];
+const VALID_EXPECT = new Set(["retry", "conflict"]);
+const PROD_PREFIX = "postorasupabase-supabase-j8axyh";
+const REQUIRED_CONTAINER_LABEL = "postora.task";
+const REQUIRED_CONTAINER_LABEL_VALUE = "postora-transport-proof";
+const ISOLATED_DB_NAME = "website_setup_test";
+const ATTEMPT_SEQ = "public.post_quota_proof_attempts";
+const PRE_REQUEST_FN = "public.post_quota_proof_pre_request";
+const LOCK_TOKEN = "POST_QUOTA_LOCK_UNAVAILABLE";
+const LOCK_PREFIX = `${LOCK_TOKEN}:`;
+const EXPECTED_CONFLICT_STATUS = 409;
+const EXPECTED_CONFLICT_CODE = "PT409";
+const CONFLICT_QUIET_MS = 5000;
+const RETRY_QUIET_MS = 2000;
+const RETRY_QUIET_MAX_WAIT_MS = 15000;
+
+function base64Url(input) {
+  return Buffer.from(input).toString("base64url");
+}
+
+/**
+ * Signs an HS256 JWT for the PostgREST `service_role`.
+ */
+export function signServiceRoleJwt(secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+  if (typeof secret !== "string" || secret.length === 0) {
+    throw new Error("JWT secret must be a non-empty string");
+  }
+  const header = base64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = base64Url(
+    JSON.stringify({
+      role: "service_role",
+      iss: "postora-transport-proof",
+      iat: nowSeconds,
+      exp: nowSeconds + 600,
+    }),
+  );
+  const signingInput = `${header}.${payload}`;
+  const signature = createHmac("sha256", secret).update(signingInput).digest("base64url");
+  return `${signingInput}.${signature}`;
+}
+
+export function isProdLike(name) {
+  const lower = String(name).toLowerCase();
+  return lower.includes("prod") || lower.includes("live") || lower.includes("primary");
+}
+
+function isLoopbackHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+}
+
+/**
+ * Validates environment strictly before any Docker, SQL, or HTTP call.
+ * Throws an Error describing the refusal (caller exits 2).
+ */
+export function validateEnv(env) {
+  if (env.DOCKER_HOST && env.DOCKER_HOST.trim() !== "") {
+    throw new Error(`Refusing: DOCKER_HOST is set (${env.DOCKER_HOST})`);
+  }
+  const composeKeys = Object.keys(env).filter((k) => k.startsWith("COMPOSE_") && env[k] !== "");
+  if (composeKeys.length > 0) {
+    throw new Error(`Refusing: COMPOSE_* environment variables are set (${composeKeys.sort().join(", ")})`);
+  }
+
+  for (const key of REQUIRED_ENV) {
+    if (!env[key] || String(env[key]).trim() === "") {
+      throw new Error(`Refusing: missing required environment variable ${key}`);
+    }
+  }
+
+  const expect = String(env.PROOF_EXPECT).trim();
+  if (!VALID_EXPECT.has(expect)) {
+    throw new Error(`Refusing: PROOF_EXPECT must be 'retry' or 'conflict', got '${expect}'`);
+  }
+
+  const container = String(env.PROOF_PG_CONTAINER).trim();
+  if (container.startsWith(PROD_PREFIX)) {
+    throw new Error(`Refusing: container name '${container}' starts with production prefix '${PROD_PREFIX}'`);
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) {
+    throw new Error(`Refusing: container name '${container}' is not a valid plain container name`);
+  }
+
+  const dbName = String(env.PROOF_DB_NAME).trim();
+  if (dbName.startsWith(PROD_PREFIX)) {
+    throw new Error(`Refusing: database name '${dbName}' starts with production prefix '${PROD_PREFIX}'`);
+  }
+  if (!/^[a-z][a-z0-9_]*_harness$/.test(dbName)) {
+    throw new Error(
+      `Refusing: PROOF_DB_NAME='${dbName}' does not match the disposable naming contract (^[a-z][a-z0-9_]*_harness$)`,
+    );
+  }
+  if (isProdLike(dbName)) {
+    throw new Error(`Refusing: PROOF_DB_NAME='${dbName}' looks production-like`);
+  }
+  if (dbName === ISOLATED_DB_NAME) {
+    throw new Error(`Refusing: PROOF_DB_NAME='${dbName}' is reserved for the isolated SQL suite`);
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(env.PROOF_REST_URL).trim());
+  } catch {
+    throw new Error(`Refusing: PROOF_REST_URL is not a valid URL`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`Refusing: PROOF_REST_URL must use http or https protocol`);
+  }
+  if (!isLoopbackHost(parsedUrl.hostname)) {
+    throw new Error(`Refusing: PROOF_REST_URL must target loopback (got '${parsedUrl.hostname}')`);
+  }
+
+  const holdSeconds = env.PROOF_HOLD_SECONDS ? Number(env.PROOF_HOLD_SECONDS) : 40;
+  if (!Number.isFinite(holdSeconds) || holdSeconds < 5 || holdSeconds > 300) {
+    throw new Error(`Refusing: PROOF_HOLD_SECONDS must be between 5 and 300 (got '${env.PROOF_HOLD_SECONDS}')`);
+  }
+
+  const deadlineMs = env.PROOF_DEADLINE_MS ? Number(env.PROOF_DEADLINE_MS) : 12000;
+  if (!Number.isFinite(deadlineMs) || deadlineMs < 1000 || deadlineMs > 120000) {
+    throw new Error(`Refusing: PROOF_DEADLINE_MS must be between 1000 and 120000 (got '${env.PROOF_DEADLINE_MS}')`);
+  }
+
+  const psqlUser = env.PROOF_PSQL_USER ? String(env.PROOF_PSQL_USER).trim() : "supabase_admin";
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(psqlUser)) {
+    throw new Error(`Refusing: PROOF_PSQL_USER '${psqlUser}' is not a valid identifier`);
+  }
+
+  return {
+    restUrl: parsedUrl.origin,
+    jwtSecret: String(env.PROOF_JWT_SECRET),
+    container,
+    dbName,
+    expect,
+    holdSeconds: Math.trunc(holdSeconds),
+    deadlineMs: Math.trunc(deadlineMs),
+    psqlUser,
+    postgrestImageId: env.PROOF_POSTGREST_IMAGE_ID ? String(env.PROOF_POSTGREST_IMAGE_ID).trim() : null,
+  };
+}
+
+export function formatReceiptLine(type, data = {}) {
+  const payload = {
+    type,
+    at: new Date().toISOString(),
+    ...data,
+  };
+  return `PROOF ${JSON.stringify(payload)}`;
+}
+
+export function formatResultLine(observed, expected) {
+  return `PROOF RESULT ${observed} ${expected}`;
+}
+
+function isConflictResponse(r) {
+  return (
+    r.status === EXPECTED_CONFLICT_STATUS &&
+    r.code === EXPECTED_CONFLICT_CODE &&
+    typeof r.message === "string" &&
+    r.message.startsWith(LOCK_PREFIX) &&
+    r.seqDelta === 1 &&
+    r.answeredBeforeHolderEnded === true &&
+    r.aborted === false
+  );
+}
+
+/**
+ * Classifies the observed wire behavior into 'conflict', 'retry', or 'inconclusive'.
+ */
+export function classifyOutcome({ requests, afterChecks, freshChecks }) {
+  const allConflict =
+    Array.isArray(requests) &&
+    requests.length > 0 &&
+    requests.every(isConflictResponse) &&
+    afterChecks?.quietForFullWindow === true &&
+    afterChecks?.postStatus === "failed" &&
+    afterChecks?.pendingResultCount === 0 &&
+    afterChecks?.failedResultCount >= 1 &&
+    Array.isArray(freshChecks) &&
+    freshChecks.length === requests.length &&
+    freshChecks.every((f) => f.ok === true && f.seqDelta === 1);
+
+  if (allConflict) {
+    return { observed: "conflict", reason: "all held RPCs returned 409/PT409 once and post-release checks passed" };
+  }
+
+  const sawMultipleAttempts = Array.isArray(requests) && requests.some((r) => typeof r.seqDelta === "number" && r.seqDelta >= 2);
+  if (sawMultipleAttempts) {
+    return { observed: "retry", reason: "at least one held RPC caused multiple transaction attempts (seqDelta >= 2)" };
+  }
+
+  const sawTimeout = Array.isArray(requests) && requests.some((r) => r.aborted === true);
+  if (sawTimeout) {
+    return {
+      observed: "inconclusive",
+      reason: "request timed out/aborted without observing seqDelta >= 2; timeout alone is inconclusive about attempt count",
+    };
+  }
+
+  return { observed: "inconclusive", reason: "observed behavior matched neither conflict nor multi-attempt retry" };
+}
+
+function emit(type, data = {}) {
+  console.log(formatReceiptLine(type, data));
+}
+
+function dockerExec(args, { input } = {}) {
+  return execFileSync("docker", args, {
+    encoding: "utf8",
+    input,
+    stdio: ["pipe", "pipe", "pipe"],
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
+function assertContainerLabel(container) {
+  let label;
+  try {
+    label = dockerExec([
+      "inspect",
+      "-f",
+      `{{index .Config.Labels "${REQUIRED_CONTAINER_LABEL}"}}`,
+      container,
+    ]).trim();
+  } catch (error) {
+    throw new Error(`Refusing: could not inspect container '${container}': ${error.message.split("\n")[0]}`);
+  }
+  if (label !== REQUIRED_CONTAINER_LABEL_VALUE) {
+    throw new Error(
+      `Refusing: container '${container}' label ${REQUIRED_CONTAINER_LABEL}='${label || "<missing>"}', expected '${REQUIRED_CONTAINER_LABEL_VALUE}'`,
+    );
+  }
+}
+
+function psql(config, sql, { tuplesOnly = true } = {}) {
+  const args = [
+    "exec",
+    "-i",
+    config.container,
+    "psql",
+    "-U",
+    config.psqlUser,
+    "-d",
+    config.dbName,
+    "-X",
+    "-v",
+    "ON_ERROR_STOP=1",
+  ];
+  if (tuplesOnly) {
+    args.push("-A", "-t");
+  }
+  return dockerExec(args, { input: sql }).trim();
+}
+
+function readAttemptSeq(config) {
+  const raw = psql(
+    config,
+    `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM ${ATTEMPT_SEQ};`,
+  );
+  const val = Number(raw);
+  if (!Number.isFinite(val)) {
+    throw new Error(`Failed to read attempt sequence ${ATTEMPT_SEQ}: got '${raw}'`);
+  }
+  return val;
+}
+
+function checkPreconditions(config) {
+  const checkSql = `
+    SELECT json_build_object(
+      'post_admit_retry_targets_exists', to_regprocedure('public.post_admit_retry_targets(uuid,uuid,uuid[])') IS NOT NULL,
+      'post_admit_retry_targets_has_token', COALESCE(
+        pg_get_functiondef(to_regprocedure('public.post_admit_retry_targets(uuid,uuid,uuid[])')) LIKE '%${LOCK_TOKEN}%',
+        false
+      ),
+      'posts_admit_reservations_exists', to_regprocedure('public.posts_admit_reservations()') IS NOT NULL,
+      'posts_admit_reservations_has_token', COALESCE(
+        pg_get_functiondef(to_regprocedure('public.posts_admit_reservations()')) LIKE '%${LOCK_TOKEN}%',
+        false
+      ),
+      'request_post_retry_exists', to_regprocedure('public.request_post_retry(uuid,uuid,uuid[])') IS NOT NULL,
+      'request_post_retry_with_media_exists', to_regprocedure('public.request_post_retry_with_media(uuid,uuid,uuid[],uuid[])') IS NOT NULL,
+      'attempt_seq_exists', to_regclass('${ATTEMPT_SEQ}') IS NOT NULL,
+      'pre_request_fn_exists', to_regprocedure('${PRE_REQUEST_FN}()') IS NOT NULL
+    )::text;
+  `;
+  const result = JSON.parse(psql(config, checkSql));
+  emit("preconditions", result);
+  const missing = Object.entries(result)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new Error(`Precondition check failed; missing/invalid: ${missing.join(", ")}`);
+  }
+}
+
+function sqlLit(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+function setupFixture(config, ids) {
+  const priorRaw = psql(
+    config,
+    `SELECT json_build_object(
+      'post_quota_rollout', (SELECT value FROM public.app_settings WHERE key = 'post_quota_rollout'),
+      'tiktok_daily_post_cap', (SELECT value FROM public.app_settings WHERE key = 'tiktok_daily_post_cap')
+    )::text;`,
+  );
+  const priorSettings = JSON.parse(priorRaw);
+
+  const setupSql = `
+    UPDATE public.app_settings
+       SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+     WHERE key = 'post_quota_rollout';
+    UPDATE public.app_settings
+       SET value = '{"enabled":false,"limit":10}'::jsonb
+     WHERE key = 'tiktok_daily_post_cap';
+
+    INSERT INTO auth.users (id, email, aud, role, created_at, updated_at)
+    VALUES (${sqlLit(ids.userId)}, ${sqlLit(`proof-${ids.userId}@example.invalid`)}, 'authenticated', 'authenticated', now(), now());
+
+    INSERT INTO public.profiles (id, email, full_name, preferred_timezone)
+    VALUES (${sqlLit(ids.userId)}, ${sqlLit(`proof-${ids.userId}@example.invalid`)}, 'Transport Proof Fixture', 'UTC')
+    ON CONFLICT (id) DO UPDATE SET preferred_timezone = 'UTC';
+
+    INSERT INTO public.user_quotas (user_id, max_posts_per_day, max_posts_per_month, max_media_uploads_per_day)
+    VALUES (${sqlLit(ids.userId)}, 10, -1, -1)
+    ON CONFLICT (user_id) DO UPDATE
+      SET max_posts_per_day = 10, max_posts_per_month = -1, max_media_uploads_per_day = -1;
+
+    INSERT INTO public.social_accounts (id, user_id, platform, platform_user_id, platform_username, access_token, is_active)
+    VALUES (${sqlLit(ids.accountId)}, ${sqlLit(ids.userId)}, 'tiktok', ${sqlLit(`tt-proof-${ids.accountId}`)}, 'proof_tiktok', 'fixture-token', true);
+
+    INSERT INTO public.media_files (id, user_id, file_path, file_type, mime_type)
+    VALUES
+      (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.userId)}, ${sqlLit(`proof/${ids.originalMediaId}.jpg`)}, 'image', 'image/jpeg'),
+      (${sqlLit(ids.replacementMediaId)}, ${sqlLit(ids.userId)}, ${sqlLit(`proof/${ids.replacementMediaId}.jpg`)}, 'image', 'image/jpeg');
+
+    INSERT INTO public.posts (id, user_id, caption, platforms, media_file_ids, status, reservation_rule_version, tiktok_reserved_account_ids)
+    VALUES (
+      ${sqlLit(ids.postId)},
+      ${sqlLit(ids.userId)},
+      'transport proof fixture',
+      ARRAY['tiktok'],
+      ARRAY[${sqlLit(ids.originalMediaId)}::uuid],
+      'failed',
+      1,
+      ARRAY[]::uuid[]
+    );
+
+    INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
+    VALUES (
+      ${sqlLit(ids.platformPostId)},
+      ${sqlLit(ids.postId)},
+      ${sqlLit(ids.accountId)},
+      'tiktok',
+      'failed',
+      'fixture initial failure'
+    );
+  `;
+  psql(config, setupSql);
+  return priorSettings;
+}
+
+function resetPostToFailed(config, ids) {
+  psql(
+    config,
+    `
+    DELETE FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)};
+    DELETE FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)};
+    UPDATE public.posts
+       SET status = 'failed',
+           publish_requested_at = NULL,
+           retry_request_at = NULL,
+           reservation_rule_version = 1,
+           tiktok_reserved_account_ids = ARRAY[]::uuid[],
+           media_file_ids = ARRAY[${sqlLit(ids.originalMediaId)}::uuid]
+     WHERE id = ${sqlLit(ids.postId)} AND user_id = ${sqlLit(ids.userId)};
+    INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
+    VALUES (
+      ${sqlLit(ids.platformPostId)},
+      ${sqlLit(ids.postId)},
+      ${sqlLit(ids.accountId)},
+      'tiktok',
+      'failed',
+      'fixture reset for fresh rpc check'
+    );
+  `,
+  );
+}
+
+function cleanupFixture(config, ids, priorSettings) {
+  const statements = [
+    `DELETE FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)};`,
+    `DELETE FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)};`,
+    `DELETE FROM public.posts WHERE id = ${sqlLit(ids.postId)} AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.media_files WHERE id IN (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.replacementMediaId)}) AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.social_accounts WHERE id = ${sqlLit(ids.accountId)} AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.system_logs WHERE user_id = ${sqlLit(ids.userId)} OR (metadata ->> 'post_id') = ${sqlLit(ids.postId)};`,
+    `DELETE FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.profiles WHERE id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM auth.users WHERE id = ${sqlLit(ids.userId)};`,
+  ];
+  if (priorSettings?.post_quota_rollout !== null && priorSettings?.post_quota_rollout !== undefined) {
+    statements.push(
+      `UPDATE public.app_settings SET value = ${sqlLit(JSON.stringify(priorSettings.post_quota_rollout))}::jsonb WHERE key = 'post_quota_rollout';`,
+    );
+  }
+  if (priorSettings?.tiktok_daily_post_cap !== null && priorSettings?.tiktok_daily_post_cap !== undefined) {
+    statements.push(
+      `UPDATE public.app_settings SET value = ${sqlLit(JSON.stringify(priorSettings.tiktok_daily_post_cap))}::jsonb WHERE key = 'tiktok_daily_post_cap';`,
+    );
+  }
+  psql(config, statements.join("\n"));
+}
+
+async function startHolder(config, ids, holderApp) {
+  const child = spawn(
+    "docker",
+    ["exec", "-i", config.container, "psql", "-U", config.psqlUser, "-d", config.dbName, "-X", "-v", "ON_ERROR_STOP=1"],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+
+  let stdout = "";
+  let stderr = "";
+  let exited = false;
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  child.on("exit", () => {
+    exited = true;
+  });
+
+  const holdScript = [
+    `SET application_name = ${sqlLit(holderApp)};`,
+    `BEGIN;`,
+    `SELECT user_id FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)} FOR UPDATE;`,
+    `\\echo HOLDER_LOCKED`,
+    `SELECT pg_sleep(${config.holdSeconds});`,
+    `ROLLBACK;`,
+    "",
+  ].join("\n");
+  child.stdin.write(holdScript);
+  child.stdin.end();
+
+  const waitStart = Date.now();
+  while (Date.now() - waitStart < 10000) {
+    if (stdout.includes("HOLDER_LOCKED")) {
+      const pidRaw = psql(
+        config,
+        `SELECT pid FROM pg_catalog.pg_stat_activity WHERE application_name = ${sqlLit(holderApp)} LIMIT 1;`,
+      );
+      const pid = Number(pidRaw);
+      if (Number.isInteger(pid) && pid > 0) {
+        return { child, pid, isExited: () => exited, getStderr: () => stderr };
+      }
+    }
+    if (exited) {
+      throw new Error(`Holder psql exited before locking row: ${stderr.trim()}`);
+    }
+    await delay(50);
+  }
+  child.kill("SIGTERM");
+  throw new Error(`Timed out waiting for holder to lock quota row: ${stderr.trim()}`);
+}
+
+/**
+ * Deterministic blocker proof in the style of post_quota_race_wait_lock:
+ * starts a short-lived probe contender against the exact quota row and verifies
+ * pg_blocking_pids(contender) contains holderPid.
+ */
+async function proveHolderBlocksRow(config, ids, holderApp, holderPid) {
+  const probeApp = `${holderApp}_probe`;
+  const probe = spawn(
+    "docker",
+    ["exec", "-i", config.container, "psql", "-U", config.psqlUser, "-d", config.dbName, "-X"],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  probe.stdin.write(
+    [
+      `SET application_name = ${sqlLit(probeApp)};`,
+      `SET lock_timeout = '3000ms';`,
+      `BEGIN;`,
+      `SELECT 1 FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)} FOR UPDATE;`,
+      `ROLLBACK;`,
+      "",
+    ].join("\n"),
+  );
+  probe.stdin.end();
+
+  let proven = false;
+  let blockerPid = null;
+  let probePid = null;
+  const start = Date.now();
+  try {
+    while (Date.now() - start < 4000) {
+      const raw = psql(
+        config,
+        `SELECT COALESCE(
+          (SELECT json_build_object(
+             'probe_pid', c.pid,
+             'holder_blocks', ${holderPid} = ANY (pg_catalog.pg_blocking_pids(c.pid)),
+             'blocking_pids', pg_catalog.pg_blocking_pids(c.pid)
+           )::text
+           FROM pg_catalog.pg_stat_activity c
+           WHERE c.application_name = ${sqlLit(probeApp)}
+           LIMIT 1),
+          '{}'
+        );`,
+      );
+      const info = JSON.parse(raw);
+      if (info.probe_pid) probePid = info.probe_pid;
+      if (info.holder_blocks === true) {
+        proven = true;
+        blockerPid = holderPid;
+        break;
+      }
+      await delay(50);
+    }
+  } finally {
+    probe.kill("SIGTERM");
+    try {
+      psql(
+        config,
+        `SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE application_name = ${sqlLit(probeApp)} AND pid <> pg_backend_pid();`,
+      );
+    } catch {
+      // ignore if probe already exited
+    }
+  }
+  return { proven, holderPid, blockerPid, probePid };
+}
+
+async function stopHolderAndConfirmGone(config, holder, holderApp) {
+  if (holder && !holder.isExited()) {
+    holder.child.kill("SIGTERM");
+  }
+  try {
+    psql(
+      config,
+      `SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE application_name = ${sqlLit(holderApp)} AND pid <> pg_backend_pid();`,
+    );
+  } catch {
+    // ignore if already gone
+  }
+  const start = Date.now();
+  while (Date.now() - start < 10000) {
+    const remaining = Number(
+      psql(
+        config,
+        `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = ${sqlLit(holderApp)};`,
+      ),
+    );
+    if (remaining === 0) {
+      return { gone: true, waitedMs: Date.now() - start };
+    }
+    await delay(100);
+  }
+  return { gone: false, waitedMs: Date.now() - start };
+}
+
+function checkHolderStillActive(config, holderApp) {
+  const count = Number(
+    psql(
+      config,
+      `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = ${sqlLit(holderApp)} AND state IN ('active', 'idle in transaction');`,
+    ),
+  );
+  return count > 0;
+}
+
+async function waitForSequenceQuiet(config, quietMs, maxWaitMs) {
+  const start = Date.now();
+  let lastVal = readAttemptSeq(config);
+  let lastChangeAt = start;
+  while (Date.now() - start < maxWaitMs) {
+    await delay(250);
+    const current = readAttemptSeq(config);
+    if (current !== lastVal) {
+      lastVal = current;
+      lastChangeAt = Date.now();
+    } else if (Date.now() - lastChangeAt >= quietMs) {
+      return { quiet: true, finalSeq: current, totalWaitedMs: Date.now() - start, quietMs: Date.now() - lastChangeAt };
+    }
+  }
+  return { quiet: false, finalSeq: lastVal, totalWaitedMs: Date.now() - start, quietMs: Date.now() - lastChangeAt };
+}
+
+async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecondIncrement }) {
+  const seqBefore = readAttemptSeq(config);
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  let aborted = false;
+  let abortReason = null;
+  let done = false;
+  let sawHolderBlocking = false;
+
+  const deadlineTimer = setTimeout(() => {
+    if (!done) {
+      aborted = true;
+      abortReason = "deadline";
+      controller.abort();
+    }
+  }, config.deadlineMs);
+
+  const pollPromise = (async () => {
+    while (!done) {
+      await delay(200);
+      if (done) break;
+      try {
+        const currentSeq = readAttemptSeq(config);
+        if (abortOnSecondIncrement && currentSeq - seqBefore >= 2) {
+          aborted = true;
+          abortReason = "second_increment";
+          controller.abort();
+          break;
+        }
+        const blocking = psql(
+          config,
+          `SELECT count(*) FROM pg_catalog.pg_stat_activity c
+            WHERE c.pid <> pg_backend_pid()
+              AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_stat_activity h
+                 WHERE h.application_name = ${sqlLit(holderApp)}
+                   AND h.pid = ANY (pg_catalog.pg_blocking_pids(c.pid))
+              );`,
+        );
+        if (Number(blocking) > 0) sawHolderBlocking = true;
+      } catch {
+        // Ignore transient poll errors while aborting.
+      }
+    }
+  })();
+
+  let status = null;
+  let code = null;
+  let message = null;
+  let responseBody = null;
+  let fetchError = null;
+
+  try {
+    const res = await fetch(`${config.restUrl}/rest/v1/rpc/${rpcName}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        apikey: jwt,
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    status = res.status;
+    const text = await res.text();
+    try {
+      const parsed = JSON.parse(text);
+      responseBody = parsed;
+      code = typeof parsed?.code === "string" ? parsed.code : null;
+      message = typeof parsed?.message === "string" ? parsed.message : null;
+    } catch {
+      message = text.slice(0, 200);
+    }
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      aborted = true;
+      abortReason = abortReason ?? "aborted";
+    } else {
+      fetchError = err?.message ?? String(err);
+    }
+  } finally {
+    done = true;
+    clearTimeout(deadlineTimer);
+    await pollPromise;
+  }
+
+  const elapsedMs = Date.now() - startedAt;
+  const seqAfter = readAttemptSeq(config);
+  const holderStillActive = checkHolderStillActive(config, holderApp);
+
+  return {
+    rpc: rpcName,
+    status,
+    code,
+    message,
+    elapsedMs,
+    seqBefore,
+    seqAfter,
+    seqDelta: seqAfter - seqBefore,
+    answeredBeforeHolderEnded: !aborted && status !== null && holderStillActive,
+    aborted,
+    abortReason,
+    fetchError,
+    sawHolderBlocking,
+    ok: status !== null && status >= 200 && status < 300 && responseBody?.status === "accepted",
+  };
+}
+
+async function runCalibration(config, jwt, ids) {
+  const seqBefore = readAttemptSeq(config);
+  const res = await fetch(`${config.restUrl}/rest/v1/posts?id=eq.${ids.postId}&select=id,status`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      apikey: jwt,
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+  await res.text();
+  const seqAfter = readAttemptSeq(config);
+  const delta = seqAfter - seqBefore;
+  emit("calibration", { status: res.status, seqBefore, seqAfter, seqDelta: delta });
+  if (!res.ok || delta !== 1) {
+    throw new Error(`Attempt counter calibration failed: HTTP ${res.status}, seqDelta=${delta} (expected 1)`);
+  }
+}
+
+async function runProof() {
+  let config;
+  try {
+    config = validateEnv(process.env);
+    assertContainerLabel(config.container);
+  } catch (error) {
+    emit("refusal", { reason: error.message });
+    console.log(formatResultLine("inconclusive", process.env.PROOF_EXPECT ?? "unknown"));
+    return 2;
+  }
+
+  emit("config", {
+    restUrl: config.restUrl,
+    container: config.container,
+    dbName: config.dbName,
+    expect: config.expect,
+    holdSeconds: config.holdSeconds,
+    deadlineMs: config.deadlineMs,
+    psqlUser: config.psqlUser,
+    postgrestImageId: config.postgrestImageId,
+    attemptSequence: ATTEMPT_SEQ,
+    preRequestFunction: PRE_REQUEST_FN,
+  });
+
+  try {
+    checkPreconditions(config);
+  } catch (error) {
+    emit("precondition_error", { reason: error.message });
+    console.log(formatResultLine("inconclusive", config.expect));
+    return 2;
+  }
+
+  const ids = {
+    userId: randomUUID(),
+    accountId: randomUUID(),
+    originalMediaId: randomUUID(),
+    replacementMediaId: randomUUID(),
+    postId: randomUUID(),
+    platformPostId: randomUUID(),
+  };
+  const holderApp = `post_quota_proof_holder_${ids.postId.slice(0, 8)}`;
+  const jwt = signServiceRoleJwt(config.jwtSecret);
+  let priorSettings = null;
+  let holder = null;
+
+  try {
+    priorSettings = setupFixture(config, ids);
+    emit("fixture", { ids, mode: "reservation", tiktokDailyCapEnabled: false });
+
+    await runCalibration(config, jwt, ids);
+
+    holder = await startHolder(config, ids, holderApp);
+    const blockerProof = await proveHolderBlocksRow(config, ids, holderApp, holder.pid);
+    emit("holder_proven", blockerProof);
+    if (!blockerProof.proven) {
+      throw new Error(`Could not prove holder pid ${holder.pid} blocks quota row for user ${ids.userId}`);
+    }
+
+    const abortOnSecondIncrement = config.expect === "retry";
+    const heldRequests = [];
+
+    const req1 = await runRpcProbe(
+      config,
+      jwt,
+      "request_post_retry",
+      { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.accountId] },
+      holderApp,
+      { abortOnSecondIncrement },
+    );
+    emit("request", { phase: "held", ...req1 });
+    heldRequests.push(req1);
+
+    const req2 = await runRpcProbe(
+      config,
+      jwt,
+      "request_post_retry_with_media",
+      {
+        p_post_id: ids.postId,
+        p_user_id: ids.userId,
+        p_media_ids: [ids.replacementMediaId],
+        p_account_ids: [ids.accountId],
+      },
+      holderApp,
+      { abortOnSecondIncrement },
+    );
+    emit("request", { phase: "held", ...req2 });
+    heldRequests.push(req2);
+
+    const holderStop = await stopHolderAndConfirmGone(config, holder, holderApp);
+    holder = null;
+    emit("holder_stopped", holderStop);
+
+    const quiet =
+      config.expect === "conflict"
+        ? await waitForSequenceQuiet(config, CONFLICT_QUIET_MS, CONFLICT_QUIET_MS + 2000)
+        : await waitForSequenceQuiet(config, RETRY_QUIET_MS, RETRY_QUIET_MAX_WAIT_MS);
+
+    const stateRaw = psql(
+      config,
+      `SELECT json_build_object(
+        'post_status', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
+        'pending_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'pending'),
+        'failed_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'failed'),
+        'retry_additions_count', (SELECT count(*) FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)})
+      )::text;`,
+    );
+    const state = JSON.parse(stateRaw);
+    const afterChecks = {
+      quietForFullWindow: quiet.quiet,
+      quietMs: quiet.quietMs,
+      totalWaitedMs: quiet.totalWaitedMs,
+      finalSeq: quiet.finalSeq,
+      postStatus: state.post_status,
+      pendingResultCount: state.pending_result_count,
+      failedResultCount: state.failed_result_count,
+      retryAdditionsCount: state.retry_additions_count,
+    };
+    emit("after_checks", afterChecks);
+
+    const freshChecks = [];
+    if (config.expect === "conflict") {
+      const fresh1 = await runRpcProbe(
+        config,
+        jwt,
+        "request_post_retry",
+        { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.accountId] },
+        holderApp,
+        { abortOnSecondIncrement: false },
+      );
+      emit("request", { phase: "fresh", ...fresh1 });
+      freshChecks.push(fresh1);
+
+      resetPostToFailed(config, ids);
+
+      const fresh2 = await runRpcProbe(
+        config,
+        jwt,
+        "request_post_retry_with_media",
+        {
+          p_post_id: ids.postId,
+          p_user_id: ids.userId,
+          p_media_ids: [ids.replacementMediaId],
+          p_account_ids: [ids.accountId],
+        },
+        holderApp,
+        { abortOnSecondIncrement: false },
+      );
+      emit("request", { phase: "fresh", ...fresh2 });
+      freshChecks.push(fresh2);
+    }
+
+    const verdict = classifyOutcome({ requests: heldRequests, afterChecks, freshChecks });
+    emit("verdict", verdict);
+    console.log(formatResultLine(verdict.observed, config.expect));
+    return verdict.observed === config.expect ? 0 : 1;
+  } catch (error) {
+    emit("error", { reason: error.message });
+    console.log(formatResultLine("inconclusive", config.expect));
+    return 2;
+  } finally {
+    if (holder) {
+      try {
+        await stopHolderAndConfirmGone(config, holder, holderApp);
+      } catch (err) {
+        emit("holder_cleanup_error", { reason: err.message });
+      }
+    }
+    try {
+      cleanupFixture(config, ids, priorSettings);
+      emit("cleanup", { ok: true, postId: ids.postId, userId: ids.userId });
+    } catch (err) {
+      emit("cleanup", { ok: false, reason: err.message });
+    }
+  }
+}
+
+function runSelfTest() {
+  const checks = [];
+  const check = (name, fn) => {
+    fn();
+    checks.push(name);
+  };
+
+  check("jwt-hs256-vector", () => {
+    const secret = "test-secret-vector-760";
+    const fixedNow = 1766500000;
+    const token = signServiceRoleJwt(secret, fixedNow);
+    const parts = token.split(".");
+    assert.equal(parts.length, 3);
+    const expectedSig = createHmac("sha256", secret)
+      .update(`${parts[0]}.${parts[1]}`)
+      .digest("base64url");
+    assert.equal(parts[2], expectedSig);
+    const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    assert.deepEqual(header, { alg: "HS256", typ: "JWT" });
+    assert.equal(payload.role, "service_role");
+    assert.equal(payload.iat, fixedNow);
+    assert.equal(payload.exp, fixedNow + 600);
+  });
+
+  const baseEnv = {
+    PROOF_REST_URL: "http://127.0.0.1:15436",
+    PROOF_JWT_SECRET: "ephemeral-selftest-secret",
+    PROOF_PG_CONTAINER: "pg-post-quota-proof",
+    PROOF_DB_NAME: "post_quota_proof_harness",
+    PROOF_EXPECT: "retry",
+  };
+
+  check("validate-env-accepts-valid", () => {
+    const cfg = validateEnv(baseEnv);
+    assert.equal(cfg.expect, "retry");
+    assert.equal(cfg.holdSeconds, 40);
+    assert.equal(cfg.deadlineMs, 12000);
+    assert.equal(cfg.psqlUser, "supabase_admin");
+  });
+
+  check("refuse-docker-host", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, DOCKER_HOST: "tcp://1.2.3.4:2375" }), /DOCKER_HOST/);
+  });
+
+  check("refuse-compose-env", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, COMPOSE_PROJECT_NAME: "prod" }), /COMPOSE_\*/);
+  });
+
+  check("refuse-missing-env", () => {
+    const { PROOF_DB_NAME: _, ...missing } = baseEnv;
+    assert.throws(() => validateEnv(missing), /PROOF_DB_NAME/);
+  });
+
+  check("refuse-unknown-expect", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, PROOF_EXPECT: "maybe" }), /PROOF_EXPECT/);
+  });
+
+  check("refuse-prod-container-prefix", () => {
+    assert.throws(
+      () => validateEnv({ ...baseEnv, PROOF_PG_CONTAINER: `${PROD_PREFIX}-db` }),
+      /production prefix/,
+    );
+  });
+
+  check("refuse-non-harness-db", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, PROOF_DB_NAME: "postgres" }), /disposable naming contract/);
+  });
+
+  check("refuse-prod-like-db", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, PROOF_DB_NAME: "my_production_harness" }), /production-like/);
+  });
+
+  check("refuse-isolated-reserved-db", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, PROOF_DB_NAME: ISOLATED_DB_NAME }), /disposable naming contract/);
+  });
+
+  check("refuse-non-loopback-url", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, PROOF_REST_URL: "https://api.postora.cloud" }), /loopback/);
+  });
+
+  check("receipt-formatting-and-redaction", () => {
+    const line = formatReceiptLine("config", { restUrl: baseEnv.PROOF_REST_URL, expect: "retry" });
+    assert.ok(line.startsWith("PROOF "));
+    const parsed = JSON.parse(line.slice("PROOF ".length));
+    assert.equal(parsed.type, "config");
+    assert.equal(parsed.expect, "retry");
+    assert.ok(typeof parsed.at === "string");
+    assert.ok(!line.includes(baseEnv.PROOF_JWT_SECRET));
+    assert.equal(formatResultLine("retry", "retry"), "PROOF RESULT retry retry");
+  });
+
+  check("classify-conflict", () => {
+    const r = {
+      status: 409,
+      code: "PT409",
+      message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row could not be locked",
+      seqDelta: 1,
+      answeredBeforeHolderEnded: true,
+      aborted: false,
+    };
+    const verdict = classifyOutcome({
+      requests: [r, r],
+      afterChecks: { quietForFullWindow: true, postStatus: "failed", pendingResultCount: 0, failedResultCount: 1 },
+      freshChecks: [{ ok: true, seqDelta: 1 }, { ok: true, seqDelta: 1 }],
+    });
+    assert.equal(verdict.observed, "conflict");
+  });
+
+  check("classify-retry", () => {
+    const verdict = classifyOutcome({
+      requests: [{ status: null, seqDelta: 2, aborted: true, answeredBeforeHolderEnded: false }],
+      afterChecks: {},
+      freshChecks: [],
+    });
+    assert.equal(verdict.observed, "retry");
+  });
+
+  check("classify-timeout-alone-inconclusive", () => {
+    const verdict = classifyOutcome({
+      requests: [{ status: null, seqDelta: 1, aborted: true, answeredBeforeHolderEnded: false }],
+      afterChecks: {},
+      freshChecks: [],
+    });
+    assert.equal(verdict.observed, "inconclusive");
+    assert.match(verdict.reason, /inconclusive/i);
+  });
+
+  console.log(`SELFTEST OK (${checks.length}/${checks.length}): ${checks.join(", ")}`);
+  return 0;
+}
+
+if (process.argv.includes("--selftest")) {
+  try {
+    process.exitCode = runSelfTest();
+  } catch (err) {
+    console.error(`SELFTEST FAIL: ${err.message}`);
+    process.exitCode = 1;
+  }
+} else {
+  process.exitCode = await runProof();
+}
