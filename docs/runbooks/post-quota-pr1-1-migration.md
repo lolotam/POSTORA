@@ -44,8 +44,8 @@ Card B covers one apply that starts within 24 hours of it and while the catalog 
 - Every database read runs in a session that PostgreSQL keeps read-only (`default_transaction_read_only = on`). Only `apply` and one claim call use a read-write session. The claim call runs inside a transaction that is rolled back.
 - **One daemon and one compose project.** The helper refuses, with exit `2` before any call, when its environment holds a variable named `DOCKER_*` or `COMPOSE_*`. Such a variable can send every `docker` and `docker compose` call to another daemon or to the logs of another project. The operator's shell on production holds none of them, checked on 23 December 2026.
 - **Every catalog read holds eight rows.** A read that returns fewer rows, or empty rows, fails the check that asked for it. Two empty answers are never a match. The same holds for the files a catalog is compared with: `catalog-before.txt`, `catalog-after.expected` and `catalog-after.txt`.
-- **The expected catalog shows an applied state.** `catalog-after.expected`, and `catalog-after.txt` wherever a step compares with it, must show the five replaced functions with a definition hash that differs from the baseline, and the three advisory functions equal to the baseline. A hash is 32 hexadecimal digits. A file that shows the baseline is refused before a write and fails `definitions` in `verify`. So a rolled-back apply can never read as applied, whatever file it is compared with.
-- A file that cannot be read counts as missing. The helper reports it with its own line and never with an error of the shell.
+- **The expected catalog shows an applied state.** `catalog-after.expected`, and `catalog-after.txt` wherever a step compares with it, must show an applied state: eight rows sorted by name; each of the five replaced functions with the security definer, the owner, the search path, the ACL and the definition count of the baseline, the volatility `v`, and a definition hash of 32 hexadecimal digits that differs from the baseline; and each of the three advisory functions equal to the baseline. A file that shows the baseline is refused before a write and fails `definitions` in `verify`. So a rolled-back apply can never read as applied, whatever file it is compared with.
+- A file that cannot be read counts as missing. The helper reports it with its own line and never with an error of the shell. A line of the receipt that does not hold a path, a byte size and a hash makes the receipt unreadable.
 - `SET_DIR` and `BACKUP_DIR` hold no whitespace. The receipt separates its columns with spaces, so any other value exits `2` before any call.
 - Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`. A refusal prints `REFUSED <reason>`. A failed precondition is a refusal and prints `REFUSED preconditions: <detail>`. `apply` ends with one line `OUTCOME <class>: <detail>`.
 - Exit code `0`: every check passed. `1`: a check failed. `2`: refused, and nothing was executed.
@@ -112,19 +112,19 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | --- | --- |
 | `volatility` | `post_quota_usage = v`, `post_tiktok_daily_usage = v`, `post_quota_next_local_midnight = s` |
 | `identity` | For each of the five functions the OID, security attribute, owner, search path, ACL and definition count equal `catalog-before.txt`. In rehearsal mode the OID is not compared, because a restore renumbers it |
-| `definitions` | The eight rows are saved as `catalog-after.txt`, on a mismatch too. In production mode they equal `catalog-after.expected`, which must be readable, hold exactly eight non-empty rows and show an applied state. In rehearsal mode there is no expected file, and the rows themselves must show the applied state: the five hashes differ from the baseline, the three advisory rows equal it |
+| `definitions` | The eight rows are saved as `catalog-after.txt`, on a mismatch too. A write of that file that fails fails the check, and the checks after it still run. In production mode they equal `catalog-after.expected`, which must be readable, hold exactly eight non-empty rows and show an applied state. In rehearsal mode there is no expected file, and the rows themselves must show the applied state: the five hashes differ from the baseline, the three advisory rows equal it |
 | `settings` | Equal to the two values of `preflight` |
 | `functions gateway`, `rest gateway` | `200` and `200`. Both gateways are available |
 | `rpc routing` | Both RPC probes answer `401` with `42501`, as in `preflight` |
 | `schema cache` | Production mode only. `apply.start` is readable and holds a UTC stamp of the form `YYYY-MM-DDTHH:MM:SSZ`; anything else fails the check. From `$STACK`, `docker compose logs --since <apply.start> --no-log-prefix rest` is read up to 10 times, `sleep 3` apart, until it holds a line with `Schema cache loaded`. PostgREST writes this line whenever it finishes loading its schema cache. A line after `apply.start` proves that a load finished after the apply started. It does not prove that the migration caused that load, because production loads the cache several times a day: the commit asks for a load, and `rpc routing` with the `watch` window show whether the gateway serves the publisher afterwards. Rehearsal mode prints `SKIP schema cache: rehearsal` |
 | `claim call` | For a random UUID the answer has `status = refused` and `reason = not_found`. The function writes one `system_logs` row per refusal. The rollback discards it. The three statements travel in one `-c` string, and `psql` 17.6 prints the answer of the middle statement there. That was checked on production on 23 December 2026, and the rehearsal container runs the same image |
-| `refusal log` | Per reason, the number of claim refusals in `system_logs` for the last 30 minutes and for the 30 minutes before. A reason that appears after and not before fails the check |
+| `refusal log` | Per reason, the number of claim refusals in `system_logs` for the last 30 minutes and for the 30 minutes before. A reason that appears after and not before fails the check. A row whose two counts are not whole numbers fails the check |
 
 **`watch <minutes>`** — read-only, production mode only. The default window is 30 minutes. `<minutes>` is a whole number of at least 1 without a leading zero, and anything else exits `2`. Every check of this step runs and reports. Only a failed read of the logs stops it.
 
 | Check | Expected |
 | --- | --- |
-| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` are counted per pattern in the window and in the window before it. The counts are printed. The matching lines are not |
+| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` are counted per pattern in the window and in the window before it. The counts are printed. The matching lines are not. `40001`, `55P03`, `PGRST202`, `PGRST204` and `PGRST205` count only when the characters on both sides of the code are not letters or digits, so an id that happens to hold the digits does not count |
 | `heartbeat` | At least one line containing `background-jobs-worker] tick` in each window |
 | `refusal log` | The same two counts as `verify`, for this window and the window before it. No new reason |
 | `lock errors` | No `55P03` and no `40001` in the window. The counts of the window before it are printed with `function logs` and are no verdict |
@@ -158,7 +158,7 @@ The tests fake these commands on the path, so the helper calls them in exactly t
 | RPC probes | `curl -s -w '\n%{http_code}' --max-time 20 -X POST -H "apikey: <key>" -H 'Content-Type: application/json' -d '<json>' $API/rest/v1/rpc/<function>`. The last line of the output is the status and the rest is the body, whose `code` is read with `jq -r` |
 | Disk | `df --output=avail -B1 /` |
 | Commit | `git -C $REPO fetch origin main`, then `git -C $REPO show $COMMIT:$MIGRATION` |
-| Clock | `date -u +%Y-%m-%dT%H:%M:%SZ` |
+| Clock | `date -u +%Y-%m-%dT%H:%M:%SZ` for a stamp. `watch` also reads `date -u +%s` and turns an epoch second into a stamp with `date -u -d @<epoch> +%Y-%m-%dT%H:%M:%SZ` |
 | Pause | `sleep 3` |
 
 ### Baseline before the apply
@@ -191,7 +191,7 @@ The migration replaces the first five. The last three are the advisory RPCs, whi
 | `catalog-before.txt` | `backup` | The eight catalog rows before the apply |
 | `receipt.txt` | `backup` | Path, byte size and SHA-256 of every file above |
 | `catalog-after.txt` | `verify` | The eight rows as they are now |
-| `catalog-after.expected` | the operator, from the rehearsal | The eight short rows the rehearsal measured after its apply. In rehearsal mode its role is taken by `catalog-after.txt` |
+| `catalog-after.expected` | the operator, from the rehearsal | The copy of `catalog-after.txt`: the eight rows the rehearsal measured after its apply, with the OIDs of the restore. The helper compares them as short rows. In rehearsal mode its role is taken by `catalog-after.txt` |
 | `apply.start` | `apply` | The UTC time the write call started. `verify` reads the PostgREST log from this time |
 | `apply.log`, `apply.exit` | `apply` | The output and the exit code of the apply |
 | `replay.log`, `replay.exit` | `rollback-rehearsal` | The output and the exit code of the rollback replay |
