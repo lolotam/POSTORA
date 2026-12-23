@@ -200,6 +200,17 @@ plural() {
     fi
 }
 
+# The definition hash of a catalog row. The short row and the full row hold
+# it at a different place, so the row is shortened first.
+row_hash() {
+    local row="$1" short
+    local IFS='|'
+    local -a fields=()
+    short="$(short_row "$row")"
+    IFS='|' read -r -a fields <<< "$short"
+    printf '%s' "${fields[6]:-}"
+}
+
 # A catalog read and a catalog file hold exactly eight non-empty rows. Two
 # empty answers are never a match.
 holds_eight_rows() {
@@ -316,30 +327,53 @@ functions_before_is_valid() {
     [[ "$block_last" == *';' ]]
 }
 
-# The state the rehearsal accepts after an apply: the five hashes differ from
-# the baseline and the three advisory rows equal it.
-catalog_matches_rehearsal_state() {
-    local rows="$1" name row_before row_current
+# Every replaced function holds a definition hash of 32 hexadecimal digits.
+catalog_hashes_are_valid() {
+    local rows="$1" name row hash
     for name in "${REPLACED_FUNCTIONS[@]}"; do
-        row_before="$(row_for "$BASELINE_ROWS" "$name")" || return 1
-        row_current="$(row_for "$rows" "$name")" || return 1
-        if [[ "$(row_field "$row_current" 7)" == "$(row_field "$row_before" 7)" ]]; then
-            return 1
-        fi
-    done
-    for name in "${ADVISORY_FUNCTIONS[@]}"; do
-        row_before="$(row_for "$BASELINE_ROWS" "$name")" || return 1
-        row_current="$(row_for "$rows" "$name")" || return 1
-        if [[ "$(short_row "$row_current")" != "$(short_row "$row_before")" ]]; then
+        row="$(row_for "$rows" "$name")" || return 1
+        hash="$(row_hash "$row")"
+        if [[ ! "$hash" =~ ^[0-9a-f]{32}$ ]]; then
             return 1
         fi
     done
     return 0
 }
 
-# The catalog equals the expected catalog. In production mode that is the eight
-# short rows of catalog-after.expected, in rehearsal mode the state the
-# rehearsal accepts.
+# The catalog shows an applied state: eight non-empty rows, the five replaced
+# functions with a definition hash that differs from the baseline, and the three
+# advisory functions equal to the baseline. A catalog that shows the baseline
+# was never applied to.
+shows_applied_state() {
+    local text="$1" name row_current row_baseline hash_current hash_baseline
+    if ! holds_eight_rows "$text"; then
+        return 1
+    fi
+    for name in "${REPLACED_FUNCTIONS[@]}"; do
+        row_current="$(row_for "$text" "$name")" || return 1
+        row_baseline="$(row_for "$BASELINE_ROWS" "$name")" || return 1
+        hash_current="$(row_hash "$row_current")"
+        hash_baseline="$(row_hash "$row_baseline")"
+        if [[ ! "$hash_current" =~ ^[0-9a-f]{32}$ ]]; then
+            return 1
+        fi
+        if [[ "$hash_current" == "$hash_baseline" ]]; then
+            return 1
+        fi
+    done
+    for name in "${ADVISORY_FUNCTIONS[@]}"; do
+        row_current="$(row_for "$text" "$name")" || return 1
+        row_baseline="$(row_for "$BASELINE_ROWS" "$name")" || return 1
+        if [[ "$(short_row "$row_current")" != "$(short_row "$row_baseline")" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# The catalog equals the expected catalog. The expected catalog is trusted
+# only when it shows the applied state, so a rolled-back apply can never read
+# as applied.
 catalog_equals_expected() {
     local rows="$1" expected
     if [[ "$MODE" == "production" ]]; then
@@ -347,13 +381,13 @@ catalog_equals_expected() {
             return 1
         fi
         expected="$(< "$SET_DIR/catalog-after.expected")"
-        if ! holds_eight_rows "$expected"; then
+        if ! shows_applied_state "$expected"; then
             return 1
         fi
         [[ "$(short_rows "$rows")" == "$(short_rows "$expected")" ]]
         return
     fi
-    catalog_matches_rehearsal_state "$rows"
+    shows_applied_state "$rows"
 }
 
 # The catalog equals the state before the apply. In production mode that is the
@@ -455,7 +489,7 @@ declare -A RECEIPT_HASH=()
 
 load_receipt() {
     local file="$SET_DIR/receipt.txt" line path size hash extra
-    if [[ ! -f "$file" ]]; then
+    if [[ ! -r "$file" ]]; then
         return 1
     fi
     RECEIPT_SIZE=()
@@ -476,7 +510,7 @@ load_receipt() {
 
 receipted_file_matches() {
     local name="$1" path="$SET_DIR/$1" size hash
-    if [[ ! -f "$path" ]]; then
+    if [[ ! -r "$path" ]]; then
         return 1
     fi
     if [[ -z "${RECEIPT_SIZE[$name]:-}" || -z "${RECEIPT_HASH[$name]:-}" ]]; then
@@ -699,6 +733,10 @@ check_oids_baseline() {
 
 check_functions_gateway() {
     local status
+    if [[ "$MODE" == "rehearsal" ]]; then
+        skip "functions gateway" "rehearsal"
+        return
+    fi
     if ! status="$(probe_status "$API/functions/v1/get-public-config")"; then
         fail "functions gateway" "the probe against $API/functions/v1/get-public-config failed"
         return
@@ -712,6 +750,10 @@ check_functions_gateway() {
 
 check_rest_gateway() {
     local status
+    if [[ "$MODE" == "rehearsal" ]]; then
+        skip "rest gateway" "rehearsal"
+        return
+    fi
     if [[ -z "$ANON_KEY" ]]; then
         fail "rest gateway" "the ANON_KEY could not be read from $STACK/.env"
         return
@@ -731,6 +773,10 @@ check_rest_gateway() {
 # function that is not granted to the publishable role.
 check_rpc_routing() {
     local result status code
+    if [[ "$MODE" == "rehearsal" ]]; then
+        skip "rpc routing" "rehearsal"
+        return
+    fi
     if [[ -z "$ANON_KEY" ]]; then
         fail "rpc routing" "the ANON_KEY could not be read from $STACK/.env"
         return
@@ -768,8 +814,8 @@ check_rest_log() {
 # The five replaced functions keep their identity across the apply.
 check_identity() {
     local before current name row_before row_current
-    if [[ ! -f "$SET_DIR/catalog-before.txt" ]]; then
-        fail identity "catalog-before.txt is missing in $SET_DIR"
+    if [[ ! -r "$SET_DIR/catalog-before.txt" ]]; then
+        fail identity "catalog-before.txt is missing or unreadable in $SET_DIR"
         return
     fi
     before="$(< "$SET_DIR/catalog-before.txt")"
@@ -824,8 +870,8 @@ check_definitions() {
             return
         fi
         expected="$(< "$SET_DIR/catalog-after.expected")"
-        if ! holds_eight_rows "$expected"; then
-            fail definitions "catalog-after.expected does not hold eight non-empty rows"
+        if ! shows_applied_state "$expected"; then
+            fail definitions "catalog-after.expected does not show an applied state"
             return
         fi
         if [[ "$(short_rows "$current")" != "$(short_rows "$expected")" ]]; then
@@ -835,10 +881,10 @@ check_definitions() {
         pass definitions
         return
     fi
-    # Rehearsal mode has no expected file. The five hashes must differ from the
-    # baseline and the three advisory rows must equal it.
-    if ! catalog_matches_rehearsal_state "$current"; then
-        fail definitions "the catalog is not the state the rehearsal accepts"
+    # Rehearsal mode has no expected file. The rows themselves must show the
+    # applied state.
+    if ! shows_applied_state "$current"; then
+        fail definitions "the catalog does not show an applied state"
         return
     fi
     pass definitions
@@ -850,8 +896,8 @@ check_schema_cache() {
         skip "schema cache" "rehearsal"
         return
     fi
-    if [[ ! -f "$SET_DIR/apply.start" ]]; then
-        fail "schema cache" "apply.start is missing in $SET_DIR, the start of the write call is unknown"
+    if [[ ! -r "$SET_DIR/apply.start" ]]; then
+        fail "schema cache" "apply.start is missing or unreadable in $SET_DIR, the start of the write call is unknown"
         return
     fi
     since="$(< "$SET_DIR/apply.start")"
@@ -921,6 +967,11 @@ apply_outcome() {
 
     if [[ -z "$rows" ]]; then
         printf 'OUTCOME unexpected: the catalog could not be read after the attempt\n'
+        OUTCOME_CLASS="unexpected"
+        return 0
+    fi
+    if ! holds_eight_rows "$rows" || ! catalog_hashes_are_valid "$rows"; then
+        printf 'OUTCOME unexpected: the catalog read after the attempt is not a catalog of eight rows with valid hashes\n'
         OUTCOME_CLASS="unexpected"
         return 0
     fi
@@ -1126,8 +1177,8 @@ check_apply_preconditions() {
             refuse_preconditions "catalog-after.expected is missing or unreadable in $SET_DIR"
             return 1
         fi
-        if ! holds_eight_rows "$(< "$SET_DIR/catalog-after.expected")"; then
-            refuse_preconditions "catalog-after.expected does not hold eight non-empty rows"
+        if ! shows_applied_state "$(< "$SET_DIR/catalog-after.expected")"; then
+            refuse_preconditions "catalog-after.expected does not show an applied state"
             return 1
         fi
     else
@@ -1268,8 +1319,8 @@ check_rollback_preconditions() {
         refuse_preconditions "${expected_file##*/} is missing or unreadable in $SET_DIR"
         return 1
     fi
-    if ! holds_eight_rows "$(< "$expected_file")"; then
-        refuse_preconditions "${expected_file##*/} does not hold eight non-empty rows"
+    if ! shows_applied_state "$(< "$expected_file")"; then
+        refuse_preconditions "${expected_file##*/} does not show an applied state"
         return 1
     fi
     if ! current="$(db_read "$CATALOG_SQL")"; then
