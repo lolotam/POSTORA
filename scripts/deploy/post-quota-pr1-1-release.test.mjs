@@ -556,28 +556,32 @@ if (tool === "docker") {
           output = (state.settingsRows || []).join("\\n") + "\\n";
         } else if (sqlLower.includes("system_logs")) {
           queryKind = "refusal_log";
-          const ref = state.refusalLog || { before: {}, after: {} };
-          const allReasons = Array.from(new Set([...Object.keys(ref.before || {}), ...Object.keys(ref.after || {})])).sort();
-          if (sqlLower.includes("filter") || (sqlLower.includes("before") && sqlLower.includes("after"))) {
-            const idxBefore = sqlLower.indexOf("before");
-            const idxAfter = sqlLower.indexOf("after");
-            const afterFirst = idxAfter !== -1 && idxBefore !== -1 && idxAfter < idxBefore;
-            output = allReasons
-              .map((r) => {
-                const b = (ref.before && ref.before[r]) || 0;
-                const a = (ref.after && ref.after[r]) || 0;
-                return afterFirst ? [r, a, b].join("|") : [r, b, a].join("|");
-              })
-              .join("\\n");
-            if (output) output += "\\n";
+          if (typeof state.refusalLogRaw === "string") {
+            output = state.refusalLogRaw;
           } else {
-            const isBefore = sqlLower.includes("60") || (sqlLower.includes("interval") && sqlLower.indexOf("interval") !== sqlLower.lastIndexOf("interval")) || sqlLower.includes("before");
-            const bucket = isBefore ? (ref.before || {}) : (ref.after || {});
-            output = Object.keys(bucket)
-              .sort()
-              .map((r) => [r, bucket[r]].join("|"))
-              .join("\\n");
-            if (output) output += "\\n";
+            const ref = state.refusalLog || { before: {}, after: {} };
+            const allReasons = Array.from(new Set([...Object.keys(ref.before || {}), ...Object.keys(ref.after || {})])).sort();
+            if (sqlLower.includes("filter") || (sqlLower.includes("before") && sqlLower.includes("after"))) {
+              const idxBefore = sqlLower.indexOf("before");
+              const idxAfter = sqlLower.indexOf("after");
+              const afterFirst = idxAfter !== -1 && idxBefore !== -1 && idxAfter < idxBefore;
+              output = allReasons
+                .map((r) => {
+                  const b = (ref.before && ref.before[r]) || 0;
+                  const a = (ref.after && ref.after[r]) || 0;
+                  return afterFirst ? [r, a, b].join("|") : [r, b, a].join("|");
+                })
+                .join("\\n");
+              if (output) output += "\\n";
+            } else {
+              const isBefore = sqlLower.includes("60") || (sqlLower.includes("interval") && sqlLower.indexOf("interval") !== sqlLower.lastIndexOf("interval")) || sqlLower.includes("before");
+              const bucket = isBefore ? (ref.before || {}) : (ref.after || {});
+              output = Object.keys(bucket)
+                .sort()
+                .map((r) => [r, bucket[r]].join("|"))
+                .join("\\n");
+              if (output) output += "\\n";
+            }
           }
         } else if (sqlLower.includes("pg_get_functiondef") && !sqlLower.includes("md5(")) {
           queryKind = "definitions";
@@ -2962,6 +2966,454 @@ describe("H. secrets and scope", () => {
       assertPassCheck(res, "rest gateway");
       assertPassCheck(res, "rpc routing");
       assertNoSecret(res);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+// ===========================================================================
+// I. Review round 3 deferred findings (#769 - #773)
+// ===========================================================================
+function brokenAttributeCatalogs() {
+  const replaceClaimCol = (colIdx, newVal) =>
+    AFTER_ROWS.map((row) => {
+      if (!row.startsWith("claim_post_processing|")) return row;
+      const parts = row.split("|");
+      parts[colIdx] = newVal;
+      return parts.join("|");
+    });
+
+  const secDefOff = replaceClaimCol(2, "f");
+  const wrongOwner = replaceClaimCol(3, "postgres");
+  const wrongSearchPath = replaceClaimCol(4, "public");
+  const wrongAcl = replaceClaimCol(5, `${BASE_ACL},anon=X/supabase_admin`);
+  const wrongCount = replaceClaimCol(8, "2");
+  const counterStillStable = AFTER_ROWS.map((row) => {
+    if (!row.startsWith("post_quota_usage|")) return row;
+    const parts = row.split("|");
+    parts[6] = "s";
+    return parts.join("|");
+  });
+  const unsorted = [AFTER_ROWS[1], AFTER_ROWS[0], ...AFTER_ROWS.slice(2)];
+
+  return [
+    ["security definer off", secDefOff],
+    ["wrong owner", wrongOwner],
+    ["wrong search path", wrongSearchPath],
+    ["wrong ACL", wrongAcl],
+    ["definition count != 1", wrongCount],
+    ["counter volatility != v", counterStillStable],
+    ["unsorted rows", unsorted],
+  ];
+}
+
+function assertNoShellError(res) {
+  assert.doesNotMatch(res.combined, /Permission denied|Not a directory|Is a directory|integer expression expected|syntax error/i, `unexpected shell error in:\n${res.combined}`);
+  assert.doesNotMatch(res.combined, /: line \d+:/, `unexpected bash line error in:\n${res.combined}`);
+}
+
+describe("I. #769 applied state preserves replaced-function attributes and sort order", () => {
+  for (const [label, fullRows] of brokenAttributeCatalogs()) {
+    const shortText = `${fullRows.map(shortRow).join("\n")}\n`;
+
+    test(`apply refuses catalog-after.expected with ${label}`, () => {
+      const sb = createSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet({ catalogExpected: shortText });
+        const res = sb.run(["apply"], { SET_DIR: setDir });
+        assertRefused(res, /preconditions:/);
+        assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`verify fails definitions for catalog-after.expected with ${label}`, () => {
+      const sb = createSandbox({
+        state: {
+          currentCatalogRows: AFTER_ROWS,
+          volatilityRows: DEFAULT_VOLATILITY_AFTER,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: true, catalogExpected: shortText });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "definitions");
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`rehearsal apply with post-write ${label} prints FAIL definitions and OUTCOME unexpected`, () => {
+      const sb = createSandbox({
+        state: {
+          inspectOutput: VALID_REHEARSAL_INSPECT,
+          writeExit: 0,
+          writeUpdatesCatalog: true,
+          catalogAfterWrite: fullRows,
+          volatilityRows: DEFAULT_VOLATILITY_AFTER,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeExpected: false });
+        const res = sb.run(["apply"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        });
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "definitions");
+        assertOutcome(res, "unexpected");
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`rollback-rehearsal refuses ${label} in production mode`, () => {
+      const sb = createSandbox({ state: { currentCatalogRows: fullRows } });
+      try {
+        const setDir = sb.buildVerifiedSet({ catalogExpected: shortText });
+        const res = sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: PROD_CONTAINER,
+          APPROVED_ROLLBACK: "1",
+        });
+        assertRefused(res, /preconditions:/);
+        assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`rollback-rehearsal refuses ${label} in rehearsal mode`, () => {
+      const sb = createSandbox({
+        state: { inspectOutput: VALID_REHEARSAL_INSPECT, currentCatalogRows: fullRows },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true, catalogAfter: shortText });
+        const res = sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        });
+        assertRefused(res, /preconditions:/);
+        assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+});
+
+describe("J. #770 guarded write of catalog-after.txt", () => {
+  test("production apply with unwritable catalog-after.txt runs write, fails definitions without shell error, and prints OUTCOME last", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox({
+      state: {
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    let target = null;
+    try {
+      const setDir = sb.buildVerifiedSet();
+      target = join(setDir, "catalog-after.txt");
+      writeFileSync(target, "locked\n", { mode: 0o444 });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
+      assertFailCheck(res, "definitions");
+      assertNoShellError(res);
+      const outcomeLines = res.combined.split("\n").filter((l) => l.startsWith("OUTCOME "));
+      assert.equal(outcomeLines.length, 1, `expected exactly one OUTCOME line:\n${res.combined}`);
+      const stdoutLines = res.stdout.trimEnd().split("\n");
+      assert.equal(stdoutLines[stdoutLines.length - 1], outcomeLines[0]);
+    } finally {
+      if (target && existsSync(target)) chmodSync(target, 0o600);
+      sb.cleanup();
+    }
+  });
+
+  test("verify with unwritable catalog-after.txt fails definitions and still runs later checks", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    let target = null;
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      target = join(setDir, "catalog-after.txt");
+      writeFileSync(target, "locked\n", { mode: 0o444 });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assertPassCheck(res, "settings");
+      assertPassCheck(res, "claim call");
+      assertPassCheck(res, "refusal log");
+      assertNoShellError(res);
+    } finally {
+      if (target && existsSync(target)) chmodSync(target, 0o600);
+      sb.cleanup();
+    }
+  });
+
+  test("verify with SET_DIR as a regular file prints no shell error and still runs checks after definitions", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const regularFile = join(sb.backupDir, "not-a-directory");
+      writeFileSync(regularFile, "plain file\n", { mode: 0o600 });
+      const res = sb.run(["verify"], { SET_DIR: regularFile });
+      assert.equal(res.status, 1, res.combined);
+      assertNoShellError(res);
+      assertPassCheck(res, "settings");
+      assertPassCheck(res, "claim call");
+      assertPassCheck(res, "refusal log");
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("K. #771 whole-token matching for watch verdicts (plain counts in survey)", () => {
+  test("media_id containing 40001 passes lock errors while survey counts 40001=1", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nPublished media_id=17940001234567890 ok\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "lock errors");
+      assert.match(res.combined, /function logs:.*40001=1/, `expected survey line with 40001=1 in:\n${res.combined}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("whole-token 40001 and 55P03 fail lock errors while x40001 passes", () => {
+    for (const [label, line, shouldFail] of [
+      ["ERROR 40001", "ERROR:  40001: canceling statement due to serialization failure", true],
+      ["SQLSTATE 55P03", "SQLSTATE 55P03", true],
+      ["x40001", "INFO x40001 ignored", false],
+    ]) {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\n${line}\n`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        if (shouldFail) {
+          assert.equal(res.status, 1, `[${label}]:\n${res.combined}`);
+          assertFailCheck(res, "lock errors");
+        } else {
+          assert.equal(res.status, 0, `[${label}]:\n${res.combined}`);
+          assertPassCheck(res, "lock errors");
+        }
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+
+  test("whole-token PGRST202 fails schema cache errors while xPGRST202 passes", () => {
+    for (const [label, line, shouldFail] of [
+      ["PGRST202", "ERROR PGRST202 missing function", true],
+      ["xPGRST202", "INFO xPGRST202 ignored", false],
+    ]) {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\n${line}\n`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        if (shouldFail) {
+          assert.equal(res.status, 1, `[${label}]:\n${res.combined}`);
+          assertFailCheck(res, "schema cache errors");
+        } else {
+          assert.equal(res.status, 0, `[${label}]:\n${res.combined}`);
+          assertPassCheck(res, "schema cache errors");
+        }
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+});
+
+describe("L. #772 malformed refusal-log rows fail closed", () => {
+  for (const badRow of ["bad|0|5|0\n", "bad|x|5|0\n"]) {
+    const label = badRow.trim();
+    test(`verify fails refusal log without shell error on ${label}`, () => {
+      const sb = createSandbox({
+        state: {
+          currentCatalogRows: AFTER_ROWS,
+          volatilityRows: DEFAULT_VOLATILITY_AFTER,
+          refusalLogRaw: badRow,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "refusal log");
+        assertNoShellError(res);
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`watch fails refusal log without shell error on ${label}`, () => {
+      const sb = createSandbox({
+        state: { refusalLogRaw: badRow },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "refusal log");
+        assertNoShellError(res);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+});
+
+describe("M. #773 four small contract drifts", () => {
+  test("preflight with OID-only drift gives FAIL oids and PASS catalog; backup still fails catalog", () => {
+    const oidDrifted = [...BASELINE_ROWS];
+    oidDrifted[0] = oidDrifted[0].replace("|1040196|", "|9999999|");
+    {
+      const sb = createSandbox({ state: { currentCatalogRows: oidDrifted } });
+      try {
+        const res = sb.run(["preflight"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "oids");
+        assertPassCheck(res, "catalog");
+      } finally {
+        sb.cleanup();
+      }
+    }
+    {
+      const sb = createSandbox({ state: { currentCatalogRows: oidDrifted } });
+      try {
+        const res = sb.run(["backup"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "catalog");
+        for (const d of readdirSync(sb.backupDir).filter((e) => e.startsWith("pr1-1-"))) {
+          assert.equal(existsSync(join(sb.backupDir, d, "receipt.txt")), false);
+        }
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+
+  test("receipt line ending in / makes apply and rollback-rehearsal refuse without shell error", () => {
+    for (const step of ["apply", "rollback-rehearsal"]) {
+      const sb = createSandbox({
+        state: {
+          currentCatalogRows: step === "apply" ? BASELINE_ROWS : AFTER_ROWS,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet();
+        const receiptPath = join(setDir, "receipt.txt");
+        const mutated = readFileSync(receiptPath, "utf8")
+          .split("\n")
+          .map((line) => (line.includes("catalog-before.txt") ? line.replace("catalog-before.txt", "catalog-before.txt/") : line))
+          .join("\n");
+        writeFileSync(receiptPath, mutated, { mode: 0o600 });
+        const env =
+          step === "apply"
+            ? { SET_DIR: setDir }
+            : { SET_DIR: setDir, DB_CONTAINER: PROD_CONTAINER, APPROVED_ROLLBACK: "1" };
+        const res = sb.run([step], env);
+        assertRefused(res, /preconditions:/);
+        assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+        assertNoShellError(res);
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+
+  test("9-column catalog-after.expected passes production apply preconditions and prints OUTCOME applied", () => {
+    const sb = createSandbox({
+      state: {
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ catalogExpected: `${AFTER_ROWS.join("\n")}\n` });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 0, res.combined);
+      assertOutcome(res, "applied");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("watch 30 reads two adjacent 30-minute function log windows", () => {
+    const sb = createSandbox();
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 0, res.combined);
+      const logCalls = res.calls.filter((c) => c.kind === "compose_logs");
+      assert.equal(logCalls.length, 2);
+      const after = logCalls.find((c) => c.window === "after");
+      const before = logCalls.find((c) => c.window === "before");
+      assert.ok(after && before, `expected both after and before log calls: ${JSON.stringify(logCalls)}`);
+
+      const parseBound = (s) => {
+        const rel = /^(\d+)m$/.exec(s);
+        if (rel) return -Number(rel[1]) * 60000;
+        const ms = Date.parse(s);
+        assert.ok(!Number.isNaN(ms), `unparseable log timestamp: ${s}`);
+        return ms;
+      };
+      const aSince = parseBound(after.since);
+      const aUntil = parseBound(after.until);
+      const bSince = parseBound(before.since);
+      const bUntil = parseBound(before.until);
+      assert.equal(aUntil - aSince, 30 * 60000, `after window must span 30m: ${after.since}..${after.until}`);
+      assert.equal(bUntil - bSince, 30 * 60000, `before window must span 30m: ${before.since}..${before.until}`);
+      assert.equal(bUntil, aSince, `before window must end where after window starts: ${before.until} vs ${after.since}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("standalone production verify fails identity when one replaced function OID changed", () => {
+    const oidChanged = [...AFTER_ROWS];
+    oidChanged[0] = oidChanged[0].replace("|1040196|", "|7777777|");
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: oidChanged,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "identity");
     } finally {
       sb.cleanup();
     }
