@@ -379,7 +379,13 @@ function setupFixture(config, ids) {
       (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.userId)}, ${sqlLit(`proof/${ids.originalMediaId}.jpg`)}, 'image', 'image/jpeg'),
       (${sqlLit(ids.replacementMediaId)}, ${sqlLit(ids.userId)}, ${sqlLit(`proof/${ids.replacementMediaId}.jpg`)}, 'image', 'image/jpeg');
 
-    INSERT INTO public.posts (id, user_id, caption, platforms, media_file_ids, status, reservation_rule_version, tiktok_reserved_account_ids)
+    -- The post names its one TikTok destination in metadata.selected_account_ids.
+    -- The compute trigger of the insert stores that account as the TikTok
+    -- target of the row, whatever the two columns below hold, and it sets the
+    -- rule version to 2. The fifth CI run stored BOTH accounts when the post
+    -- named none: the second account then counted as an original destination,
+    -- and the retry took no quota lock.
+    INSERT INTO public.posts (id, user_id, caption, platforms, media_file_ids, status, reservation_rule_version, tiktok_reserved_account_ids, metadata)
     VALUES (
       ${sqlLit(ids.postId)},
       ${sqlLit(ids.userId)},
@@ -388,7 +394,8 @@ function setupFixture(config, ids) {
       ARRAY[${sqlLit(ids.originalMediaId)}::uuid],
       'failed',
       1,
-      ARRAY[]::uuid[]
+      ARRAY[]::uuid[],
+      ${sqlLit(JSON.stringify({ selected_account_ids: [ids.accountId] }))}::jsonb
     );
 
     INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
@@ -856,11 +863,21 @@ async function runProof() {
                                     AND a.platform = 'tiktok' AND a.is_active),
           'ruleVersion', (SELECT reservation_rule_version FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
           'reservedCount', (SELECT coalesce(cardinality(tiktok_reserved_account_ids), 0)
-                                    FROM public.posts WHERE id = ${sqlLit(ids.postId)})
+                                    FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
+          'retryDestinationStored', (SELECT coalesce(${sqlLit(ids.retryAccountId)}::uuid = ANY(tiktok_reserved_account_ids), false)
+                                           FROM public.posts WHERE id = ${sqlLit(ids.postId)})
         )::text;`,
       ),
     );
     emit("fixture_state", fixtureState);
+    if (fixtureState.mode !== "reservation" || fixtureState.retryTargets !== 1 || fixtureState.retryDestinationStored !== false) {
+      throw new Error(
+        "Refusing: the fixture does not put the admission on the quota row. The mode must be reservation, " +
+          "the retry destination must be one active TikTok account of the user, and it must not be stored as an " +
+          "original destination of the post: " +
+          JSON.stringify(fixtureState),
+      );
+    }
 
     await runCalibration(config, jwt);
 
