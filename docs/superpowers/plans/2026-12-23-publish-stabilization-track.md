@@ -142,7 +142,7 @@ New migrations in this track: US2, US4, US6, and later 4.6, 4.7 where a forward 
 
 ## Rollout and rollback
 
-The quota plan owns the procedures: [§7 rollout](2026-12-04-post-quota-by-publish-date.md#7-rollout), [§8 rollback](2026-12-04-post-quota-by-publish-date.md#8-rollback) and the [PR 1.1 function restoration](2026-12-19-post-quota-races-731.md#rollout-and-rollback). This track adds four rules.
+The quota plan owns the procedures: [§7 rollout](2026-12-04-post-quota-by-publish-date.md#7-rollout), [§8 rollback](2026-12-04-post-quota-by-publish-date.md#8-rollback) and the [PR 1.1 function restoration](2026-12-19-post-quota-races-731.md#rollout-and-rollback). This track adds five rules.
 
 1. A rule is always disabled before the code that depends on it is reverted.
 2. Rolling back PR 3a disables the TikTok cap in the same transaction. PR 3b restarts after a new live verification.

@@ -43,7 +43,9 @@ Card B covers one apply that starts within 24 hours of it and while the catalog 
 - **Two modes exist, and nothing else runs.** Production mode: `REHEARSAL` is unset and `DB_CONTAINER` is the production container. Rehearsal mode: `REHEARSAL=1`, `DB_CONTAINER` is named and is not the production container, and the container is identified as the isolated restore: `docker inspect` answers the network mode `none` and the image `supabase/postgres:17.6.1.138`. Every other combination exits `2` before any database call. The production container is attached to the compose network, so it can never pass that identification. Docker also accepts the start of a container ID as a reference, and a name must match in full. On production a 12-character ID prefix resolved to the production container, whose network mode is the compose network, so such a reference fails the same identification. The rehearsal flag alone relaxes no check on production.
 - Every database read runs in a session that PostgreSQL keeps read-only (`default_transaction_read_only = on`). Only `apply` and one claim call use a read-write session. The claim call runs inside a transaction that is rolled back.
 - **One daemon and one compose project.** The helper refuses, with exit `2` before any call, when its environment holds a variable named `DOCKER_*` or `COMPOSE_*`. Such a variable can send every `docker` and `docker compose` call to another daemon or to the logs of another project. The operator's shell on production holds none of them, checked on 23 December 2026.
-- Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`. A refusal prints `REFUSED <reason>`.
+- **Every catalog read holds eight rows.** A read that returns fewer rows, or empty rows, fails the check that asked for it. Two empty answers are never a match. The same holds for the files a catalog is compared with: `catalog-before.txt`, `catalog-after.expected` and `catalog-after.txt`.
+- `SET_DIR` and `BACKUP_DIR` hold no whitespace. The receipt separates its columns with spaces, so any other value exits `2` before any call.
+- Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`. A refusal prints `REFUSED <reason>`. `apply` ends with one line `OUTCOME <class>: <detail>`.
 - Exit code `0`: every check passed. `1`: a check failed. `2`: refused, and nothing was executed.
 - A secret is never printed and never written to a file. The publishable key is read into a variable and is sent as a header only. It travels as an argument of each probe, so the process list of the host shows it while that probe runs. It is the publishable key, which every browser receives. No service key is ever read.
 
@@ -98,9 +100,9 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 
 | Check | Expected |
 | --- | --- |
-| `preconditions` | Exits `2` and makes no write call unless all of this holds. `SET_DIR` holds a receipt, and `migration.sql`, `functions-before.sql` and `catalog-before.txt` have the byte size and the SHA-256 the receipt records. The hash of `migration.sql` also equals the constant. `functions-before.sql` holds exactly 5 statements that start with `CREATE OR REPLACE FUNCTION public.` and end with `;`. The current catalog equals `catalog-before.txt`, so nothing changed since the backup: full rows in production mode, short rows in rehearsal mode. In production mode `catalog-after.expected` exists. In rehearsal mode it is not needed |
+| `preconditions` | Exits `2` and makes no write call unless all of this holds. `SET_DIR` holds a receipt, and `migration.sql`, `functions-before.sql` and `catalog-before.txt` have the byte size and the SHA-256 the receipt records. The hash of `migration.sql` also equals the constant. `functions-before.sql` holds exactly 5 statements that start with `CREATE OR REPLACE FUNCTION public.` and end with `;`. The current catalog equals `catalog-before.txt`, so nothing changed since the backup: full rows in production mode, short rows in rehearsal mode. In production mode `catalog-after.expected` exists, is readable and holds exactly eight non-empty rows. In rehearsal mode it is not needed |
 | `apply` | `psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f -` reads `migration.sql`, the one complete copy whose hash was verified. The output goes to `apply.log` and the exit code to `apply.exit`. Before the write call, the UTC time goes to `apply.start` |
-| `reconcile` | `verify` runs afterwards, whatever the exit code was. The step exits nonzero if either part failed |
+| `reconcile` | `verify` runs afterwards, whatever the exit code was, and saves the catalog it read as `catalog-after.txt`. The step ends with one `OUTCOME <class>: <detail>` line from the table under "Reading the outcome of `apply`". It exits `0` only for the class `applied` with every check passed |
 
 **`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode.
 
@@ -108,19 +110,19 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | --- | --- |
 | `volatility` | `post_quota_usage = v`, `post_tiktok_daily_usage = v`, `post_quota_next_local_midnight = s` |
 | `identity` | For each of the five functions the OID, security attribute, owner, search path, ACL and definition count equal `catalog-before.txt`. In rehearsal mode the OID is not compared, because a restore renumbers it |
-| `definitions` | The eight short rows equal `catalog-after.expected`. In rehearsal mode there is no expected file: the five hashes differ from the baseline, the three advisory rows equal it, and the rows are saved as `catalog-after.txt` |
+| `definitions` | The eight rows are saved as `catalog-after.txt`, on a mismatch too. In production mode they equal `catalog-after.expected`, which must be readable and hold exactly eight non-empty rows. In rehearsal mode there is no expected file: the five hashes differ from the baseline, the three advisory rows equal it |
 | `settings` | Equal to the two values of `preflight` |
 | `functions gateway`, `rest gateway` | `200` and `200`. Both gateways are available |
 | `rpc routing` | Both RPC probes answer `401` with `42501`, as in `preflight` |
-| `schema cache` | Production mode only. `apply.start` exists and names the start of the write call; a missing file fails the check. From `$STACK`, `docker compose logs --since <apply.start> --no-log-prefix rest` is read up to 10 times, `sleep 3` apart, until it holds a line with `Schema cache loaded`. PostgREST writes this line whenever it finishes loading its schema cache. A line after `apply.start` proves that a load finished after the apply started. It does not prove that the migration caused that load, because production loads the cache several times a day: the commit asks for a load, and `rpc routing` with the `watch` window show whether the gateway serves the publisher afterwards. Rehearsal mode prints `SKIP schema cache: rehearsal` |
-| `claim call` | For a random UUID the answer has `status = refused` and `reason = not_found`. The function writes one `system_logs` row per refusal. The rollback discards it |
+| `schema cache` | Production mode only. `apply.start` exists and holds a UTC stamp of the form `YYYY-MM-DDTHH:MM:SSZ`; anything else fails the check. From `$STACK`, `docker compose logs --since <apply.start> --no-log-prefix rest` is read up to 10 times, `sleep 3` apart, until it holds a line with `Schema cache loaded`. PostgREST writes this line whenever it finishes loading its schema cache. A line after `apply.start` proves that a load finished after the apply started. It does not prove that the migration caused that load, because production loads the cache several times a day: the commit asks for a load, and `rpc routing` with the `watch` window show whether the gateway serves the publisher afterwards. Rehearsal mode prints `SKIP schema cache: rehearsal` |
+| `claim call` | For a random UUID the answer has `status = refused` and `reason = not_found`. The function writes one `system_logs` row per refusal. The rollback discards it. The three statements travel in one `-c` string, and `psql` 17.6 prints the answer of the middle statement there. That was checked on production on 23 December 2026, and the rehearsal container runs the same image |
 | `refusal log` | Per reason, the number of claim refusals in `system_logs` for the last 30 minutes and for the 30 minutes before. A reason that appears after and not before fails the check |
 
-**`watch <minutes>`** — read-only, production mode only. The default window is 30 minutes.
+**`watch <minutes>`** — read-only, production mode only. The default window is 30 minutes. `<minutes>` is a whole number of at least 1 without a leading zero, and anything else exits `2`. Every check of this step runs and reports. Only a failed read of the logs stops it.
 
 | Check | Expected |
 | --- | --- |
-| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` in the window and in the window before it, printed with their counts |
+| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` are counted per pattern in the window and in the window before it. The counts are printed. The matching lines are not |
 | `heartbeat` | At least one line containing `background-jobs-worker] tick` in each window |
 | `refusal log` | The same two counts as `verify`, for this window and the window before it. No new reason |
 | `lock errors` | No `55P03` and no `40001` in the window. The counts of the window before it are printed with `function logs` and are no verdict |
@@ -131,7 +133,7 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | Check | Expected |
 | --- | --- |
 | `guard` | Exits `2` in production mode when `APPROVED_ROLLBACK` is not `1` |
-| `preconditions` | Exits `2` and makes no write call unless all of this holds. `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records, `functions-before.sql` included. The current catalog shows the applied state: the eight short rows equal `catalog-after.expected` in production mode, or `catalog-after.txt` in rehearsal mode. A database in any other state is not the one this artifact restores |
+| `preconditions` | Exits `2` and makes no write call unless all of this holds. `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records, `functions-before.sql` included. The current catalog shows the applied state: the eight short rows equal `catalog-after.expected` in production mode, or `catalog-after.txt` in rehearsal mode. That file must be readable and hold exactly eight non-empty rows. A database in any other state is not the one this artifact restores |
 | `replay` | `functions-before.sql` is applied as `supabase_admin`, in one transaction, with `ON_ERROR_STOP=1` and a lock wait bounded to 3 seconds, as the PR 1.1 rollback procedure requires. The artifact is the file the receipt verified. The output goes to `replay.log` and the exit code to `replay.exit` in the set |
 | `restored` | The eight short rows equal the baseline, both counters back to `s`, and the settings are unchanged. The catalog is compared whatever the exit code of the replay was |
 
@@ -199,7 +201,7 @@ No receipt means no apply. A file that no longer matches its receipt means no ap
 The rehearsal proves three things before production is touched: the apply works on a copy of the real database, the rollback artifact restores the baseline, and the expected catalog after the apply is known.
 
 1. Start a temporary container from `supabase/postgres:17.6.1.138`, the image production runs, which is already on the host. Give it `--network none`, no published port, `--memory 1500m`, and a data directory under `$BACKUP_DIR`. The host has about 2.9 GB of memory available. The helper accepts the container only with that network mode and that image.
-2. Restore `db.dump` into it. The roles and owners of the dump must exist. A restore that cannot reproduce them is a stop, not a reason to skip a comparison.
+2. Restore `db.dump` into it. The roles and owners of the dump must exist. A restore that cannot reproduce them is a stop, not a reason to skip a comparison. The same holds for a restore whose catalog differs from `catalog-before.txt`, for example in the order of the ACL elements: the rehearsal refuses to apply, and nothing is edited to make it pass.
 3. Run `REHEARSAL=1 DB_CONTAINER=<container> SET_DIR=<set> … apply`. Its `verify` checks that the five hashes changed and the three advisory rows did not, and writes `catalog-after.txt`.
 4. Run `REHEARSAL=1 DB_CONTAINER=<container> SET_DIR=<set> … rollback-rehearsal`. Its `restored` check proves the rollback artifact.
 5. Copy `catalog-after.txt` to the set as `catalog-after.expected`, and record its SHA-256 on #731. Keep both outputs as `rehearsal.log` in the set.
@@ -209,15 +211,18 @@ The production `apply` exits `2` while `catalog-after.expected` is missing. The 
 
 ## Reading the outcome of `apply`
 
-`apply` always runs `verify` afterwards, so the catalog is reconciled before anything is retried. A nonzero exit alone does not say whether the transaction committed.
+`apply` always runs `verify` afterwards, so the catalog is reconciled before anything is retried. A nonzero exit alone does not say whether the transaction committed. The helper therefore reads the catalog after the attempt, compares it with the catalog before and with the catalog the rehearsal recorded, and ends with one line `OUTCOME <class>: <detail>`. The operator reads that line and never the exit code alone.
 
-| Observation | Meaning | Action |
-| --- | --- | --- |
-| Exit `0` and `verify` passed | Applied | Continue to `watch` |
-| Exit nonzero, `55P03 lock_not_available` in `apply.log`, catalog equals `catalog-before.txt` | The three-second lock timeout of the migration was hit. The transaction rolled back | Find the blocking session in `pg_stat_activity`. Do not run `apply` again on this card. A retry needs a new Card B and starts only when the catalog still equals the baseline |
-| Exit nonzero, another error, catalog equals `catalog-before.txt` | The transaction rolled back | Stop. Report `apply.log`. A retry needs a new Card B |
-| Exit nonzero, catalog equals `catalog-after.expected` | The commit happened and its acknowledgement was lost | Treat as applied. Never run `apply` again |
-| Any exit, catalog equal to neither | Unexpected | Stop. Do not retry. The rollback decision goes to the owner |
+| Class | How the helper recognises it | Meaning | Exit code | Action |
+| --- | --- | --- | --- | --- |
+| `applied` | The write call exited `0` and the catalog equals the expected catalog | Applied | `0`, when every check passed | Continue to `watch` |
+| `rolled_back` | The write call exited nonzero and the catalog equals `catalog-before.txt`. The detail says whether `apply.log` names a lock timeout | The transaction rolled back. A lock timeout means that the three-second `lock_timeout` of the migration was hit | `1` | Stop and report `apply.log`. A retry needs a new Card B. After a lock timeout, find the blocking session in `pg_stat_activity` first |
+| `applied_acknowledgement_lost` | The write call exited nonzero and the catalog equals the expected catalog | The commit happened and its acknowledgement was lost | `1` | Treat as applied and never run `apply` again. Continue to `watch` when every other check passed |
+| `unexpected` | Anything else: the catalog equals neither, or the write call exited `0` and the catalog does not equal the expected catalog | A state nobody expected | `1` | Stop. Do not retry. The rollback decision goes to the owner |
+
+In production mode the expected catalog is `catalog-after.expected`. In rehearsal mode it is the state `verify` accepts there: five hashes that differ from the baseline and three advisory rows that equal it.
+
+`apply.log` names a lock timeout with its message, `canceling statement due to lock timeout`. At its default verbosity `psql` prints the message of an error and not its SQLSTATE, here `55P03`. That was checked on production on 23 December 2026.
 
 ## Log watch and stop conditions
 
@@ -250,5 +255,7 @@ A rollback needs its own owner approval and follows the [function-restoration pr
 ## What was and was not exercised
 
 On 23 December 2026, read-only, on production: the catalog and volatility rows, the settings, the disk space, both gateway probes (`200` and `200`), the three RPC probe answers of `rpc routing`, the PostgREST log (the service is `rest`, on `postgrest/postgrest:v12.2.11`; six `Schema cache loaded` loads in 72 hours; an absolute `--since` time is honoured), the production container's network mode and image, and that a 12-character ID prefix of it resolves to it while a name prefix does not, zero `PGRST` lines in 24 hours of function logs, the `system_logs` refusal query, five worker ticks in five minutes of function logs, no lock or claim pattern in sixty minutes of function logs, and the PR 1 operator verification `supabase/manual-sql/20261209124000_post_quota_verify.sql`, which passed with 8 unproven-target rows and 0 of them in the enabling scope of PR 3b.
+
+Also checked that day, read-only, with `psql` 17.6 inside the production database container: a `-c` string of three statements prints the answer of its middle `SELECT`, and an error is printed with its message and without its SQLSTATE.
 
 Not exercised, because the session was kept read-only: the helper itself until its first `preflight`, `backup`, `apply`, the claim call, `rollback-rehearsal`, and the bring-up and restore of the rehearsal container. They run for the first time in the rehearsal or in the approved window.

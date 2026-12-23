@@ -24,7 +24,7 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
   - Verify: every check, refusal and failure path of the contract has a test. No test is skipped. Each version failed first for the reason it was written, and the 13 tests of the last version failed against the script before its fix.
 - [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. 98 of 98 tests pass.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
-- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages.
+- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages. Round one ran on `52b0edf2`: one shared round is used, two remain. Its findings and their triage are in the [log](#review-round-1-of-pr-768).
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
@@ -172,3 +172,19 @@ The reviewer also named four facts it could not re-verify. The runbook now state
 Three nonblocking notes were fixed in the next commit. The stop condition no longer turns a failed `schema cache` check into a fixed deadline or into proof that no load happened. The `--since` evidence is stated as it was taken, with two times eight seconds apart. The count of objections is thirteen, as the specification records. A fourth note, that the acceptance of name prefixes was not evidenced, was checked on the host and corrected: Docker there resolves an ID prefix and not a name prefix.
 
 The remaining wording changes are reviewed together with the release helper in T203.
+
+### Review round 1 of PR 768
+
+Head `52b0edf2`, on 23 December 2026. Codex Bot found one P2. Neon High found two P1, four P2 and one P3. The manager verified each finding against the script, and where a fact was in question against production read-only, before deciding.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P1 | One `psql -c` string of `begin`, the claim and `rollback` would return only the last result, so the claim call would always fail | Checked on production: `psql` 17.6 prints the answer of the middle statement of one `-c` string. The rehearsal container runs the same image | Rejected on evidence. The invocation stays, and the runbook records the fact |
+| Neon | P1 | An empty or unreadable `catalog-after.expected` let `apply` write, and an empty catalog read could equal an empty file. An empty `apply.start` passed an empty `--since` | Read in the script: existence was the only test of the three | Accepted. Every catalog read holds eight non-empty rows, the files compared with it too, and `apply.start` must be a UTC stamp |
+| Codex, Neon | P2 | After a failed write the same comparison failure covered a rolled-back and an unexpected state, and production `verify` wrote no `catalog-after.txt` | Read in the script and the runbook outcome table. Also found: the table expected `55P03` in `apply.log`, and `psql` prints the message and not the code | Accepted. `verify` saves the catalog it read, and `apply` ends with an `OUTCOME` line of four classes |
+| Neon | P2 | `watch` stopped at a failed `heartbeat` or `lock errors` and hid the checks after it | Read in the script | Accepted. Every check of `watch` runs and reports |
+| Neon | P2 | `watch 08` failed with a bash octal error, and `watch 010` read windows of the wrong length | Reproduced by the reviewer | Accepted. `<minutes>` is a whole number without a leading zero |
+| Neon | P2 | A backup set under a path with a space produced a receipt that `apply` refused | Reproduced by the reviewer | Accepted. `SET_DIR` and `BACKUP_DIR` hold no whitespace, or the helper exits `2` |
+| Neon | P3 | A CRLF `.env` left a carriage return in the key. The runbook and the plan drifted in three wordings | Read in the script and the documents | Accepted. The key strips a carriage return, and the wordings are aligned |
+
+Open question of the reviewer, kept for the rehearsal: whether a restore keeps the order of the ACL elements. The runbook now says that a restored catalog which differs from `catalog-before.txt` stops the rehearsal, and nothing is edited to make it pass.
