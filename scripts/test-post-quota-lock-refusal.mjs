@@ -158,6 +158,14 @@ export function validateEnv(env) {
   };
 }
 
+export function buildRpcUrl(restUrl, rpcName) {
+  return `${restUrl}/rpc/${encodeURIComponent(rpcName)}`;
+}
+
+export function buildPostSelectUrl(restUrl, postId) {
+  return `${restUrl}/posts?id=eq.${encodeURIComponent(postId)}&select=id,status`;
+}
+
 export function formatReceiptLine(type, data = {}) {
   const payload = {
     type,
@@ -660,11 +668,10 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
   let fetchError = null;
 
   try {
-    const res = await fetch(`${config.restUrl}/rest/v1/rpc/${rpcName}`, {
+    const res = await fetch(buildRpcUrl(config.restUrl, rpcName), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${jwt}`,
-        apikey: jwt,
         "Content-Type": "application/json",
         Prefer: "return=representation",
       },
@@ -682,7 +689,7 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
       message = text.slice(0, 200);
     }
   } catch (err) {
-    if (err?.name === "AbortError") {
+    if (err?.name === "AbortError" || controller.signal.aborted) {
       aborted = true;
       abortReason = abortReason ?? "aborted";
     } else {
@@ -718,11 +725,10 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
 
 async function runCalibration(config, jwt, ids) {
   const seqBefore = readAttemptSeq(config);
-  const res = await fetch(`${config.restUrl}/rest/v1/posts?id=eq.${ids.postId}&select=id,status`, {
+  const res = await fetch(buildPostSelectUrl(config.restUrl, ids.postId), {
     method: "GET",
     headers: {
       Authorization: `Bearer ${jwt}`,
-      apikey: jwt,
     },
     signal: AbortSignal.timeout(5000),
   });
@@ -990,6 +996,16 @@ function runSelfTest() {
 
   check("refuse-non-loopback-url", () => {
     assert.throws(() => validateEnv({ ...baseEnv, PROOF_REST_URL: "https://api.postora.cloud" }), /loopback/);
+  });
+
+  check("postgrest-urls-without-gateway-prefix", () => {
+    assert.equal(buildRpcUrl(baseEnv.PROOF_REST_URL, "request_post_retry"), "http://127.0.0.1:15436/rpc/request_post_retry");
+    assert.equal(
+      buildPostSelectUrl(baseEnv.PROOF_REST_URL, "abc-123"),
+      "http://127.0.0.1:15436/posts?id=eq.abc-123&select=id,status",
+    );
+    assert.ok(!buildRpcUrl(baseEnv.PROOF_REST_URL, "request_post_retry").includes("/rest/v1"));
+    assert.ok(!buildPostSelectUrl(baseEnv.PROOF_REST_URL, "abc-123").includes("/rest/v1"));
   });
 
   check("receipt-formatting-and-redaction", () => {
