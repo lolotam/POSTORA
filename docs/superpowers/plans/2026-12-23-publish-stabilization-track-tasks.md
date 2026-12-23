@@ -11,7 +11,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 - [x] **T003 Write the documents.** Specification, plan, this task list, the [PR 1.1 runbook](../../runbooks/post-quota-pr1-1-migration.md), and the pointer in the [5 December queue](../../plans/2026-12-05-remaining-tasks-queue.md).
   - Verify: link check over the changed files; `git diff --check origin/main...HEAD`.
 - [x] **T004 Plan challenge.** Astra 6.3 High challenged the plan once: BLOCK with nine objections. All nine verified against the sources, accepted and resolved in the documents. See the [log](#review-and-challenge-log).
-- [~] **T005 Confirm the resolution.** The reviewer of the plan challenge checks the revised documents. The first check kept C-2, C-4 and C-9 open and raised N-1 to N-3. The second found those six resolved and raised N-4: a retry on a card that covers one apply. All ten were verified, accepted and resolved; the third check is pending. See the [log](#review-and-challenge-log).
+- [x] **T005 Confirm the resolution.** The reviewer of the plan challenge checks the revised documents, in three passes. Thirteen objections were raised in all: nine by the challenge, three by the first pass and one by the second. All thirteen were verified, accepted and resolved. The third pass returned RESOLVED WITH NOTES, and its four notes are fixed. See the [log](#review-and-challenge-log).
 - [ ] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
 
 ## Stage 2 — post-quota rollout
@@ -163,8 +163,12 @@ Astra (`gpt-6.3-astra`, high reasoning, on `claudeAgent_my_api_gatway` because t
 | --- | --- | --- | --- | --- |
 | N-4 | blocker | Card B covers one apply, and the outcome table still told the operator to retry after a rolled-back `55P03`. A retry would be a second apply on the first card | Read in the runbook: "Order of the release" against the row `55P03` of the outcome table | A retry is a new apply and needs a new Card B, which carries `apply.log` and the exit code of the earlier attempt. Runbook outcome table, US1.7, section 7, T208, O1b |
 
-The reviewer also named four facts it could not re-verify. The runbook now states each with its evidence: the probes were refused on production with `permission denied for function` in the body, and their worst case is one `system_logs` row; `--since` is honoured to the second on the PostgREST log; a `Schema cache loaded` line after `apply.start` proves that a load finished after the apply started and not that the migration caused it; a container ID or a name prefix that points at the production container fails the network identification.
+The reviewer also named four facts it could not re-verify. The runbook now states each with its evidence: the probes were refused on production with `permission denied for function` in the body, and their worst case is one `system_logs` row; an absolute `--since` time is honoured on the PostgREST log, shown with two times eight seconds apart; a `Schema cache loaded` line after `apply.start` proves that a load finished after the apply started and not that the migration caused it; a container ID prefix that points at the production container fails the network identification, which was checked on the host: the prefix resolved to the production container, and a name prefix resolved to nothing.
 
 ### Resolution check — third pass
 
-Pending. The same model checks N-4 and the four stated facts.
+**RESOLVED WITH NOTES** at `14cff9a8`. N-4 is resolved, and no passage allows or implies a retry of the apply on the same card. The plan challenge is closed.
+
+Three nonblocking notes were fixed in the next commit. The stop condition no longer turns a failed `schema cache` check into a fixed deadline or into proof that no load happened. The `--since` evidence is stated as it was taken, with two times eight seconds apart. The count of objections is thirteen, as the specification records. A fourth note, that the acceptance of name prefixes was not evidenced, was checked on the host and corrected: Docker there resolves an ID prefix and not a name prefix.
+
+The remaining wording changes are reviewed together with the release helper in T203.

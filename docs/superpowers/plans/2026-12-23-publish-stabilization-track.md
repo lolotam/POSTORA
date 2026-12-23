@@ -158,11 +158,11 @@ Provider access was checked on 23 December 2026 through `orchestrator_capabiliti
 | --- | --- | --- |
 | Orchestration | Neon Orchestrator → Astra 6.3 High → GLM 5.4 High → MiniMax M4 High | This manager session, GLM 5.4 High |
 | Plan challenge for Heavy | The other model, once | `gpt-6.3-astra`, high reasoning |
-| Implementation | GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 (MiniMax) → DeepSeek 4.1 (OpenCode) | `opencode` / `zai-coding-plan/glm-5.3-flash`, high |
+| Implementation | GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 (MiniMax) → DeepSeek 4.1 (OpenCode) | `glm-5.3-flash`, high |
 | Independent tests | Gemini Helium Medium → GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 | `antigravity` / `gemini-helium`, medium |
 | Review | Neon High on the diff, Codex Bot on the pull request | `antigravity` / `gemini-4-neon`, high |
 
-Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. The `codex` instance, which ran the plan challenge and the first resolution check, was found disabled afterwards; the same model `gpt-6.3-astra` ran the second check on `claudeAgent_my_api_gatway`. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
+Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. The `codex` instance, which ran the plan challenge and the first resolution check, was found disabled afterwards; the same model `gpt-6.3-astra` ran the next two checks on `claudeAgent_my_api_gatway`. The first attempt at the helper ran on `opencode` and stopped on a rate limit before it wrote anything; the same model `glm-5.3-flash` was then started on `claudeAgent_zai_glm`. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
 
 Every brief names the tier, the base commit, this plan and the specification, `ARCHITECTURE.md` §0, §23 and §24, the constitution path with its applicable principles, the rebase and migration-version rule, the verification commands of the unit and the scope boundary. Medium and Heavy keep the test author and the implementer in separate sessions. PR 3a and PR 3b stay on HOLD until their own cards.
 
@@ -172,4 +172,4 @@ One independent challenge by Astra 6.3 High, as the delivery policy requires for
 
 The first resolution check kept C-2, C-4 and C-9 open and raised three problems: the rehearsal flag on the production container, a card asked for before the result it must carry, and migrations applied before review. All six were verified and resolved. The rollback replay has a bounded lock wait and its artifact is checked against the receipt. The schema cache reload has its own evidence, because a `200` on the REST root proves availability only. Unit 4.1 takes the closing evidence of the backfill runbook. The helper has two modes only, and the production container can never pass as the rehearsal restore. US1 has two cards, and the stage 4 lifecycle reviews before it applies.
 
-The second resolution check found all six resolved and raised one problem: the outcome table allowed a retry on a card that covers one apply. A retry now needs a new card B. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).
+The second resolution check found all six resolved and raised one problem: the outcome table allowed a retry on a card that covers one apply. A retry now needs a new card B. The third check returned RESOLVED WITH NOTES, and its notes are fixed, so the challenge is closed after thirteen objections. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).
