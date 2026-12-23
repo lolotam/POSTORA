@@ -31,7 +31,7 @@ There are two owner cards. The first authorises the preparation on the host. The
 9. `verify`, then `watch` for 30 minutes.
 10. Record the apply time, exit code and verification answers on #731 and close it.
 
-Card B covers one apply that starts within 24 hours of it and while the catalog still equals the backup. Anything else goes back to the owner.
+Card B covers one apply that starts within 24 hours of it and while the catalog still equals the backup. A rolled-back attempt has used the card. A retry is a new apply and needs a new Card B, which carries `apply.log` and the exit code of the earlier attempt. Anything else goes back to the owner.
 
 ## The release helper
 
@@ -40,7 +40,7 @@ Card B covers one apply that starts within 24 hours of it and while the catalog 
 ### Rules
 
 - `set -Eeuo pipefail` and `umask 077`. No step runs unless it is named.
-- **Two modes exist, and nothing else runs.** Production mode: `REHEARSAL` is unset and `DB_CONTAINER` is the production container. Rehearsal mode: `REHEARSAL=1`, `DB_CONTAINER` is named and is not the production container, and the container is identified as the isolated restore: `docker inspect` answers the network mode `none` and the image `supabase/postgres:17.6.1.138`. Every other combination exits `2` before any database call. The production container is attached to the compose network, so it can never pass that identification. The rehearsal flag alone relaxes no check on production.
+- **Two modes exist, and nothing else runs.** Production mode: `REHEARSAL` is unset and `DB_CONTAINER` is the production container. Rehearsal mode: `REHEARSAL=1`, `DB_CONTAINER` is named and is not the production container, and the container is identified as the isolated restore: `docker inspect` answers the network mode `none` and the image `supabase/postgres:17.6.1.138`. Every other combination exits `2` before any database call. The production container is attached to the compose network, so it can never pass that identification. Docker also accepts a container ID or the start of a name as a reference, and such a reference to the production container fails the same identification. The rehearsal flag alone relaxes no check on production.
 - Every database read runs in a session that PostgreSQL keeps read-only (`default_transaction_read_only = on`). Only `apply` and one claim call use a read-write session. The claim call runs inside a transaction that is rolled back.
 - Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`.
 - Exit code `0`: every check passed. `1`: a check failed. `2`: refused, and nothing was executed.
@@ -79,7 +79,7 @@ A catalog row is `name|OID|security definer|owner|search path|ACL|volatility|MD5
 | `rpc routing` | The two RPC probes below each answer `401` with the body code `42501`, the refusal of a function that is not granted to the publishable role. `404` or `PGRST202` means that PostgREST does not serve the function from its schema cache |
 | `rest log` | From `$STACK`, `docker compose logs --since 168h --no-log-prefix rest` exits `0` and holds a line with `Schema cache loaded`. `verify` reads the reload from this log, so it is read once before anything depends on it |
 
-The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`, and `POST $API/rest/v1/rpc/claim_post_processing` with its four arguments `p_post_id`, `p_expected_scheduled_at`, `p_expect_unscheduled` and `p_expected_publish_requested_at`, each `null`. PostgreSQL refuses both functions before it executes them, so the probes write nothing. The claim RPC needs its four names: with no argument, PostgREST answers `PGRST202` for a function it serves.
+The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`, and `POST $API/rest/v1/rpc/claim_post_processing` with its four arguments `p_post_id`, `p_expected_scheduled_at`, `p_expect_unscheduled` and `p_expected_publish_requested_at`, each `null`. PostgreSQL refuses both functions before it executes them, so the probes write nothing. Production answered exactly this on 23 December 2026, with `permission denied for function` in the body. Should a later change ever grant the claim RPC to the publishable role, the probe with a `null` post would be refused as a missing post, which writes one `system_logs` row and changes nothing else. The claim RPC needs its four names: with no argument, PostgREST answers `PGRST202` for a function it serves.
 
 **`backup`** — writes only inside a new directory `$BACKUP_DIR/pr1-1-<UTC time>` with mode `0700`. Production mode only.
 
@@ -111,7 +111,7 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | `settings` | Equal to the two values of `preflight` |
 | `functions gateway`, `rest gateway` | `200` and `200`. Both gateways are available |
 | `rpc routing` | Both RPC probes answer `401` with `42501`, as in `preflight` |
-| `schema cache` | Production mode only. `apply.start` exists and names the start of the write call; a missing file fails the check. From `$STACK`, `docker compose logs --since <apply.start> --no-log-prefix rest` is read up to 10 times, `sleep 3` apart, until it holds a line with `Schema cache loaded`. PostgREST writes this line on every load of its schema cache, and the migration asks for that load when it commits. Rehearsal mode prints `SKIP schema cache: rehearsal` |
+| `schema cache` | Production mode only. `apply.start` exists and names the start of the write call; a missing file fails the check. From `$STACK`, `docker compose logs --since <apply.start> --no-log-prefix rest` is read up to 10 times, `sleep 3` apart, until it holds a line with `Schema cache loaded`. PostgREST writes this line whenever it finishes loading its schema cache. A line after `apply.start` proves that a load finished after the apply started. It does not prove that the migration caused that load, because production loads the cache several times a day: the commit asks for a load, and `rpc routing` with the `watch` window show whether the gateway serves the publisher afterwards. Rehearsal mode prints `SKIP schema cache: rehearsal` |
 | `claim call` | For a random UUID the answer has `status = refused` and `reason = not_found`. The function writes one `system_logs` row per refusal. The rollback discards it |
 | `refusal log` | Per reason, the number of claim refusals in `system_logs` for the last 30 minutes and for the 30 minutes before. A reason that appears after and not before fails the check |
 
@@ -212,8 +212,8 @@ The production `apply` exits `2` while `catalog-after.expected` is missing. The 
 | Observation | Meaning | Action |
 | --- | --- | --- |
 | Exit `0` and `verify` passed | Applied | Continue to `watch` |
-| Exit nonzero, `55P03 lock_not_available` in `apply.log`, catalog equals `catalog-before.txt` | The three-second lock timeout of the migration was hit. The transaction rolled back | Find the blocking session in `pg_stat_activity`. Retry `apply` when the catalog still equals the baseline |
-| Exit nonzero, another error, catalog equals `catalog-before.txt` | The transaction rolled back | Stop. Report `apply.log` |
+| Exit nonzero, `55P03 lock_not_available` in `apply.log`, catalog equals `catalog-before.txt` | The three-second lock timeout of the migration was hit. The transaction rolled back | Find the blocking session in `pg_stat_activity`. Do not run `apply` again on this card. A retry needs a new Card B and starts only when the catalog still equals the baseline |
+| Exit nonzero, another error, catalog equals `catalog-before.txt` | The transaction rolled back | Stop. Report `apply.log`. A retry needs a new Card B |
 | Exit nonzero, catalog equals `catalog-after.expected` | The commit happened and its acknowledgement was lost | Treat as applied. Never run `apply` again |
 | Any exit, catalog equal to neither | Unexpected | Stop. Do not retry. The rollback decision goes to the owner |
 
@@ -227,7 +227,7 @@ Run `watch 30` thirty minutes after the apply. In `creation_date` mode the admis
 | A `55P03` after the apply | A lock wait timed out at runtime | Stop and escalate |
 | A `40001` after the apply | An admission lock refusal or a mode change, neither expected in this mode | Stop and escalate |
 | A new claim-refusal reason | The replaced claim RPC refuses something it did not refuse before | Stop and escalate |
-| `schema cache` failed after the apply, or a `PGRST202`, `PGRST204` or `PGRST205` in the window | The schema cache of PostgREST did not reload, or it lacks a function, a column or a table | Stop and escalate |
+| No schema cache load in the 30 seconds after the apply started, or a `PGRST202`, `PGRST204` or `PGRST205` in the window | PostgREST did not reload its schema cache after the apply, or its cache lacks a function, a column or a table | Stop and escalate |
 | An RPC probe answers something other than `401` with `42501` | An RPC is no longer served the way it was before the apply | Stop and escalate |
 | `functions gateway` or `rest gateway` not `200` | A gateway is unavailable. This alone says nothing about the schema cache | Stop and escalate |
 | A post still `pending` or `scheduled` one sweep after its time | A due post was not claimed | Stop and escalate |

@@ -53,7 +53,7 @@ The unit has two parts.
 
 **The release helper.** Its contract is the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md): six steps (`preflight`, `backup`, `apply`, `verify`, `watch`, `rollback-rehearsal`), their checks, their expected answers, the output format, the exit codes and the two modes. The independent test author writes the tests first, with a fake `docker`, `git`, `curl` and `df` on the path, and proves each refusal and failure path. The implementer writes the helper only and makes the tests pass.
 
-**The release.** The manager follows the runbook's order and reports every answer. A pre-flight answer that differs from the runbook stops the release and goes to the owner. There are two cards. Card A authorises the preparation on the host: `backup`, and the rehearsal on an isolated restore. The receipt, the rehearsal answers and the SHA-256 of the expected catalog are recorded on #731. Card B authorises the production migration and carries that result. It covers one apply that starts within 24 hours of it. An apply outcome is read from the catalog, never from the exit code alone.
+**The release.** The manager follows the runbook's order and reports every answer. A pre-flight answer that differs from the runbook stops the release and goes to the owner. There are two cards. Card A authorises the preparation on the host: `backup`, and the rehearsal on an isolated restore. The receipt, the rehearsal answers and the SHA-256 of the expected catalog are recorded on #731. Card B authorises the production migration and carries that result. It covers one apply that starts within 24 hours of it. A retry after any outcome needs a new card. An apply outcome is read from the catalog, never from the exit code alone.
 
 ### US3 — retryable lock refusal (#760)
 
@@ -157,12 +157,12 @@ Provider access was checked on 23 December 2026 through `orchestrator_capabiliti
 | Responsibility | Policy order | Selected |
 | --- | --- | --- |
 | Orchestration | Neon Orchestrator → Astra 6.3 High → GLM 5.4 High → MiniMax M4 High | This manager session, GLM 5.4 High |
-| Plan challenge for Heavy | The other model, once | `codex` / `gpt-6.3-astra`, high reasoning |
+| Plan challenge for Heavy | The other model, once | `gpt-6.3-astra`, high reasoning |
 | Implementation | GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 (MiniMax) → DeepSeek 4.1 (OpenCode) | `opencode` / `zai-coding-plan/glm-5.3-flash`, high |
 | Independent tests | Gemini Helium Medium → GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 | `antigravity` / `gemini-helium`, medium |
 | Review | Neon High on the diff, Codex Bot on the pull request | `antigravity` / `gemini-4-neon`, high |
 
-Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
+Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. The `codex` instance, which ran the plan challenge and the first resolution check, was found disabled afterwards; the same model `gpt-6.3-astra` ran the second check on `claudeAgent_my_api_gatway`. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
 
 Every brief names the tier, the base commit, this plan and the specification, `ARCHITECTURE.md` §0, §23 and §24, the constitution path with its applicable principles, the rebase and migration-version rule, the verification commands of the unit and the scope boundary. Medium and Heavy keep the test author and the implementer in separate sessions. PR 3a and PR 3b stay on HOLD until their own cards.
 
@@ -170,4 +170,6 @@ Every brief names the tier, the base commit, this plan and the specification, `A
 
 One independent challenge by Astra 6.3 High, as the delivery policy requires for a Heavy plan. It returned BLOCK with nine objections on 23 December 2026. The manager verified each against the sources, accepted all nine, and resolved them in these documents. Objections C-1 to C-4 changed the US1 runbook and produced decisions D5, D6, D12 and D13.
 
-The first resolution check kept C-2, C-4 and C-9 open and raised three problems: the rehearsal flag on the production container, a card asked for before the result it must carry, and migrations applied before review. All six were verified and resolved. The rollback replay has a bounded lock wait and its artifact is checked against the receipt. The schema cache reload has its own evidence, because a `200` on the REST root proves availability only. Unit 4.1 takes the closing evidence of the backfill runbook. The helper has two modes only, and the production container can never pass as the rehearsal restore. US1 has two cards, and the stage 4 lifecycle reviews before it applies. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).
+The first resolution check kept C-2, C-4 and C-9 open and raised three problems: the rehearsal flag on the production container, a card asked for before the result it must carry, and migrations applied before review. All six were verified and resolved. The rollback replay has a bounded lock wait and its artifact is checked against the receipt. The schema cache reload has its own evidence, because a `200` on the REST root proves availability only. Unit 4.1 takes the closing evidence of the backfill runbook. The helper has two modes only, and the production container can never pass as the rehearsal restore. US1 has two cards, and the stage 4 lifecycle reviews before it applies.
+
+The second resolution check found all six resolved and raised one problem: the outcome table allowed a retry on a card that covers one apply. A retry now needs a new card B. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).

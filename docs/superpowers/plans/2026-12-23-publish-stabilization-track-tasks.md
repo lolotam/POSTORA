@@ -11,7 +11,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 - [x] **T003 Write the documents.** Specification, plan, this task list, the [PR 1.1 runbook](../../runbooks/post-quota-pr1-1-migration.md), and the pointer in the [5 December queue](../../plans/2026-12-05-remaining-tasks-queue.md).
   - Verify: link check over the changed files; `git diff --check origin/main...HEAD`.
 - [x] **T004 Plan challenge.** Astra 6.3 High challenged the plan once: BLOCK with nine objections. All nine verified against the sources, accepted and resolved in the documents. See the [log](#review-and-challenge-log).
-- [~] **T005 Confirm the resolution.** The same reviewer checks the revised documents. The first check kept C-2, C-4 and C-9 open and raised N-1 to N-3. All six were verified, accepted and resolved; the second check is pending. See the [log](#review-and-challenge-log).
+- [~] **T005 Confirm the resolution.** The reviewer of the plan challenge checks the revised documents. The first check kept C-2, C-4 and C-9 open and raised N-1 to N-3. The second found those six resolved and raised N-4: a retry on a card that covers one apply. All ten were verified, accepted and resolved; the third check is pending. See the [log](#review-and-challenge-log).
 - [ ] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
 
 ## Stage 2 — post-quota rollout
@@ -20,9 +20,9 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 
 Contract: the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md).
 
-- [~] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl` and `df` on the path. A first version of 55 tests is committed at `c3385b3d`. It is revised for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`.
-  - Verify: every check, refusal and failure path of the contract has a test. The tests fail while the helper is missing.
-- [ ] **T202 Implementation.** GLM 5.3 Flash High writes `scripts/deploy/post-quota-pr1-1-release.sh` only, and makes the tests pass without editing them.
+- [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`.
+  - Verify: every check, refusal and failure path of the contract has a test. All 86 fail only because the helper is missing. No test is skipped.
+- [~] **T202 Implementation.** GLM 5.3 Flash High writes `scripts/deploy/post-quota-pr1-1-release.sh` only, and makes the tests pass without editing them.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
 - [ ] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages.
 
@@ -35,7 +35,7 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
   - Verify: a receipt with path, bytes and SHA-256 of every file. No receipt means no apply.
 - [ ] **T207 Rehearsal.** An isolated restore of the snapshot in a temporary container from `supabase/postgres:17.6.1.138`, with no network.
   - Verify: the helper identifies the container before its first write. `apply` passes there. `rollback-rehearsal` reproduces the baseline rows. `catalog-after.txt` becomes `catalog-after.expected` in the set. The container and its data are removed. The receipt, the rehearsal answers and the SHA-256 of `catalog-after.expected` are recorded on #731.
-- [!] **T208 Owner card B, the production migration.** Carries the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. Covers one apply that starts within 24 hours of it.
+- [!] **T208 Owner card B, the production migration.** Carries the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. Covers one apply that starts within 24 hours of it. A retry after any outcome needs a new card, which carries `apply.log` and the exit code of the earlier attempt.
 - [ ] **T209 Apply.** `apply` on production. The catalog is reconciled whatever the exit code was.
   - Verify: the outcome table of the runbook. An uncertain outcome is read from the catalog.
 - [ ] **T210 Verify, watch, record.** `verify`, then `watch 30`. The apply time, exit code and answers on #731; close #731; save to `mem0`; report in Arabic.
@@ -111,7 +111,7 @@ Each ticket follows the nine-step lifecycle of the plan: review and green CI com
 | # | Decision needed | Needed at | State |
 | --- | --- | --- | --- |
 | O1a | Approve the preparation on the host for `20261219185000_post_quota_reservation_races_731.sql`: `backup` and the rehearsal on an isolated restore | T205 | Pending |
-| O1b | Approve applying that migration to production, through the helper, after the rehearsal passed | T208 | Not requested |
+| O1b | Approve applying that migration to production, through the helper, after the rehearsal passed. One apply; each further attempt needs its own card | T208 | Not requested |
 | O2 | Approve applying the #759 migration to production | T234 | Not requested |
 | O3 | Name or approve the test account for live verification | T246 | Not requested |
 | O4 | Approve PR 3a: apply and merge, with the over-limit list and the audit preview | T245 | Not requested |
@@ -157,4 +157,14 @@ Astra checked the four documents at `4d63b52a`: **STILL BLOCKED**. C-1, C-3, C-5
 
 ### Resolution check — second pass
 
-Pending. The same reviewer checks the six resolutions.
+Astra (`gpt-6.3-astra`, high reasoning, on `claudeAgent_my_api_gatway` because the `codex` instance was found disabled) checked the four documents at `3b895d7a`: **STILL BLOCKED**. C-2, C-4, C-9, N-1, N-2 and N-3 were resolved. One new problem was raised. The manager verified it and accepted it.
+
+| ID | Reviewer severity | What was new | Verification | Resolution |
+| --- | --- | --- | --- | --- |
+| N-4 | blocker | Card B covers one apply, and the outcome table still told the operator to retry after a rolled-back `55P03`. A retry would be a second apply on the first card | Read in the runbook: "Order of the release" against the row `55P03` of the outcome table | A retry is a new apply and needs a new Card B, which carries `apply.log` and the exit code of the earlier attempt. Runbook outcome table, US1.7, section 7, T208, O1b |
+
+The reviewer also named four facts it could not re-verify. The runbook now states each with its evidence: the probes were refused on production with `permission denied for function` in the body, and their worst case is one `system_logs` row; `--since` is honoured to the second on the PostgREST log; a `Schema cache loaded` line after `apply.start` proves that a load finished after the apply started and not that the migration caused it; a container ID or a name prefix that points at the production container fails the network identification.
+
+### Resolution check — third pass
+
+Pending. The same model checks N-4 and the four stated facts.
