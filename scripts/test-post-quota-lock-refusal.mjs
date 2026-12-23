@@ -727,6 +727,8 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
     status,
     code,
     message,
+    answerStatus: typeof responseBody?.status === "string" ? responseBody.status : null,
+    answerReason: typeof responseBody?.reason === "string" ? responseBody.reason : null,
     elapsedMs,
     seqBefore,
     seqAfter,
@@ -841,6 +843,25 @@ async function runProof() {
     priorSettings = setupFixture(config, ids);
     emit("fixture", { ids, mode: "reservation", tiktokDailyCapEnabled: false });
 
+    // Read back what the fixture really holds. The mode and the target decide
+    // whether the admission takes the quota row at all.
+    const fixtureState = JSON.parse(
+      psql(
+        config,
+        `SELECT json_build_object(
+          'mode', public.post_quota_mode(),
+          'quotaRows', (SELECT count(*) FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)}),
+          'retryTargets', (SELECT count(*) FROM public.social_accounts a
+                                  WHERE a.id = ${sqlLit(ids.retryAccountId)} AND a.user_id = ${sqlLit(ids.userId)}
+                                    AND a.platform = 'tiktok' AND a.is_active),
+          'ruleVersion', (SELECT reservation_rule_version FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
+          'reservedCount', (SELECT coalesce(cardinality(tiktok_reserved_account_ids), 0)
+                                    FROM public.posts WHERE id = ${sqlLit(ids.postId)})
+        )::text;`,
+      ),
+    );
+    emit("fixture_state", fixtureState);
+
     await runCalibration(config, jwt);
 
     holder = await startHolder(config, ids, holderApp);
@@ -895,7 +916,11 @@ async function runProof() {
         'post_status', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
         'pending_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'pending'),
         'failed_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'failed'),
-        'retry_additions_count', (SELECT count(*) FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)})
+        'retry_additions_count', (SELECT count(*) FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)}),
+        'refusals', (SELECT coalesce(json_agg(json_build_object('source', source, 'reason', metadata ->> 'reason', 'message', left(message, 160))
+                                               ORDER BY created_at), '[]'::json)
+                            FROM public.system_logs
+                             WHERE user_id = ${sqlLit(ids.userId)} AND created_at > now() - interval '5 minutes')
       )::text;`,
     );
     const state = JSON.parse(stateRaw);
@@ -908,6 +933,7 @@ async function runProof() {
       pendingResultCount: state.pending_result_count,
       failedResultCount: state.failed_result_count,
       retryAdditionsCount: state.retry_additions_count,
+      refusals: state.refusals,
     };
     emit("after_checks", afterChecks);
 
