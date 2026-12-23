@@ -124,10 +124,10 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 
 | Check | Expected |
 | --- | --- |
-| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` are counted per pattern in the window and in the window before it. The counts are printed. The matching lines are not. `40001`, `55P03`, `PGRST202`, `PGRST204` and `PGRST205` count only when the characters on both sides of the code are not letters or digits, so an id that happens to hold the digits does not count |
+| `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` are counted per pattern in the window and in the window before it. The counts are printed. The matching lines are not. The survey keeps the plain count of each pattern |
 | `heartbeat` | At least one line containing `background-jobs-worker] tick` in each window |
 | `refusal log` | The same two counts as `verify`, for this window and the window before it. No new reason |
-| `lock errors` | No `55P03` and no `40001` in the window. The counts of the window before it are printed with `function logs` and are no verdict |
+| `lock errors` | No `55P03` and no `40001` in the window. For this verdict, and for the next one, a code counts only when the characters on both sides of it are not letters or digits, so an id that happens to hold the digits does not count. The counts of the window before it are printed with `function logs` and are no verdict |
 | `schema cache errors` | No `PGRST202`, `PGRST204` and `PGRST205` in the window. These are the answers of a gateway whose schema cache lacks a function, a column or a table. Production logged none in the 24 hours to 23 December 2026, 14:15 UTC, in 94127 lines |
 
 **`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode.
