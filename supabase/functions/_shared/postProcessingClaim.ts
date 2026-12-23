@@ -458,6 +458,63 @@ export interface ActionProcessingClaim {
    * the caller can answer with the reason the customer can act on.
    */
   quotaRefusal: { reason: string; quota: unknown } | null;
+  /**
+   * The refusal of a retry admission whose quota row was locked.
+   *
+   * It is set only when the database raised the structured lock exception
+   * (SQLSTATE 40001 with the POST_QUOTA_LOCK_UNAVAILABLE token), which
+   * aborts the admission's own transaction: nothing of this attempt
+   * committed, so a new submission is safe. The answer names the conflict
+   * and says it is retryable; every other fault stays a generic
+   * unavailability and keeps this field null.
+   */
+  lockRefusal: PostQuotaLockRefusal | null;
+}
+
+/**
+ * The typed answer to a post quota lock refusal (#760).
+ *
+ * A lock refusal is a temporary conflict between two admissions, not a fault
+ * and not a full quota. The body carries the stable code and the explicit
+ * retryable flag, because a 409 alone does not tell a caller whether the
+ * refusal was final: only this pair invites a new submission.
+ */
+export type PostQuotaLockRefusal = {
+  error: string;
+  code: string;
+  retryable: true;
+};
+
+/** The token the quota admission raises when its row could not be locked. */
+const POST_QUOTA_LOCK_UNAVAILABLE = "POST_QUOTA_LOCK_UNAVAILABLE";
+
+/** The fixed body of the conflict, the same at both retry entry points. */
+const POST_QUOTA_LOCK_CONFLICT: PostQuotaLockRefusal = {
+  error: "This retry was not accepted. Please try again shortly.",
+  code: POST_QUOTA_LOCK_UNAVAILABLE,
+  retryable: true,
+};
+
+/**
+ * Reads the structured lock exception out of an admission error.
+ *
+ * It matches only the exact pair the database raises: SQLSTATE `40001` and a
+ * message that is the token alone or the token followed by its detail. A
+ * lookalike prefix, another SQLSTATE, a missing code, or the token anywhere
+ * else (details, free text) is NOT this proof and returns null — a wrong
+ * match would tell a caller an unknown outcome had rolled back.
+ */
+export function readPostQuotaLockRefusal(error: unknown): PostQuotaLockRefusal | null {
+  const row = record(error);
+  if (!row) return null;
+  if (row.code !== "40001") return null;
+  const message = row.message;
+  if (typeof message !== "string") return null;
+  if (message !== POST_QUOTA_LOCK_UNAVAILABLE &&
+      !message.startsWith(`${POST_QUOTA_LOCK_UNAVAILABLE}:`)) {
+    return null;
+  }
+  return POST_QUOTA_LOCK_CONFLICT;
 }
 
 /**
@@ -501,7 +558,7 @@ interface ActionProcessingClaimRpc {
   rpc(
     name: string,
     args: Record<string, unknown>,
-  ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+  ): PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>;
 }
 
 /**
@@ -516,16 +573,54 @@ export async function claimPostForActionProcessing(
   supabase: ActionProcessingClaimRpc,
   request: ActionProcessingClaimRequest,
 ): Promise<ActionProcessingClaim> {
-  const { data, error } = await supabase.rpc("claim_post_action_processing", {
-    p_post_id: request.postId,
-    p_user_id: request.userId,
-    p_action_claim_id: request.actionClaimId,
-    p_target_account_ids: request.accountIds,
-  });
+  let data: unknown;
+  let error: { message: string; code?: string } | null;
+  try {
+    ({ data, error } = await supabase.rpc("claim_post_action_processing", {
+      p_post_id: request.postId,
+      p_user_id: request.userId,
+      p_action_claim_id: request.actionClaimId,
+      p_target_account_ids: request.accountIds,
+    }));
+  } catch (transportError) {
+    // A rejected transport promise says the answer was lost, never what the
+    // answer was: it is not read as a lock refusal here, and it is converted
+    // to the generic unavailability so the handler logs it instead of the
+    // fault escaping to the route's outer catch.
+    console.error(
+      "[post-processing-claim] the action claim did not answer:",
+      transportError instanceof Error ? transportError.message : String(transportError),
+    );
+    return {
+      claimed: false,
+      error: CLAIM_UNAVAILABLE_MESSAGE,
+      reason: null,
+      blocked: [],
+      processingStartedAt: null,
+      snapshot: null,
+      quotaRefusal: null,
+      lockRefusal: null,
+    };
+  }
   if (error) {
-    // The detail of the failure belongs to the operator, not to the caller:
-    // it is written to the server-side log and the caller is told a fixed
-    // sentence.
+    // The structured lock exception is the one error that IS an answer: the
+    // admission's transaction aborted whole, so the conflict is typed and the
+    // handler logs it. The detail of every other failure belongs to the
+    // operator, not to the caller: it is written to the server-side log and
+    // the caller is told a fixed sentence.
+    const lockRefusal = readPostQuotaLockRefusal(error);
+    if (lockRefusal) {
+      return {
+        claimed: false,
+        error: null,
+        reason: null,
+        blocked: [],
+        processingStartedAt: null,
+        snapshot: null,
+        quotaRefusal: null,
+        lockRefusal,
+      };
+    }
     console.error("[post-processing-claim] the action claim failed:", error.message ?? String(error));
     return {
       claimed: false,
@@ -535,6 +630,7 @@ export async function claimPostForActionProcessing(
       processingStartedAt: null,
       snapshot: null,
       quotaRefusal: null,
+      lockRefusal: null,
     };
   }
   const result = (data ?? {}) as {
@@ -558,6 +654,7 @@ export async function claimPostForActionProcessing(
       quotaRefusal: reason === "tiktok_daily_cap"
         ? { reason, quota: result.quota ?? null }
         : null,
+      lockRefusal: null,
     };
   }
   return {
@@ -573,6 +670,7 @@ export async function claimPostForActionProcessing(
       : null,
     snapshot: readClaimSnapshot(data),
     quotaRefusal: null,
+    lockRefusal: null,
   };
 }
 

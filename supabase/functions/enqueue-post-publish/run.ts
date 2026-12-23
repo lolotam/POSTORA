@@ -2,6 +2,7 @@ import { z } from "npm:zod@3.23.8";
 import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
 import { quotaRefusalAnswer, readQuotaRefusal } from "../_shared/quotaRefusal.ts";
 import { TIKTOK_DAILY_CAP_EXCEEDED } from "../_shared/postQuotaContract.ts";
+import { readPostQuotaLockRefusal } from "../_shared/postProcessingClaim.ts";
 
 const BodySchema = z.discriminatedUnion("mode", [
   z.object({ post_id: z.string().uuid(), mode: z.literal("retry_story"), result_id: z.string().uuid() }).strict(),
@@ -153,7 +154,23 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
     return { status: 202, body: { accepted: true, post_id: body.post_id, status: "processing" } };
   }
   if (body.mode === "retry") {
-    const retry = await deps.requestPostRetry(body.post_id, callerId, body.account_ids, body.replacement_media_ids);
+    let retry: RetryResult;
+    try {
+      retry = await deps.requestPostRetry(body.post_id, callerId, body.account_ids, body.replacement_media_ids);
+    } catch (error) {
+      // The admission raised the structured lock exception: its own
+      // transaction aborted whole, so the attempt is a temporary conflict the
+      // caller may submit again, not an unknown outcome. One refusal log at
+      // this boundary, then the typed conflict. Anything else keeps throwing
+      // to run, which answers the 500 it has always answered.
+      const lockRefusal = readPostQuotaLockRefusal(error);
+      if (!lockRefusal) throw error;
+      await deps.logRefusal(refusalRow("post_quota_lock_unavailable", callerId, {
+        post_id: body.post_id,
+        code: lockRefusal.code,
+      }));
+      return { status: 409, body: lockRefusal };
+    }
     if (retry.status === "accepted") {
       return await accept(deps, body.post_id, retry.requested_at);
     }
