@@ -333,6 +333,37 @@ function sqlLit(value) {
   return `'${String(value).replaceAll("'", "''")}'`;
 }
 
+/**
+ * One failed TikTok post of the fixture user, with its one failed result. The
+ * post names its one TikTok destination, so the second account of the user
+ * stays a new destination and a retry onto it takes the quota row.
+ */
+function failedPostRows(ids, postId, platformPostId) {
+  return `
+    INSERT INTO public.posts (id, user_id, caption, platforms, media_file_ids, status, reservation_rule_version, tiktok_reserved_account_ids, metadata)
+    VALUES (
+      ${sqlLit(postId)},
+      ${sqlLit(ids.userId)},
+      'transport proof fixture',
+      ARRAY['tiktok'],
+      ARRAY[${sqlLit(ids.originalMediaId)}::uuid],
+      'failed',
+      1,
+      ARRAY[]::uuid[],
+      ${sqlLit(JSON.stringify({ selected_account_ids: [ids.accountId] }))}::jsonb
+    );
+
+    INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
+    VALUES (
+      ${sqlLit(platformPostId)},
+      ${sqlLit(postId)},
+      ${sqlLit(ids.accountId)},
+      'tiktok',
+      'failed',
+      'fixture initial failure'
+    );`;
+}
+
 function setupFixture(config, ids) {
   const priorRaw = psql(
     config,
@@ -385,68 +416,23 @@ function setupFixture(config, ids) {
     -- rule version to 2. The fifth CI run stored BOTH accounts when the post
     -- named none: the second account then counted as an original destination,
     -- and the retry took no quota lock.
-    INSERT INTO public.posts (id, user_id, caption, platforms, media_file_ids, status, reservation_rule_version, tiktok_reserved_account_ids, metadata)
-    VALUES (
-      ${sqlLit(ids.postId)},
-      ${sqlLit(ids.userId)},
-      'transport proof fixture',
-      ARRAY['tiktok'],
-      ARRAY[${sqlLit(ids.originalMediaId)}::uuid],
-      'failed',
-      1,
-      ARRAY[]::uuid[],
-      ${sqlLit(JSON.stringify({ selected_account_ids: [ids.accountId] }))}::jsonb
-    );
+    ${failedPostRows(ids, ids.postId, ids.platformPostId)}
 
-    INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
-    VALUES (
-      ${sqlLit(ids.platformPostId)},
-      ${sqlLit(ids.postId)},
-      ${sqlLit(ids.accountId)},
-      'tiktok',
-      'failed',
-      'fixture initial failure'
-    );
+    ${failedPostRows(ids, ids.secondPostId, ids.secondPlatformPostId)}
   `;
   psql(config, setupSql);
   return priorSettings;
 }
 
-function resetPostToFailed(config, ids) {
-  psql(
-    config,
-    `
-    DELETE FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)};
-    DELETE FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)};
-    UPDATE public.posts
-       SET status = 'failed',
-           publish_requested_at = NULL,
-           retry_request_at = NULL,
-           reservation_rule_version = 1,
-           tiktok_reserved_account_ids = ARRAY[]::uuid[],
-           media_file_ids = ARRAY[${sqlLit(ids.originalMediaId)}::uuid]
-     WHERE id = ${sqlLit(ids.postId)} AND user_id = ${sqlLit(ids.userId)};
-    INSERT INTO public.platform_posts (id, post_id, social_account_id, platform, status, error_message)
-    VALUES (
-      ${sqlLit(ids.platformPostId)},
-      ${sqlLit(ids.postId)},
-      ${sqlLit(ids.accountId)},
-      'tiktok',
-      'failed',
-      'fixture reset for fresh rpc check'
-    );
-  `,
-  );
-}
 
 function cleanupFixture(config, ids, priorSettings) {
   const statements = [
-    `DELETE FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)};`,
-    `DELETE FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)};`,
-    `DELETE FROM public.posts WHERE id = ${sqlLit(ids.postId)} AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.post_tiktok_retry_additions WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
+    `DELETE FROM public.platform_posts WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
+    `DELETE FROM public.posts WHERE id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)}) AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.media_files WHERE id IN (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.replacementMediaId)}) AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.social_accounts WHERE id IN (${sqlLit(ids.accountId)}, ${sqlLit(ids.retryAccountId)}) AND user_id = ${sqlLit(ids.userId)};`,
-    `DELETE FROM public.system_logs WHERE user_id = ${sqlLit(ids.userId)} OR (metadata ->> 'post_id') = ${sqlLit(ids.postId)};`,
+    `DELETE FROM public.system_logs WHERE user_id = ${sqlLit(ids.userId)} OR (metadata ->> 'post_id') IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
     `DELETE FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.profiles WHERE id = ${sqlLit(ids.userId)};`,
     `DELETE FROM auth.users WHERE id = ${sqlLit(ids.userId)};`,
@@ -840,6 +826,8 @@ async function runProof() {
     replacementMediaId: randomUUID(),
     postId: randomUUID(),
     platformPostId: randomUUID(),
+    secondPostId: randomUUID(),
+    secondPlatformPostId: randomUUID(),
   };
   const holderApp = `post_quota_proof_holder_${ids.postId.slice(0, 8)}`;
   const jwt = signServiceRoleJwt(config.jwtSecret);
@@ -967,14 +955,17 @@ async function runProof() {
       emit("request", { phase: "fresh", ...fresh1 });
       freshChecks.push(fresh1);
 
-      resetPostToFailed(config, ids);
-
+      // A queued retry freezes its post: the guard posts_guard_public_write
+      // refuses any change of it until the retry is claimed and settled, with
+      // POST_RETRY_PENDING. The first run of this half of the proof failed
+      // there. So the second post is not the first one reset: the fixture
+      // holds two failed posts from the start.
       const fresh2 = await runRpcProbe(
         config,
         jwt,
         "request_post_retry_with_media",
         {
-          p_post_id: ids.postId,
+          p_post_id: ids.secondPostId,
           p_user_id: ids.userId,
           p_media_ids: [ids.replacementMediaId],
           p_account_ids: [ids.retryAccountId],
@@ -984,6 +975,19 @@ async function runProof() {
       );
       emit("request", { phase: "fresh", ...fresh2 });
       freshChecks.push(fresh2);
+
+      const freshState = JSON.parse(
+        psql(
+          config,
+          `SELECT json_build_object(
+            'postStatus', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
+            'secondPostStatus', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.secondPostId)}),
+            'additions', (SELECT count(*) FROM public.post_tiktok_retry_additions
+                                WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)}))
+          )::text;`,
+        ),
+      );
+      emit("fresh_state", freshState);
     }
 
     const verdict = classifyOutcome({ requests: heldRequests, afterChecks, freshChecks });
