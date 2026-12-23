@@ -1,7 +1,7 @@
 // Contract tests for scripts/deploy/post-quota-pr1-1-release.sh.
-// Specification: docs/runbooks/post-quota-pr1-1-migration.md.
-// Every external command (docker, git, curl, df) is replaced by a fake first on
-// PATH; no real container, database, network, or repository is touched.
+// Specification: docs/runbooks/post-quota-pr1-1-migration.md (revised at 3b895d7a).
+// Every external command (docker, git, curl, df, date, sleep) is replaced by a
+// fake first on PATH; no real container, database, network, or repository is touched.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -30,14 +30,18 @@ const MIGRATION_PATH = join(REPO_ROOT, MIGRATION_REL);
 const MIGRATION_SHA256 = "5a991a56b2261a51652f0144c40939ba626f3de50f8f12e4fde14437a1b29145";
 const PROD_CONTAINER = "postorasupabase-supabase-j8axyh-supabase-db";
 const REHEARSAL_CONTAINER = "postora-pr1-1-rehearsal-db";
+const VALID_REHEARSAL_INSPECT = "none supabase/postgres:17.6.1.138";
 const DEFAULT_COMMIT = "add2b18b7ebbbdd83da355ffeb356724beac8f82";
 const MIN_DISK_BYTES = 10000000000;
 const TEST_ANON_KEY = "test-secret-anon-key-do-not-leak-9f8e7d6c5b4a";
+const FAKE_UTC_NOW = "2026-12-23T14:20:00Z";
 const BASE_ACL = "supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin";
 const SELF_ACL = `${BASE_ACL},authenticated=X/supabase_admin`;
 
 const REAL_MIGRATION_BYTES = readFileSync(MIGRATION_PATH);
 assert.equal(sha256(REAL_MIGRATION_BYTES), MIGRATION_SHA256, "fixture migration SHA-256 mismatch");
+
+const REAL_DATE_BIN = existsSync("/usr/bin/date") ? "/usr/bin/date" : "/bin/date";
 
 // Sorted by function name:
 // name|OID|security definer|owner|search path|ACL|volatility|MD5|count
@@ -125,7 +129,15 @@ const DEFAULT_VOLATILITY_AFTER = [
   "post_tiktok_daily_usage|v",
 ];
 
+const CLAIM_PROBE_KEYS = [
+  "p_post_id",
+  "p_expected_scheduled_at",
+  "p_expect_unscheduled",
+  "p_expected_publish_requested_at",
+];
+
 const FAKE_DRIVER_SOURCE = `
+import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -166,8 +178,26 @@ function saveStdin(buf) {
   return p;
 }
 
+if (tool === "date") {
+  if (args.length === 2 && args[0] === "-u" && args[1] === "+%Y-%m-%dT%H:%M:%SZ") {
+    record({ kind: "date" });
+    process.stdout.write((state.fakeNow ?? "2026-12-23T14:20:00Z") + "\\n");
+    process.exit(0);
+  }
+  const real = spawnSync(state.realDateBin, args, { stdio: "inherit" });
+  process.exit(real.status ?? 1);
+}
+
+if (tool === "sleep") {
+  if (args.length === 1 && args[0] === "3") {
+    record({ kind: "sleep", seconds: 3 });
+    process.exit(0);
+  }
+  failLoud("unrecognised sleep args: " + JSON.stringify(args));
+}
+
 if (tool === "git") {
-  if (args[0] === "-C" && args.length >= 4 && args[2] === "fetch" && args[3] === "origin" && args[4] === "main") {
+  if (args[0] === "-C" && args.length >= 5 && args[2] === "fetch" && args[3] === "origin" && args[4] === "main") {
     record({ kind: "git_fetch", repo: args[1] });
     process.exit(state.gitFetchExit ?? 0);
   }
@@ -197,16 +227,29 @@ if (tool === "df") {
 if (tool === "curl") {
   let url = null;
   let apikey = null;
+  let method = "GET";
+  let contentType = null;
+  let data = null;
+  let writeOut = null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "-s" || a === "-S" || a === "-sS" || a === "-f" || a === "--silent" || a === "--show-error") {
       continue;
-    } else if (a === "-o" || a === "-w" || a === "--max-time") {
+    } else if (a === "-o" || a === "--max-time") {
       i++;
+    } else if (a === "-w") {
+      writeOut = args[++i] || "";
+    } else if (a === "-X" || a === "--request") {
+      method = args[++i] || "";
+    } else if (a === "-d" || a === "--data" || a === "--data-raw") {
+      data = args[++i] ?? "";
     } else if (a === "-H" || a === "--header") {
       const hdr = args[++i] || "";
-      const m = /^apikey\\s*:\\s*(.+)$/i.exec(hdr);
-      if (m) apikey = m[1];
+      const keyMatch = /^apikey\\s*:\\s*(.+)$/i.exec(hdr);
+      const ctMatch = /^content-type\\s*:\\s*(.+)$/i.exec(hdr);
+      if (keyMatch) apikey = keyMatch[1];
+      else if (ctMatch) contentType = ctMatch[1];
+      else failLoud("unrecognised curl header: " + hdr);
     } else if (a.startsWith("http://") || a.startsWith("https://")) {
       url = a;
     } else {
@@ -215,20 +258,75 @@ if (tool === "curl") {
   }
   if (!url) failLoud("curl missing URL: " + JSON.stringify(args));
   if (url.endsWith("/functions/v1/get-public-config")) {
-    record({ kind: "probe_functions", url });
+    record({ kind: "probe_functions", url, method });
     process.stdout.write(String(state.functionsGatewayStatus));
     process.exit(0);
   }
   if (url.endsWith("/rest/v1/")) {
     const hasValidKey = apikey === state.anonKey;
-    record({ kind: "probe_rest", url, hasValidKey });
+    record({ kind: "probe_rest", url, method, hasValidKey });
     process.stdout.write(String(hasValidKey ? state.restGatewayStatus : 401));
+    process.exit(0);
+  }
+  if (url.endsWith("/rest/v1/rpc/post_quota_status")) {
+    if (method !== "POST") failLoud("post_quota_status RPC probe must use POST");
+    if (!writeOut || !writeOut.includes("%{http_code}")) failLoud("RPC probe missing -w '\\n%{http_code}'");
+    let parsed;
+    try { parsed = JSON.parse(data ?? ""); } catch { failLoud("invalid JSON body for post_quota_status: " + data); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length !== 0) {
+      failLoud("post_quota_status body must be {}: " + data);
+    }
+    const hasValidKey = apikey === state.anonKey;
+    record({ kind: "probe_rpc", fn: "post_quota_status", url, method, contentType, hasValidKey, body: parsed });
+    const body = hasValidKey ? (state.rpcStatusBody ?? { code: "42501", message: "permission denied" }) : { message: "No API key" };
+    const code = hasValidKey ? (state.rpcStatusCode ?? 401) : 401;
+    process.stdout.write(JSON.stringify(body) + "\\n" + String(code));
+    process.exit(0);
+  }
+  if (url.endsWith("/rest/v1/rpc/claim_post_processing")) {
+    if (method !== "POST") failLoud("claim_post_processing RPC probe must use POST");
+    if (!writeOut || !writeOut.includes("%{http_code}")) failLoud("RPC probe missing -w '\\n%{http_code}'");
+    let parsed;
+    try { parsed = JSON.parse(data ?? ""); } catch { failLoud("invalid JSON body for claim_post_processing: " + data); }
+    const expectedKeys = ["p_post_id", "p_expected_scheduled_at", "p_expect_unscheduled", "p_expected_publish_requested_at"];
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      Object.keys(parsed).length !== expectedKeys.length ||
+      !expectedKeys.every((k) => Object.prototype.hasOwnProperty.call(parsed, k) && parsed[k] === null)
+    ) {
+      failLoud("claim_post_processing body must have the 4 null arguments: " + data);
+    }
+    const hasValidKey = apikey === state.anonKey;
+    record({ kind: "probe_rpc", fn: "claim_post_processing", url, method, contentType, hasValidKey, body: parsed });
+    const body = hasValidKey ? (state.rpcClaimBody ?? { code: "42501", message: "permission denied" }) : { message: "No API key" };
+    const code = hasValidKey ? (state.rpcClaimCode ?? 401) : 401;
+    process.stdout.write(JSON.stringify(body) + "\\n" + String(code));
     process.exit(0);
   }
   failLoud("unrecognised curl URL: " + url);
 }
 
 if (tool === "docker") {
+  if (args[0] === "inspect") {
+    if (
+      args.length === 4 &&
+      args[1] === "-f" &&
+      args[2] === "{{.HostConfig.NetworkMode}} {{.Config.Image}}"
+    ) {
+      const container = args[3];
+      record({ kind: "docker_inspect", format: args[2], container });
+      if ((state.inspectExit ?? 0) !== 0) {
+        process.stderr.write(state.inspectStderr ?? "inspect failed\\n");
+        process.exit(state.inspectExit);
+      }
+      process.stdout.write((state.inspectOutput ?? "") + "\\n");
+      process.exit(0);
+    }
+    failLoud("unrecognised docker inspect args: " + JSON.stringify(args));
+  }
+
   if (args[0] === "compose" && args[1] === "logs") {
     let since = null;
     let until = null;
@@ -242,65 +340,81 @@ if (tool === "docker") {
       else if (!a.startsWith("-")) service = a;
       else failLoud("unrecognised docker compose logs arg: " + a);
     }
-    if (service !== "functions" || !since || !until || !noLogPrefix) {
+    if (!noLogPrefix || !since) {
       failLoud("unexpected docker compose logs args: " + JSON.stringify(args));
     }
-    const prevCount = (() => {
+    if (service === "rest") {
+      if (until !== null) failLoud("rest logs must not pass --until: " + JSON.stringify(args));
+      const priorRest = (() => {
+        try {
+          return readFileSync(callsFile, "utf8")
+            .trim()
+            .split("\\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .filter((e) => e.kind === "rest_logs").length;
+        } catch {
+          return 0;
+        }
+      })();
+      record({ kind: "rest_logs", since, service: "rest", attempt: priorRest + 1 });
+      if ((state.restLogExit ?? 0) !== 0) {
+        process.stderr.write(state.restLogStderr ?? "docker compose logs rest failed\\n");
+        process.exit(state.restLogExit);
+      }
+      const seqOut = Array.isArray(state.restLogSequence)
+        ? state.restLogSequence[Math.min(priorRest, state.restLogSequence.length - 1)]
+        : undefined;
+      process.stdout.write(seqOut ?? state.restLogs ?? "");
+      process.exit(0);
+    }
+    if (service === "functions") {
+      if (!until) failLoud("functions logs missing --until: " + JSON.stringify(args));
+      const prevCount = (() => {
+        try {
+          return readFileSync(callsFile, "utf8")
+            .trim()
+            .split("\\n")
+            .filter((line) => line && JSON.parse(line).kind === "compose_logs").length;
+        } catch {
+          return 0;
+        }
+      })();
+      function parseTimeRank(s) {
+        const rel = /^(\\d+)([smh])$/.exec(s);
+        if (rel) {
+          const mult = rel[2] === "s" ? 1 : rel[2] === "m" ? 60 : 3600;
+          return -Number(rel[1]) * mult;
+        }
+        const d = Date.parse(s);
+        if (!Number.isNaN(d)) return d;
+        return null;
+      }
+      const uRank = parseTimeRank(until);
+      let win = prevCount === 0 ? "after" : "before";
       try {
-        return readFileSync(callsFile, "utf8")
+        const priorLogs = readFileSync(callsFile, "utf8")
           .trim()
           .split("\\n")
-          .filter((line) => line && JSON.parse(line).kind === "compose_logs").length;
-      } catch {
-        return 0;
-      }
-    })();
-    function parseTimeRank(s) {
-      const rel = /^(\\d+)([smh])$/.exec(s);
-      if (rel) {
-        const mult = rel[2] === "s" ? 1 : rel[2] === "m" ? 60 : 3600;
-        return -Number(rel[1]) * mult;
-      }
-      const d = Date.parse(s);
-      if (!Number.isNaN(d)) return d;
-      return null;
-    }
-    const uRank = parseTimeRank(until);
-    const sRank = parseTimeRank(since);
-    let win = "after";
-    if (state.logWindowHintByOrder) {
-      win = prevCount === 0 ? "after" : "before";
-    } else if (uRank !== null && sRank !== null) {
-      const nowMs = Date.now();
-      if (uRank < 0) {
-        win = uRank === 0 ? "after" : "before";
-      } else if (Math.abs(nowMs - uRank) > 120000) {
-        win = "before";
-      } else {
-        win = "after";
-      }
-    } else {
-      win = prevCount === 0 ? "after" : "before";
-    }
-    // Better check: if this is the second call and the first call had a later until, mark before; if first had earlier until, flip.
-    try {
-      const priorLogs = readFileSync(callsFile, "utf8")
-        .trim()
-        .split("\\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line))
-        .filter((e) => e.kind === "compose_logs");
-      if (priorLogs.length === 1 && uRank !== null) {
-        const pRank = parseTimeRank(priorLogs[0].until);
-        if (pRank !== null && pRank !== uRank) {
-          win = uRank > pRank ? "after" : "before";
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+          .filter((e) => e.kind === "compose_logs");
+        if (priorLogs.length === 1 && uRank !== null) {
+          const pRank = parseTimeRank(priorLogs[0].until);
+          if (pRank !== null && pRank !== uRank) {
+            win = uRank > pRank ? "after" : "before";
+          }
+        } else if (uRank !== null) {
+          if (uRank < 0) win = uRank === 0 ? "after" : "before";
+          else win = Math.abs(Date.now() - uRank) > 120000 ? "before" : "after";
         }
-      }
-    } catch {}
-    record({ kind: "compose_logs", since, until, service, window: win });
-    const text = win === "before" ? (state.logsBefore ?? "") : (state.logsAfter ?? "");
-    process.stdout.write(text);
-    process.exit(0);
+      } catch {}
+      record({ kind: "compose_logs", since, until, service, window: win });
+      const text = win === "before" ? (state.logsBefore ?? "") : (state.logsAfter ?? "");
+      process.stdout.write(text);
+      process.exit(0);
+    }
+    failLoud("unexpected docker compose logs service: " + service);
   }
 
   if (args[0] === "exec") {
@@ -438,7 +552,7 @@ if (tool === "docker") {
           queryKind = "refusal_log";
           const ref = state.refusalLog || { before: {}, after: {} };
           const allReasons = Array.from(new Set([...Object.keys(ref.before || {}), ...Object.keys(ref.after || {})])).sort();
-          if (sqlLower.includes("filter") || sqlLower.includes("before") && sqlLower.includes("after")) {
+          if (sqlLower.includes("filter") || (sqlLower.includes("before") && sqlLower.includes("after"))) {
             const idxBefore = sqlLower.indexOf("before");
             const idxAfter = sqlLower.indexOf("after");
             const afterFirst = idxAfter !== -1 && idxBefore !== -1 && idxAfter < idxBefore;
@@ -451,7 +565,7 @@ if (tool === "docker") {
               .join("\\n");
             if (output) output += "\\n";
           } else {
-            const isBefore = sqlLower.includes("60") || sqlLower.includes("interval") && sqlLower.indexOf("interval") !== sqlLower.lastIndexOf("interval") || sqlLower.includes("before");
+            const isBefore = sqlLower.includes("60") || (sqlLower.includes("interval") && sqlLower.indexOf("interval") !== sqlLower.lastIndexOf("interval")) || sqlLower.includes("before");
             const bucket = isBefore ? (ref.before || {}) : (ref.after || {});
             output = Object.keys(bucket)
               .sort()
@@ -532,6 +646,8 @@ function createSandbox(overrides = {}) {
   writeFileSync(callsPath, "");
 
   const state = {
+    realDateBin: REAL_DATE_BIN,
+    fakeNow: FAKE_UTC_NOW,
     migrationRel: MIGRATION_REL,
     migrationFixtureFile,
     stackDir,
@@ -539,8 +655,17 @@ function createSandbox(overrides = {}) {
     diskAvail: MIN_DISK_BYTES,
     gitFetchExit: 0,
     gitShowExit: 0,
+    inspectOutput: VALID_REHEARSAL_INSPECT,
+    inspectExit: 0,
     functionsGatewayStatus: 200,
     restGatewayStatus: 200,
+    rpcStatusCode: 401,
+    rpcStatusBody: { code: "42501", message: "permission denied for function post_quota_status" },
+    rpcClaimCode: 401,
+    rpcClaimBody: { code: "42501", message: "permission denied for function claim_post_processing" },
+    restLogExit: 0,
+    restLogs: "2026-12-23T14:00:00Z INFO: Schema cache loaded\n",
+    restLogSequence: null,
     volatilityRows: DEFAULT_VOLATILITY_BEFORE,
     settingsRows: DEFAULT_SETTINGS_ROWS,
     currentCatalogRows: BASELINE_ROWS,
@@ -565,7 +690,7 @@ function createSandbox(overrides = {}) {
   };
   writeFileSync(statePath, JSON.stringify(state));
 
-  for (const tool of ["docker", "git", "curl", "df"]) {
+  for (const tool of ["docker", "git", "curl", "df", "date", "sleep"]) {
     const wrapper = join(binDir, tool);
     writeFileSync(
       wrapper,
@@ -587,35 +712,55 @@ function createSandbox(overrides = {}) {
     cleanup() {
       rmSync(root, { recursive: true, force: true });
     },
+    readState() {
+      return JSON.parse(readFileSync(statePath, "utf8"));
+    },
+    updateState(patch) {
+      const next = { ...this.readState(), ...patch };
+      writeFileSync(statePath, JSON.stringify(next));
+    },
+    resetCalls() {
+      writeFileSync(callsPath, "");
+    },
     readCalls() {
       const text = readFileSync(callsPath, "utf8").trim();
       if (!text) return [];
       return text.split("\n").map((line) => JSON.parse(line));
     },
-    makeSetDir(opts = {}) {
-      const setDir = join(backupDir, opts.name ?? "pr1-1-20261223T120000Z");
-      mkdirSync(setDir, { recursive: true, mode: 0o700 });
-      const files = {
-        "migration.sql": opts.migrationBytes ?? REAL_MIGRATION_BYTES,
-        "db.dump": opts.dumpBytes ?? VALID_DUMP_BYTES,
-        "db.dump.toc": opts.dumpToc ?? VALID_DUMP_TOC,
-        "functions-before.sql": opts.functionsBefore ?? VALID_FUNCTIONS_BEFORE,
-        "catalog-before.txt": opts.catalogBefore ?? `${BASELINE_ROWS.join("\n")}\n`,
-      };
-      for (const [name, content] of Object.entries(files)) {
-        writeFileSync(join(setDir, name), content, { mode: 0o600 });
-      }
+    // Runs the helper's real `backup` step against baseline state so tests
+    // never assume the helper's receipt format.
+    buildVerifiedSet(opts = {}) {
+      const savedState = this.readState();
+      this.updateState({
+        currentCatalogRows: BASELINE_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_BEFORE,
+        definitionsSql: VALID_FUNCTIONS_BEFORE,
+        diskAvail: MIN_DISK_BYTES,
+        pgDumpExit: 0,
+        pgRestoreExit: 0,
+        pgRestoreToc: VALID_DUMP_TOC,
+      });
+      const backupRes = this.run(["backup"]);
+      assert.equal(backupRes.status, 0, `setup backup failed:\n${backupRes.combined}`);
+      const entries = readdirSync(backupDir).filter((e) => e.startsWith("pr1-1-"));
+      assert.equal(entries.length, 1, `expected one backup set dir, got ${entries}`);
+      const setDir = join(backupDir, entries[0]);
+      assert.equal(existsSync(join(setDir, "receipt.txt")), true, "setup backup wrote no receipt.txt");
+
       if (opts.includeExpected !== false) {
         const expected = opts.catalogExpected ?? `${AFTER_ROWS.map(shortRow).join("\n")}\n`;
         writeFileSync(join(setDir, "catalog-after.expected"), expected, { mode: 0o600 });
       }
-      if (opts.includeReceipt !== false) {
-        const lines = Object.entries(files).map(([name, content]) => {
-          const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
-          return `${sha256(buf)}  ${buf.length}  ${join(setDir, name)}`;
-        });
-        writeFileSync(join(setDir, "receipt.txt"), `${lines.join("\n")}\n`, { mode: 0o600 });
+      if (opts.includeCatalogAfter) {
+        const afterText = opts.catalogAfter ?? `${AFTER_ROWS.join("\n")}\n`;
+        writeFileSync(join(setDir, "catalog-after.txt"), afterText, { mode: 0o600 });
       }
+      if (opts.includeApplyStart) {
+        writeFileSync(join(setDir, "apply.start"), `${opts.applyStart ?? FAKE_UTC_NOW}\n`, { mode: 0o600 });
+      }
+
+      this.updateState(savedState);
+      this.resetCalls();
       return setDir;
     },
     run(args = [], envOverrides = {}) {
@@ -634,9 +779,12 @@ function createSandbox(overrides = {}) {
         FAKE_STDIN_DIR: stdinDir,
         ...envOverrides,
       };
-      if (envOverrides.SET_DIR === undefined) delete env.SET_DIR;
-      if (envOverrides.REHEARSAL === undefined) delete env.REHEARSAL;
-      if (envOverrides.APPROVED_ROLLBACK === undefined) delete env.APPROVED_ROLLBACK;
+      for (const [k, v] of Object.entries(envOverrides)) {
+        if (v === undefined) delete env[k];
+      }
+      if (!("SET_DIR" in envOverrides)) delete env.SET_DIR;
+      if (!("REHEARSAL" in envOverrides)) delete env.REHEARSAL;
+      if (!("APPROVED_ROLLBACK" in envOverrides)) delete env.APPROVED_ROLLBACK;
       const result = spawnSync("bash", [SCRIPT_PATH, ...args], {
         cwd: workDir,
         env,
@@ -686,6 +834,32 @@ function assertReadOnlyScope(calls, { allowClaim = false } = {}) {
   }
 }
 
+function assertInspectBeforeExec(calls, container) {
+  const inspectIdx = calls.findIndex((c) => c.kind === "docker_inspect");
+  const execIdx = calls.findIndex((c) => c.kind === "psql_read" || c.kind === "psql_write" || c.kind === "psql_claim" || c.kind === "pg_dump" || c.kind === "pg_restore");
+  assert.notEqual(inspectIdx, -1, "rehearsal mode must run docker inspect");
+  assert.equal(calls[inspectIdx].container, container);
+  assert.equal(calls[inspectIdx].format, "{{.HostConfig.NetworkMode}} {{.Config.Image}}");
+  if (execIdx !== -1) {
+    assert.ok(inspectIdx < execIdx, "docker inspect must run before any docker exec");
+  }
+}
+
+function assertNoOperationalCalls(calls) {
+  const bad = calls.filter(
+    (c) =>
+      c.kind === "psql_read" ||
+      c.kind === "psql_write" ||
+      c.kind === "psql_claim" ||
+      c.kind === "pg_dump" ||
+      c.kind === "pg_restore" ||
+      c.tool === "git" ||
+      c.tool === "curl" ||
+      c.tool === "df",
+  );
+  assert.equal(bad.length, 0, `expected no docker exec/git/curl/df calls, got ${JSON.stringify(bad)}`);
+}
+
 function assertFailCheck(res, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(res.combined, new RegExp(`^FAIL\\s+${escaped}:`, "m"), `expected FAIL ${name}: in:\n${res.combined}`);
@@ -696,10 +870,15 @@ function assertPassCheck(res, name) {
   assert.match(res.combined, new RegExp(`^PASS\\s+${escaped}\\b`, "m"), `expected PASS ${name} in:\n${res.combined}`);
 }
 
+function assertSkipCheck(res, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.match(res.combined, new RegExp(`^SKIP\\s+${escaped}:`, "m"), `expected SKIP ${name}: in:\n${res.combined}`);
+}
+
 // ===========================================================================
-// A. Refusals before any work
+// A. Refusals and mode enforcement before any work
 // ===========================================================================
-describe("A. refusals before any work", () => {
+describe("A. refusals and mode enforcement", () => {
   test("no step named exits 2 with zero external calls", () => {
     const sb = createSandbox();
     try {
@@ -728,48 +907,97 @@ describe("A. refusals before any work", () => {
       try {
         const res = sb.run([step]);
         assert.equal(res.status, 2, res.combined);
-        assert.equal(res.calls.filter((c) => c.tool === "docker").length, 0);
+        assertNoOperationalCalls(res.calls);
       } finally {
         sb.cleanup();
       }
     });
   }
 
-  test("rollback-rehearsal on production without APPROVED_ROLLBACK=1 exits 2 with no database call", () => {
-    const sb = createSandbox();
+  for (const step of ["preflight", "backup", "apply", "verify", "watch", "rollback-rehearsal"]) {
+    test(`${step} refuses invalid mode combinations (REHEARSAL/DB_CONTAINER)`, () => {
+      const badModes = [
+        { label: "REHEARSAL=1 with production container", env: { REHEARSAL: "1", DB_CONTAINER: PROD_CONTAINER } },
+        { label: "REHEARSAL=1 with DB_CONTAINER unset", env: { REHEARSAL: "1", DB_CONTAINER: undefined } },
+        { label: "REHEARSAL=0", env: { REHEARSAL: "0", DB_CONTAINER: PROD_CONTAINER } },
+        { label: "non-production container without REHEARSAL=1", env: { DB_CONTAINER: REHEARSAL_CONTAINER } },
+      ];
+      for (const mode of badModes) {
+        const sb = createSandbox();
+        try {
+          const res = sb.run([step], { SET_DIR: "/nonexistent-set", ...mode.env });
+          assert.equal(res.status, 2, `${step} [${mode.label}]:\n${res.combined}`);
+          assertNoOperationalCalls(res.calls);
+        } finally {
+          sb.cleanup();
+        }
+      }
+    });
+  }
+
+  for (const step of ["preflight", "backup", "watch"]) {
+    test(`${step} exits 2 with REHEARSAL=1 even on a valid rehearsal container`, () => {
+      const sb = createSandbox({ state: { inspectOutput: VALID_REHEARSAL_INSPECT } });
+      try {
+        const res = sb.run([step], { REHEARSAL: "1", DB_CONTAINER: REHEARSAL_CONTAINER });
+        assert.equal(res.status, 2, res.combined);
+        assertNoOperationalCalls(res.calls);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  for (const step of ["apply", "verify", "rollback-rehearsal"]) {
+    test(`${step} refuses rehearsal container failing docker inspect`, () => {
+      const badInspects = [
+        { label: "compose network", output: "postorasupabase_default supabase/postgres:17.6.1.138" },
+        { label: "wrong image", output: "none postgres:16" },
+        { label: "empty answer", output: "" },
+      ];
+      for (const bad of badInspects) {
+        const sb = createSandbox({ state: { inspectOutput: bad.output } });
+        try {
+          const res = sb.run([step], {
+            SET_DIR: "/nonexistent-set",
+            REHEARSAL: "1",
+            DB_CONTAINER: REHEARSAL_CONTAINER,
+          });
+          assert.equal(res.status, 2, `${step} [${bad.label}]:\n${res.combined}`);
+          assertNoOperationalCalls(res.calls);
+        } finally {
+          sb.cleanup();
+        }
+      }
+    });
+  }
+
+  test("rollback-rehearsal in production mode without APPROVED_ROLLBACK=1 exits 2 with no database call", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet();
       const res = sb.run(["rollback-rehearsal"], { SET_DIR: setDir, DB_CONTAINER: PROD_CONTAINER });
       assert.equal(res.status, 2, res.combined);
-      assert.equal(res.calls.filter((c) => c.tool === "docker").length, 0);
+      assertNoOperationalCalls(res.calls);
     } finally {
       sb.cleanup();
     }
   });
 
-  test("rollback-rehearsal on production with APPROVED_ROLLBACK=1 proceeds", () => {
-    const sb = createSandbox();
+  test("rollback-rehearsal in production mode with APPROVED_ROLLBACK=1 proceeds", () => {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+      },
+    });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet();
       const res = sb.run(["rollback-rehearsal"], {
         SET_DIR: setDir,
         DB_CONTAINER: PROD_CONTAINER,
         APPROVED_ROLLBACK: "1",
-      });
-      assert.equal(res.status, 0, res.combined);
-      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
-    } finally {
-      sb.cleanup();
-    }
-  });
-
-  test("rollback-rehearsal on another container proceeds without APPROVED_ROLLBACK", () => {
-    const sb = createSandbox();
-    try {
-      const setDir = sb.makeSetDir();
-      const res = sb.run(["rollback-rehearsal"], {
-        SET_DIR: setDir,
-        DB_CONTAINER: REHEARSAL_CONTAINER,
       });
       assert.equal(res.status, 0, res.combined);
       assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
@@ -788,11 +1016,27 @@ describe("B. preflight", () => {
     try {
       const res = sb.run(["preflight"]);
       assert.equal(res.status, 0, res.combined);
-      for (const name of ["file", "disk", "volatility", "settings", "catalog", "oids", "functions gateway", "rest gateway"]) {
+      for (const name of [
+        "file",
+        "disk",
+        "volatility",
+        "settings",
+        "catalog",
+        "oids",
+        "functions gateway",
+        "rest gateway",
+        "rpc routing",
+        "rest log",
+      ]) {
         assertPassCheck(res, name);
       }
       assert.doesNotMatch(res.combined, /^FAIL\s+/m);
       assertReadOnlyScope(res.calls, { allowClaim: false });
+      const restLogs = res.calls.filter((c) => c.kind === "rest_logs");
+      assert.equal(restLogs.length, 1);
+      assert.equal(restLogs[0].since, "168h");
+      assert.equal(restLogs[0].cwd, sb.stackDir);
+      assert.equal(res.calls.filter((c) => c.kind === "probe_rpc").length, 2);
       assertNoSecret(res);
     } finally {
       sb.cleanup();
@@ -906,6 +1150,67 @@ describe("B. preflight", () => {
       sb.cleanup();
     }
   });
+
+  test("fails rest log when docker compose logs exits nonzero", () => {
+    const sb = createSandbox({ state: { restLogExit: 1 } });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rest log");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails rest log when Schema cache loaded line is absent", () => {
+    const sb = createSandbox({ state: { restLogs: "2026-12-23T14:00:00Z INFO: Listening\n" } });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rest log");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails rpc routing when post_quota_status returns 404 PGRST202", () => {
+    const sb = createSandbox({
+      state: { rpcStatusCode: 404, rpcStatusBody: { code: "PGRST202", message: "not found" } },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rpc routing");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails rpc routing when claim_post_processing returns 200", () => {
+    const sb = createSandbox({
+      state: { rpcClaimCode: 200, rpcClaimBody: { code: "42501" } },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rpc routing");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails rpc routing when body code is not 42501", () => {
+    const sb = createSandbox({
+      state: { rpcClaimCode: 401, rpcClaimBody: { code: "PGRST301", message: "JWT expired" } },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rpc routing");
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 // ===========================================================================
@@ -923,6 +1228,7 @@ describe("C. backup", () => {
     try {
       const res = sb.run(["backup"]);
       assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "disk");
       const setDir = findOnlySetDir(sb.backupDir);
       assert.equal(statSync(setDir).mode & 0o777, 0o700, "set dir must be mode 0700");
 
@@ -936,8 +1242,6 @@ describe("C. backup", () => {
       assert.equal(readFileSync(join(setDir, "db.dump.toc"), "utf8"), VALID_DUMP_TOC);
 
       const defs = readFileSync(join(setDir, "functions-before.sql"), "utf8");
-      const stmts = defs.match(/CREATE OR REPLACE FUNCTION public\./g) || [];
-      assert.equal(stmts.length, 5);
       const trimmedBlocks = defs
         .split(/(?=CREATE OR REPLACE FUNCTION public\.)/)
         .map((s) => s.trim())
@@ -950,7 +1254,6 @@ describe("C. backup", () => {
       const catalog = readFileSync(join(setDir, "catalog-before.txt"), "utf8").trim().split("\n");
       assert.deepEqual(catalog, BASELINE_ROWS);
 
-      // Receipt lists every other file with byte size and matching SHA-256.
       const receipt = readFileSync(join(setDir, "receipt.txt"), "utf8");
       for (const name of ["migration.sql", "db.dump", "db.dump.toc", "functions-before.sql", "catalog-before.txt"]) {
         const buf = readFileSync(join(setDir, name));
@@ -1061,14 +1364,12 @@ describe("C. backup", () => {
     }
   });
 
-  // Contract note: runbook does not explicitly list disk inside backup's table,
-  // but the prompt requires backup to fail with no receipt when free space is
-  // below the threshold — safer for production than filling the disk with a dump.
-  test("fails with no receipt when free space is below threshold", () => {
+  test("fails disk with no receipt when free space is below threshold", () => {
     const sb = createSandbox({ state: { diskAvail: MIN_DISK_BYTES - 1 } });
     try {
       const res = sb.run(["backup"]);
       assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "disk");
       const dirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("pr1-1-"));
       for (const d of dirs) {
         assert.equal(existsSync(join(sb.backupDir, d, "receipt.txt")), false);
@@ -1083,81 +1384,69 @@ describe("C. backup", () => {
 // D. apply
 // ===========================================================================
 describe("D. apply", () => {
-  function assertRefusedNoWrite(res) {
-    assert.ok(res.status === 1 || res.status === 2, `expected exit 1 or 2, got ${res.status}:\n${res.combined}`);
-    if (res.status === 1) assertFailCheck(res, "preconditions");
+  function assertExit2NoWrite(res) {
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}:\n${res.combined}`);
     assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0, "must make no write call");
   }
 
-  test("refuses without receipt.txt and makes no write call", () => {
+  test("exits 2 with no write call when receipt.txt is missing", () => {
     const sb = createSandbox();
     try {
-      const setDir = sb.makeSetDir({ includeReceipt: false });
-      assertRefusedNoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+      const setDir = sb.buildVerifiedSet();
+      rmSync(join(setDir, "receipt.txt"));
+      assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
     } finally {
       sb.cleanup();
     }
   });
 
-  test("refuses when migration.sql hash differs and makes no write call", () => {
-    const sb = createSandbox();
-    try {
-      const setDir = sb.makeSetDir({ migrationBytes: Buffer.from("-- tampered\n") });
-      assertRefusedNoWrite(sb.run(["apply"], { SET_DIR: setDir }));
-    } finally {
-      sb.cleanup();
-    }
-  });
+  for (const file of ["migration.sql", "functions-before.sql", "catalog-before.txt"]) {
+    test(`exits 2 with no write call when ${file} differs from receipt`, () => {
+      const sb = createSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet();
+        const full = join(setDir, file);
+        writeFileSync(full, `${readFileSync(full, "utf8")}\n-- tampered\n`, { mode: 0o600 });
+        assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 
-  test("refuses when functions-before.sql does not have 5 statements", () => {
-    const sb = createSandbox();
-    try {
-      const setDir = sb.makeSetDir({ functionsBefore: makeFunctionsBeforeSql(4, true) });
-      assertRefusedNoWrite(sb.run(["apply"], { SET_DIR: setDir }));
-    } finally {
-      sb.cleanup();
-    }
-  });
-
-  test("refuses when current catalog differs from catalog-before.txt", () => {
+  test("exits 2 with no write call when current catalog differs from catalog-before.txt", () => {
     const drifted = [...BASELINE_ROWS];
     drifted[0] = drifted[0].replace("39fffb10eed233f964fcfb1311622b38", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const sb = createSandbox({ state: { currentCatalogRows: drifted } });
     try {
-      const setDir = sb.makeSetDir();
-      assertRefusedNoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+      const setDir = sb.buildVerifiedSet();
+      assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
     } finally {
       sb.cleanup();
     }
   });
 
-  test("refuses when catalog-after.expected is missing without REHEARSAL=1", () => {
+  test("exits 2 with no write call when catalog-after.expected is missing in production mode", () => {
     const sb = createSandbox();
     try {
-      const setDir = sb.makeSetDir({ includeExpected: false });
-      assertRefusedNoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
     } finally {
       sb.cleanup();
     }
   });
 
-  test("applies once with exact shape, writes apply.log and apply.exit, and runs verify", () => {
+  test("applies once, records apply.start/log/exit, and runs verify", () => {
     const sb = createSandbox({
       state: {
         writeUpdatesCatalog: true,
         catalogAfterWrite: AFTER_ROWS,
-        volatilityRows: DEFAULT_VOLATILITY_BEFORE,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
         writeStdout: "NOTIFY\n",
       },
     });
     try {
-      const setDir = sb.makeSetDir();
-      // Volatility read after apply must reflect v/v/s; our fake returns the
-      // configured volatilityRows, so start with after-values for the post-apply verify.
-      const stateData = JSON.parse(readFileSync(sb.statePath, "utf8"));
-      stateData.volatilityRows = DEFAULT_VOLATILITY_AFTER;
-      writeFileSync(sb.statePath, JSON.stringify(stateData));
-
+      const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
       assert.equal(res.status, 0, res.combined);
 
@@ -1174,12 +1463,19 @@ describe("D. apply", () => {
       assert.equal(w.readOnly, false, "apply write must not carry read-only option");
       assert.deepEqual(readFileSync(w.stdinFile), REAL_MIGRATION_BYTES);
 
+      const dateIdx = res.calls.findIndex((c) => c.kind === "date");
+      const writeIdx = res.calls.findIndex((c) => c.kind === "psql_write");
+      assert.ok(dateIdx !== -1 && dateIdx < writeIdx, "apply.start must be recorded before write call");
+      assert.equal(readFileSync(join(setDir, "apply.start"), "utf8").trim(), FAKE_UTC_NOW);
+
       for (const c of res.calls.filter((x) => x.kind === "psql_read")) {
         assert.equal(c.readOnly, true, `non-write read lacked read-only: ${c.sql}`);
       }
 
       assert.equal(readFileSync(join(setDir, "apply.exit"), "utf8").trim(), "0");
       assert.match(readFileSync(join(setDir, "apply.log"), "utf8"), /NOTIFY/);
+      assertPassCheck(res, "schema cache");
+      assertPassCheck(res, "rpc routing");
       assertPassCheck(res, "claim call");
       assertNoSecret(res, setDir);
     } finally {
@@ -1187,23 +1483,27 @@ describe("D. apply", () => {
     }
   });
 
-  test("REHEARSAL=1 allows missing catalog-after.expected and writes catalog-after.txt", () => {
+  test("REHEARSAL=1 allows missing catalog-after.expected, inspects first, skips schema cache, writes catalog-after.txt", () => {
     const sb = createSandbox({
       state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
         writeUpdatesCatalog: true,
         catalogAfterWrite: AFTER_ROWS,
         volatilityRows: DEFAULT_VOLATILITY_AFTER,
       },
     });
     try {
-      const setDir = sb.makeSetDir({ includeExpected: false });
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
       const res = sb.run(["apply"], {
         SET_DIR: setDir,
         DB_CONTAINER: REHEARSAL_CONTAINER,
         REHEARSAL: "1",
       });
       assert.equal(res.status, 0, res.combined);
+      assertInspectBeforeExec(res.calls, REHEARSAL_CONTAINER);
       assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
+      assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 0);
+      assertSkipCheck(res, "schema cache");
       assert.equal(existsSync(join(setDir, "catalog-after.txt")), true);
     } finally {
       sb.cleanup();
@@ -1219,12 +1519,11 @@ describe("D. apply", () => {
       },
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
       assert.notEqual(res.status, 0, "must exit nonzero after failed write");
       assert.equal(readFileSync(join(setDir, "apply.exit"), "utf8").trim(), "3");
       assert.match(readFileSync(join(setDir, "apply.log"), "utf8"), /55P03/);
-      // Verify still ran after the failed write.
       assert.match(res.combined, /^(PASS|FAIL)\s+volatility\b/m);
       assert.match(res.combined, /^(PASS|FAIL)\s+definitions\b/m);
     } finally {
@@ -1243,7 +1542,7 @@ describe("D. apply", () => {
       },
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
       assert.notEqual(res.status, 0, "step must exit nonzero when write exited nonzero");
       assert.equal(readFileSync(join(setDir, "apply.exit"), "utf8").trim(), "255");
@@ -1269,17 +1568,31 @@ describe("E. verify", () => {
     });
   }
 
-  test("passes on expected after-state with rolled-back claim call", () => {
+  test("passes on expected after-state with rpc routing, schema cache, and rolled-back claim call", () => {
     const sb = afterSandbox();
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 0, res.combined);
-      for (const name of ["volatility", "identity", "definitions", "settings", "functions gateway", "rest gateway", "claim call", "refusal log"]) {
+      for (const name of [
+        "volatility",
+        "identity",
+        "definitions",
+        "settings",
+        "functions gateway",
+        "rest gateway",
+        "rpc routing",
+        "schema cache",
+        "claim call",
+        "refusal log",
+      ]) {
         assertPassCheck(res, name);
       }
       assertReadOnlyScope(res.calls, { allowClaim: true });
       assert.equal(res.calls.filter((c) => c.kind === "psql_claim").length, 1);
+      const restLogs = res.calls.filter((c) => c.kind === "rest_logs");
+      assert.equal(restLogs.length, 1);
+      assert.equal(restLogs[0].since, FAKE_UTC_NOW);
       assertNoSecret(res, setDir);
     } finally {
       sb.cleanup();
@@ -1295,7 +1608,7 @@ describe("E. verify", () => {
       ],
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "volatility");
@@ -1309,7 +1622,7 @@ describe("E. verify", () => {
     rows[0] = rows[0].replace(BASE_ACL, `${BASE_ACL},anon=X/supabase_admin`);
     const sb = afterSandbox({ currentCatalogRows: rows });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "identity");
@@ -1323,7 +1636,7 @@ describe("E. verify", () => {
     rows[0] = rows[0].replace("|t|supabase_admin|", "|t|postgres|");
     const sb = afterSandbox({ currentCatalogRows: rows });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "identity");
@@ -1337,7 +1650,7 @@ describe("E. verify", () => {
     rows[0] = rows[0].replace(AFTER_MD5.claim_post_processing, "99999999999999999999999999999999");
     const sb = afterSandbox({ currentCatalogRows: rows });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "definitions");
@@ -1354,7 +1667,7 @@ describe("E. verify", () => {
       ],
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "settings");
@@ -1366,7 +1679,7 @@ describe("E. verify", () => {
   test("fails functions gateway when status is not 200", () => {
     const sb = afterSandbox({ functionsGatewayStatus: 500 });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "functions gateway");
@@ -1378,7 +1691,7 @@ describe("E. verify", () => {
   test("fails rest gateway when status is not 200", () => {
     const sb = afterSandbox({ restGatewayStatus: 503 });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "rest gateway");
@@ -1387,10 +1700,76 @@ describe("E. verify", () => {
     }
   });
 
+  test("fails rpc routing when probe returns 404 PGRST202", () => {
+    const sb = afterSandbox({
+      rpcClaimCode: 404,
+      rpcClaimBody: { code: "PGRST202", message: "could not find function" },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "rpc routing");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails schema cache when apply.start is missing in production mode", () => {
+    const sb = afterSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: false });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "schema cache");
+      assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  // Contract note: "up to 10 times, sleep 3 apart" allows either 9 sleeps
+  // (between attempts 1..10) or 10 sleeps (after each failed attempt).
+  test("passes schema cache when Schema cache loaded appears on attempt 3", () => {
+    const sb = afterSandbox({
+      restLogSequence: [
+        "INFO: waiting\n",
+        "INFO: reloading\n",
+        "INFO: Schema cache loaded\n",
+      ],
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "schema cache");
+      assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 3);
+      const sleeps = res.calls.filter((c) => c.kind === "sleep");
+      assert.ok(sleeps.length >= 2 && sleeps.length <= 3, `unexpected sleep count: ${sleeps.length}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("fails schema cache after 10 attempts without Schema cache loaded", () => {
+    const sb = afterSandbox({ restLogs: "INFO: still no reload line\n" });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "schema cache");
+      assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 10);
+      const sleeps = res.calls.filter((c) => c.kind === "sleep");
+      assert.ok(sleeps.length >= 9 && sleeps.length <= 10, `unexpected sleep count: ${sleeps.length}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
   test("fails claim call when answer is not refused/not_found", () => {
     const sb = afterSandbox({ claimOutput: '{"status":"claimed","reason":"ok"}' });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "claim call");
@@ -1404,7 +1783,7 @@ describe("E. verify", () => {
   test("fails refusal log when a new refusal reason appears in the last 30 minutes", () => {
     const sb = afterSandbox({ refusalLog: { before: {}, after: { unexpected_lock_refusal: 2 } } });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
       const res = sb.run(["verify"], { SET_DIR: setDir });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "refusal log");
@@ -1413,21 +1792,27 @@ describe("E. verify", () => {
     }
   });
 
-  test("REHEARSAL=1 without expected file passes when 5 hashes changed and 3 advisory rows equal baseline", () => {
+  test("REHEARSAL=1 inspects first, skips schema cache, ignores OIDs, and saves catalog-after.txt", () => {
     const renumbered = AFTER_ROWS.map((row, idx) => {
       const parts = row.split("|");
       parts[1] = String(2000000 + idx);
       return parts.join("|");
     });
-    const sb = afterSandbox({ currentCatalogRows: renumbered });
+    const sb = afterSandbox({
+      inspectOutput: VALID_REHEARSAL_INSPECT,
+      currentCatalogRows: renumbered,
+    });
     try {
-      const setDir = sb.makeSetDir({ includeExpected: false });
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeApplyStart: false });
       const res = sb.run(["verify"], {
         SET_DIR: setDir,
         DB_CONTAINER: REHEARSAL_CONTAINER,
         REHEARSAL: "1",
       });
       assert.equal(res.status, 0, res.combined);
+      assertInspectBeforeExec(res.calls, REHEARSAL_CONTAINER);
+      assertSkipCheck(res, "schema cache");
+      assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 0);
       assertPassCheck(res, "identity");
       assertPassCheck(res, "definitions");
       const saved = readFileSync(join(setDir, "catalog-after.txt"), "utf8").trim().split("\n");
@@ -1442,7 +1827,7 @@ describe("E. verify", () => {
 // F. watch <minutes>
 // ===========================================================================
 describe("F. watch", () => {
-  test("passes with tick in both windows, no lock errors, and read-only DB scope", () => {
+  test("passes with tick in both windows, no lock or schema cache errors, and read-only DB scope", () => {
     const sb = createSandbox({
       state: {
         logsBefore: "[background-jobs-worker] tick ok\n",
@@ -1454,6 +1839,7 @@ describe("F. watch", () => {
       assert.equal(res.status, 0, res.combined);
       assertPassCheck(res, "heartbeat");
       assertPassCheck(res, "lock errors");
+      assertPassCheck(res, "schema cache errors");
       assertPassCheck(res, "refusal log");
       assertReadOnlyScope(res.calls, { allowClaim: false });
       const logCalls = res.calls.filter((c) => c.kind === "compose_logs");
@@ -1480,37 +1866,41 @@ describe("F. watch", () => {
     }
   });
 
-  test("fails lock errors when after-window contains 55P03", () => {
-    const sb = createSandbox({
-      state: {
-        logsBefore: "[background-jobs-worker] tick ok\n",
-        logsAfter: "[background-jobs-worker] tick ok\nERROR 55P03 lock_not_available\n",
-      },
+  for (const code of ["55P03", "40001"]) {
+    test(`fails lock errors when after-window contains ${code}`, () => {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\nERROR ${code} lock failure\n`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "lock errors");
+      } finally {
+        sb.cleanup();
+      }
     });
-    try {
-      const res = sb.run(["watch", "30"]);
-      assert.equal(res.status, 1, res.combined);
-      assertFailCheck(res, "lock errors");
-    } finally {
-      sb.cleanup();
-    }
-  });
+  }
 
-  test("fails lock errors when after-window contains 40001", () => {
-    const sb = createSandbox({
-      state: {
-        logsBefore: "[background-jobs-worker] tick ok\n",
-        logsAfter: "[background-jobs-worker] tick ok\nERROR 40001 serialization_failure\n",
-      },
+  for (const code of ["PGRST202", "PGRST204", "PGRST205"]) {
+    test(`fails schema cache errors when after-window contains ${code}`, () => {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\nERROR ${code} schema cache miss\n`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "schema cache errors");
+      } finally {
+        sb.cleanup();
+      }
     });
-    try {
-      const res = sb.run(["watch", "30"]);
-      assert.equal(res.status, 1, res.combined);
-      assertFailCheck(res, "lock errors");
-    } finally {
-      sb.cleanup();
-    }
-  });
+  }
 
   test("fails refusal log on a new reason", () => {
     const sb = createSandbox({
@@ -1532,28 +1922,138 @@ describe("F. watch", () => {
 // G. rollback-rehearsal
 // ===========================================================================
 describe("G. rollback-rehearsal", () => {
-  test("replays functions-before.sql once and passes restored on baseline", () => {
+  function assertExit2NoWrite(res) {
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}:\n${res.combined}`);
+    assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0, "must make no write call");
+  }
+
+  test("exits 2 with no write call when receipt.txt is missing", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeCatalogAfter: true });
+      rmSync(join(setDir, "receipt.txt"));
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("exits 2 with no write call when a receipted file differs", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeCatalogAfter: true });
+      const fnFile = join(setDir, "functions-before.sql");
+      writeFileSync(fnFile, `${readFileSync(fnFile, "utf8")}\n-- tampered\n`, { mode: 0o600 });
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("exits 2 with no write call when catalog-after.expected is missing in production mode", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: PROD_CONTAINER,
+          APPROVED_ROLLBACK: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("exits 2 with no write call when catalog-after.txt is missing in rehearsal mode", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: false });
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("exits 2 with no write call when catalog does not match applied state in production mode", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: BASELINE_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: PROD_CONTAINER,
+          APPROVED_ROLLBACK: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("exits 2 with no write call when catalog does not match catalog-after.txt in rehearsal mode", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: BASELINE_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      assertExit2NoWrite(
+        sb.run(["rollback-rehearsal"], {
+          SET_DIR: setDir,
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        }),
+      );
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("replays functions-before.sql once with lock_timeout=3s and passes restored on baseline", () => {
     const sb = createSandbox({
       state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
         currentCatalogRows: AFTER_ROWS,
         writeUpdatesCatalog: true,
         catalogAfterWrite: BASELINE_ROWS,
       },
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
       const res = sb.run(["rollback-rehearsal"], {
         SET_DIR: setDir,
         DB_CONTAINER: REHEARSAL_CONTAINER,
         REHEARSAL: "1",
       });
       assert.equal(res.status, 0, res.combined);
+      assertInspectBeforeExec(res.calls, REHEARSAL_CONTAINER);
       const writes = res.calls.filter((c) => c.kind === "psql_write");
       assert.equal(writes.length, 1);
       const w = writes[0];
       assert.equal(w.user, "supabase_admin");
+      assert.equal(w.db, "postgres");
+      assert.equal(w.hasX, true);
       assert.equal(w.singleTx, true);
       assert.equal(w.onErrorStop, true);
+      assert.ok(w.pgOptions.includes("lock_timeout=3s"), `missing lock_timeout=3s: ${w.pgOptions}`);
+      assert.ok(w.pgOptions.includes("statement_timeout=60000"), `missing statement_timeout=60000: ${w.pgOptions}`);
       assert.equal(readFileSync(w.stdinFile, "utf8"), VALID_FUNCTIONS_BEFORE);
       assertPassCheck(res, "restored");
       assertNoSecret(res, setDir);
@@ -1562,15 +2062,40 @@ describe("G. rollback-rehearsal", () => {
     }
   });
 
+  test("runs restored comparison even when rollback replay exits nonzero", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeExit: 3,
+        writeStderr: "ERROR: 55P03 lock_not_available\n",
+        writeUpdatesCatalog: false,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.notEqual(res.status, 0, "must exit nonzero when replay failed");
+      assertFailCheck(res, "restored");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
   test("fails restored when catalog does not match baseline after replay", () => {
     const sb = createSandbox({
       state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
         currentCatalogRows: AFTER_ROWS,
         writeUpdatesCatalog: false,
       },
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
       const res = sb.run(["rollback-rehearsal"], {
         SET_DIR: setDir,
         DB_CONTAINER: REHEARSAL_CONTAINER,
@@ -1586,7 +2111,10 @@ describe("G. rollback-rehearsal", () => {
   test("fails restored when settings differ after replay", () => {
     const sb = createSandbox({
       state: {
-        currentCatalogRows: BASELINE_ROWS,
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
         settingsRows: [
           `post_quota_rollout|{"mode": "publish_date", "public_guard": false}`,
           `tiktok_daily_post_cap|{"limit": 10, "enabled": false}`,
@@ -1594,7 +2122,7 @@ describe("G. rollback-rehearsal", () => {
       },
     });
     try {
-      const setDir = sb.makeSetDir();
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
       const res = sb.run(["rollback-rehearsal"], {
         SET_DIR: setDir,
         DB_CONTAINER: REHEARSAL_CONTAINER,
@@ -1612,18 +2140,23 @@ describe("G. rollback-rehearsal", () => {
 // H. Secrets and scope (cross-step audit)
 // ===========================================================================
 describe("H. secrets and scope", () => {
-  test("publishable key never leaks across read/write steps and read steps stay read-only", () => {
+  test("publishable key never leaks across read steps and read steps stay read-only", () => {
     const steps = [
-      { args: ["preflight"], env: {}, allowClaim: false, needSet: false },
-      { args: ["backup"], env: {}, allowClaim: false, needSet: false },
-      { args: ["verify"], env: {}, allowClaim: true, needSet: true, state: { currentCatalogRows: AFTER_ROWS, volatilityRows: DEFAULT_VOLATILITY_AFTER } },
-      { args: ["watch", "30"], env: {}, allowClaim: false, needSet: false },
+      { args: ["preflight"], allowClaim: false, needSet: false },
+      { args: ["backup"], allowClaim: false, needSet: false },
+      {
+        args: ["verify"],
+        allowClaim: true,
+        needSet: true,
+        state: { currentCatalogRows: AFTER_ROWS, volatilityRows: DEFAULT_VOLATILITY_AFTER },
+      },
+      { args: ["watch", "30"], allowClaim: false, needSet: false },
     ];
     for (const s of steps) {
       const sb = createSandbox({ state: s.state ?? {} });
       try {
-        const setDir = s.needSet ? sb.makeSetDir() : undefined;
-        const env = setDir ? { ...s.env, SET_DIR: setDir } : s.env;
+        const setDir = s.needSet ? sb.buildVerifiedSet({ includeApplyStart: true }) : undefined;
+        const env = setDir ? { SET_DIR: setDir } : {};
         const res = sb.run(s.args, env);
         assert.equal(res.status, 0, `${s.args.join(" ")} failed:\n${res.combined}`);
         assertNoSecret(res, setDir);
