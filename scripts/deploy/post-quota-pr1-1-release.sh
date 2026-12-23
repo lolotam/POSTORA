@@ -182,13 +182,24 @@ print_function_log_counts() {
     local after_text="$1" before_text="$2" pattern
     printf 'function logs: '
     for pattern in "${LOG_PATTERNS[@]}"; do
-        printf '%s=%s ' "$pattern" "$(count_lines_matching "$after_text" "$pattern")"
+        printf '%s=%s ' "$pattern" "$(survey_count "$after_text" "$pattern")"
     done
     printf 'in the window; '
     for pattern in "${LOG_PATTERNS[@]}"; do
-        printf '%s=%s ' "$pattern" "$(count_lines_matching "$before_text" "$pattern")"
+        printf '%s=%s ' "$pattern" "$(survey_count "$before_text" "$pattern")"
     done
     printf 'in the window before\n'
+}
+
+# The survey counts the two codes with the rule of the two verdicts. It counts
+# the other four patterns as plain substrings, because PGRST20 is the start of
+# three codes.
+survey_count() {
+    local text="$1" pattern="$2"
+    case "$pattern" in
+        40001|55P03) count_whole_token "$text" "$pattern" ;;
+        *) count_lines_matching "$text" "$pattern" ;;
+    esac
 }
 
 plural() {
@@ -209,6 +220,14 @@ row_hash() {
     short="$(short_row "$row")"
     IFS='|' read -r -a fields <<< "$short"
     printf '%s' "${fields[6]:-}"
+}
+
+# The columns of a row. A row of nine columns is the full row, a row of
+# eight is the short row.
+row_columns() {
+    local row="$1" bars
+    bars="${row//[^|]/}"
+    printf '%s' "$(( ${#bars} + 1 ))"
 }
 
 # The names of the rows in the order they stand.
@@ -253,17 +272,25 @@ holds_eight_rows() {
 # Counts a code only when the characters on both sides of it are not letters
 # or digits, so a code inside a longer number or a word is not counted.
 count_whole_token() {
-    local text="$1" token="$2" count=0 line rest head tail before_char after_char
+    local text="$1" token="$2" count=0 line rest head tail before_char after_char prev_char
     while IFS= read -r line; do
         rest="$line"
+        prev_char=""
         while [[ "$rest" == *"$token"* ]]; do
             head="${rest%%"$token"*}"
             tail="${rest#*"$token"}"
-            before_char="${head: -1}"
+            # The character in front of an occurrence is the last character of
+            # the occurrence before it, when the text in front is empty.
+            if [[ -n "$head" ]]; then
+                before_char="${head: -1}"
+            else
+                before_char="$prev_char"
+            fi
             after_char="${tail:0:1}"
             if [[ ! "$before_char" =~ [A-Za-z0-9] && ! "$after_char" =~ [A-Za-z0-9] ]]; then
                 count=$((count + 1))
             fi
+            prev_char="${token: -1}"
             rest="$tail"
         done
     done <<< "$text"
@@ -395,13 +422,23 @@ catalog_hashes_are_valid() {
 # baseline was never applied to.
 shows_applied_state() {
     local text="$1" name row_current row_baseline short_current short_baseline
-    local hash_current hash_baseline
+    local hash_current hash_baseline line columns
     if ! holds_eight_rows "$text"; then
         return 1
     fi
     if [[ "$(row_names "$text")" != "$(row_names "$BASELINE_ROWS")" ]]; then
         return 1
     fi
+    # Every row holds nine columns, or eight once the OID is dropped.
+    while IFS= read -r line; do
+        if [[ -z "$line" ]]; then
+            continue
+        fi
+        columns="$(row_columns "$line")"
+        if (( columns != 9 && columns != 8 )); then
+            return 1
+        fi
+    done <<< "$text"
     for name in "${REPLACED_FUNCTIONS[@]}"; do
         row_current="$(row_for "$text" "$name")" || return 1
         row_baseline="$(row_for "$BASELINE_ROWS" "$name")" || return 1
@@ -1017,7 +1054,7 @@ check_claim_call() {
 # count in the window before it. A reason that appears after and not before is
 # a new refusal.
 check_refusal_log() {
-    local minutes="$1" sql rows row reason after before without_before
+    local minutes="$1" sql rows row reason after before without_before bars
     sql="select coalesce(metadata->>'reason','') as reason, count(*) filter (where created_at >= now() - interval '$minutes minutes') as after, count(*) filter (where created_at < now() - interval '$minutes minutes') as before from public.system_logs where (source = 'claim_post_processing' or (source = 'process-post' and metadata->>'event' = 'claim_declined')) and created_at >= now() - interval '$((minutes * 2)) minutes' group by 1 order by 1"
     if ! rows="$(db_read "$sql")"; then
         fail "refusal log" "the refusal log read failed"
@@ -1038,7 +1075,12 @@ check_refusal_log() {
         fi
         after="${without_before##*|}"
         reason="${without_before%|*}"
-        if [[ ! "$after" =~ ^[0-9]+$ || ! "$before" =~ ^[0-9]+$ ]]; then
+        bars="${row//[^|]/}"
+        if (( ${#bars} < 2 )); then
+            fail "refusal log" "the row '$row' holds no reason column"
+            return
+        fi
+        if [[ ! "$after" =~ ^(0|[1-9][0-9]*)$ || ! "$before" =~ ^(0|[1-9][0-9]*)$ ]]; then
             fail "refusal log" "the row '$row' does not hold two whole counts"
             return
         fi
