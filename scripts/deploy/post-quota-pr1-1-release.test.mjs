@@ -3183,8 +3183,8 @@ describe("J. #770 guarded write of catalog-after.txt", () => {
   });
 });
 
-describe("K. #771 whole-token matching for watch verdicts (plain counts in survey)", () => {
-  test("media_id containing 40001 passes lock errors while survey counts 40001=1", () => {
+describe("K. #771 whole-token matching for watch verdicts and code survey counts", () => {
+  test("media_id containing 40001 passes lock errors and survey counts 40001=0", () => {
     const sb = createSandbox({
       state: {
         logsBefore: "[background-jobs-worker] tick ok\n",
@@ -3195,7 +3195,66 @@ describe("K. #771 whole-token matching for watch verdicts (plain counts in surve
       const res = sb.run(["watch", "30"]);
       assert.equal(res.status, 0, res.combined);
       assertPassCheck(res, "lock errors");
-      assert.match(res.combined, /function logs:.*40001=1/, `expected survey line with 40001=1 in:\n${res.combined}`);
+      assert.match(res.combined, /function logs:.*40001=0/, `expected survey line with 40001=0 in:\n${res.combined}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("adjacent codes 4000140001 and xPGRST202PGRST202 do not trigger verdicts or whole-token survey counts", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nPublished media_id=4000140001 ok\nxPGRST202PGRST202\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "lock errors");
+      assertPassCheck(res, "schema cache errors");
+      assert.match(res.combined, /function logs:.*40001=0/, `expected survey line with 40001=0 in:\n${res.combined}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("ERROR 40001 and start/end-of-line codes fail lock errors and count as 1 in survey", () => {
+    for (const [label, line, surveyToken] of [
+      ["ERROR 40001", "ERROR:  40001: canceling statement due to serialization failure", "40001=1"],
+      ["start of line 40001", "40001 happened", "40001=1"],
+      ["end of line 55P03", "failed with 55P03", "55P03=1"],
+    ]) {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\n${line}\n`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 1, `[${label}]:\n${res.combined}`);
+        assertFailCheck(res, "lock errors");
+        assert.match(res.combined, new RegExp(`function logs:.*${surveyToken}`), `expected ${surveyToken} in:\n${res.combined}`);
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+
+  test("survey keeps plain substring counts for PGRST20 and claim_", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nPGRST202\nxclaim_y\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "schema cache errors");
+      assert.match(res.combined, /function logs:.*PGRST20=1/, `expected PGRST20=1 in:\n${res.combined}`);
+      assert.match(res.combined, /function logs:.*claim_=1/, `expected claim_=1 in:\n${res.combined}`);
     } finally {
       sb.cleanup();
     }
@@ -3256,8 +3315,16 @@ describe("K. #771 whole-token matching for watch verdicts (plain counts in surve
 });
 
 describe("L. #772 malformed refusal-log rows fail closed", () => {
-  for (const badRow of ["bad|0|5|0\n", "bad|x|5|0\n"]) {
-    const label = badRow.trim();
+  const malformedRows = [
+    ["no vertical bar", "no_bar_here\n"],
+    ["two columns 0|0", "0|0\n"],
+    ["non-numeric after count", "not_found|abc|0\n"],
+    ["non-numeric before count", "not_found|0|xyz\n"],
+    ["leading zero in after count", "reason|08|0\n"],
+    ["leading zero in before count", "reason|0|08\n"],
+  ];
+
+  for (const [label, badRow] of malformedRows) {
     test(`verify fails refusal log without shell error on ${label}`, () => {
       const sb = createSandbox({
         state: {
@@ -3278,9 +3345,7 @@ describe("L. #772 malformed refusal-log rows fail closed", () => {
     });
 
     test(`watch fails refusal log without shell error on ${label}`, () => {
-      const sb = createSandbox({
-        state: { refusalLogRaw: badRow },
-      });
+      const sb = createSandbox({ state: { refusalLogRaw: badRow } });
       try {
         const res = sb.run(["watch", "30"]);
         assert.equal(res.status, 1, res.combined);
@@ -3291,6 +3356,149 @@ describe("L. #772 malformed refusal-log rows fail closed", () => {
       }
     });
   }
+
+  for (const [label, rawRow, expectPass, detailPattern] of [
+    ["bad|0|5|0 fails naming bad|0", "bad|0|5|0\n", false, /bad\|0/],
+    ["bad|x|0|5 passes", "bad|x|0|5\n", true, null],
+    ["not_found|3|2 passes", "not_found|3|2\n", true, null],
+    ["not_found|2|0 fails", "not_found|2|0\n", false, /not_found/],
+  ]) {
+    test(`verify refusal log: ${label}`, () => {
+      const sb = createSandbox({
+        state: {
+          currentCatalogRows: AFTER_ROWS,
+          volatilityRows: DEFAULT_VOLATILITY_AFTER,
+          refusalLogRaw: rawRow,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assertNoShellError(res);
+        if (expectPass) {
+          assert.equal(res.status, 0, res.combined);
+          assertPassCheck(res, "refusal log");
+        } else {
+          assert.equal(res.status, 1, res.combined);
+          assert.match(res.combined, new RegExp(`^FAIL\\s+refusal log:.*${detailPattern.source}`, "m"), res.combined);
+        }
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`watch refusal log: ${label}`, () => {
+      const sb = createSandbox({ state: { refusalLogRaw: rawRow } });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assertNoShellError(res);
+        if (expectPass) {
+          assert.equal(res.status, 0, res.combined);
+          assertPassCheck(res, "refusal log");
+        } else {
+          assert.equal(res.status, 1, res.combined);
+          assert.match(res.combined, new RegExp(`^FAIL\\s+refusal log:.*${detailPattern.source}`, "m"), res.combined);
+        }
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+});
+
+describe("N. PR #774 round 1 — tenth column in applied-state row", () => {
+  const tenColFullRows = AFTER_ROWS.map((row) =>
+    row.startsWith("claim_post_processing|") ? `${row}|extra` : row,
+  );
+  const tenColShortText = `${tenColFullRows.map(shortRow).join("\n")}\n`;
+
+  test("production apply refuses catalog-after.expected with a tenth column", () => {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ catalogExpected: tenColShortText });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("production verify fails definitions for catalog-after.expected with a tenth column", () => {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true, catalogExpected: tenColShortText });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("production rollback-rehearsal refuses catalog-after.expected with a tenth column", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: tenColFullRows } });
+    try {
+      const setDir = sb.buildVerifiedSet({ catalogExpected: tenColShortText });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: PROD_CONTAINER,
+        APPROVED_ROLLBACK: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("rehearsal rollback-rehearsal refuses catalog-after.txt with a tenth column", () => {
+    const sb = createSandbox({
+      state: { inspectOutput: VALID_REHEARSAL_INSPECT, currentCatalogRows: tenColFullRows },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true, catalogAfter: tenColShortText });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("rehearsal apply with post-write tenth column prints FAIL definitions and OUTCOME unexpected", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        writeExit: 0,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: tenColFullRows,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assertOutcome(res, "unexpected");
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 describe("M. #773 four small contract drifts", () => {
