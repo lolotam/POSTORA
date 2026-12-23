@@ -4158,3 +4158,507 @@ describe("S. #776 unwritable apply.exit and replay.exit", () => {
     }
   });
 });
+
+// ===========================================================================
+// T. Real shapes
+// ===========================================================================
+const REAL_MANIFEST_REL = "scripts/deploy/manifests/20261223235000_post_quota_lock_refusal_760.manifest";
+const REAL_MIGRATION_REL = "supabase/migrations/20261223235000_post_quota_lock_refusal_760.sql";
+const REAL_MANIFEST_BYTES = readFileSync(join(HERE, "manifests/20261223235000_post_quota_lock_refusal_760.manifest"));
+const REAL_MIGRATION_BYTES = readFileSync(join(HERE, "../../supabase/migrations/20261223235000_post_quota_lock_refusal_760.sql"));
+const REAL_MANIFEST_TEXT = REAL_MANIFEST_BYTES.toString("utf8");
+
+function parseRealManifestFunctions(text) {
+  const fns = [];
+  let oid = 2000100;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("FUNCTION=")) continue;
+    const [identity, action, beforeMd5, afterMd5, acl, volatility] = line.slice("FUNCTION=".length).split("|");
+    const name = identity.split(".")[1].split("(")[0];
+    fns.push({ name, identity, action, beforeMd5, afterMd5, acl, volatility, oid: String(oid++) });
+  }
+  return fns;
+}
+
+const REAL_FUNCTIONS = parseRealManifestFunctions(REAL_MANIFEST_TEXT);
+const REAL_BASELINE_ROWS = REAL_FUNCTIONS.map(
+  (f) => `${f.name}|${f.oid}|t|supabase_admin|public, pg_temp|${f.acl}|${f.volatility}|${f.beforeMd5}|1`,
+);
+const REAL_AFTER_ROWS = REAL_FUNCTIONS.map(
+  (f) => `${f.name}|${f.oid}|t|supabase_admin|public, pg_temp|${f.acl}|${f.volatility}|${f.afterMd5}|1`,
+);
+const REAL_VOLATILITY_BEFORE = [
+  ...REAL_FUNCTIONS.map((f) => `${f.name}|${f.volatility}`),
+  "post_quota_next_local_midnight|s",
+].sort();
+const REAL_DUMP_TOC = [
+  "; Archive created at 2026-12-23 12:00:00 UTC",
+  "100; 1255 2000101 FUNCTION public post_admit_retry_targets supabase_admin",
+  "101; 1255 2000107 FUNCTION public posts_admit_reservations supabase_admin",
+  "",
+].join("\n");
+
+function makePgGetFunctionDefSql(fns) {
+  return fns
+    .map((f) => {
+      if (f.name === "post_admit_retry_targets") {
+        return [
+          "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(p_post_id uuid, p_user_id uuid, p_account_ids uuid[])",
+          " RETURNS jsonb",
+          " LANGUAGE plpgsql",
+          " SECURITY DEFINER",
+          " SET search_path TO 'public', 'pg_temp'",
+          "AS $function$",
+          "BEGIN",
+          "  RETURN jsonb_build_object('status', 'accepted');",
+          "END;",
+          "$function$",
+          ";",
+        ].join("\n");
+      }
+      if (f.name === "posts_admit_reservations") {
+        return [
+          "CREATE OR REPLACE FUNCTION public.posts_admit_reservations()",
+          " RETURNS trigger",
+          " LANGUAGE plpgsql",
+          " SECURITY DEFINER",
+          " SET search_path TO 'public', 'pg_temp'",
+          "AS $function$",
+          "BEGIN",
+          "  RETURN NULL;",
+          "END;",
+          "$function$",
+          ";",
+        ].join("\n");
+      }
+      return [
+        `CREATE OR REPLACE FUNCTION ${f.identity}`,
+        " RETURNS void",
+        " LANGUAGE plpgsql",
+        " SECURITY DEFINER",
+        " SET search_path TO 'public', 'pg_temp'",
+        "AS $function$",
+        "BEGIN",
+        "  NULL;",
+        "END;",
+        "$function$",
+        ";",
+      ].join("\n");
+    })
+    .join("\n\n") + "\n";
+}
+
+const REAL_FUNCTIONS_BEFORE = makePgGetFunctionDefSql(
+  REAL_FUNCTIONS.filter((f) => f.action === "change"),
+);
+
+function buildRealManifestWithMigrationHash(migrationBytes) {
+  return Buffer.from(
+    REAL_MANIFEST_TEXT.replace(
+      /^MIGRATION_SHA256=[0-9a-f]{64}$/m,
+      `MIGRATION_SHA256=${sha256(migrationBytes)}`,
+    ),
+    "utf8",
+  );
+}
+
+function buildMultilineRetryMigration({ extraArgLine = "" } = {}) {
+  const args = [
+    "  p_post_id     uuid,",
+    "  p_user_id     uuid,",
+    extraArgLine ? "  p_account_ids uuid[]," : "  p_account_ids uuid[]",
+    ...(extraArgLine ? [extraArgLine] : []),
+  ].join("\n");
+  return Buffer.from(
+    [
+      "SET lock_timeout = '3s';",
+      "",
+      "CREATE OR REPLACE FUNCTION public.posts_admit_reservations()",
+      "RETURNS trigger",
+      "LANGUAGE plpgsql",
+      "VOLATILE",
+      "SECURITY DEFINER",
+      "SET search_path = public, pg_temp",
+      "AS $$",
+      "BEGIN",
+      "  RETURN NULL;",
+      "END;",
+      "$$;",
+      "",
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      args,
+      ")",
+      "RETURNS jsonb",
+      "LANGUAGE plpgsql",
+      "VOLATILE",
+      "SECURITY DEFINER",
+      "SET search_path = public, pg_temp",
+      "AS $$",
+      "BEGIN",
+      "  RETURN jsonb_build_object('status', 'accepted');",
+      "END;",
+      "$$;",
+      "",
+      "NOTIFY pgrst, 'reload schema';",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+function writeRealBackupSet(sb, {
+  functionsBefore,
+  manifestBytes = REAL_MANIFEST_BYTES,
+  migrationBytes = REAL_MIGRATION_BYTES,
+  baselineRows = REAL_BASELINE_ROWS,
+  afterRows = REAL_AFTER_ROWS,
+  toc = REAL_DUMP_TOC,
+} = {}) {
+  const setDir = join(sb.backupDir, "fwd-20261223T142000Z");
+  mkdirSync(setDir, { recursive: true, mode: 0o700 });
+  const files = {
+    "migration.sql": migrationBytes,
+    "manifest.txt": manifestBytes,
+    "db.dump": VALID_DUMP_BYTES,
+    "db.dump.toc": Buffer.from(toc, "utf8"),
+    "functions-before.sql": Buffer.from(functionsBefore, "utf8"),
+    "catalog-before.txt": Buffer.from(`${baselineRows.join("\n")}\n`, "utf8"),
+    "catalog-after.expected": Buffer.from(`${afterRows.map(shortRow).join("\n")}\n`, "utf8"),
+  };
+  for (const [name, buf] of Object.entries(files)) {
+    writeFileSync(join(setDir, name), buf, { mode: 0o600 });
+  }
+  const receipted = [
+    "migration.sql",
+    "manifest.txt",
+    "db.dump",
+    "db.dump.toc",
+    "functions-before.sql",
+    "catalog-before.txt",
+  ];
+  const receiptLines = [
+    "# postora forward-migration backup receipt",
+    `# set ${setDir}`,
+    ...receipted.map((name) => {
+      const buf = files[name];
+      return `${join(setDir, name)} ${buf.length} ${sha256(buf)}`;
+    }),
+  ];
+  writeFileSync(join(setDir, "receipt.txt"), `${receiptLines.join("\n")}\n`, { mode: 0o600 });
+  return setDir;
+}
+
+describe("T. Real shapes", () => {
+  test("T1: real manifest is accepted by preflight and catalog read asks for eight names in manifest order", () => {
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.doesNotMatch(res.combined, /^REFUSED\s+manifest/m, res.combined);
+      assertPassCheck(res, "manifest");
+      const catalogCall = res.calls.find((c) => c.kind === "psql_read" && c.queryKind === "catalog");
+      assert.ok(catalogCall, `expected catalog read call:\n${res.combined}`);
+      const inMatch = /p\.proname\s+in\s*\(([^)]+)\)/i.exec(catalogCall.sql);
+      assert.ok(inMatch, `expected p.proname in (...) in catalog SQL: ${catalogCall.sql}`);
+      const names = inMatch[1].split(",").map((s) => s.trim().replace(/^'|'$/g, ""));
+      assert.equal(names.length, 8);
+      assert.deepEqual(names, REAL_FUNCTIONS.map((f) => f.name));
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T2: real migration passes statements of preflight against the real manifest", () => {
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T3: pg_get_functiondef-shaped functions-before.sql passes backup definitions and apply preconditions", () => {
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: REAL_AFTER_ROWS,
+      },
+    });
+    try {
+      const backupRes = sb.run(["backup"]);
+      assert.equal(backupRes.status, 0, backupRes.combined);
+      assertPassCheck(backupRes, "definitions");
+      const entries = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(entries.length, 1, `expected one backup dir, got ${entries}`);
+      const setDir = join(sb.backupDir, entries[0]);
+      writeFileSync(
+        join(setDir, "catalog-after.expected"),
+        `${REAL_AFTER_ROWS.map(shortRow).join("\n")}\n`,
+        { mode: 0o600 },
+      );
+      sb.resetCalls();
+      const applyRes = sb.run(["apply"], { SET_DIR: setDir });
+      assert.doesNotMatch(applyRes.combined, /^REFUSED\s+preconditions/m, applyRes.combined);
+      assert.equal(applyRes.status, 0, applyRes.combined);
+      assert.equal(applyRes.calls.filter((c) => c.kind === "psql_write").length, 1);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T4: functions-before.sql missing one argument is refused by apply with exit 2, no write, function name and both counts", () => {
+    const brokenBefore = REAL_FUNCTIONS_BEFORE.replace(
+      "public.post_admit_retry_targets(p_post_id uuid, p_user_id uuid, p_account_ids uuid[])",
+      "public.post_admit_retry_targets(p_post_id uuid, p_user_id uuid)",
+    );
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: brokenBefore,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const setDir = writeRealBackupSet(sb, { functionsBefore: brokenBefore });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 2, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      assert.match(res.combined, /post_admit_retry_targets/, res.combined);
+      assert.match(res.combined, /\b2\b/, res.combined);
+      assert.match(res.combined, /\b3\b/, res.combined);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T5: migration with a multi-line header passes statements", () => {
+    const migrationBytes = buildMultilineRetryMigration();
+    const manifestBytes = buildRealManifestWithMigrationHash(migrationBytes);
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes,
+      migrationBytes,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T6: multi-line header with an extra argument fails statements in preflight with exit 1, function name and both counts", () => {
+    const migrationBytes = buildMultilineRetryMigration({ extraArgLine: "  p_extra       text" });
+    const manifestBytes = buildRealManifestWithMigrationHash(migrationBytes);
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes,
+      migrationBytes,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+      assert.match(res.combined, /post_admit_retry_targets/, res.combined);
+      assert.match(res.combined, /\b4\b/, res.combined);
+      assert.match(res.combined, /\b3\b/, res.combined);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T7: identities with timestamp with time zone, uuid[], and no argument are accepted in manifest and header", () => {
+    const fns = [
+      {
+        name: "fn_ts",
+        identity: "public.fn_ts(timestamp with time zone)",
+        action: "change",
+        oid: "3000101",
+        beforeMd5: "11111111111111111111111111111111",
+        afterMd5: "22222222222222222222222222222222",
+        acl: BASE_ACL,
+        volatility: "v",
+      },
+      {
+        name: "fn_arr",
+        identity: "public.fn_arr(uuid[])",
+        action: "change",
+        oid: "3000102",
+        beforeMd5: "33333333333333333333333333333333",
+        afterMd5: "44444444444444444444444444444444",
+        acl: BASE_ACL,
+        volatility: "v",
+      },
+      {
+        name: "fn_empty",
+        identity: "public.fn_empty()",
+        action: "change",
+        oid: "3000103",
+        beforeMd5: "55555555555555555555555555555555",
+        afterMd5: "66666666666666666666666666666666",
+        acl: BASE_ACL,
+        volatility: "s",
+      },
+    ];
+    const migrationBytes = Buffer.from(
+      buildMigrationSql({
+        statements: fns.map((f) => ({ identity: f.identity, body: "  RETURN;" })),
+      }),
+      "utf8",
+    );
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes), functions: fns }),
+      "utf8",
+    );
+    const rows = fns.map(
+      (f) => `${f.name}|${f.oid}|t|supabase_admin|public, pg_temp|${f.acl}|${f.volatility}|${f.beforeMd5}|1`,
+    );
+    const volRows = [
+      ...fns.map((f) => `${f.name}|${f.volatility}`),
+      "post_quota_next_local_midnight|s",
+    ].sort();
+    const sb = createSandbox({
+      manifestBytes,
+      migrationBytes,
+      state: {
+        currentCatalogRows: rows,
+        volatilityRows: volRows,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "manifest");
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T8: still refuses non-change function, one statement too many, and semicolon in manifest value", () => {
+    // 1. CREATE OR REPLACE FUNCTION for a keep function instead of a change line
+    const keepMigration = Buffer.from(
+      buildMigrationSql({
+        statements: [
+          { identity: "public.claim_post_processing(uuid, timestamp with time zone, boolean, timestamp with time zone)", body: "  RETURN;" },
+          { identity: "public.post_quota_status()", body: "  RETURN;" },
+        ],
+      }),
+      "utf8",
+    );
+    const keepManifest = Buffer.from(buildManifestText({ migrationSha256: sha256(keepMigration) }), "utf8");
+    const sbKeep = createSandbox({ manifestBytes: keepManifest, migrationBytes: keepMigration });
+    try {
+      const res = sbKeep.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+    } finally {
+      sbKeep.cleanup();
+    }
+
+    // 2. One statement too many
+    const extraMigration = Buffer.from(
+      buildMigrationSql({
+        statements: [
+          ...CHANGE_FUNCTIONS.map((f) => ({ identity: f.identity, body: "  RETURN;" })),
+          { identity: "public.post_quota_status()", body: "  RETURN;" },
+        ],
+      }),
+      "utf8",
+    );
+    const extraManifest = Buffer.from(buildManifestText({ migrationSha256: sha256(extraMigration) }), "utf8");
+    const sbExtra = createSandbox({ manifestBytes: extraManifest, migrationBytes: extraMigration });
+    try {
+      const res = sbExtra.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+    } finally {
+      sbExtra.cleanup();
+    }
+
+    // 3. Semicolon in manifest value
+    const semiManifest = Buffer.from(buildManifestText({ searchPath: "public; pg_temp" }), "utf8");
+    const sbSemi = createSandbox({ manifestBytes: semiManifest });
+    try {
+      const res = sbSemi.run(["preflight"]);
+      assertRefused(res, /manifest/);
+    } finally {
+      sbSemi.cleanup();
+    }
+  });
+
+  test("T9: rollback artifact for the three keep functions instead of the two change functions is refused", () => {
+    const keepDefs = makePgGetFunctionDefSql(
+      REAL_FUNCTIONS.filter((f) => f.action === "keep").slice(0, 3),
+    );
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: keepDefs,
+        pgRestoreToc: REAL_DUMP_TOC,
+      },
+    });
+    try {
+      const setDir = writeRealBackupSet(sb, { functionsBefore: keepDefs });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 2, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      assert.match(res.combined, /^REFUSED\s+preconditions:.*functions-before\.sql/m, res.combined);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
