@@ -182,13 +182,24 @@ print_function_log_counts() {
     local after_text="$1" before_text="$2" pattern
     printf 'function logs: '
     for pattern in "${LOG_PATTERNS[@]}"; do
-        printf '%s=%s ' "$pattern" "$(count_lines_matching "$after_text" "$pattern")"
+        printf '%s=%s ' "$pattern" "$(survey_count "$after_text" "$pattern")"
     done
     printf 'in the window; '
     for pattern in "${LOG_PATTERNS[@]}"; do
-        printf '%s=%s ' "$pattern" "$(count_lines_matching "$before_text" "$pattern")"
+        printf '%s=%s ' "$pattern" "$(survey_count "$before_text" "$pattern")"
     done
     printf 'in the window before\n'
+}
+
+# The survey counts the two codes with the rule of the two verdicts. It counts
+# the other four patterns as plain substrings, because PGRST20 is the start of
+# three codes.
+survey_count() {
+    local text="$1" pattern="$2"
+    case "$pattern" in
+        40001|55P03) count_whole_token "$text" "$pattern" ;;
+        *) count_lines_matching "$text" "$pattern" ;;
+    esac
 }
 
 plural() {
@@ -211,6 +222,41 @@ row_hash() {
     printf '%s' "${fields[6]:-}"
 }
 
+# The columns of a row. A row of nine columns is the full row, a row of
+# eight is the short row.
+row_columns() {
+    local row="$1" bars
+    bars="${row//[^|]/}"
+    printf '%s' "$(( ${#bars} + 1 ))"
+}
+
+# The names of the rows in the order they stand.
+row_names() {
+    local rows="$1" line out="" name
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then
+            name="${line%%|*}"
+            out+="$name"$'\n'
+        fi
+    done <<< "$rows"
+    printf '%s' "${out%$'\n'}"
+}
+
+# The catalog the step read is saved. A file that cannot be written and a
+# SET_DIR that is not a directory give the same answer, and no error of the
+# shell reaches the output.
+write_catalog_after() {
+    local rows="$1" path="$SET_DIR/catalog-after.txt"
+    if [[ ! -d "$SET_DIR" ]]; then
+        return 1
+    fi
+    if [[ -e "$path" && ! -w "$path" ]]; then
+        return 1
+    fi
+    { printf '%s\n' "$rows" > "$path"; } 2>/dev/null || return 1
+    return 0
+}
+
 # A catalog read and a catalog file hold exactly eight non-empty rows. Two
 # empty answers are never a match.
 holds_eight_rows() {
@@ -221,6 +267,34 @@ holds_eight_rows() {
         fi
     done <<< "$text"
     (( count == 8 ))
+}
+
+# Counts a code only when the characters on both sides of it are not letters
+# or digits, so a code inside a longer number or a word is not counted.
+count_whole_token() {
+    local text="$1" token="$2" count=0 line rest head tail before_char after_char prev_char
+    while IFS= read -r line; do
+        rest="$line"
+        prev_char=""
+        while [[ "$rest" == *"$token"* ]]; do
+            head="${rest%%"$token"*}"
+            tail="${rest#*"$token"}"
+            # The character in front of an occurrence is the last character of
+            # the occurrence before it, when the text in front is empty.
+            if [[ -n "$head" ]]; then
+                before_char="${head: -1}"
+            else
+                before_char="$prev_char"
+            fi
+            after_char="${tail:0:1}"
+            if [[ ! "$before_char" =~ [A-Za-z0-9] && ! "$after_char" =~ [A-Za-z0-9] ]]; then
+                count=$((count + 1))
+            fi
+            prev_char="${token: -1}"
+            rest="$tail"
+        done
+    done <<< "$text"
+    printf '%s' "$count"
 }
 
 count_nonempty_lines() {
@@ -340,24 +414,54 @@ catalog_hashes_are_valid() {
     return 0
 }
 
-# The catalog shows an applied state: eight non-empty rows, the five replaced
-# functions with a definition hash that differs from the baseline, and the three
-# advisory functions equal to the baseline. A catalog that shows the baseline
-# was never applied to.
+# The catalog shows an applied state: eight non-empty rows sorted by name, the
+# five replaced functions with the security definer, the owner, the search path
+# and the ACL of the baseline, the definition count 1 and the volatility v, a
+# definition hash of 32 hexadecimal digits that differs from the baseline, and
+# the three advisory functions equal to the baseline. A catalog that shows the
+# baseline was never applied to.
 shows_applied_state() {
-    local text="$1" name row_current row_baseline hash_current hash_baseline
+    local text="$1" name row_current row_baseline short_current short_baseline
+    local hash_current hash_baseline line columns
     if ! holds_eight_rows "$text"; then
         return 1
     fi
+    if [[ "$(row_names "$text")" != "$(row_names "$BASELINE_ROWS")" ]]; then
+        return 1
+    fi
+    # Every row holds nine columns, or eight once the OID is dropped.
+    while IFS= read -r line; do
+        if [[ -z "$line" ]]; then
+            continue
+        fi
+        columns="$(row_columns "$line")"
+        if (( columns != 9 && columns != 8 )); then
+            return 1
+        fi
+    done <<< "$text"
     for name in "${REPLACED_FUNCTIONS[@]}"; do
         row_current="$(row_for "$text" "$name")" || return 1
         row_baseline="$(row_for "$BASELINE_ROWS" "$name")" || return 1
+        short_current="$(short_row "$row_current")"
+        short_baseline="$(short_row "$row_baseline")"
         hash_current="$(row_hash "$row_current")"
         hash_baseline="$(row_hash "$row_baseline")"
         if [[ ! "$hash_current" =~ ^[0-9a-f]{32}$ ]]; then
             return 1
         fi
         if [[ "$hash_current" == "$hash_baseline" ]]; then
+            return 1
+        fi
+        if [[ "$(row_field "$short_current" 1)" != "$(row_field "$short_baseline" 1)" ||
+              "$(row_field "$short_current" 2)" != "$(row_field "$short_baseline" 2)" ||
+              "$(row_field "$short_current" 3)" != "$(row_field "$short_baseline" 3)" ||
+              "$(row_field "$short_current" 4)" != "$(row_field "$short_baseline" 4)" ]]; then
+            return 1
+        fi
+        if [[ "$(row_field "$short_current" 5)" != "v" ]]; then
+            return 1
+        fi
+        if [[ "$(row_field "$short_current" 7)" != "1" ]]; then
             return 1
         fi
     done
@@ -488,7 +592,7 @@ declare -A RECEIPT_SIZE=()
 declare -A RECEIPT_HASH=()
 
 load_receipt() {
-    local file="$SET_DIR/receipt.txt" line path size hash extra
+    local file="$SET_DIR/receipt.txt" line path size hash extra name
     if [[ ! -r "$file" ]]; then
         return 1
     fi
@@ -502,8 +606,12 @@ load_receipt() {
         if [[ -z "$path" || -z "$size" || -z "$hash" || -n "${extra:-}" ]]; then
             return 1
         fi
-        RECEIPT_SIZE["${path##*/}"]="$size"
-        RECEIPT_HASH["${path##*/}"]="$hash"
+        name="${path##*/}"
+        if [[ -z "$name" ]]; then
+            return 1
+        fi
+        RECEIPT_SIZE["$name"]="$size"
+        RECEIPT_HASH["$name"]="$hash"
     done < "$file"
     return 0
 }
@@ -699,7 +807,9 @@ check_catalog_baseline() {
         fail catalog "the catalog read does not hold eight non-empty rows"
         return
     fi
-    if [[ "$rows" != "$BASELINE_ROWS" ]]; then
+    # The catalog is compared on the short rows, so a change of an OID alone
+    # is the work of the oids check.
+    if [[ "$(short_rows "$rows")" != "$(short_rows "$BASELINE_ROWS")" ]]; then
         fail catalog "the catalog differs from the baseline the runbook records"
         return
     fi
@@ -862,8 +972,12 @@ check_definitions() {
         fail definitions "the catalog read does not hold eight non-empty rows"
         return
     fi
-    # The catalog the step read is saved, on a mismatch too.
-    printf '%s\n' "$current" > "$SET_DIR/catalog-after.txt"
+    # The catalog the step read is saved, on a mismatch too. A file that cannot
+    # be written fails the check with a line of the helper.
+    if ! write_catalog_after "$current"; then
+        fail definitions "catalog-after.txt could not be written in $SET_DIR"
+        return
+    fi
     if [[ "$MODE" == "production" ]]; then
         if [[ ! -r "$SET_DIR/catalog-after.expected" ]]; then
             fail definitions "catalog-after.expected is missing or unreadable in $SET_DIR"
@@ -940,18 +1054,36 @@ check_claim_call() {
 # count in the window before it. A reason that appears after and not before is
 # a new refusal.
 check_refusal_log() {
-    local minutes="$1" sql rows reason after before
+    local minutes="$1" sql rows row reason after before without_before bars
     sql="select coalesce(metadata->>'reason','') as reason, count(*) filter (where created_at >= now() - interval '$minutes minutes') as after, count(*) filter (where created_at < now() - interval '$minutes minutes') as before from public.system_logs where (source = 'claim_post_processing' or (source = 'process-post' and metadata->>'event' = 'claim_declined')) and created_at >= now() - interval '$((minutes * 2)) minutes' group by 1 order by 1"
     if ! rows="$(db_read "$sql")"; then
         fail "refusal log" "the refusal log read failed"
         return
     fi
-    while IFS='|' read -r reason after before; do
-        if [[ -z "${reason}${after}${before}" ]]; then
+    while IFS= read -r row; do
+        if [[ -z "$row" ]]; then
             continue
         fi
-        after="${after:-0}"
-        before="${before:-0}"
+        # The counts are the last two columns of the row: the count in the
+        # window, then the count before it. The reason is everything before
+        # them, a vertical bar in it included.
+        before="${row##*|}"
+        without_before="${row%|*}"
+        if [[ "$without_before" == "$row" ]]; then
+            fail "refusal log" "the row '$row' holds no count"
+            return
+        fi
+        after="${without_before##*|}"
+        reason="${without_before%|*}"
+        bars="${row//[^|]/}"
+        if (( ${#bars} < 2 )); then
+            fail "refusal log" "the row '$row' holds no reason column"
+            return
+        fi
+        if [[ ! "$after" =~ ^(0|[1-9][0-9]*)$ || ! "$before" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            fail "refusal log" "the row '$row' does not hold two whole counts"
+            return
+        fi
         if (( after > 0 && before == 0 )); then
             fail "refusal log" "the reason '$reason' appears $after times in the window and $before times before it"
             return
@@ -1266,7 +1398,7 @@ step_watch() {
     # before are printed with the survey line and are no verdict.
     detail=""
     for pattern in 55P03 40001; do
-        count="$(count_lines_matching "$after_text" "$pattern")"
+        count="$(count_whole_token "$after_text" "$pattern")"
         if (( count > 0 )); then
             if [[ -n "$detail" ]]; then
                 detail="$detail; "
@@ -1282,7 +1414,7 @@ step_watch() {
 
     detail=""
     for pattern in PGRST202 PGRST204 PGRST205; do
-        count="$(count_lines_matching "$after_text" "$pattern")"
+        count="$(count_whole_token "$after_text" "$pattern")"
         if (( count > 0 )); then
             if [[ -n "$detail" ]]; then
                 detail="$detail; "

@@ -12,7 +12,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
   - Verify: link check over the changed files; `git diff --check origin/main...HEAD`.
 - [x] **T004 Plan challenge.** Astra 6.3 High challenged the plan once: BLOCK with nine objections. All nine verified against the sources, accepted and resolved in the documents. See the [log](#review-and-challenge-log).
 - [x] **T005 Confirm the resolution.** The reviewer of the plan challenge checks the revised documents, in three passes. Thirteen objections were raised in all: nine by the challenge, three by the first pass and one by the second. All thirteen were verified, accepted and resolved. The third pass returned RESOLVED WITH NOTES, and its four notes are fixed. See the [log](#review-and-challenge-log).
-- [~] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
+- [x] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, three shared review rounds, merge by the manager. PR #768 merged at `25f850cc` on 23 December 2026. Completes with T203.
 
 ## Stage 2 — post-quota rollout
 
@@ -20,11 +20,13 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 
 Contract: the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md).
 
-- [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`. Twelve more tests at `9de6650c` cover the tightened contract: the redirected environment, the `watch` window, the replay files and the executable bit. Thirty-three more at `6cb3e72a` cover the findings of review round 1, and twenty-six more at `2c6a2825` those of round 2. 157 in all.
-  - Verify: every check, refusal and failure path of the contract has a test. No test is skipped. Each version failed first for the reason it was written, and the 22 tests of the last version failed against the script before its fix.
-- [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. The findings of review round 1 are fixed at `82153d6b`: the `OUTCOME` line, the eight rows rule, the refusal of a failed precondition, and the six smaller points of the log. The findings of review round 2 are fixed at `3cc9b703`: the expected catalog must show an applied state, the outcome after a read that is not a catalog, a file that cannot be read, and a rehearsal that makes no call to production. 157 of 157 tests pass.
+- [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`. Twelve more tests at `9de6650c` cover the tightened contract: the redirected environment, the `watch` window, the replay files and the executable bit. Thirty-three more at `6cb3e72a` cover the findings of review round 1, twenty-six more at `2c6a2825` those of round 2, and fifty more at `a666b84e` the findings deferred from round 3. Twenty-four more at `2dd04f42` cover the first review round of PR #774. 231 in all.
+  - Verify: every check, refusal and failure path of the contract has a test. No test is skipped. Each version failed first for the reason it was written, and the 8 tests of the last version failed against the script before its fix.
+- [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. The findings of review round 1 are fixed at `82153d6b`: the `OUTCOME` line, the eight rows rule, the refusal of a failed precondition, and the six smaller points of the log. The findings of review round 2 are fixed at `3cc9b703`: the expected catalog must show an applied state, the outcome after a read that is not a catalog, a file that cannot be read, and a rehearsal that makes no call to production. The findings deferred from round 3 are fixed at `c8e798ce`, and the first review round of PR #774 at `0701ba8b`. 231 of 231 tests pass.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
-- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages. Round one ran on `52b0edf2` and round two on `fdb7e190`: two shared rounds are used, one remains. The findings and their triage are in the [log](#review-round-1-of-pr-768).
+- [x] **T203 Review.** Neon High and Codex Bot on the same revision, in shared rounds. The manager reran the tests and triaged. Three rounds were used, on `52b0edf2`, `fdb7e190` and `b2362ba5`. The last ended without an open P0 or P1. The findings and their triage are in the [log](#review-round-1-of-pr-768). Five P2 and P3 findings of the third round are deferred to issues #769 to #773 and to T203a.
+- [~] **T203a The deferred findings of round 3.** Issues #769, #770, #771, #772 and #773, each with its impact and its acceptance criteria. Tests first, then the fixes, in a second pull request with its own review rounds. The write steps of the helper, `backup` included, do not run before that pull request merges. `preflight` may run before it, because it is read-only.
+  - Verify: the acceptance criteria of the five issues, and the full suite green.
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
@@ -201,3 +203,31 @@ Head `fdb7e190`, on 23 December 2026. Codex Bot found nothing. Neon High, a new 
 | Neon | P2 | The tests of a failed precondition asserted the exit code and the missing write, not the `REFUSED preconditions:` line. An empty `catalog-before.txt` had no test | Read in the tests | Accepted. The test author tightens the suite |
 | Neon | P3 | An unreadable `apply.start`, `catalog-before.txt` or `receipt.txt` stopped the step with an error of the shell | Reproduced by the reviewer | Accepted. A file that cannot be read counts as missing |
 | Neon | P3 | A rehearsal `verify` sent four probes to the production gateway, against the sentence of the runbook that nothing of the rehearsal reaches production | Reproduced by the reviewer | Accepted. The three gateway checks run in production mode only |
+
+### Review round 3 of PR 768
+
+Head `b2362ba5`, on 23 December 2026. Codex Bot found nothing, as in round 2. Neon High, a third reviewer, found no P0 and no P1, two P2 and three P3. The manager verified each finding against the script. None blocks the merge. Each is filed as a GitHub issue with its impact and its acceptance criteria, and T203a fixes them in a second pull request before the write steps of the helper run.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P2 | `shows_applied_state` looked at the hash of the five replaced functions only, not at their owner, security attribute, search path, ACL, volatility, definition count or the order of the rows | Reproduced by the reviewer. Read in the script | Deferred to #769 |
+| Neon | P2 | The write of `catalog-after.txt` was not guarded, so `apply` could stop after the production write without its `OUTCOME` line | Reproduced by the reviewer | Deferred to #770 |
+| Neon | P3 | `40001` and the other codes counted as substrings, so an id with the same digits failed `watch` | Reproduced by the reviewer. Production held no such line in the 94127 lines of 24 hours | Deferred to #771 |
+| Neon | P3 | A refusal-log row with a vertical bar in its reason shifted the two counts | Reproduced by the reviewer | Deferred to #772 |
+| Neon | P3 | Four small drifts between the script, the tests and the runbook | Reproduced by the reviewer | Deferred to #773 |
+
+The reviewer also read the migration, as the brief asked: five `CREATE OR REPLACE FUNCTION` statements, the two counters from `STABLE` to `VOLATILE`, no `GRANT`, `REVOKE`, `ALTER` or other DDL, and no mention of the three advisory functions. The manager had read the same list before the round. The contract relies on it: exactly five definitions change and the three advisory functions do not.
+
+One question of the reviewer was already answered on 23 December 2026: `jq` and `sha256sum` are installed on the host.
+
+### Review round 1 of PR 774
+
+Head `6a4121d4`, on 23 December 2026. Codex Bot found nothing. Neon High found two P2 and three P3. The manager verified each finding against the script. None blocks the merge. All five are fixed in this pull request, so that no second follow-up is needed before the write steps of the helper run.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P2 | A refusal-log row of two columns passed, and a count with a leading zero printed an error of the shell while the check passed | Reproduced by the reviewer | Accepted. Fixed at `0701ba8b` |
+| Neon | P2 | The tests of #772 reached the rule for a new refusal and never the two validation branches, and the runbook did not say that the counts are read from the right | Read in the tests | Accepted. Twenty-four tests at `2dd04f42`, and the runbook states the reading |
+| Neon | P3 | Two codes that follow each other directly, as in `4000140001`, counted as one whole token | Reproduced by the reviewer | Accepted. Fixed at `0701ba8b` |
+| Neon | P3 | Issue #771 asks the survey and the verdict to share one rule, and the survey counted plain substrings | Read in the script and the issue | Accepted. The survey counts the two codes with the rule of the verdicts |
+| Neon | P3 | A row with a tenth column passed the applied-state check | Reproduced by the reviewer | Accepted. A row holds nine columns, or eight once the OID is dropped |
