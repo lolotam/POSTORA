@@ -175,3 +175,32 @@ Use **this release's** receipted `functions-before.sql`, never US1's five-functi
   - Verify: a separate card covers one apply; reconciliation, catalog, reload, probes and `watch 30` pass.
 - [ ] **T229 Finish the Edge half through T222 and T223.**
   - Verify: S1–S18 pass, round 1 remains counted, #777 merges after T228, every deployed hash matches and #760 closes before US4.
+
+## 11. Reconciliation after the plan challenge
+
+Neon High challenged this plan on 23 December 2026. The record is in the [track task list](2026-12-23-publish-stabilization-track-tasks.md), section "Challenge of the re-plan of US3". The manager accepted every objection and decided as follows. Where this section differs from the sections above, this section holds. Until PR #777 merges, the links under `supabase/functions/` of this document do not resolve on `main`: read them on the branch of that pull request.
+
+| # | Question | Decision |
+| --- | --- | --- |
+| R1 | Where the wire proof runs | The workstations of the sessions have no Docker, so the local runs of §6 cannot happen. A dedicated CI pull request adds a workflow that runs the probe against `postgrest/postgrest:v12.2.11` on a disposable database in CI. It is a pull request of its own with no product change, as the rule of the owner for CI asks. The database pull request may be written, reviewed and merged without the proof, because a merge applies no SQL. Nothing is applied, and PR #777 is not merged, before the proof is green on the chain that holds the migration |
+| R2 | The migration version | `supabase/migrations/20261223235000_post_quota_lock_refusal_760.sql`. The online session uses UTC minute `50`, as [the track decided](2026-12-23-publish-stabilization-track.md#migration-version-coordination). `20261223191000` of §7 is withdrawn. Recheck the prefix before each merge |
+| R3 | The release tooling | One helper for forward migrations that replace bodies of existing functions and add nothing, driven by a manifest committed with each migration and read from the fetched commit. #760 is its first user. The second fixed-purpose helper of §8 is withdrawn. The helper of #731 is not touched. Details below |
+| R4 | The baseline the helper expects | The catalog the helper itself reads and saves before the apply, in the backup set of the release, compared with the manifest. No hash of a state that does not exist yet is written into the tool. The catalog after the rehearsal is the expected state of the production apply, as for #731 |
+| R5 | Review accounting | Three pull requests, each with its own count of at most three shared rounds of Neon High and Codex Bot. The CI pull request has three. The database and tooling pull request has three. PR #777 has used one and has two left. A further round on any of them is an owner card |
+| R6 | Where the track documents go | A documentation pull request of their own, merged first. PR #777 keeps its code and its tests only |
+| R7 | The order | #731 applied and verified, then #760 applied and verified, then #759. One migration for each pair of cards. The owner may be asked for the preparation card of #760 together with card B of #731 |
+| R8 | The mode change | `POST_QUOTA_MODE_CHANGED` moves to `PT409` with the lock refusal, as §3 proposes. No reader in the browser or in the n8n API reads `40001` |
+| R9 | What is cut | The synthetic auxiliary trigger of S16, the multi-row PATCH of S17 and the byte-reversing body parser of §6. The release does not wait for them. The two bodies are compared by a diff of the function texts, recorded on the pull request |
+| R10 | What stays | S1 to S13, S15 and S18, the changes to Block R and to Cases L and M, the new SQL suite in a concise form, the Deno changes with S4 through the real adapter, and the down suite staying green |
+| R11 | The watch rule | Named tokens instead of a "quota-related `57014`": `POST_QUOTA_LOCK_UNAVAILABLE`, `POST_QUOTA_MODE_CHANGED`, `55P03`, `40001`, `PGRST202`, `PGRST204` and `PGRST205` |
+| R12 | Audited and unchanged | `sweep_stale_processing_posts` catches `OTHERS` around a write on `posts`. It swallowed the `40001` before and swallows the `PT409` after, so nothing changes for it. `httpRpc.ts` treats every `PT409` as one thing and stays safe, because its RPCs never write `posts` |
+
+### The forward-migration helper
+
+The helper is a new script, derived from `scripts/deploy/post-quota-pr1-1-release.sh` so that the difference between the two is small enough to read in one diff. It keeps every refusal, the two modes, the receipt, the four outcomes and the watch, and it contains the fixes of #775 and #776 from its first revision.
+
+- **What it applies.** One migration that replaces the bodies of functions that exist, and does nothing else. It adds no table, column, trigger, function or grant, and changes no setting. A migration outside that class does not use it.
+- **How it knows what to expect.** A manifest committed with the migration, read from the fetched commit with `git show`, never typed by the operator and never run as shell. The manifest names the migration path, its SHA-256, the functions whose definition must change, and the functions that must not change. The owner card names the commit, the SHA-256 of the manifest and the SHA-256 of the migration.
+- **What it refuses.** Everything the helper of #731 refuses. Also a manifest that is not on the fetched `main`, a migration whose SHA-256 differs, a migration that holds a statement of another kind, a function of the manifest that does not exist on production, and a catalog before the apply that is not what the manifest describes.
+- **Its tests.** One test file with fake commands, as for #731, written by the independent test author.
+- **Its runbook.** One runbook for the class, and the card content that each manifest gives it.

@@ -47,15 +47,25 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 
 ### 2.2 US3 — retryable lock refusal (#760) · Heavy since the first review round of PR #777
 
-It was planned as a Medium unit that changes Edge code only. The first review round showed that its premise does not hold through PostgREST 12.2.11, so it now needs a migration and an owner card for the apply of that migration. The Edge half touches no production state before the migration is applied. It starts when a US1 card (T205 or T208) is pending.
+It was planned as a Medium unit that changes Edge code only. The first review round showed that its premise does not hold through PostgREST 12.2.11, so it now needs a migration, one helper for forward migrations and two owner cards. The Edge half touches no production state before the migration is applied. It starts when a US1 card (T205 or T208) is pending.
 
 - [x] **T220 Unit specification and plan.** Astra 6.3 High wrote the [unit specification and plan](2026-12-23-post-quota-lock-refusal-760.md) on 23 December 2026: twelve scenarios, a test plan for the independent test author and an implementation plan. The design is a typed conflict from both entry points, HTTP 409 with `POST_QUOTA_LOCK_UNAVAILABLE` and `retryable: true`, and no retry inside the function. The manager read it and compared its quoted code with the base. One open question goes to the owner: whether the browser and the public n8n API should show the typed code. The first review round of PR #777 found the premise wrong through PostgREST. See T224.
   - Verify: each failing test reproduces one acceptance line.
-- [~] **T224 Re-plan US3 after the first review round of PR #777.** The `40001` refusals of the #731 migration never reach an Edge function through PostgREST 12.2.11, which retries a transaction that fails with that code. A new specification and plan: a forward migration that answers with a code PostgREST does not retry, the SQL tests and a test through PostgREST, the Edge reader, and an owner card for the apply. One independent plan challenge before implementation.
+- [x] **T224 Re-plan US3 after the first review round of PR #777.** The `40001` refusals of the #731 migration never reach an Edge function through PostgREST 12.2.11, which retries a transaction that fails with that code. A new specification and plan: a forward migration that answers with a code PostgREST does not retry, the SQL tests and a test through PostgREST, the Edge reader, and an owner card for the apply. One independent plan challenge before implementation. Astra 6.3 High wrote the [re-plan](2026-12-23-post-quota-lock-refusal-sqlstate-760.md) at `28eb8a1a` on 23 December 2026. Neon High challenged it, and the manager reconciled the two in section 11 of that document: a dedicated CI pull request for the transport proof, migration version `20261223235000`, one helper for forward migrations driven by a committed manifest, three pull requests with their own review counts, and the cuts of R9
 - [x] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it. Done at `712a58b3` on 23 December 2026, in the three files. The independent test author added the two stubs the handler test lacked at `aec26697`, in the test file only. This is the Edge half. It is on hold until the migration of T224 is applied, and it changes with the code that migration answers with.
   - Verify: the new tests pass; no duplicate enqueue, provider call or stale claim.
-- [ ] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in shared rounds; merge. The manager reran both Deno blocks on `aec26697`: 199 and 878 tests pass, none fails. PR #777 opened on 23 December 2026. Its first shared round found one P1, so the pull request stays a draft until T224 and the migration that follows it are done.
-- [ ] **T223 Release.** Verify the Edge sync by SHA-256 for each changed file; close #760.
+- [ ] **T225 Transport proof in CI.** A dedicated CI pull request with no product change: `scripts/test-post-quota-lock-refusal.mjs` and a workflow that runs it against `postgrest/postgrest:v12.2.11` on a disposable database. The independent test author writes the probe. On the chain without the migration it must observe the retry. On the chain with it, it must observe one transaction attempt and a `409` with `PT409`.
+  - Verify: the workflow is green on its own branch with the old behaviour expected, and green on the database pull request with the new behaviour expected.
+- [ ] **T226 Failing tests for the database and the helper.** Block R, Cases L and M and the new SQL suite. The Deno changes, with S4 through the real adapter and the S10 list under `PT409`. The tests of the forward-migration helper. The down suite stays green.
+  - Verify: each new test fails against the code of today for the reason it states.
+- [ ] **T227 The migration, the manifest and the helper.** `supabase/migrations/20261223235000_post_quota_lock_refusal_760.sql`: the two bodies of #731 with the three codes and the three comments changed, and nothing else. One helper for forward migrations that replace bodies and add nothing, derived from the helper of #731, with its manifest, its tests and its runbook. One pull request from current `main`, with no Edge code.
+  - Verify: a diff of the two bodies against #731 shows only those lines. The SQL harness, the transport proof and the helper tests pass. Neon High and Codex Bot pass in shared rounds on one head.
+- [!] **T227a Owner card C, the preparation of #760.** After T210. Names the commit, the SHA-256 of the migration and of the manifest, the revision of the helper, the transport proof, the pre-flight answers, the backup and the rehearsal on the host, and the rollback path.
+- [!] **T227b Owner card D, the production apply of #760.** Carries the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. One apply. A retry after any outcome needs a new card.
+- [ ] **T228 Apply and verify #760.** `preflight`, `backup`, the rehearsal, `apply`, `verify`, `watch 30`, and the record on #760.
+  - Verify: the catalog shows the two changed functions and the others unchanged, the schema cache reloaded, and no named token in the window.
+- [ ] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in shared rounds; merge. The manager reran both Deno blocks on `aec26697`: 199 and 878 tests pass, none fails. PR #777 opened on 23 December 2026. Its first shared round found one P1, so the pull request stays a draft until the migration of T227 is applied. One round is used and two are left.
+- [ ] **T223 Release and close.** After T228: merge PR #777, verify the Edge sync by SHA-256 for each changed file, record both releases on #760 and close it. US4 may start after that.
 
 ### 2.3 US2 — consistent advisory hints (#759) · Heavy
 
@@ -117,6 +127,8 @@ Each ticket follows the nine-step lifecycle of the plan: review and green CI com
 | --- | --- | --- | --- |
 | O1a | Approve the preparation on the host for `20261219185000_post_quota_reservation_races_731.sql`: `backup` and the rehearsal on an isolated restore | T205 | Pending |
 | O1b | Approve applying that migration to production, through the helper, after the rehearsal passed. One apply; each further attempt needs its own card | T208 | Not requested |
+| O1c | Approve the preparation on the host for `20261223235000_post_quota_lock_refusal_760.sql`, after T210: `backup` and the rehearsal on an isolated restore | T227a | Not requested |
+| O1d | Approve applying that migration to production, through the forward-migration helper, after its rehearsal passed. One apply; each further attempt needs its own card | T227b | Not requested |
 | O2 | Approve applying the #759 migration to production | T234 | Not requested |
 | O3 | Name or approve the test account for live verification | T246 | Not requested |
 | O4 | Approve PR 3a: apply and merge, with the over-limit list and the audit preview | T245 | Not requested |
@@ -257,3 +269,18 @@ Head `c8fbe31c`, on 23 December 2026. Codex Bot found nothing. Neon High found o
 | Neon | P3 | T203b carried the verify line of T203a, and the unit plan left its seven boxes unchecked | Read in the two documents | Accepted. The task list is corrected here. The unit document carries a status note until the re-plan |
 
 What this does not change: the release of #731. In `creation_date` mode the admission functions take no quota lock, so the retry cannot start before reservation mode is switched on.
+
+### Challenge of the re-plan of US3
+
+`docs/superpowers/plans/2026-12-23-post-quota-lock-refusal-sqlstate-760.md` at `28eb8a1a`, challenged by Neon High on 23 December 2026. The manager verified each objection against the repository and accepted all eight. Section 11 of that document holds the decisions.
+
+| ID | Severity | Objection | Evidence | Decision |
+| --- | --- | --- | --- | --- |
+| C1 | blocker | The plan required runs of a disposable PostgREST 12.2.11 on the workstations of the sessions, which have no Docker | `docker` is not installed on the checkout host | Accepted. The wire proof moves to a dedicated CI pull request: T225, R1 |
+| C2 | blocker | The helper was to expect the catalog after T210, which does not exist while card A is open, and the migration version used the minute of the local session | Read in the plan and in the decisions of the track | Accepted. The baseline comes from the backup set, and the version is `20261223235000`: R2 and R4 |
+| C3 | blocker | The review count of the database pull request was not stated, and the track documents rode on PR #777 | Read in the branch | Accepted. Three pull requests with their own counts, and the documents in a pull request of their own: R5 and R6 |
+| C4 | should-fix | A second copy of the helper, its tests and its runbook repeats an effort of about 5,500 lines for a change of three literals, with nine or more migrations behind it | Counted in the two scripts and their tests | Accepted. One helper for forward migrations, driven by a committed manifest, with #760 as its first user: R3 |
+| C5 | should-fix | The plan did not list `sweep_stale_processing_posts`, which catches `OTHERS` around a write on `posts` | `20261216170000_tiktok_receipt_revalidation.sql`, lines 1230 to 1261 | Accepted and documented: R12. It swallowed the `40001` before and swallows the `PT409` after |
+| C6 | should-fix | "No quota-related `57014`" has no fixed token, and the down suite was not checked | Read in section 8 of the plan | Accepted. Named tokens: R11. The down suite stays green: T226 |
+| C7 | should-trim | The synthetic auxiliary trigger of S16, the multi-row PATCH of S17 and the byte-reversing body parser cost more than they prove | Read in section 6 of the plan | Accepted. Cut: R9 |
+| C8 | note | The plan did not say why the one reader that treats every `PT409` alike stays safe | `supabase/functions/instagram-insights-sync/httpRpc.ts`, line 21 | Accepted and documented: R12 |

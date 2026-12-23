@@ -100,6 +100,8 @@ The scope is four functions: `post_quota_check_service`, `post_quota_check_self`
 
 Acceptance is the acceptance of the issue. Locking and the fail-closed admission stay. A caller receives a typed transient result, or a bounded retry that is limited to an admission proven to have rolled back. Retry with media and the action claim are covered. Deno tests cover successful recovery, persistent contention, an ambiguous network failure and a genuine quota refusal, and prove no duplicate enqueue, provider call, lost failed evidence or stale claim. Refusal logging is preserved. Nothing is redeployed by hand: the merge triggers the existing sync, verified per file by SHA-256.
 
+Revised on 23 December 2026. The refusal has to reach the caller first. The #731 migration raises it with SQLSTATE `40001`, which PostgREST 12.2.11 retries and does not return. So US3 also delivers a forward migration that replaces the two admission functions with the refusal raised under `PT409`, a transport proof in CI, and one helper for forward migrations. It is Heavy, its migration applies after US1 and before US4, and it has two cards of its own. The current plan is [the re-plan](../superpowers/plans/2026-12-23-post-quota-lock-refusal-sqlstate-760.md).
+
 ### US4 — Reservation mode is switched on (PR 3a)
 
 PR 3a is a Heavy unit with its own specification, plan and task list, and one independent plan challenge. It delivers one data-only migration that runs the enabling procedure of quota plan §4.10 in one transaction: public guard on, audit, settle, `mode = 'reservation'`.
@@ -168,7 +170,9 @@ The manager merges every tier once its gates pass. The actions below stay with t
 | --- | --- | --- |
 | Prepare the #731 release on the host: `backup` and the rehearsal on an isolated restore | US1 | Card A with the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers and what the preparation does on the host |
 | Apply `20261219185000_post_quota_reservation_races_731.sql` to production | US1 | Card B with the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. One apply; a retry after any outcome needs a new card |
-| Apply the #759 migration to production | US2 | Card, after a snapshot; follows the US1 apply |
+| Prepare the #760 release on the host: `backup` and the rehearsal on an isolated restore of the state after #731 | US3 | Card C with the migration file and its SHA-256, the manifest, the helper's commit and its SHA-256, the transport proof, the pre-flight answers and what the preparation does on the host |
+| Apply `20261223235000_post_quota_lock_refusal_760.sql` to production | US3 | Card D with the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. One apply; a retry after any outcome needs a new card |
+| Apply the #759 migration to production | US2 | Card, after a snapshot; follows the #760 apply |
 | Apply the PR 3a migration (guard on, reservation mode) | US4 | Card with the over-limit list and the audit preview |
 | Name or approve the test account for live verification | US4 | Owner |
 | Remove the temporary quota override | US5 | Approval after the read-only dry run |
@@ -193,7 +197,7 @@ The manager merges every tier once its gates pass. The actions below stay with t
 | A failed or interrupted apply leaves a state nobody expected | The catalog is reconciled after every apply, whatever the exit code was. The outcome is read from the catalog and never from the exit code alone |
 | A schema cache reload of PostgREST fails without a gateway going down | The reload has its own evidence: a `Schema cache loaded` line after the apply started, two RPC probes with a pinned answer, and no `PGRST202`, `PGRST204` or `PGRST205` in the watch window. A `200` on the REST root is availability only |
 | The rehearsal flag is used against the production database and skips the expected catalog | The helper has two modes only. A rehearsal container is identified by its network mode and its image before any rehearsal write, and the production container can never pass that identification |
-| Owner approvals are the critical path | US1 has two cards, preparation and production migration. Units that touch no production state (US3, US2 until its apply, unit specifications, read-only preflights) run inside the waits |
+| Owner approvals are the critical path | US1 has two cards, preparation and production migration. Units that touch no production state (the design, the tests and the code of US3, US2 until its apply, unit specifications, read-only preflights) run inside the waits |
 | #753 has one shared review round left | One combined round of Neon High and Codex Bot on the final head. A P0 or P1 finding goes to an owner card |
 | The PR 3a cutover stalls post writes or deadlocks against a row-first retry writer | Its Appendix A items are merge conditions, and the migration is rehearsed on a snapshot restore |
 | The PR 3b inventory is not empty (8 rows in the full inventory) | The owner decides the fallback policy on the card, which carries the blocking subset |
