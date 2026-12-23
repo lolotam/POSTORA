@@ -184,6 +184,15 @@ print_function_log_counts() {
     printf 'in the window before\n'
 }
 
+plural() {
+    local count="$1"
+    if (( count == 1 )); then
+        printf 'time'
+    else
+        printf 'times'
+    fi
+}
+
 count_nonempty_lines() {
     local text="$1" count=0 line
     while IFS= read -r line; do
@@ -208,7 +217,8 @@ row_for() {
 row_field() {
     local row="$1" index="$2"
     local IFS='|'
-    local -a fields=($row)
+    local -a fields=()
+    IFS='|' read -r -a fields <<< "$row"
     printf '%s' "${fields[$index]:-}"
 }
 
@@ -217,7 +227,8 @@ row_field() {
 short_row() {
     local row="$1"
     local IFS='|'
-    local -a fields=($row)
+    local -a fields=()
+    IFS='|' read -r -a fields <<< "$row"
     if (( ${#fields[@]} > 8 )); then
         printf '%s' "${fields[0]}|${fields[*]:2}"
     else
@@ -418,6 +429,21 @@ utc_stamp() {
 utc_stamp_at() {
     local epoch="$1"
     date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ
+}
+
+# One daemon and one compose project. A DOCKER_* or COMPOSE_* variable in the
+# environment can send every docker call to another daemon, or every docker
+# compose call to the logs of another project. The operator's shell on
+# production holds none of them, so the helper refuses before it runs anything.
+refuse_redirected_environment() {
+    local name
+    while IFS= read -r name; do
+        case "$name" in
+            DOCKER_*|COMPOSE_*)
+                refuse "$name is set and would redirect docker or docker compose to another daemon or project"
+                ;;
+        esac
+    done < <(compgen -e)
 }
 
 # ------------------------------- mode ----------------------------------------
@@ -986,7 +1012,7 @@ step_verify() {
 
 step_watch() {
     local minutes="$1" epoch since_after until_after since_before until_before after_text before_text
-    local pattern
+    local pattern count detail
 
     epoch="$(date -u +%s)" || { fail "function logs" "cannot read the clock"; return; }
     since_after="$(utc_stamp_at "$((epoch - minutes * 60))")"
@@ -1018,22 +1044,38 @@ step_watch() {
 
     check_refusal_log "$minutes"
 
-    if (( $(count_lines_matching "$after_text" "55P03") + $(count_lines_matching "$before_text" "55P03") > 0 )); then
-        fail "lock errors" "a 55P03 lock_not_available is in the logs"
-        return
-    fi
-    if (( $(count_lines_matching "$after_text" "40001") + $(count_lines_matching "$before_text" "40001") > 0 )); then
-        fail "lock errors" "a 40001 serialization failure is in the logs"
+    # The verdicts follow the window of the contract. The counts of the window
+    # before are printed with the survey line and are no verdict.
+    detail=""
+    for pattern in 55P03 40001; do
+        count="$(count_lines_matching "$after_text" "$pattern")"
+        if (( count > 0 )); then
+            if [[ -n "$detail" ]]; then
+                detail="$detail; "
+            fi
+            detail="$detail$pattern appears $count $(plural "$count") in the window"
+        fi
+    done
+    if [[ -n "$detail" ]]; then
+        fail "lock errors" "$detail"
         return
     fi
     pass "lock errors"
 
+    detail=""
     for pattern in PGRST202 PGRST204 PGRST205; do
-        if (( $(count_lines_matching "$after_text" "$pattern") + $(count_lines_matching "$before_text" "$pattern") > 0 )); then
-            fail "schema cache errors" "a $pattern is in the logs"
-            return
+        count="$(count_lines_matching "$after_text" "$pattern")"
+        if (( count > 0 )); then
+            if [[ -n "$detail" ]]; then
+                detail="$detail; "
+            fi
+            detail="$detail$pattern appears $count $(plural "$count") in the window"
         fi
     done
+    if [[ -n "$detail" ]]; then
+        fail "schema cache errors" "$detail"
+        return
+    fi
     pass "schema cache errors"
 }
 
@@ -1116,15 +1158,16 @@ step_rollback_rehearsal() {
         exit 2
     fi
 
-    if docker exec -i -e PGOPTIONS="$REPLAY_PGOPTIONS" "$DB_CONTAINER" psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f - < "$SET_DIR/functions-before.sql" > "$TMPWORK/replay.log" 2>&1; then
+    if docker exec -i -e PGOPTIONS="$REPLAY_PGOPTIONS" "$DB_CONTAINER" psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f - < "$SET_DIR/functions-before.sql" > "$SET_DIR/replay.log" 2>&1; then
         rc=0
     else
         rc=$?
     fi
+    printf '%s\n' "$rc" > "$SET_DIR/replay.exit"
     if (( rc == 0 )); then
         pass replay
     else
-        fail replay "the replay exited $rc: $(first_line "$(< "$TMPWORK/replay.log")")"
+        fail replay "the replay exited $rc: $(first_line "$(< "$SET_DIR/replay.log")")"
     fi
 
     # The catalog is compared whatever the exit code of the replay was.
@@ -1134,6 +1177,8 @@ step_rollback_rehearsal() {
 # ------------------------------- main ----------------------------------------
 main() {
     local step="${1:-}" minutes="${2:-$DEFAULT_WINDOW_MINUTES}"
+
+    refuse_redirected_environment
 
     case "$step" in
         preflight|backup|apply|verify|watch|rollback-rehearsal) ;;
