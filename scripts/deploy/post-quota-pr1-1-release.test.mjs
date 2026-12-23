@@ -785,6 +785,11 @@ function createSandbox(overrides = {}) {
       if (!("SET_DIR" in envOverrides)) delete env.SET_DIR;
       if (!("REHEARSAL" in envOverrides)) delete env.REHEARSAL;
       if (!("APPROVED_ROLLBACK" in envOverrides)) delete env.APPROVED_ROLLBACK;
+      for (const k of Object.keys(env)) {
+        if ((k.startsWith("DOCKER_") || k.startsWith("COMPOSE_")) && !(k in envOverrides)) {
+          delete env[k];
+        }
+      }
       const result = spawnSync("bash", [SCRIPT_PATH, ...args], {
         cwd: workDir,
         env,
@@ -875,15 +880,28 @@ function assertSkipCheck(res, name) {
   assert.match(res.combined, new RegExp(`^SKIP\\s+${escaped}:`, "m"), `expected SKIP ${name}: in:\n${res.combined}`);
 }
 
+function assertRefused(res, reasonPattern) {
+  assert.equal(res.status, 2, `expected exit 2, got ${res.status}:\n${res.combined}`);
+  assert.match(res.combined, /^REFUSED\s+\S/m, `expected REFUSED <reason> in:\n${res.combined}`);
+  if (reasonPattern) {
+    assert.match(res.combined, new RegExp(`^REFUSED\\s+.*${reasonPattern.source}`, "m"), `expected REFUSED reason matching ${reasonPattern} in:\n${res.combined}`);
+  }
+}
+
 // ===========================================================================
 // A. Refusals and mode enforcement before any work
 // ===========================================================================
 describe("A. refusals and mode enforcement", () => {
+  test("helper script is executable in the repository", () => {
+    const mode = statSync(SCRIPT_PATH).mode;
+    assert.ok((mode & 0o100) !== 0, `${SCRIPT_PATH} must carry owner execute bit (mode=${mode.toString(8)})`);
+  });
+
   test("no step named exits 2 with zero external calls", () => {
     const sb = createSandbox();
     try {
       const res = sb.run([]);
-      assert.equal(res.status, 2, res.combined);
+      assertRefused(res);
       assert.equal(res.calls.length, 0);
     } finally {
       sb.cleanup();
@@ -894,7 +912,7 @@ describe("A. refusals and mode enforcement", () => {
     const sb = createSandbox();
     try {
       const res = sb.run(["bogus-step"]);
-      assert.equal(res.status, 2, res.combined);
+      assertRefused(res);
       assert.equal(res.calls.length, 0);
     } finally {
       sb.cleanup();
@@ -906,7 +924,7 @@ describe("A. refusals and mode enforcement", () => {
       const sb = createSandbox();
       try {
         const res = sb.run([step]);
-        assert.equal(res.status, 2, res.combined);
+        assertRefused(res);
         assertNoOperationalCalls(res.calls);
       } finally {
         sb.cleanup();
@@ -926,8 +944,29 @@ describe("A. refusals and mode enforcement", () => {
         const sb = createSandbox();
         try {
           const res = sb.run([step], { SET_DIR: "/nonexistent-set", ...mode.env });
-          assert.equal(res.status, 2, `${step} [${mode.label}]:\n${res.combined}`);
+          assertRefused(res);
           assertNoOperationalCalls(res.calls);
+        } finally {
+          sb.cleanup();
+        }
+      }
+    });
+  }
+
+  for (const step of ["preflight", "backup", "apply", "verify", "watch", "rollback-rehearsal"]) {
+    test(`${step} refuses redirected DOCKER_* and COMPOSE_* environment variables`, () => {
+      const vars = [
+        ["DOCKER_HOST", "tcp://127.0.0.1:2375"],
+        ["DOCKER_CONTEXT", "other-context"],
+        ["COMPOSE_PROJECT_NAME", "other-project"],
+        ["COMPOSE_FILE", "/tmp/other-compose.yml"],
+      ];
+      for (const [name, value] of vars) {
+        const sb = createSandbox();
+        try {
+          const res = sb.run([step], { SET_DIR: "/nonexistent-set", [name]: value });
+          assertRefused(res, new RegExp(name));
+          assert.equal(res.calls.length, 0, `${step} with ${name} must make zero external calls`);
         } finally {
           sb.cleanup();
         }
@@ -940,7 +979,7 @@ describe("A. refusals and mode enforcement", () => {
       const sb = createSandbox({ state: { inspectOutput: VALID_REHEARSAL_INSPECT } });
       try {
         const res = sb.run([step], { REHEARSAL: "1", DB_CONTAINER: REHEARSAL_CONTAINER });
-        assert.equal(res.status, 2, res.combined);
+        assertRefused(res);
         assertNoOperationalCalls(res.calls);
       } finally {
         sb.cleanup();
@@ -963,7 +1002,7 @@ describe("A. refusals and mode enforcement", () => {
             REHEARSAL: "1",
             DB_CONTAINER: REHEARSAL_CONTAINER,
           });
-          assert.equal(res.status, 2, `${step} [${bad.label}]:\n${res.combined}`);
+          assertRefused(res);
           assertNoOperationalCalls(res.calls);
         } finally {
           sb.cleanup();
@@ -977,7 +1016,7 @@ describe("A. refusals and mode enforcement", () => {
     try {
       const setDir = sb.buildVerifiedSet();
       const res = sb.run(["rollback-rehearsal"], { SET_DIR: setDir, DB_CONTAINER: PROD_CONTAINER });
-      assert.equal(res.status, 2, res.combined);
+      assertRefused(res);
       assertNoOperationalCalls(res.calls);
     } finally {
       sb.cleanup();
@@ -1837,6 +1876,7 @@ describe("F. watch", () => {
     try {
       const res = sb.run(["watch", "30"]);
       assert.equal(res.status, 0, res.combined);
+      assert.match(res.combined, /^(?:(?:PASS|FAIL|INFO)\s+)?function logs:.*\b\d+\b.*\b\d+\b/m, `expected function logs survey line with both window counts in:\n${res.combined}`);
       assertPassCheck(res, "heartbeat");
       assertPassCheck(res, "lock errors");
       assertPassCheck(res, "schema cache errors");
@@ -1877,7 +1917,24 @@ describe("F. watch", () => {
       try {
         const res = sb.run(["watch", "30"]);
         assert.equal(res.status, 1, res.combined);
-        assertFailCheck(res, "lock errors");
+        assert.match(res.combined, /^(?:(?:PASS|FAIL|INFO)\s+)?function logs:.*\b\d+\b.*\b\d+\b/m, `expected function logs survey line on failing watch in:\n${res.combined}`);
+        assert.match(res.combined, new RegExp(`^FAIL\\s+lock errors:.*${code}`, "m"), `expected FAIL lock errors: mentioning ${code} in:\n${res.combined}`);
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`passes lock errors when only before-window contains ${code}`, () => {
+      const sb = createSandbox({
+        state: {
+          logsBefore: `[background-jobs-worker] tick ok\nERROR ${code} prior lock failure\n`,
+          logsAfter: "[background-jobs-worker] tick ok\n",
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 0, res.combined);
+        assertPassCheck(res, "lock errors");
       } finally {
         sb.cleanup();
       }
@@ -1895,7 +1952,24 @@ describe("F. watch", () => {
       try {
         const res = sb.run(["watch", "30"]);
         assert.equal(res.status, 1, res.combined);
-        assertFailCheck(res, "schema cache errors");
+        assert.match(res.combined, /^(?:(?:PASS|FAIL|INFO)\s+)?function logs:.*\b\d+\b.*\b\d+\b/m, `expected function logs survey line on failing watch in:\n${res.combined}`);
+        assert.match(res.combined, new RegExp(`^FAIL\\s+schema cache errors:.*${code}`, "m"), `expected FAIL schema cache errors: mentioning ${code} in:\n${res.combined}`);
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`passes schema cache errors when only before-window contains ${code}`, () => {
+      const sb = createSandbox({
+        state: {
+          logsBefore: `[background-jobs-worker] tick ok\nERROR ${code} prior schema cache miss\n`,
+          logsAfter: "[background-jobs-worker] tick ok\n",
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 0, res.combined);
+        assertPassCheck(res, "schema cache errors");
       } finally {
         sb.cleanup();
       }
@@ -2033,6 +2107,8 @@ describe("G. rollback-rehearsal", () => {
         currentCatalogRows: AFTER_ROWS,
         writeUpdatesCatalog: true,
         catalogAfterWrite: BASELINE_ROWS,
+        writeStdout: "REPLAY-STDOUT-OK\n",
+        writeStderr: "REPLAY-STDERR-NOTE\n",
       },
     });
     try {
@@ -2055,6 +2131,19 @@ describe("G. rollback-rehearsal", () => {
       assert.ok(w.pgOptions.includes("lock_timeout=3s"), `missing lock_timeout=3s: ${w.pgOptions}`);
       assert.ok(w.pgOptions.includes("statement_timeout=60000"), `missing statement_timeout=60000: ${w.pgOptions}`);
       assert.equal(readFileSync(w.stdinFile, "utf8"), VALID_FUNCTIONS_BEFORE);
+
+      const replayLogPath = join(setDir, "replay.log");
+      const replayExitPath = join(setDir, "replay.exit");
+      assert.equal(existsSync(replayLogPath), true, "replay.log must exist");
+      assert.equal(existsSync(replayExitPath), true, "replay.exit must exist");
+      assert.equal(statSync(replayLogPath).mode & 0o777, 0o600, "replay.log must be mode 0600");
+      assert.equal(statSync(replayExitPath).mode & 0o777, 0o600, "replay.exit must be mode 0600");
+      assert.equal(readFileSync(replayExitPath, "utf8").trim(), "0");
+      const replayLog = readFileSync(replayLogPath, "utf8");
+      assert.match(replayLog, /REPLAY-STDOUT-OK/);
+      assert.match(replayLog, /REPLAY-STDERR-NOTE/);
+      assert.equal(replayLog.includes(TEST_ANON_KEY), false, "ANON_KEY leaked in replay.log");
+
       assertPassCheck(res, "restored");
       assertNoSecret(res, setDir);
     } finally {
@@ -2068,6 +2157,7 @@ describe("G. rollback-rehearsal", () => {
         inspectOutput: VALID_REHEARSAL_INSPECT,
         currentCatalogRows: AFTER_ROWS,
         writeExit: 3,
+        writeStdout: "REPLAY-PARTIAL-OUT\n",
         writeStderr: "ERROR: 55P03 lock_not_available\n",
         writeUpdatesCatalog: false,
       },
@@ -2080,6 +2170,17 @@ describe("G. rollback-rehearsal", () => {
         REHEARSAL: "1",
       });
       assert.notEqual(res.status, 0, "must exit nonzero when replay failed");
+      const replayLogPath = join(setDir, "replay.log");
+      const replayExitPath = join(setDir, "replay.exit");
+      assert.equal(existsSync(replayLogPath), true, "replay.log must exist on failure");
+      assert.equal(existsSync(replayExitPath), true, "replay.exit must exist on failure");
+      assert.equal(statSync(replayLogPath).mode & 0o777, 0o600, "replay.log must be mode 0600");
+      assert.equal(statSync(replayExitPath).mode & 0o777, 0o600, "replay.exit must be mode 0600");
+      assert.equal(readFileSync(replayExitPath, "utf8").trim(), "3");
+      const replayLog = readFileSync(replayLogPath, "utf8");
+      assert.match(replayLog, /REPLAY-PARTIAL-OUT/);
+      assert.match(replayLog, /55P03 lock_not_available/);
+      assert.equal(replayLog.includes(TEST_ANON_KEY), false, "ANON_KEY leaked in replay.log");
       assertFailCheck(res, "restored");
     } finally {
       sb.cleanup();
