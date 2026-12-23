@@ -1,0 +1,200 @@
+name: Post quota transport proof
+
+on:
+  pull_request:
+    paths:
+      - "supabase/migrations/*post_quota*"
+      - "supabase/tests/post_quota*"
+      - "scripts/test-post-quota-lock-refusal.mjs"
+      - "scripts/db-harness.sh"
+      - ".github/workflows/post-quota-transport-proof.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "supabase/migrations/*post_quota*"
+      - "supabase/tests/post_quota*"
+      - "scripts/test-post-quota-lock-refusal.mjs"
+      - "scripts/db-harness.sh"
+      - ".github/workflows/post-quota-transport-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: post-quota-transport-proof-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transport-proof:
+    name: PostgREST 12.2.11 lock-refusal transport proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PG_CONTAINER: pg-post-quota-proof
+      PGRST_CONTAINER: pgrst-post-quota-proof
+      PROOF_NETWORK: post-quota-proof-net
+      PROOF_DB_NAME: post_quota_proof_harness
+      PROOF_REST_PORT: "15436"
+      CONTAINER_LABEL: postora.task=postora-transport-proof
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22.14.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.14.0"
+
+      - name: Run proof script self-test
+        run: node scripts/test-post-quota-lock-refusal.mjs --selftest
+
+      - name: Start disposable Postgres and network
+        run: |
+          docker network create --label "$CONTAINER_LABEL" "$PROOF_NETWORK"
+          docker run -d --name "$PG_CONTAINER" \
+            --label "$CONTAINER_LABEL" \
+            --network "$PROOF_NETWORK" \
+            -e POSTGRES_PASSWORD=postgres \
+            -v "${GITHUB_WORKSPACE}:/repo" \
+            supabase/postgres:17.6.1.158 \
+            -c listen_addresses='*' \
+            -c cron.database_name="$PROOF_DB_NAME" \
+            -c cron.launch_active_jobs=off \
+            -c shared_preload_libraries=pg_cron,pg_net,pgsodium,supabase_vault
+          status="none"
+          for _ in $(seq 1 90); do
+            status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CONTAINER" 2>/dev/null || echo missing)"
+            if [ "$status" = "healthy" ]; then
+              exit 0
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              docker logs "$PG_CONTAINER"
+              exit 1
+            fi
+            sleep 5
+          done
+          docker logs "$PG_CONTAINER"
+          if [ "$status" = "none" ] && docker exec "$PG_CONTAINER" pg_isready -U supabase_admin -d postgres; then
+            exit 0
+          fi
+          exit 1
+
+      - name: Prepare disposable database with db-harness
+        run: |
+          docker exec -e HARNESS_DB_NAME="$PROOF_DB_NAME" "$PG_CONTAINER" \
+            bash -c "cd /repo && bash scripts/db-harness.sh 'postgres://supabase_admin:postgres@localhost:5432/postgres'"
+
+      - name: Print the catalog of the quota functions
+        # The same SELECT as CATALOG_SQL of scripts/deploy/post-quota-pr1-1-release.sh,
+        # with the identity of each function in front. The manifest of a forward
+        # migration takes the hash of a function from this output: on main it is
+        # the state before such a migration, on a branch that adds one it is the
+        # state after.
+        run: |
+          set -o pipefail
+          docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' "$PG_CONTAINER" \
+            psql -U postgres -d "$PROOF_DB_NAME" -X -v ON_ERROR_STOP=1 -q -At -F '|' -c "select regexp_replace(p.oid::regprocedure::text, '^(public\\.)?', 'public.'), p.oid, p.prosecdef, pg_get_userbyid(p.proowner), (select string_agg(replace(v, 'search_path=', ''), ', ') from unnest(p.proconfig) v where v like 'search_path=%'), array_to_string(p.proacl, ','), p.provolatile, md5(pg_get_functiondef(p.oid)), (select count(*) from pg_proc q where q.proname = p.proname and q.pronamespace = p.pronamespace) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in ('claim_post_processing','post_admit_retry_targets','posts_admit_reservations','post_quota_usage','post_tiktok_daily_usage','post_quota_check_service','post_quota_check_self','post_quota_status') order by p.proname" \
+            | tee "$RUNNER_TEMP/post-quota-catalog.txt"
+
+      - name: Configure authenticator and attempt counter
+        run: |
+          docker exec -i "$PG_CONTAINER" psql -U supabase_admin -d "$PROOF_DB_NAME" -X -v ON_ERROR_STOP=1 <<'SQL'
+          ALTER ROLE authenticator WITH PASSWORD 'postgres';
+
+          DROP FUNCTION IF EXISTS public.post_quota_proof_pre_request();
+          DROP SEQUENCE IF EXISTS public.post_quota_proof_attempts;
+
+          CREATE SEQUENCE public.post_quota_proof_attempts START 1;
+
+          -- Every POST runs the pre-request function inside a read-write
+          -- transaction, so every transaction attempt advances the sequence,
+          -- a restarted one included. A GET runs in a read-only transaction:
+          -- there the function fails with SQLSTATE 25006 and PostgREST answers
+          -- 405. The proof therefore counts POST calls only.
+          CREATE FUNCTION public.post_quota_proof_pre_request()
+          RETURNS void
+          LANGUAGE plpgsql
+          VOLATILE
+          SECURITY DEFINER
+          SET search_path = public, pg_temp
+          AS $$
+          BEGIN
+            PERFORM pg_catalog.nextval('public.post_quota_proof_attempts');
+          END;
+          $$;
+
+          REVOKE ALL ON FUNCTION public.post_quota_proof_pre_request() FROM PUBLIC;
+          GRANT EXECUTE ON FUNCTION public.post_quota_proof_pre_request() TO anon, authenticated, service_role, authenticator;
+          GRANT USAGE, SELECT ON SEQUENCE public.post_quota_proof_attempts TO anon, authenticated, service_role, authenticator;
+          NOTIFY pgrst, 'reload schema';
+          SQL
+
+      - name: Start PostgREST 12.2.11 on loopback
+        run: |
+          jwt_secret="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+          echo "::add-mask::$jwt_secret"
+          echo "PROOF_JWT_SECRET=$jwt_secret" >> "$GITHUB_ENV"
+
+          docker run -d --name "$PGRST_CONTAINER" \
+            --label "$CONTAINER_LABEL" \
+            --network "$PROOF_NETWORK" \
+            -p "127.0.0.1:${PROOF_REST_PORT}:3000" \
+            -e "PGRST_DB_URI=postgres://authenticator:postgres@${PG_CONTAINER}:5432/${PROOF_DB_NAME}" \
+            -e "PGRST_DB_SCHEMAS=public" \
+            -e "PGRST_DB_ANON_ROLE=anon" \
+            -e "PGRST_DB_PRE_REQUEST=public.post_quota_proof_pre_request" \
+            -e "PGRST_JWT_SECRET=${jwt_secret}" \
+            -e "PGRST_DB_MAX_ROWS=1000" \
+            postgrest/postgrest:v12.2.11
+
+          image_id="$(docker inspect -f '{{.Image}}' "$PGRST_CONTAINER")"
+          echo "PROOF_POSTGREST_IMAGE_ID=$image_id" >> "$GITHUB_ENV"
+          echo "PostgREST image ID: $image_id"
+
+          for _ in $(seq 1 60); do
+            if curl --silent --max-time 2 "http://127.0.0.1:${PROOF_REST_PORT}/" >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$PGRST_CONTAINER"
+          exit 1
+
+      - name: Derive expected proof outcome
+        run: |
+          if [ -f "supabase/migrations/20261223235000_post_quota_lock_refusal_760.sql" ]; then
+            echo "PROOF_EXPECT=conflict" >> "$GITHUB_ENV"
+            echo "Derived PROOF_EXPECT=conflict (migration present)"
+          else
+            echo "PROOF_EXPECT=retry" >> "$GITHUB_ENV"
+            echo "Derived PROOF_EXPECT=retry (migration absent)"
+          fi
+
+      - name: Run PostgREST transport proof
+        env:
+          PROOF_REST_URL: "http://127.0.0.1:15436"
+          PROOF_PG_CONTAINER: pg-post-quota-proof
+        run: |
+          set -o pipefail
+          node scripts/test-post-quota-lock-refusal.mjs | tee "$RUNNER_TEMP/post-quota-transport-proof.receipt.log"
+
+      - name: Upload proof receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: post-quota-transport-proof-receipt
+          path: |
+            ${{ runner.temp }}/post-quota-transport-proof.receipt.log
+            ${{ runner.temp }}/post-quota-catalog.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove disposable containers and network
+        if: always()
+        run: |
+          docker rm -f "$PGRST_CONTAINER" "$PG_CONTAINER" >/dev/null 2>&1 || true
+          docker network rm "$PROOF_NETWORK" >/dev/null 2>&1 || true
