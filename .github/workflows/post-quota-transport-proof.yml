@@ -157,9 +157,13 @@ jobs:
           echo "PROOF_POSTGREST_IMAGE_ID=$image_id" >> "$GITHUB_ENV"
           echo "PostgREST image ID: $image_id"
 
+          # PostgREST answers 503 until its schema cache is loaded, and the proof
+          # must not start before that. The condition is read from the log of the
+          # container, as the release helper reads it on production, and not from
+          # the root path: on the seventh run the root answered neither 200 nor
+          # anything the access log records.
           for _ in $(seq 1 60); do
-            code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 "http://127.0.0.1:${PROOF_REST_PORT}/" || true)"
-            if [ "$code" = "200" ]; then
+            if docker logs "$PGRST_CONTAINER" 2>&1 | grep -q "Schema cache loaded"; then
               exit 0
             fi
             sleep 1
