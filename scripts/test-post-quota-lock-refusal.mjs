@@ -162,8 +162,17 @@ export function buildRpcUrl(restUrl, rpcName) {
   return `${restUrl}/rpc/${encodeURIComponent(rpcName)}`;
 }
 
-export function buildPostSelectUrl(restUrl, postId) {
-  return `${restUrl}/posts?id=eq.${encodeURIComponent(postId)}&select=id,status`;
+/**
+ * The body of the attempt-counter calibration: the RPC under test, called for
+ * a post that does not exist. It is refused at once, takes no quota lock, and
+ * costs one transaction attempt.
+ */
+export function buildCalibrationBody(missingPostId, missingUserId) {
+  return {
+    p_post_id: missingPostId,
+    p_user_id: missingUserId,
+    p_account_ids: [],
+  };
 }
 
 export function formatReceiptLine(type, data = {}) {
@@ -723,21 +732,54 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
   };
 }
 
-async function runCalibration(config, jwt, ids) {
+/**
+ * Calibrates the attempt counter with one RPC call that takes no lock.
+ *
+ * PostgREST runs a GET in a read-only transaction. The pre-request function
+ * advances a sequence, which a read-only transaction refuses with SQLSTATE
+ * 25006, and PostgREST answers that as HTTP 405. So the calibration is a POST,
+ * the verb of every request this proof counts.
+ */
+async function runCalibration(config, jwt) {
   const seqBefore = readAttemptSeq(config);
-  const res = await fetch(buildPostSelectUrl(config.restUrl, ids.postId), {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${jwt}`,
-    },
-    signal: AbortSignal.timeout(5000),
-  });
-  await res.text();
+  let status = null;
+  let answer = null;
+  let fetchError = null;
+  try {
+    const res = await fetch(buildRpcUrl(config.restUrl, "request_post_retry"), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(buildCalibrationBody(randomUUID(), randomUUID())),
+      signal: AbortSignal.timeout(5000),
+    });
+    status = res.status;
+    const text = await res.text();
+    try {
+      answer = JSON.parse(text);
+    } catch {
+      answer = null;
+    }
+  } catch (error) {
+    fetchError = String(error?.message ?? error).slice(0, 200);
+  }
   const seqAfter = readAttemptSeq(config);
   const delta = seqAfter - seqBefore;
-  emit("calibration", { status: res.status, seqBefore, seqAfter, seqDelta: delta });
-  if (!res.ok || delta !== 1) {
-    throw new Error(`Attempt counter calibration failed: HTTP ${res.status}, seqDelta=${delta} (expected 1)`);
+  emit("calibration", {
+    status,
+    answerStatus: typeof answer?.status === "string" ? answer.status : null,
+    answerReason: typeof answer?.reason === "string" ? answer.reason : null,
+    code: typeof answer?.code === "string" ? answer.code : null,
+    message: typeof answer?.message === "string" ? answer.message.slice(0, 200) : null,
+    seqBefore,
+    seqAfter,
+    seqDelta: delta,
+    fetchError,
+  });
+  if (status !== 200 || delta !== 1) {
+    throw new Error(`Attempt counter calibration failed: HTTP ${status}, seqDelta=${delta} (expected 1)`);
   }
 }
 
@@ -790,7 +832,7 @@ async function runProof() {
     priorSettings = setupFixture(config, ids);
     emit("fixture", { ids, mode: "reservation", tiktokDailyCapEnabled: false });
 
-    await runCalibration(config, jwt, ids);
+    await runCalibration(config, jwt);
 
     holder = await startHolder(config, ids, holderApp);
     const blockerProof = await proveHolderBlocksRow(config, ids, holderApp, holder.pid);
@@ -1000,12 +1042,13 @@ function runSelfTest() {
 
   check("postgrest-urls-without-gateway-prefix", () => {
     assert.equal(buildRpcUrl(baseEnv.PROOF_REST_URL, "request_post_retry"), "http://127.0.0.1:15436/rpc/request_post_retry");
-    assert.equal(
-      buildPostSelectUrl(baseEnv.PROOF_REST_URL, "abc-123"),
-      "http://127.0.0.1:15436/posts?id=eq.abc-123&select=id,status",
-    );
     assert.ok(!buildRpcUrl(baseEnv.PROOF_REST_URL, "request_post_retry").includes("/rest/v1"));
-    assert.ok(!buildPostSelectUrl(baseEnv.PROOF_REST_URL, "abc-123").includes("/rest/v1"));
+  });
+
+  check("calibration-is-one-post-that-takes-no-lock", () => {
+    const post = "11111111-1111-4111-8111-111111111111";
+    const user = "22222222-2222-4222-8222-222222222222";
+    assert.deepEqual(buildCalibrationBody(post, user), { p_post_id: post, p_user_id: user, p_account_ids: [] });
   });
 
   check("receipt-formatting-and-redaction", () => {

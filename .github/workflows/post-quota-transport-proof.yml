@@ -98,6 +98,11 @@ jobs:
 
           CREATE SEQUENCE public.post_quota_proof_attempts START 1;
 
+          -- Every POST runs the pre-request function inside a read-write
+          -- transaction, so every transaction attempt advances the sequence,
+          -- a restarted one included. A GET runs in a read-only transaction:
+          -- there the function fails with SQLSTATE 25006 and PostgREST answers
+          -- 405. The proof therefore counts POST calls only.
           CREATE FUNCTION public.post_quota_proof_pre_request()
           RETURNS void
           LANGUAGE plpgsql
