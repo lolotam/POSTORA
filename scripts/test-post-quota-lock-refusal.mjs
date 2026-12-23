@@ -34,6 +34,8 @@ const EXPECTED_CONFLICT_CODE = "PT409";
 const CONFLICT_QUIET_MS = 5000;
 const RETRY_QUIET_MS = 2000;
 const RETRY_QUIET_MAX_WAIT_MS = 15000;
+const DRAIN_QUIET_MS = 1000;
+const DRAIN_MAX_WAIT_MS = 15000;
 
 function base64Url(input) {
   return Buffer.from(input).toString("base64url");
@@ -74,10 +76,11 @@ function isLoopbackHost(hostname) {
  * Throws an Error describing the refusal (caller exits 2).
  */
 export function validateEnv(env) {
-  if (env.DOCKER_HOST && env.DOCKER_HOST.trim() !== "") {
-    throw new Error(`Refusing: DOCKER_HOST is set (${env.DOCKER_HOST})`);
+  const dockerKeys = Object.keys(env).filter((k) => k.startsWith("DOCKER_") && String(env[k] ?? "").trim() !== "");
+  if (dockerKeys.length > 0) {
+    throw new Error(`Refusing: DOCKER_* environment variables are set (${dockerKeys.sort().join(", ")})`);
   }
-  const composeKeys = Object.keys(env).filter((k) => k.startsWith("COMPOSE_") && env[k] !== "");
+  const composeKeys = Object.keys(env).filter((k) => k.startsWith("COMPOSE_") && String(env[k] ?? "").trim() !== "");
   if (composeKeys.length > 0) {
     throw new Error(`Refusing: COMPOSE_* environment variables are set (${composeKeys.sort().join(", ")})`);
   }
@@ -162,6 +165,59 @@ export function buildRpcUrl(restUrl, rpcName) {
   return `${restUrl}/rpc/${encodeURIComponent(rpcName)}`;
 }
 
+export function buildDirectInsertUrl(restUrl) {
+  return `${restUrl}/posts`;
+}
+
+/**
+ * Body of a direct growing INSERT into public.posts as service_role.
+ * status='pending' with no scheduled_at makes posts_compute_reservation set
+ * reservation_at = now() (Rule 4), so posts_admit_reservations takes the quota lock.
+ */
+export function buildDirectInsertBody(ids) {
+  return {
+    user_id: ids.userId,
+    caption: "transport proof direct insert",
+    platforms: ["tiktok"],
+    media_file_ids: [ids.originalMediaId],
+    status: "pending",
+    metadata: { selected_account_ids: [ids.retryAccountId] },
+  };
+}
+
+/**
+ * Derives expected wire behavior from the catalog ERRCODE counts across both
+ * admission functions (post_admit_retry_targets and posts_admit_reservations).
+ */
+export function deriveExpectedFromCounts(pt409Count, sql40001Count) {
+  if (pt409Count === 3 && sql40001Count === 0) return "conflict";
+  if (pt409Count === 0 && sql40001Count === 3) return "retry";
+  throw new Error(
+    `Unexpected admission ERRCODE counts (PT409=${pt409Count}, 40001=${sql40001Count}); expected 3|0 or 0|3`,
+  );
+}
+
+/**
+ * Pure decision function for draining aborted PostgREST backends.
+ * Returns 'reset' if the sequence moved, 'drained' if quiet for quietMs with no
+ * active authenticator transaction, 'timeout' if maxWaitMs elapsed, else 'wait'.
+ */
+export function evaluateDrainWait({
+  currentSeq,
+  lastSeq,
+  activeTxCount,
+  nowMs,
+  lastChangeAtMs,
+  quietMs,
+  startMs,
+  maxWaitMs,
+}) {
+  if (currentSeq !== lastSeq) return "reset";
+  if (activeTxCount === 0 && nowMs - lastChangeAtMs >= quietMs) return "drained";
+  if (nowMs - startMs >= maxWaitMs) return "timeout";
+  return "wait";
+}
+
 /**
  * The body of the attempt-counter calibration: the RPC under test, called for
  * a post that does not exist. It is refused at once, takes no quota lock, and
@@ -196,40 +252,57 @@ function isConflictResponse(r) {
     r.message.startsWith(LOCK_PREFIX) &&
     r.seqDelta === 1 &&
     r.answeredBeforeHolderEnded === true &&
-    r.aborted === false
+    r.aborted === false &&
+    r.sawHolderBlocking === true
   );
+}
+
+function isRetryResponse(r) {
+  return typeof r.seqDelta === "number" && r.seqDelta >= 2 && r.sawHolderBlocking === true;
 }
 
 /**
  * Classifies the observed wire behavior into 'conflict', 'retry', or 'inconclusive'.
  */
 export function classifyOutcome({ requests, afterChecks, freshChecks }) {
+  const hasRequests = Array.isArray(requests) && requests.length > 0;
+  const lastHeldSeqAfter = hasRequests ? requests[requests.length - 1].seqAfter : null;
   const allConflict =
-    Array.isArray(requests) &&
-    requests.length > 0 &&
+    hasRequests &&
     requests.every(isConflictResponse) &&
     afterChecks?.quietForFullWindow === true &&
+    afterChecks?.finalSeq === lastHeldSeqAfter &&
     afterChecks?.postStatus === "failed" &&
     afterChecks?.pendingResultCount === 0 &&
     afterChecks?.failedResultCount >= 1 &&
+    afterChecks?.retryAdditionsCount === 0 &&
+    afterChecks?.extraPostCount === 0 &&
+    Array.isArray(afterChecks?.refusals) &&
+    afterChecks.refusals.length === 0 &&
     Array.isArray(freshChecks) &&
     freshChecks.length === requests.length &&
     freshChecks.every((f) => f.ok === true && f.seqDelta === 1);
 
   if (allConflict) {
-    return { observed: "conflict", reason: "all held RPCs returned 409/PT409 once and post-release checks passed" };
+    return {
+      observed: "conflict",
+      reason: "all held probes returned 409/PT409 once with blocking proven and post-release checks passed",
+    };
   }
 
-  const sawMultipleAttempts = Array.isArray(requests) && requests.some((r) => typeof r.seqDelta === "number" && r.seqDelta >= 2);
-  if (sawMultipleAttempts) {
-    return { observed: "retry", reason: "at least one held RPC caused multiple transaction attempts (seqDelta >= 2)" };
+  const allRetried = hasRequests && requests.every(isRetryResponse);
+  if (allRetried) {
+    return {
+      observed: "retry",
+      reason: "every held probe caused multiple transaction attempts (seqDelta >= 2) with blocking proven",
+    };
   }
 
   const sawTimeout = Array.isArray(requests) && requests.some((r) => r.aborted === true);
   if (sawTimeout) {
     return {
       observed: "inconclusive",
-      reason: "request timed out/aborted without observing seqDelta >= 2; timeout alone is inconclusive about attempt count",
+      reason: "request timed out/aborted without every probe proving seqDelta >= 2 and holder blocking; timeout alone is inconclusive",
     };
   }
 
@@ -427,9 +500,9 @@ function setupFixture(config, ids) {
 
 function cleanupFixture(config, ids, priorSettings) {
   const statements = [
-    `DELETE FROM public.post_tiktok_retry_additions WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
-    `DELETE FROM public.platform_posts WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
-    `DELETE FROM public.posts WHERE id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)}) AND user_id = ${sqlLit(ids.userId)};`,
+    `DELETE FROM public.post_tiktok_retry_additions WHERE post_id IN (SELECT id FROM public.posts WHERE user_id = ${sqlLit(ids.userId)});`,
+    `DELETE FROM public.platform_posts WHERE post_id IN (SELECT id FROM public.posts WHERE user_id = ${sqlLit(ids.userId)});`,
+    `DELETE FROM public.posts WHERE user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.media_files WHERE id IN (${sqlLit(ids.originalMediaId)}, ${sqlLit(ids.replacementMediaId)}) AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.social_accounts WHERE id IN (${sqlLit(ids.accountId)}, ${sqlLit(ids.retryAccountId)}) AND user_id = ${sqlLit(ids.userId)};`,
     `DELETE FROM public.system_logs WHERE user_id = ${sqlLit(ids.userId)} OR (metadata ->> 'post_id') IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)});`,
@@ -508,8 +581,7 @@ async function startHolder(config, ids, holderApp) {
  * starts a short-lived probe contender against the exact quota row and verifies
  * pg_blocking_pids(contender) contains holderPid.
  */
-async function proveHolderBlocksRow(config, ids, holderApp, holderPid) {
-  const probeApp = `${holderApp}_probe`;
+async function proveHolderBlocksRow(config, ids, holderApp, holderPid, probeApp = `${holderApp}_probe`) {
   const probe = spawn(
     "docker",
     ["exec", "-i", config.container, "psql", "-U", config.psqlUser, "-d", config.dbName, "-X"],
@@ -608,24 +680,138 @@ function checkHolderStillActive(config, holderApp) {
   return count > 0;
 }
 
-async function waitForSequenceQuiet(config, quietMs, maxWaitMs) {
+function countAuthenticatorInTransaction(config) {
+  return Number(
+    psql(
+      config,
+      `SELECT count(*) FROM pg_catalog.pg_stat_activity
+        WHERE pid <> pg_backend_pid()
+          AND usename = 'authenticator'
+          AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)');`,
+    ),
+  );
+}
+
+/**
+ * Terminates every backend whose session user is authenticator and waits until
+ * the attempt sequence has been quiet for quietMs and none remain in a transaction.
+ */
+async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxWaitMs = DRAIN_MAX_WAIT_MS) {
+  const start = Date.now();
+  let terminated = 0;
+  try {
+    const raw = psql(
+      config,
+      `SELECT count(*) FROM (
+        SELECT pg_catalog.pg_terminate_backend(pid)
+          FROM pg_catalog.pg_stat_activity
+         WHERE pid <> pg_backend_pid()
+           AND usename = 'authenticator'
+      ) t;`,
+    );
+    terminated = Number(raw) || 0;
+  } catch {
+    // ignore if backends exited during termination
+  }
+
+  let lastSeq = readAttemptSeq(config);
+  let lastChangeAt = Date.now();
+  let activeTxCount = countAuthenticatorInTransaction(config);
+  while (true) {
+    await delay(200);
+    const now = Date.now();
+    const currentSeq = readAttemptSeq(config);
+    activeTxCount = countAuthenticatorInTransaction(config);
+    const decision = evaluateDrainWait({
+      currentSeq,
+      lastSeq,
+      activeTxCount,
+      nowMs: now,
+      lastChangeAtMs: lastChangeAt,
+      quietMs,
+      startMs: start,
+      maxWaitMs,
+    });
+    if (decision === "reset") {
+      lastSeq = currentSeq;
+      lastChangeAt = now;
+      continue;
+    }
+    if (decision === "drained") {
+      return {
+        drained: true,
+        terminated,
+        waitedMs: now - start,
+        quietMs: now - lastChangeAt,
+        finalSeq: currentSeq,
+        remainingInTx: activeTxCount,
+      };
+    }
+    if (decision === "timeout") {
+      return {
+        drained: false,
+        terminated,
+        waitedMs: now - start,
+        quietMs: now - lastChangeAt,
+        finalSeq: currentSeq,
+        remainingInTx: activeTxCount,
+      };
+    }
+  }
+}
+
+async function waitForSequenceQuiet(config, quietMs, maxWaitMs, expectedSeq = null) {
   const start = Date.now();
   let lastVal = readAttemptSeq(config);
+  if (expectedSeq !== null && lastVal !== expectedSeq) {
+    return {
+      quiet: false,
+      changedAfterRelease: true,
+      expectedSeq,
+      finalSeq: lastVal,
+      totalWaitedMs: Date.now() - start,
+      quietMs: 0,
+    };
+  }
   let lastChangeAt = start;
   while (Date.now() - start < maxWaitMs) {
     await delay(250);
     const current = readAttemptSeq(config);
+    if (expectedSeq !== null && current !== expectedSeq) {
+      return {
+        quiet: false,
+        changedAfterRelease: true,
+        expectedSeq,
+        finalSeq: current,
+        totalWaitedMs: Date.now() - start,
+        quietMs: Date.now() - lastChangeAt,
+      };
+    }
     if (current !== lastVal) {
       lastVal = current;
       lastChangeAt = Date.now();
     } else if (Date.now() - lastChangeAt >= quietMs) {
-      return { quiet: true, finalSeq: current, totalWaitedMs: Date.now() - start, quietMs: Date.now() - lastChangeAt };
+      return {
+        quiet: true,
+        changedAfterRelease: false,
+        expectedSeq,
+        finalSeq: current,
+        totalWaitedMs: Date.now() - start,
+        quietMs: Date.now() - lastChangeAt,
+      };
     }
   }
-  return { quiet: false, finalSeq: lastVal, totalWaitedMs: Date.now() - start, quietMs: Date.now() - lastChangeAt };
+  return {
+    quiet: false,
+    changedAfterRelease: expectedSeq !== null && lastVal !== expectedSeq,
+    expectedSeq,
+    finalSeq: lastVal,
+    totalWaitedMs: Date.now() - start,
+    quietMs: Date.now() - lastChangeAt,
+  };
 }
 
-async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecondIncrement }) {
+async function runProbe(config, jwt, label, url, body, holderApp, { abortOnSecondIncrement, isOk }) {
   const seqBefore = readAttemptSeq(config);
   const controller = new AbortController();
   const startedAt = Date.now();
@@ -658,6 +844,7 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
           config,
           `SELECT count(*) FROM pg_catalog.pg_stat_activity c
             WHERE c.pid <> pg_backend_pid()
+              AND c.usename = 'authenticator'
               AND EXISTS (
                 SELECT 1 FROM pg_catalog.pg_stat_activity h
                  WHERE h.application_name = ${sqlLit(holderApp)}
@@ -678,7 +865,7 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
   let fetchError = null;
 
   try {
-    const res = await fetch(buildRpcUrl(config.restUrl, rpcName), {
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${jwt}`,
@@ -716,7 +903,7 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
   const holderStillActive = checkHolderStillActive(config, holderApp);
 
   return {
-    rpc: rpcName,
+    rpc: label,
     status,
     code,
     message,
@@ -731,7 +918,9 @@ async function runRpcProbe(config, jwt, rpcName, body, holderApp, { abortOnSecon
     abortReason,
     fetchError,
     sawHolderBlocking,
-    ok: status !== null && status >= 200 && status < 300 && responseBody?.status === "accepted",
+    ok: isOk
+      ? isOk(status, responseBody)
+      : status !== null && status >= 200 && status < 300 && responseBody?.status === "accepted",
   };
 }
 
@@ -845,10 +1034,14 @@ async function runProof() {
         config,
         `SELECT json_build_object(
           'mode', public.post_quota_mode(),
+          'postStatus', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
           'quotaRows', (SELECT count(*) FROM public.user_quotas WHERE user_id = ${sqlLit(ids.userId)}),
           'retryTargets', (SELECT count(*) FROM public.social_accounts a
                                   WHERE a.id = ${sqlLit(ids.retryAccountId)} AND a.user_id = ${sqlLit(ids.userId)}
                                     AND a.platform = 'tiktok' AND a.is_active),
+          'replacementMediaOwned', (SELECT count(*) FROM public.media_files m
+                                            WHERE m.id = ${sqlLit(ids.replacementMediaId)} AND m.user_id = ${sqlLit(ids.userId)}),
+          'retryBlockReason', public.post_retry_block_reason(${sqlLit(ids.postId)}, ${sqlLit(ids.retryAccountId)}),
           'ruleVersion', (SELECT reservation_rule_version FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
           'reservedCount', (SELECT coalesce(cardinality(tiktok_reserved_account_ids), 0)
                                     FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
@@ -858,11 +1051,20 @@ async function runProof() {
       ),
     );
     emit("fixture_state", fixtureState);
-    if (fixtureState.mode !== "reservation" || fixtureState.retryTargets !== 1 || fixtureState.retryDestinationStored !== false) {
+    if (
+      fixtureState.mode !== "reservation" ||
+      fixtureState.postStatus !== "failed" ||
+      fixtureState.quotaRows !== 1 ||
+      fixtureState.retryTargets !== 1 ||
+      fixtureState.replacementMediaOwned !== 1 ||
+      fixtureState.retryBlockReason !== null ||
+      fixtureState.retryDestinationStored !== false
+    ) {
       throw new Error(
         "Refusing: the fixture does not put the admission on the quota row. The mode must be reservation, " +
-          "the retry destination must be one active TikTok account of the user, and it must not be stored as an " +
-          "original destination of the post: " +
+          "the post must be failed, the quota row must be exactly one, the retry destination must be one active " +
+          "TikTok account of the user, the replacement media must belong to the user, post_retry_block_reason must " +
+          "be NULL, and the retry destination must not be stored as an original destination of the post: " +
           JSON.stringify(fixtureState),
       );
     }
@@ -870,49 +1072,67 @@ async function runProof() {
     await runCalibration(config, jwt);
 
     holder = await startHolder(config, ids, holderApp);
-    const blockerProof = await proveHolderBlocksRow(config, ids, holderApp, holder.pid);
-    emit("holder_proven", blockerProof);
-    if (!blockerProof.proven) {
-      throw new Error(`Could not prove holder pid ${holder.pid} blocks quota row for user ${ids.userId}`);
-    }
 
     const abortOnSecondIncrement = config.expect === "retry";
+    const directInsertOk = (status, body) =>
+      status === 201 && Array.isArray(body) && body.length === 1 && typeof body[0]?.id === "string";
+    const probeDefs = [
+      {
+        label: "request_post_retry",
+        url: buildRpcUrl(config.restUrl, "request_post_retry"),
+        body: { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.retryAccountId] },
+      },
+      {
+        label: "request_post_retry_with_media",
+        url: buildRpcUrl(config.restUrl, "request_post_retry_with_media"),
+        body: {
+          p_post_id: ids.postId,
+          p_user_id: ids.userId,
+          p_media_ids: [ids.replacementMediaId],
+          p_account_ids: [ids.retryAccountId],
+        },
+      },
+      {
+        label: "POST /posts",
+        url: buildDirectInsertUrl(config.restUrl),
+        body: buildDirectInsertBody(ids),
+        isOk: directInsertOk,
+      },
+    ];
     const heldRequests = [];
 
-    const req1 = await runRpcProbe(
-      config,
-      jwt,
-      "request_post_retry",
-      { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.retryAccountId] },
-      holderApp,
-      { abortOnSecondIncrement },
-    );
-    emit("request", { phase: "held", ...req1 });
-    heldRequests.push(req1);
+    for (let i = 0; i < probeDefs.length; i += 1) {
+      const def = probeDefs[i];
+      const probeApp = `${holderApp}_probe_${i + 1}`;
+      const blockerProof = await proveHolderBlocksRow(config, ids, holderApp, holder.pid, probeApp);
+      emit("holder_proven", { probeIndex: i + 1, rpc: def.label, probeApp, ...blockerProof });
+      if (!blockerProof.proven) {
+        throw new Error(
+          `Could not prove holder pid ${holder.pid} blocks quota row for user ${ids.userId} before ${def.label}`,
+        );
+      }
 
-    const req2 = await runRpcProbe(
-      config,
-      jwt,
-      "request_post_retry_with_media",
-      {
-        p_post_id: ids.postId,
-        p_user_id: ids.userId,
-        p_media_ids: [ids.replacementMediaId],
-        p_account_ids: [ids.retryAccountId],
-      },
-      holderApp,
-      { abortOnSecondIncrement },
-    );
-    emit("request", { phase: "held", ...req2 });
-    heldRequests.push(req2);
+      const res = await runProbe(config, jwt, def.label, def.url, def.body, holderApp, {
+        abortOnSecondIncrement,
+        isOk: def.isOk,
+      });
+      emit("request", { phase: "held", ...res });
+      heldRequests.push(res);
 
+      if (res.aborted) {
+        const drain = await drainAuthenticatorBackends(config);
+        emit("drained", { afterRpc: def.label, ...drain });
+      }
+    }
+
+    const lastHeldSeqAfter = heldRequests[heldRequests.length - 1].seqAfter;
     const holderStop = await stopHolderAndConfirmGone(config, holder, holderApp);
     holder = null;
     emit("holder_stopped", holderStop);
 
     const quiet =
       config.expect === "conflict"
-        ? await waitForSequenceQuiet(config, CONFLICT_QUIET_MS, CONFLICT_QUIET_MS + 2000)
+        ? await waitForSequenceQuiet(config, CONFLICT_QUIET_MS, CONFLICT_QUIET_MS + 2000, lastHeldSeqAfter)
         : await waitForSequenceQuiet(config, RETRY_QUIET_MS, RETRY_QUIET_MAX_WAIT_MS);
 
     const stateRaw = psql(
@@ -922,6 +1142,9 @@ async function runProof() {
         'pending_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'pending'),
         'failed_result_count', (SELECT count(*) FROM public.platform_posts WHERE post_id = ${sqlLit(ids.postId)} AND status = 'failed'),
         'retry_additions_count', (SELECT count(*) FROM public.post_tiktok_retry_additions WHERE post_id = ${sqlLit(ids.postId)}),
+        'extra_post_count', (SELECT count(*) FROM public.posts
+                                     WHERE user_id = ${sqlLit(ids.userId)}
+                                       AND id NOT IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)})),
         'refusals', (SELECT coalesce(json_agg(json_build_object('source', source, 'reason', metadata ->> 'reason', 'message', left(message, 160))
                                                ORDER BY created_at), '[]'::json)
                             FROM public.system_logs
@@ -931,23 +1154,27 @@ async function runProof() {
     const state = JSON.parse(stateRaw);
     const afterChecks = {
       quietForFullWindow: quiet.quiet,
+      changedAfterRelease: quiet.changedAfterRelease,
       quietMs: quiet.quietMs,
       totalWaitedMs: quiet.totalWaitedMs,
+      expectedFinalSeq: lastHeldSeqAfter,
       finalSeq: quiet.finalSeq,
       postStatus: state.post_status,
       pendingResultCount: state.pending_result_count,
       failedResultCount: state.failed_result_count,
       retryAdditionsCount: state.retry_additions_count,
+      extraPostCount: state.extra_post_count,
       refusals: state.refusals,
     };
     emit("after_checks", afterChecks);
 
     const freshChecks = [];
     if (config.expect === "conflict") {
-      const fresh1 = await runRpcProbe(
+      const fresh1 = await runProbe(
         config,
         jwt,
         "request_post_retry",
+        buildRpcUrl(config.restUrl, "request_post_retry"),
         { p_post_id: ids.postId, p_user_id: ids.userId, p_account_ids: [ids.retryAccountId] },
         holderApp,
         { abortOnSecondIncrement: false },
@@ -960,10 +1187,11 @@ async function runProof() {
       // POST_RETRY_PENDING. The first run of this half of the proof failed
       // there. So the second post is not the first one reset: the fixture
       // holds two failed posts from the start.
-      const fresh2 = await runRpcProbe(
+      const fresh2 = await runProbe(
         config,
         jwt,
         "request_post_retry_with_media",
+        buildRpcUrl(config.restUrl, "request_post_retry_with_media"),
         {
           p_post_id: ids.secondPostId,
           p_user_id: ids.userId,
@@ -976,18 +1204,44 @@ async function runProof() {
       emit("request", { phase: "fresh", ...fresh2 });
       freshChecks.push(fresh2);
 
+      const fresh3 = await runProbe(
+        config,
+        jwt,
+        "POST /posts",
+        buildDirectInsertUrl(config.restUrl),
+        buildDirectInsertBody(ids),
+        holderApp,
+        { abortOnSecondIncrement: false, isOk: directInsertOk },
+      );
+      emit("request", { phase: "fresh", ...fresh3 });
+      freshChecks.push(fresh3);
+
       const freshState = JSON.parse(
         psql(
           config,
           `SELECT json_build_object(
             'postStatus', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.postId)}),
             'secondPostStatus', (SELECT status FROM public.posts WHERE id = ${sqlLit(ids.secondPostId)}),
+            'secondPostMediaIds', (SELECT coalesce(to_json(media_file_ids), '[]'::json)
+                                          FROM public.posts WHERE id = ${sqlLit(ids.secondPostId)}),
+            'extraPostCount', (SELECT count(*) FROM public.posts
+                                      WHERE user_id = ${sqlLit(ids.userId)}
+                                        AND id NOT IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)})),
             'additions', (SELECT count(*) FROM public.post_tiktok_retry_additions
                                 WHERE post_id IN (${sqlLit(ids.postId)}, ${sqlLit(ids.secondPostId)}))
           )::text;`,
         ),
       );
       emit("fresh_state", freshState);
+      const secondMediaReplaced =
+        Array.isArray(freshState.secondPostMediaIds) &&
+        freshState.secondPostMediaIds.length === 1 &&
+        freshState.secondPostMediaIds[0] === ids.replacementMediaId;
+      if (!secondMediaReplaced) {
+        throw new Error(
+          `Expected secondPostMediaIds to be [${ids.replacementMediaId}], got ${JSON.stringify(freshState.secondPostMediaIds)}`,
+        );
+      }
     }
 
     const verdict = classifyOutcome({ requests: heldRequests, afterChecks, freshChecks });
@@ -1056,8 +1310,9 @@ function runSelfTest() {
     assert.equal(cfg.psqlUser, "supabase_admin");
   });
 
-  check("refuse-docker-host", () => {
-    assert.throws(() => validateEnv({ ...baseEnv, DOCKER_HOST: "tcp://1.2.3.4:2375" }), /DOCKER_HOST/);
+  check("refuse-docker-env", () => {
+    assert.throws(() => validateEnv({ ...baseEnv, DOCKER_HOST: "tcp://1.2.3.4:2375" }), /DOCKER_\*/);
+    assert.throws(() => validateEnv({ ...baseEnv, DOCKER_CONTEXT: "prod" }), /DOCKER_\*/);
   });
 
   check("refuse-compose-env", () => {
@@ -1124,34 +1379,113 @@ function runSelfTest() {
       code: "PT409",
       message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row could not be locked",
       seqDelta: 1,
+      seqAfter: 4,
       answeredBeforeHolderEnded: true,
       aborted: false,
+      sawHolderBlocking: true,
     };
-    const verdict = classifyOutcome({
-      requests: [r, r],
-      afterChecks: { quietForFullWindow: true, postStatus: "failed", pendingResultCount: 0, failedResultCount: 1 },
-      freshChecks: [{ ok: true, seqDelta: 1 }, { ok: true, seqDelta: 1 }],
-    });
-    assert.equal(verdict.observed, "conflict");
+    const afterOk = {
+      quietForFullWindow: true,
+      finalSeq: 4,
+      postStatus: "failed",
+      pendingResultCount: 0,
+      failedResultCount: 1,
+      retryAdditionsCount: 0,
+      extraPostCount: 0,
+      refusals: [],
+    };
+    const freshOk = [
+      { ok: true, seqDelta: 1 },
+      { ok: true, seqDelta: 1 },
+      { ok: true, seqDelta: 1 },
+    ];
+    assert.equal(classifyOutcome({ requests: [r, r, r], afterChecks: afterOk, freshChecks: freshOk }).observed, "conflict");
+    // Any increment after release, addition, refusal, or missing blocking proof must fail conflict.
+    assert.notEqual(
+      classifyOutcome({ requests: [r, r, r], afterChecks: { ...afterOk, finalSeq: 5 }, freshChecks: freshOk }).observed,
+      "conflict",
+    );
+    assert.notEqual(
+      classifyOutcome({ requests: [r, r, r], afterChecks: { ...afterOk, retryAdditionsCount: 1 }, freshChecks: freshOk }).observed,
+      "conflict",
+    );
+    assert.notEqual(
+      classifyOutcome({
+        requests: [r, r, r],
+        afterChecks: { ...afterOk, refusals: [{ reason: "not_retryable" }] },
+        freshChecks: freshOk,
+      }).observed,
+      "conflict",
+    );
+    assert.notEqual(
+      classifyOutcome({
+        requests: [r, r, { ...r, sawHolderBlocking: false }],
+        afterChecks: afterOk,
+        freshChecks: freshOk,
+      }).observed,
+      "conflict",
+    );
   });
 
   check("classify-retry", () => {
-    const verdict = classifyOutcome({
-      requests: [{ status: null, seqDelta: 2, aborted: true, answeredBeforeHolderEnded: false }],
-      afterChecks: {},
-      freshChecks: [],
-    });
-    assert.equal(verdict.observed, "retry");
+    const retried = { status: null, seqDelta: 2, aborted: true, answeredBeforeHolderEnded: false, sawHolderBlocking: true };
+    assert.equal(classifyOutcome({ requests: [retried, retried, retried], afterChecks: {}, freshChecks: [] }).observed, "retry");
+    // Every held probe must retry with blocking proven.
+    assert.equal(
+      classifyOutcome({
+        requests: [retried, { ...retried, seqDelta: 1 }],
+        afterChecks: {},
+        freshChecks: [],
+      }).observed,
+      "inconclusive",
+    );
+    assert.equal(
+      classifyOutcome({
+        requests: [retried, { ...retried, sawHolderBlocking: false }],
+        afterChecks: {},
+        freshChecks: [],
+      }).observed,
+      "inconclusive",
+    );
   });
 
   check("classify-timeout-alone-inconclusive", () => {
     const verdict = classifyOutcome({
-      requests: [{ status: null, seqDelta: 1, aborted: true, answeredBeforeHolderEnded: false }],
+      requests: [{ status: null, seqDelta: 1, aborted: true, answeredBeforeHolderEnded: false, sawHolderBlocking: true }],
       afterChecks: {},
       freshChecks: [],
     });
     assert.equal(verdict.observed, "inconclusive");
     assert.match(verdict.reason, /inconclusive/i);
+  });
+
+  check("drain-wait-decision", () => {
+    const base = { currentSeq: 5, lastSeq: 5, activeTxCount: 0, nowMs: 2000, lastChangeAtMs: 900, quietMs: 1000, startMs: 0, maxWaitMs: 15000 };
+    assert.equal(evaluateDrainWait(base), "drained");
+    assert.equal(evaluateDrainWait({ ...base, currentSeq: 6 }), "reset");
+    assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1 }), "wait");
+    assert.equal(evaluateDrainWait({ ...base, nowMs: 1500 }), "wait");
+    assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1, nowMs: 15000 }), "timeout");
+  });
+
+  check("derive-expected-from-counts", () => {
+    assert.equal(deriveExpectedFromCounts(3, 0), "conflict");
+    assert.equal(deriveExpectedFromCounts(0, 3), "retry");
+    assert.throws(() => deriveExpectedFromCounts(2, 1), /PT409=2, 40001=1/);
+    assert.throws(() => deriveExpectedFromCounts(0, 0), /PT409=0, 40001=0/);
+  });
+
+  check("direct-insert-url-and-body", () => {
+    assert.equal(buildDirectInsertUrl(baseEnv.PROOF_REST_URL), "http://127.0.0.1:15436/posts");
+    const ids = { userId: "u1", originalMediaId: "m1", retryAccountId: "a2" };
+    assert.deepEqual(buildDirectInsertBody(ids), {
+      user_id: "u1",
+      caption: "transport proof direct insert",
+      platforms: ["tiktok"],
+      media_file_ids: ["m1"],
+      status: "pending",
+      metadata: { selected_account_ids: ["a2"] },
+    });
   });
 
   console.log(`SELFTEST OK (${checks.length}/${checks.length}): ${checks.join(", ")}`);
