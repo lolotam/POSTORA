@@ -24,7 +24,7 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
   - Verify: every check, refusal and failure path of the contract has a test. No test is skipped. Each version failed first for the reason it was written, and the 24 tests of the last version failed against the script before its fix.
 - [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. The findings of review round 1 are fixed at `82153d6b`: the `OUTCOME` line, the eight rows rule, the refusal of a failed precondition, and the six smaller points of the log. 131 of 131 tests pass.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
-- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages. Round one ran on `52b0edf2`: one shared round is used, two remain. Its findings and their triage are in the [log](#review-round-1-of-pr-768).
+- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages. Round one ran on `52b0edf2` and round two on `fdb7e190`: two shared rounds are used, one remains. The findings and their triage are in the [log](#review-round-1-of-pr-768).
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
@@ -188,3 +188,16 @@ Head `52b0edf2`, on 23 December 2026. Codex Bot found one P2. Neon High found tw
 | Neon | P3 | A CRLF `.env` left a carriage return in the key. The runbook and the plan drifted in three wordings | Read in the script and the documents | Accepted. The key strips a carriage return, and the wordings are aligned |
 
 Open question of the reviewer, kept for the rehearsal: whether a restore keeps the order of the ACL elements. The runbook now says that a restored catalog which differs from `catalog-before.txt` stops the rehearsal, and nothing is edited to make it pass.
+
+### Review round 2 of PR 768
+
+Head `fdb7e190`, on 23 December 2026. Codex Bot found nothing. Neon High, a new reviewer, found one P1, three P2 and two P3. The manager verified each finding against the script, and where a fact was in question against production read-only, before deciding.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P1 | A failed rehearsal apply left the baseline in `catalog-after.txt`, so a rollback rehearsal passed on a database that had never been applied to. The same file as `catalog-after.expected` let a rolled-back production apply read as `applied_acknowledgement_lost` | Reproduced by the reviewer. Read in the script: the expected catalog was checked for eight rows and never for its content | Accepted. The expected catalog must show an applied state: five hashes that differ from the baseline and three advisory rows that equal it. It is refused before a write |
+| Neon | P2 | In rehearsal mode a catalog of nine rows after the write gave `OUTCOME applied` while `definitions` failed | Reproduced by the reviewer | Accepted. A read that does not hold eight rows gives `unexpected`, and a hash is 32 hexadecimal digits |
+| Neon | P2 | `backup` fails when `$BACKUP_DIR` is missing | Checked on production: `/root/postora-backups` exists with mode `0700` | Rejected as a code change. The helper writes only inside the set directory. The runbook states the fact and the failure |
+| Neon | P2 | The tests of a failed precondition asserted the exit code and the missing write, not the `REFUSED preconditions:` line. An empty `catalog-before.txt` had no test | Read in the tests | Accepted. The test author tightens the suite |
+| Neon | P3 | An unreadable `apply.start`, `catalog-before.txt` or `receipt.txt` stopped the step with an error of the shell | Reproduced by the reviewer | Accepted. A file that cannot be read counts as missing |
+| Neon | P3 | A rehearsal `verify` sent four probes to the production gateway, against the sentence of the runbook that nothing of the rehearsal reaches production | Reproduced by the reviewer | Accepted. The three gateway checks run in production mode only |
