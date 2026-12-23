@@ -110,6 +110,7 @@ APPROVED_ROLLBACK="${APPROVED_ROLLBACK:-}"
 
 MODE="production"
 FAILED=0
+OUTCOME_CLASS=""
 TMPWORK=""
 ANON_KEY=""
 
@@ -130,6 +131,12 @@ skip() {
 refuse() {
     printf 'REFUSED %s\n' "$1"
     exit 2
+}
+
+# A failed precondition is a refusal and not a failed check.
+refuse_preconditions() {
+    printf 'REFUSED preconditions: %s\n' "$1"
+    return 0
 }
 
 cleanup() {
@@ -191,6 +198,18 @@ plural() {
     else
         printf 'times'
     fi
+}
+
+# A catalog read and a catalog file hold exactly eight non-empty rows. Two
+# empty answers are never a match.
+holds_eight_rows() {
+    local text="$1" count=0 line
+    while IFS= read -r line; do
+        if [[ -n "${line//[[:space:]]/}" ]]; then
+            count=$((count + 1))
+        fi
+    done <<< "$text"
+    (( count == 8 ))
 }
 
 count_nonempty_lines() {
@@ -297,6 +316,71 @@ functions_before_is_valid() {
     [[ "$block_last" == *';' ]]
 }
 
+# The state the rehearsal accepts after an apply: the five hashes differ from
+# the baseline and the three advisory rows equal it.
+catalog_matches_rehearsal_state() {
+    local rows="$1" name row_before row_current
+    for name in "${REPLACED_FUNCTIONS[@]}"; do
+        row_before="$(row_for "$BASELINE_ROWS" "$name")" || return 1
+        row_current="$(row_for "$rows" "$name")" || return 1
+        if [[ "$(row_field "$row_current" 7)" == "$(row_field "$row_before" 7)" ]]; then
+            return 1
+        fi
+    done
+    for name in "${ADVISORY_FUNCTIONS[@]}"; do
+        row_before="$(row_for "$BASELINE_ROWS" "$name")" || return 1
+        row_current="$(row_for "$rows" "$name")" || return 1
+        if [[ "$(short_row "$row_current")" != "$(short_row "$row_before")" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# The catalog equals the expected catalog. In production mode that is the eight
+# short rows of catalog-after.expected, in rehearsal mode the state the
+# rehearsal accepts.
+catalog_equals_expected() {
+    local rows="$1" expected
+    if [[ "$MODE" == "production" ]]; then
+        if [[ ! -r "$SET_DIR/catalog-after.expected" ]]; then
+            return 1
+        fi
+        expected="$(< "$SET_DIR/catalog-after.expected")"
+        if ! holds_eight_rows "$expected"; then
+            return 1
+        fi
+        [[ "$(short_rows "$rows")" == "$(short_rows "$expected")" ]]
+        return
+    fi
+    catalog_matches_rehearsal_state "$rows"
+}
+
+# The catalog equals the state before the apply. In production mode that is the
+# full rows of catalog-before.txt, in rehearsal mode the equal short rows.
+catalog_equals_before() {
+    local rows="$1"
+    if [[ ! -r "$SET_DIR/catalog-before.txt" ]]; then
+        return 1
+    fi
+    if [[ "$MODE" == "production" ]]; then
+        [[ "$rows" == "$(< "$SET_DIR/catalog-before.txt")" ]]
+        return
+    fi
+    [[ "$(short_rows "$rows")" == "$(short_rows "$(< "$SET_DIR/catalog-before.txt")")" ]]
+}
+
+# apply.log names a lock timeout with its message, "canceling statement due to
+# lock timeout", or with its SQLSTATE, 55P03.
+lock_timeout_named() {
+    local log
+    if [[ ! -r "$SET_DIR/apply.log" ]]; then
+        return 1
+    fi
+    log="$(< "$SET_DIR/apply.log")"
+    [[ "$log" == *"lock timeout"* || "$log" == *"55P03"* ]]
+}
+
 # ------------------------------- database calls ------------------------------
 db_read() {
     local sql="$1" out
@@ -352,6 +436,7 @@ read_anon_key() {
         case "$line" in
             ANON_KEY=*)
                 value="${line#ANON_KEY=}"
+                value="${value%$'\r'}"
                 value="${value%\"}"
                 value="${value#\"}"
                 value="${value%\'}"
@@ -429,6 +514,18 @@ utc_stamp() {
 utc_stamp_at() {
     local epoch="$1"
     date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ
+}
+
+# SET_DIR and BACKUP_DIR hold no whitespace. The receipt separates its columns
+# with spaces, and a path with whitespace would break every command that quotes
+# it.
+refuse_paths_with_whitespace() {
+    if [[ -n "$SET_DIR" && "$SET_DIR" =~ [[:space:]] ]]; then
+        refuse "SET_DIR holds whitespace: $SET_DIR"
+    fi
+    if [[ "$BACKUP_DIR" =~ [[:space:]] ]]; then
+        refuse "BACKUP_DIR holds whitespace: $BACKUP_DIR"
+    fi
 }
 
 # One daemon and one compose project. A DOCKER_* or COMPOSE_* variable in the
@@ -564,6 +661,10 @@ check_catalog_baseline() {
         fail catalog "the catalog read failed"
         return
     fi
+    if ! holds_eight_rows "$rows"; then
+        fail catalog "the catalog read does not hold eight non-empty rows"
+        return
+    fi
     if [[ "$rows" != "$BASELINE_ROWS" ]]; then
         fail catalog "the catalog differs from the baseline the runbook records"
         return
@@ -575,6 +676,10 @@ check_oids_baseline() {
     local rows row name want got
     if ! rows="$(db_read "$CATALOG_SQL")"; then
         fail oids "the catalog read failed"
+        return
+    fi
+    if ! holds_eight_rows "$rows"; then
+        fail oids "the catalog read does not hold eight non-empty rows"
         return
     fi
     while IFS= read -r row; do
@@ -668,8 +773,16 @@ check_identity() {
         return
     fi
     before="$(< "$SET_DIR/catalog-before.txt")"
+    if ! holds_eight_rows "$before"; then
+        fail identity "catalog-before.txt does not hold eight non-empty rows"
+        return
+    fi
     if ! current="$(db_read "$CATALOG_SQL")"; then
         fail identity "the catalog read failed"
+        return
+    fi
+    if ! holds_eight_rows "$current"; then
+        fail identity "the catalog read does not hold eight non-empty rows"
         return
     fi
     for name in "${REPLACED_FUNCTIONS[@]}"; do
@@ -694,17 +807,27 @@ check_identity() {
 }
 
 check_definitions() {
-    local current expected name row_before row_current
+    local current expected
     if ! current="$(db_read "$CATALOG_SQL")"; then
         fail definitions "the catalog read failed"
         return
     fi
+    if ! holds_eight_rows "$current"; then
+        fail definitions "the catalog read does not hold eight non-empty rows"
+        return
+    fi
+    # The catalog the step read is saved, on a mismatch too.
+    printf '%s\n' "$current" > "$SET_DIR/catalog-after.txt"
     if [[ "$MODE" == "production" ]]; then
-        if [[ ! -f "$SET_DIR/catalog-after.expected" ]]; then
-            fail definitions "catalog-after.expected is missing in $SET_DIR"
+        if [[ ! -r "$SET_DIR/catalog-after.expected" ]]; then
+            fail definitions "catalog-after.expected is missing or unreadable in $SET_DIR"
             return
         fi
         expected="$(< "$SET_DIR/catalog-after.expected")"
+        if ! holds_eight_rows "$expected"; then
+            fail definitions "catalog-after.expected does not hold eight non-empty rows"
+            return
+        fi
         if [[ "$(short_rows "$current")" != "$(short_rows "$expected")" ]]; then
             fail definitions "the catalog does not equal catalog-after.expected"
             return
@@ -714,23 +837,10 @@ check_definitions() {
     fi
     # Rehearsal mode has no expected file. The five hashes must differ from the
     # baseline and the three advisory rows must equal it.
-    for name in "${REPLACED_FUNCTIONS[@]}"; do
-        row_before="$(row_for "$BASELINE_ROWS" "$name")" || { fail definitions "the baseline has no row for $name"; return; }
-        row_current="$(row_for "$current" "$name")" || { fail definitions "the catalog has no row for $name"; return; }
-        if [[ "$(row_field "$row_current" 7)" == "$(row_field "$row_before" 7)" ]]; then
-            fail definitions "$name still holds the baseline definition hash"
-            return
-        fi
-    done
-    for name in "${ADVISORY_FUNCTIONS[@]}"; do
-        row_before="$(row_for "$BASELINE_ROWS" "$name")" || { fail definitions "the baseline has no row for $name"; return; }
-        row_current="$(row_for "$current" "$name")" || { fail definitions "the catalog has no row for $name"; return; }
-        if [[ "$(short_row "$row_current")" != "$(short_row "$row_before")" ]]; then
-            fail definitions "the advisory function $name changed, the migration must not touch it"
-            return
-        fi
-    done
-    printf '%s\n' "$current" > "$SET_DIR/catalog-after.txt"
+    if ! catalog_matches_rehearsal_state "$current"; then
+        fail definitions "the catalog is not the state the rehearsal accepts"
+        return
+    fi
     pass definitions
 }
 
@@ -745,6 +855,10 @@ check_schema_cache() {
         return
     fi
     since="$(< "$SET_DIR/apply.start")"
+    if [[ ! "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+        fail "schema cache" "apply.start does not hold a UTC stamp: '$since'"
+        return
+    fi
     for attempt in $(seq 1 "$SCHEMA_CACHE_ATTEMPTS"); do
         if ! out="$(cd "$STACK" && docker compose logs --since "$since" --no-log-prefix rest 2>&1)"; then
             fail "schema cache" "docker compose logs rest failed: $(first_line "$out")"
@@ -798,6 +912,43 @@ check_refusal_log() {
         fi
     done <<< "$rows"
     pass "refusal log"
+}
+
+# The outcome of an apply attempt, read from the catalog once more. The
+# operator reads this line and never the exit code alone.
+apply_outcome() {
+    local rc="$1" rows="$2" class="" detail=""
+
+    if [[ -z "$rows" ]]; then
+        printf 'OUTCOME unexpected: the catalog could not be read after the attempt\n'
+        OUTCOME_CLASS="unexpected"
+        return 0
+    fi
+    if (( rc == 0 )); then
+        if catalog_equals_expected "$rows"; then
+            class="applied"
+            detail="the write call exited 0 and the catalog equals the expected catalog"
+        else
+            class="unexpected"
+            detail="the write call exited 0 and the catalog does not equal the expected catalog"
+        fi
+    elif catalog_equals_expected "$rows"; then
+        class="applied_acknowledgement_lost"
+        detail="the write call exited $rc and the catalog equals the expected catalog"
+    elif catalog_equals_before "$rows"; then
+        class="rolled_back"
+        if lock_timeout_named; then
+            detail="the write call exited $rc, the catalog equals the catalog before the apply and apply.log names a lock timeout"
+        else
+            detail="the write call exited $rc, the catalog equals the catalog before the apply and apply.log names another error"
+        fi
+    else
+        class="unexpected"
+        detail="the write call exited $rc and the catalog equals neither the expected catalog nor the catalog before the apply"
+    fi
+    printf 'OUTCOME %s: %s\n' "$class" "$detail"
+    OUTCOME_CLASS="$class"
+    return 0
 }
 
 # ------------------------------- steps ---------------------------------------
@@ -911,6 +1062,10 @@ step_backup() {
         fail catalog "the catalog read failed"
         return
     fi
+    if ! holds_eight_rows "$(< "$set/catalog-before.txt")"; then
+        fail catalog "the catalog read does not hold eight non-empty rows"
+        return
+    fi
     if [[ "$(< "$set/catalog-before.txt")" != "$BASELINE_ROWS" ]]; then
         fail catalog "the catalog differs from the baseline the runbook records"
         return
@@ -929,43 +1084,55 @@ check_apply_preconditions() {
     local name current
 
     if ! load_receipt; then
-        fail preconditions "no readable receipt in $SET_DIR"
+        refuse_preconditions "no readable receipt in $SET_DIR"
         return 1
     fi
     for name in migration.sql functions-before.sql catalog-before.txt; do
         if ! receipted_file_matches "$name"; then
-            fail preconditions "$name does not match the byte size and the SHA-256 the receipt records"
+            refuse_preconditions "$name does not match the byte size and the SHA-256 the receipt records"
             return 1
         fi
     done
     if [[ "$(sha256_of "$SET_DIR/migration.sql")" != "$MIGRATION_SHA256" ]]; then
-        fail preconditions "migration.sql does not hash to $MIGRATION_SHA256"
+        refuse_preconditions "migration.sql does not hash to $MIGRATION_SHA256"
         return 1
     fi
     if ! functions_before_is_valid "$SET_DIR/functions-before.sql"; then
-        fail preconditions "functions-before.sql does not hold exactly 5 terminated CREATE OR REPLACE FUNCTION public. statements"
+        refuse_preconditions "functions-before.sql does not hold exactly 5 terminated CREATE OR REPLACE FUNCTION public. statements"
         return 1
     fi
-    if [[ ! -f "$SET_DIR/catalog-before.txt" ]]; then
-        fail preconditions "catalog-before.txt is missing in $SET_DIR"
+    if [[ ! -r "$SET_DIR/catalog-before.txt" ]]; then
+        refuse_preconditions "catalog-before.txt is missing or unreadable in $SET_DIR"
+        return 1
+    fi
+    if ! holds_eight_rows "$(< "$SET_DIR/catalog-before.txt")"; then
+        refuse_preconditions "catalog-before.txt does not hold eight non-empty rows"
         return 1
     fi
     if ! current="$(db_read "$CATALOG_SQL")"; then
-        fail preconditions "the catalog read failed"
+        refuse_preconditions "the catalog read failed"
+        return 1
+    fi
+    if ! holds_eight_rows "$current"; then
+        refuse_preconditions "the catalog read does not hold eight non-empty rows"
         return 1
     fi
     if [[ "$MODE" == "production" ]]; then
         if [[ "$current" != "$(< "$SET_DIR/catalog-before.txt")" ]]; then
-            fail preconditions "the current catalog differs from catalog-before.txt"
+            refuse_preconditions "the current catalog differs from catalog-before.txt"
             return 1
         fi
-        if [[ ! -f "$SET_DIR/catalog-after.expected" ]]; then
-            fail preconditions "catalog-after.expected is missing in $SET_DIR"
+        if [[ ! -r "$SET_DIR/catalog-after.expected" ]]; then
+            refuse_preconditions "catalog-after.expected is missing or unreadable in $SET_DIR"
+            return 1
+        fi
+        if ! holds_eight_rows "$(< "$SET_DIR/catalog-after.expected")"; then
+            refuse_preconditions "catalog-after.expected does not hold eight non-empty rows"
             return 1
         fi
     else
         if [[ "$(short_rows "$current")" != "$(short_rows "$(< "$SET_DIR/catalog-before.txt")")" ]]; then
-            fail preconditions "the current catalog differs from catalog-before.txt"
+            refuse_preconditions "the current catalog differs from catalog-before.txt"
             return 1
         fi
     fi
@@ -974,7 +1141,7 @@ check_apply_preconditions() {
 }
 
 step_apply() {
-    local rc failed_before
+    local rc current
 
     if ! check_apply_preconditions; then
         exit 2
@@ -995,14 +1162,16 @@ step_apply() {
     fi
 
     # The catalog is reconciled whatever the exit code of the write was.
-    failed_before="$FAILED"
     run_verify_checks
-    if (( rc != 0 )); then
-        fail reconcile "the write call exited $rc, verify still ran and reported the catalog"
-    elif (( FAILED != failed_before )); then
-        fail reconcile "verify ran after the apply and reported a failure"
-    else
-        pass reconcile
+
+    # The outcome of the attempt, read from the catalog once more. It is the
+    # last line of the step.
+    current="$(db_read "$CATALOG_SQL")" || current=""
+    apply_outcome "$rc" "$current"
+
+    # Only an applied attempt with every check passed leaves the step at 0.
+    if [[ "$OUTCOME_CLASS" != "applied" ]]; then
+        FAILED=1
     fi
 }
 
@@ -1032,15 +1201,13 @@ step_watch() {
     print_function_log_counts "$after_text" "$before_text"
     pass "function logs"
 
-    if (( $(count_lines_matching "$after_text" "background-jobs-worker] tick") < 1 )); then
-        fail heartbeat "no background-jobs-worker tick in the window"
-        return
+    after_ticks="$(count_lines_matching "$after_text" "background-jobs-worker] tick")"
+    before_ticks="$(count_lines_matching "$before_text" "background-jobs-worker] tick")"
+    if (( after_ticks < 1 || before_ticks < 1 )); then
+        fail heartbeat "the window holds $after_ticks worker ticks and the window before holds $before_ticks"
+    else
+        pass heartbeat
     fi
-    if (( $(count_lines_matching "$before_text" "background-jobs-worker] tick") < 1 )); then
-        fail heartbeat "no background-jobs-worker tick in the window before"
-        return
-    fi
-    pass heartbeat
 
     check_refusal_log "$minutes"
 
@@ -1058,9 +1225,9 @@ step_watch() {
     done
     if [[ -n "$detail" ]]; then
         fail "lock errors" "$detail"
-        return
+    else
+        pass "lock errors"
     fi
-    pass "lock errors"
 
     detail=""
     for pattern in PGRST202 PGRST204 PGRST205; do
@@ -1074,21 +1241,21 @@ step_watch() {
     done
     if [[ -n "$detail" ]]; then
         fail "schema cache errors" "$detail"
-        return
+    else
+        pass "schema cache errors"
     fi
-    pass "schema cache errors"
 }
 
 check_rollback_preconditions() {
     local name current expected_file
 
     if ! load_receipt; then
-        fail preconditions "no readable receipt in $SET_DIR"
+        refuse_preconditions "no readable receipt in $SET_DIR"
         return 1
     fi
     for name in "${RECEIPTED_FILES[@]}"; do
         if ! receipted_file_matches "$name"; then
-            fail preconditions "$name does not match the byte size and the SHA-256 the receipt records"
+            refuse_preconditions "$name does not match the byte size and the SHA-256 the receipt records"
             return 1
         fi
     done
@@ -1097,16 +1264,24 @@ check_rollback_preconditions() {
     else
         expected_file="$SET_DIR/catalog-after.txt"
     fi
-    if [[ ! -f "$expected_file" ]]; then
-        fail preconditions "${expected_file##*/} is missing in $SET_DIR"
+    if [[ ! -r "$expected_file" ]]; then
+        refuse_preconditions "${expected_file##*/} is missing or unreadable in $SET_DIR"
+        return 1
+    fi
+    if ! holds_eight_rows "$(< "$expected_file")"; then
+        refuse_preconditions "${expected_file##*/} does not hold eight non-empty rows"
         return 1
     fi
     if ! current="$(db_read "$CATALOG_SQL")"; then
-        fail preconditions "the catalog read failed"
+        refuse_preconditions "the catalog read failed"
+        return 1
+    fi
+    if ! holds_eight_rows "$current"; then
+        refuse_preconditions "the catalog read does not hold eight non-empty rows"
         return 1
     fi
     if [[ "$(short_rows "$current")" != "$(short_rows "$(< "$expected_file")")" ]]; then
-        fail preconditions "the catalog does not show the applied state this artifact restores"
+        refuse_preconditions "the catalog does not show the applied state this artifact restores"
         return 1
     fi
     pass preconditions
@@ -1117,6 +1292,10 @@ check_restored() {
     local current rows value settings
     if ! current="$(db_read "$CATALOG_SQL")"; then
         fail restored "the catalog read failed"
+        return
+    fi
+    if ! holds_eight_rows "$current"; then
+        fail restored "the catalog read does not hold eight non-empty rows"
         return
     fi
     if [[ "$(short_rows "$current")" != "$(short_rows "$BASELINE_ROWS")" ]]; then
@@ -1179,6 +1358,7 @@ main() {
     local step="${1:-}" minutes="${2:-$DEFAULT_WINDOW_MINUTES}"
 
     refuse_redirected_environment
+    refuse_paths_with_whitespace
 
     case "$step" in
         preflight|backup|apply|verify|watch|rollback-rehearsal) ;;
@@ -1193,11 +1373,10 @@ main() {
         fi
     fi
     if [[ "$step" == "watch" ]]; then
-        if [[ ! "$minutes" =~ ^[0-9]+$ ]]; then
-            refuse "the watch window must be a positive number of minutes"
-        fi
-        if (( minutes < 1 )); then
-            refuse "the watch window must be a positive number of minutes"
+        # A leading zero would be read as an octal number, so a window like 08
+        # is refused and not repaired.
+        if [[ ! "$minutes" =~ ^[1-9][0-9]*$ ]]; then
+            refuse "the watch window must be a whole number of minutes without a leading zero"
         fi
     fi
 
