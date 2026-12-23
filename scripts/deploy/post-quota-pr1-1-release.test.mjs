@@ -578,15 +578,19 @@ if (tool === "docker") {
           output = state.definitionsSql ?? "";
         } else if (sqlLower.includes("md5(") || (sqlLower.includes("prosecdef") && sqlLower.includes("proacl"))) {
           queryKind = "catalog";
-          output = (state.currentCatalogRows || []).join("\\n") + "\\n";
+          const catRows = state.currentCatalogRows || [];
+          output = catRows.length === 0 ? "" : catRows.join("\\n") + "\\n";
         } else if (sqlLower.includes("pg_proc") && sqlLower.includes("oid") && sqlLower.includes("proname")) {
           queryKind = "oids";
-          output = (state.currentCatalogRows || [])
-            .map((row) => {
-              const parts = row.split("|");
-              return parts[0] + "|" + parts[1];
-            })
-            .join("\\n") + "\\n";
+          const oidRows = state.currentCatalogRows || [];
+          output = oidRows.length === 0
+            ? ""
+            : oidRows
+                .map((row) => {
+                  const parts = row.split("|");
+                  return parts[0] + "|" + parts[1];
+                })
+                .join("\\n") + "\\n";
         } else {
           failLoud("unrecognised psql SQL: " + sqlArg);
         }
@@ -888,6 +892,17 @@ function assertRefused(res, reasonPattern) {
   }
 }
 
+function assertOutcome(res, expectedClass, detailPattern) {
+  const lines = res.stdout.trimEnd().split("\n");
+  const outcomeLines = res.combined.split("\n").filter((l) => l.startsWith("OUTCOME "));
+  assert.equal(outcomeLines.length, 1, `expected exactly one OUTCOME line in:\n${res.combined}`);
+  assert.equal(lines[lines.length - 1], outcomeLines[0], `OUTCOME line must be the last line of stdout:\n${res.combined}`);
+  assert.match(outcomeLines[0], new RegExp(`^OUTCOME ${expectedClass}:`), `expected OUTCOME ${expectedClass}: in:\n${outcomeLines[0]}`);
+  if (detailPattern) {
+    assert.match(outcomeLines[0], detailPattern, `expected OUTCOME detail matching ${detailPattern} in:\n${outcomeLines[0]}`);
+  }
+}
+
 // ===========================================================================
 // A. Refusals and mode enforcement before any work
 // ===========================================================================
@@ -1042,6 +1057,132 @@ describe("A. refusals and mode enforcement", () => {
       assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
     } finally {
       sb.cleanup();
+    }
+  });
+
+  for (const step of ["apply", "verify", "rollback-rehearsal"]) {
+    test(`${step} refuses SET_DIR containing whitespace with zero tool calls`, () => {
+      const sb = createSandbox({ state: { inspectOutput: VALID_REHEARSAL_INSPECT } });
+      try {
+        const res = sb.run([step], {
+          SET_DIR: join(sb.backupDir, "dir with space", "set"),
+          DB_CONTAINER: REHEARSAL_CONTAINER,
+          REHEARSAL: "1",
+        });
+        assertRefused(res);
+        assert.equal(res.calls.length, 0, `${step} with spaced SET_DIR must make zero tool calls`);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  test("backup refuses BACKUP_DIR containing whitespace with zero tool calls", () => {
+    const sb = createSandbox();
+    try {
+      const res = sb.run(["backup"], { BACKUP_DIR: join(sb.root, "backup dir with space") });
+      assertRefused(res);
+      assert.equal(res.calls.length, 0, "backup with spaced BACKUP_DIR must make zero tool calls");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  for (const badMin of ["08", "010", "1.5", "-5", "abc"]) {
+    test(`watch ${badMin} exits 2 with REFUSED and zero tool calls`, () => {
+      const sb = createSandbox();
+      try {
+        const res = sb.run(["watch", badMin]);
+        assertRefused(res);
+        assert.equal(res.calls.length, 0, `watch ${badMin} must make zero tool calls`);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  for (const goodMin of ["1", "45"]) {
+    test(`watch ${goodMin} runs cleanly`, () => {
+      const sb = createSandbox();
+      try {
+        const res = sb.run(["watch", goodMin]);
+        assert.equal(res.status, 0, res.combined);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  test("empty and short catalog reads fail catalog/identity/definitions and preconditions", () => {
+    for (const [label, rows] of [["empty", []], ["7 rows", BASELINE_ROWS.slice(0, 7)]]) {
+      // preflight
+      {
+        const sb = createSandbox({ state: { currentCatalogRows: rows } });
+        try {
+          const res = sb.run(["preflight"]);
+          assert.equal(res.status, 1, `preflight [${label}]:\n${res.combined}`);
+          assertFailCheck(res, "catalog");
+        } finally {
+          sb.cleanup();
+        }
+      }
+      // backup
+      {
+        const sb = createSandbox({ state: { currentCatalogRows: rows } });
+        try {
+          const res = sb.run(["backup"]);
+          assert.equal(res.status, 1, `backup [${label}]:\n${res.combined}`);
+          assertFailCheck(res, "catalog");
+          for (const d of readdirSync(sb.backupDir).filter((e) => e.startsWith("pr1-1-"))) {
+            assert.equal(existsSync(join(sb.backupDir, d, "receipt.txt")), false);
+          }
+        } finally {
+          sb.cleanup();
+        }
+      }
+      // verify
+      {
+        const sb = createSandbox({
+          state: { currentCatalogRows: rows, volatilityRows: DEFAULT_VOLATILITY_AFTER },
+        });
+        try {
+          const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+          const res = sb.run(["verify"], { SET_DIR: setDir });
+          assert.equal(res.status, 1, `verify [${label}]:\n${res.combined}`);
+          assertFailCheck(res, "identity");
+          assertFailCheck(res, "definitions");
+        } finally {
+          sb.cleanup();
+        }
+      }
+      // apply preconditions (must refuse even if catalog-before.txt is also empty)
+      {
+        const sb = createSandbox({ state: { currentCatalogRows: rows } });
+        try {
+          const setDir = sb.buildVerifiedSet();
+          const res = sb.run(["apply"], { SET_DIR: setDir });
+          assertRefused(res);
+          assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+        } finally {
+          sb.cleanup();
+        }
+      }
+      // rollback-rehearsal preconditions
+      {
+        const sb = createSandbox({ state: { currentCatalogRows: rows } });
+        try {
+          const setDir = sb.buildVerifiedSet();
+          const res = sb.run(["rollback-rehearsal"], {
+            SET_DIR: setDir,
+            DB_CONTAINER: PROD_CONTAINER,
+            APPROVED_ROLLBACK: "1",
+          });
+          assertRefused(res);
+          assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+        } finally {
+          sb.cleanup();
+        }
+      }
     }
   });
 });
@@ -1475,7 +1616,37 @@ describe("D. apply", () => {
     }
   });
 
-  test("applies once, records apply.start/log/exit, and runs verify", () => {
+  for (const [label, content] of [
+    ["empty", ""],
+    ["7 rows", `${AFTER_ROWS.map(shortRow).slice(0, 7).join("\n")}\n`],
+    ["9 rows", `${[...AFTER_ROWS.map(shortRow), AFTER_ROWS.map(shortRow)[0]].join("\n")}\n`],
+  ]) {
+    test(`exits 2 with no write call when catalog-after.expected is ${label}`, () => {
+      const sb = createSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet({ catalogExpected: content });
+        assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  test("exits 2 with no write call when catalog-after.expected is unreadable", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox();
+    let expectedPath = null;
+    try {
+      const setDir = sb.buildVerifiedSet();
+      expectedPath = join(setDir, "catalog-after.expected");
+      chmodSync(expectedPath, 0o000);
+      assertExit2NoWrite(sb.run(["apply"], { SET_DIR: setDir }));
+    } finally {
+      if (expectedPath && existsSync(expectedPath)) chmodSync(expectedPath, 0o600);
+      sb.cleanup();
+    }
+  });
+
+  test("applies once, records apply.start/log/exit, saves catalog-after.txt, prints OUTCOME applied", () => {
     const sb = createSandbox({
       state: {
         writeUpdatesCatalog: true,
@@ -1488,6 +1659,8 @@ describe("D. apply", () => {
       const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
       assert.equal(res.status, 0, res.combined);
+      assertOutcome(res, "applied");
+      assert.deepEqual(readFileSync(join(setDir, "catalog-after.txt"), "utf8").trim().split("\n"), AFTER_ROWS);
 
       const writes = res.calls.filter((c) => c.kind === "psql_write");
       assert.equal(writes.length, 1, "must make exactly one write call");
@@ -1522,7 +1695,7 @@ describe("D. apply", () => {
     }
   });
 
-  test("REHEARSAL=1 allows missing catalog-after.expected, inspects first, skips schema cache, writes catalog-after.txt", () => {
+  test("REHEARSAL=1 allows missing catalog-after.expected, inspects first, skips schema cache, writes catalog-after.txt, prints OUTCOME applied", () => {
     const sb = createSandbox({
       state: {
         inspectOutput: VALID_REHEARSAL_INSPECT,
@@ -1539,6 +1712,7 @@ describe("D. apply", () => {
         REHEARSAL: "1",
       });
       assert.equal(res.status, 0, res.combined);
+      assertOutcome(res, "applied");
       assertInspectBeforeExec(res.calls, REHEARSAL_CONTAINER);
       assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
       assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 0);
@@ -1549,20 +1723,45 @@ describe("D. apply", () => {
     }
   });
 
-  test("failing write with catalog unchanged still runs verify and exits nonzero", () => {
+  test("REHEARSAL=1 failed write with catalog unchanged prints OUTCOME rolled_back", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        writeExit: 3,
+        writeStderr: "ERROR: something else failed\n",
+        writeUpdatesCatalog: false,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertOutcome(res, "rolled_back");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("failing write with lock timeout and catalog unchanged saves catalog-after.txt and prints OUTCOME rolled_back", () => {
     const sb = createSandbox({
       state: {
         writeExit: 3,
-        writeStderr: "ERROR: canceling statement due to lock timeout\nSQLSTATE 55P03 lock_not_available\n",
+        writeStderr: "ERROR: canceling statement due to lock timeout\n",
         writeUpdatesCatalog: false,
       },
     });
     try {
       const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
-      assert.notEqual(res.status, 0, "must exit nonzero after failed write");
+      assert.equal(res.status, 1, `expected exit 1, got ${res.status}:\n${res.combined}`);
+      assertOutcome(res, "rolled_back", /lock timeout/i);
       assert.equal(readFileSync(join(setDir, "apply.exit"), "utf8").trim(), "3");
-      assert.match(readFileSync(join(setDir, "apply.log"), "utf8"), /55P03/);
+      assert.match(readFileSync(join(setDir, "apply.log"), "utf8"), /canceling statement due to lock timeout/);
+      assert.deepEqual(readFileSync(join(setDir, "catalog-after.txt"), "utf8").trim().split("\n"), BASELINE_ROWS);
       assert.match(res.combined, /^(PASS|FAIL)\s+volatility\b/m);
       assert.match(res.combined, /^(PASS|FAIL)\s+definitions\b/m);
     } finally {
@@ -1570,7 +1769,27 @@ describe("D. apply", () => {
     }
   });
 
-  test("failing write whose commit landed does not claim nothing was applied", () => {
+  test("failing write with other error and catalog unchanged prints OUTCOME rolled_back without lock timeout", () => {
+    const sb = createSandbox({
+      state: {
+        writeExit: 3,
+        writeStderr: "ERROR: syntax error at or near SELECT\n",
+        writeUpdatesCatalog: false,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, `expected exit 1, got ${res.status}:\n${res.combined}`);
+      assertOutcome(res, "rolled_back");
+      const outcomeLine = res.combined.split("\n").find((l) => l.startsWith("OUTCOME "));
+      assert.doesNotMatch(outcomeLine, /lock timeout/i);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("failing write whose commit landed prints OUTCOME applied_acknowledgement_lost and exits 1", () => {
     const sb = createSandbox({
       state: {
         writeExit: 255,
@@ -1583,10 +1802,51 @@ describe("D. apply", () => {
     try {
       const setDir = sb.buildVerifiedSet();
       const res = sb.run(["apply"], { SET_DIR: setDir });
-      assert.notEqual(res.status, 0, "step must exit nonzero when write exited nonzero");
+      assert.equal(res.status, 1, `expected exit 1, got ${res.status}:\n${res.combined}`);
+      assertOutcome(res, "applied_acknowledgement_lost");
       assert.equal(readFileSync(join(setDir, "apply.exit"), "utf8").trim(), "255");
       assert.match(res.combined, /^(PASS|FAIL)\s+definitions\b/m);
       assert.doesNotMatch(res.combined, /nothing was applied/i);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("write exit 0 with catalog not matching expected prints OUTCOME unexpected and exits 1", () => {
+    const sb = createSandbox({
+      state: {
+        writeExit: 0,
+        writeUpdatesCatalog: false,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertOutcome(res, "unexpected");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("catalog matching neither before nor expected prints OUTCOME unexpected and exits 1", () => {
+    const thirdState = [...AFTER_ROWS];
+    thirdState[0] = thirdState[0].replace(AFTER_MD5.claim_post_processing, "88888888888888888888888888888888");
+    const sb = createSandbox({
+      state: {
+        writeExit: 3,
+        writeStderr: "ERROR: partial drift\n",
+        applyCommitOnError: true,
+        catalogAfterWrite: thirdState,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertOutcome(res, "unexpected");
     } finally {
       sb.cleanup();
     }
@@ -1766,6 +2026,57 @@ describe("E. verify", () => {
       sb.cleanup();
     }
   });
+
+  for (const [label, stamp] of [
+    ["empty", ""],
+    ["non-UTC stamp", "not-a-timestamp\n"],
+  ]) {
+    test(`fails schema cache and reads no rest logs when apply.start is ${label}`, () => {
+      const sb = afterSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: false });
+        writeFileSync(join(setDir, "apply.start"), stamp, { mode: 0o600 });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "schema cache");
+        assert.equal(res.calls.filter((c) => c.kind === "rest_logs").length, 0);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  test("standalone production verify saves catalog-after.txt even when definitions fails", () => {
+    const rows = [...AFTER_ROWS];
+    rows[0] = rows[0].replace(AFTER_MD5.claim_post_processing, "99999999999999999999999999999999");
+    const sb = afterSandbox({ currentCatalogRows: rows });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assert.deepEqual(readFileSync(join(setDir, "catalog-after.txt"), "utf8").trim().split("\n"), rows);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  for (const [label, content] of [
+    ["empty", ""],
+    ["7 rows", `${AFTER_ROWS.map(shortRow).slice(0, 7).join("\n")}\n`],
+  ]) {
+    test(`verify fails definitions in production mode when catalog-after.expected is ${label}`, () => {
+      const sb = afterSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: true, catalogExpected: content });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "definitions");
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 
   // Contract note: "up to 10 times, sleep 3 apart" allows either 9 sleeps
   // (between attempts 1..10) or 10 sleeps (after each failed attempt).
@@ -1990,6 +2301,26 @@ describe("F. watch", () => {
       sb.cleanup();
     }
   });
+
+  test("reports all four failures when heartbeat, lock errors, schema cache errors, and refusal log all fail", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "ERROR 55P03 lock_not_available\nERROR PGRST202 missing function\n",
+        refusalLog: { before: {}, after: { brand_new_reason: 1 } },
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "heartbeat");
+      assertFailCheck(res, "lock errors");
+      assertFailCheck(res, "schema cache errors");
+      assertFailCheck(res, "refusal log");
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 // ===========================================================================
@@ -2051,6 +2382,46 @@ describe("G. rollback-rehearsal", () => {
       sb.cleanup();
     }
   });
+
+  for (const [label, content] of [
+    ["empty", ""],
+    ["7 rows", `${AFTER_ROWS.map(shortRow).slice(0, 7).join("\n")}\n`],
+    ["9 rows", `${[...AFTER_ROWS.map(shortRow), AFTER_ROWS.map(shortRow)[0]].join("\n")}\n`],
+  ]) {
+    test(`rollback-rehearsal exits 2 when catalog-after.expected is ${label} (production)`, () => {
+      const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+      try {
+        const setDir = sb.buildVerifiedSet({ catalogExpected: content });
+        assertExit2NoWrite(
+          sb.run(["rollback-rehearsal"], {
+            SET_DIR: setDir,
+            DB_CONTAINER: PROD_CONTAINER,
+            APPROVED_ROLLBACK: "1",
+          }),
+        );
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`rollback-rehearsal exits 2 when catalog-after.txt is ${label} (rehearsal)`, () => {
+      const sb = createSandbox({
+        state: { inspectOutput: VALID_REHEARSAL_INSPECT, currentCatalogRows: AFTER_ROWS },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true, catalogAfter: content });
+        assertExit2NoWrite(
+          sb.run(["rollback-rehearsal"], {
+            SET_DIR: setDir,
+            DB_CONTAINER: REHEARSAL_CONTAINER,
+            REHEARSAL: "1",
+          }),
+        );
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 
   test("exits 2 with no write call when catalog-after.txt is missing in rehearsal mode", () => {
     const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
@@ -2265,6 +2636,20 @@ describe("H. secrets and scope", () => {
       } finally {
         sb.cleanup();
       }
+    }
+  });
+
+  test("CRLF line endings in $STACK/.env still pass rest gateway and rpc routing", () => {
+    const sb = createSandbox();
+    try {
+      writeFileSync(join(sb.stackDir, ".env"), `ANON_KEY=${TEST_ANON_KEY}\r\n`, { mode: 0o600 });
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "rest gateway");
+      assertPassCheck(res, "rpc routing");
+      assertNoSecret(res);
+    } finally {
+      sb.cleanup();
     }
   });
 });
