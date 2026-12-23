@@ -12,7 +12,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
   - Verify: link check over the changed files; `git diff --check origin/main...HEAD`.
 - [x] **T004 Plan challenge.** Astra 6.3 High challenged the plan once: BLOCK with nine objections. All nine verified against the sources, accepted and resolved in the documents. See the [log](#review-and-challenge-log).
 - [x] **T005 Confirm the resolution.** The reviewer of the plan challenge checks the revised documents, in three passes. Thirteen objections were raised in all: nine by the challenge, three by the first pass and one by the second. All thirteen were verified, accepted and resolved. The third pass returned RESOLVED WITH NOTES, and its four notes are fixed. See the [log](#review-and-challenge-log).
-- [ ] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
+- [~] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
 
 ## Stage 2 — post-quota rollout
 
@@ -20,11 +20,11 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 
 Contract: the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md).
 
-- [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`.
-  - Verify: every check, refusal and failure path of the contract has a test. All 86 fail only because the helper is missing. No test is skipped.
-- [~] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests pass. The manager's own read of the script raised five fixes before the review: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion.
+- [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`. Twelve more tests at `9de6650c` cover the tightened contract: the redirected environment, the `watch` window, the replay files and the executable bit. 98 in all.
+  - Verify: every check, refusal and failure path of the contract has a test. No test is skipped. Each version failed first for the reason it was written, and the 13 tests of the last version failed against the script before its fix.
+- [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. 98 of 98 tests pass.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
-- [ ] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages.
+- [~] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages.
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
