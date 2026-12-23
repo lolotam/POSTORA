@@ -55,7 +55,7 @@ The file has 1733 lines of catalog-only statements and sets `lock_timeout = '3s'
 
 ### Steps and checks
 
-A catalog row is `name|security definer|owner|search path|ACL|volatility|MD5 of the definition|number of definitions`. A short row omits the OID, which a restore can renumber.
+A catalog row is `name|OID|security definer|owner|search path|ACL|volatility|MD5 of the definition|number of definitions`, in that order and sorted by name. A short row omits the OID, which a restore can renumber. The rows are sorted by name.
 
 **`preflight`** — read-only, production.
 
@@ -85,7 +85,7 @@ A catalog row is `name|security definer|owner|search path|ACL|volatility|MD5 of 
 
 | Check | Expected |
 | --- | --- |
-| `preconditions` | `SET_DIR` holds a receipt. The hash of `migration.sql` equals the constant. `functions-before.sql` holds exactly 5 statements. The current catalog equals `catalog-before.txt`, so nothing changed since the backup. `catalog-after.expected` exists, unless `REHEARSAL=1` |
+| `preconditions` | `SET_DIR` holds a receipt. The hash of `migration.sql` equals the constant. `functions-before.sql` holds exactly 5 statements. The current catalog equals `catalog-before.txt`, so nothing changed since the backup: full rows in production, short rows with `REHEARSAL=1`. `catalog-after.expected` exists, unless `REHEARSAL=1` |
 | `apply` | `psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f -` reads `migration.sql`, the one complete copy whose hash was verified. The output goes to `apply.log` and the exit code to `apply.exit` |
 | `reconcile` | `verify` runs afterwards, whatever the exit code was. The step exits nonzero if either part failed |
 
@@ -94,7 +94,7 @@ A catalog row is `name|security definer|owner|search path|ACL|volatility|MD5 of 
 | Check | Expected |
 | --- | --- |
 | `volatility` | `post_quota_usage = v`, `post_tiktok_daily_usage = v`, `post_quota_next_local_midnight = s` |
-| `identity` | For each of the five functions the OID, security attribute, owner, search path, ACL and definition count equal `catalog-before.txt` |
+| `identity` | For each of the five functions the OID, security attribute, owner, search path, ACL and definition count equal `catalog-before.txt`. With `REHEARSAL=1` the OID is not compared, because a restore renumbers it |
 | `definitions` | The eight short rows equal `catalog-after.expected`. With `REHEARSAL=1` there is no expected file: the five hashes differ from the baseline, the three advisory rows equal it, and the rows are saved as `catalog-after.txt` |
 | `settings` | Equal to the two values of `preflight` |
 | `functions gateway`, `rest gateway` | `200` and `200`. The REST answer proves the schema cache reloaded |
@@ -106,8 +106,8 @@ A catalog row is `name|security definer|owner|search path|ACL|volatility|MD5 of 
 | Check | Expected |
 | --- | --- |
 | `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `40001`, `55P03` or `not_claimable` in the window and in the window before it, printed with their counts |
-| `heartbeat` | At least one `background-jobs-worker` tick line in each window |
-| `refusal log` | The same two counts as `verify`. No new reason |
+| `heartbeat` | At least one line containing `background-jobs-worker] tick` in each window |
+| `refusal log` | The same two counts as `verify`, for this window and the window before it. No new reason |
 | `lock errors` | No `55P03` and no `40001` in the window |
 
 **`rollback-rehearsal`** — replays the rollback artifact.
@@ -117,6 +117,23 @@ A catalog row is `name|security definer|owner|search path|ACL|volatility|MD5 of 
 | `guard` | Exits `2` when `DB_CONTAINER` is the production container and `APPROVED_ROLLBACK` is not `1` |
 | `replay` | `functions-before.sql` is applied as `supabase_admin`, in one transaction, with `ON_ERROR_STOP=1` |
 | `restored` | The eight short rows equal the baseline, both counters back to `s`, and the settings are unchanged |
+
+### Invocations
+
+The tests fake these commands on the path, so the helper calls them in exactly this shape.
+
+| Purpose | Invocation |
+| --- | --- |
+| Read | `docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' $DB_CONTAINER psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 -q -At -F '|' -c "<one statement>"` |
+| Apply | `docker exec -i $DB_CONTAINER psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f -`, with `migration.sql` on standard input and nothing else |
+| Rollback replay | The same, with `functions-before.sql` on standard input |
+| Claim call | `docker exec -i $DB_CONTAINER psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 -q -At -c "begin; <select>; rollback"`, without the read-only option |
+| Dump | `docker exec $DB_CONTAINER pg_dump -U postgres -Fc -d postgres`, standard output to `db.dump` |
+| Listing | `docker exec -i $DB_CONTAINER pg_restore -l`, `db.dump` on standard input, standard output to `db.dump.toc` |
+| Function logs | From `$STACK`: `docker compose logs --since <time> --until <time> --no-log-prefix functions`. The window is the last `<minutes>`, the window before it the `<minutes>` up to then |
+| Probes | `curl -s -o /dev/null -w '%{http_code}' --max-time 20 [-H "apikey: <key>"] <url>` |
+| Disk | `df --output=avail -B1 /` |
+| Commit | `git -C $REPO fetch origin main`, then `git -C $REPO show $COMMIT:$MIGRATION` |
 
 ### Baseline before the apply
 
