@@ -50,9 +50,9 @@ Starts when a US1 card (T205 or T208) is pending. Touches no production state.
 
 - [x] **T220 Unit specification and plan.** Astra 6.3 High wrote the [unit specification and plan](2026-12-23-post-quota-lock-refusal-760.md) on 23 December 2026: twelve scenarios, a test plan for the independent test author and an implementation plan. The design is a typed conflict from both entry points, HTTP 409 with `POST_QUOTA_LOCK_UNAVAILABLE` and `retryable: true`, and no retry inside the function. The manager read it and compared its quoted code with the base. One open question goes to the owner: whether the browser and the public n8n API should show the typed code.
   - Verify: each failing test reproduces one acceptance line.
-- [ ] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it.
+- [x] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it. Done at `712a58b3` on 23 December 2026, in the three files. The independent test author added the two stubs the handler test lacked at `aec26697`, in the test file only.
   - Verify: the new tests pass; no duplicate enqueue, provider call or stale claim.
-- [ ] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in one shared round; merge.
+- [~] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in shared rounds; merge. The manager reran both Deno blocks on `aec26697`: 199 and 878 tests pass, none fails. The pull request opened on 23 December 2026, and its first shared round is running.
 - [ ] **T223 Release.** Verify the Edge sync by SHA-256 for each changed file; close #760.
 
 ### 2.3 US2 — consistent advisory hints (#759) · Heavy
