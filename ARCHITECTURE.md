@@ -773,6 +773,10 @@ Never edit an already-applied production migration to change behavior.
 
 Create a new migration.
 
+An application refusal that a caller must see is never raised with SQLSTATE `40001`.
+
+PostgREST 12.2.11 retries a transaction that fails with `40001` and does not return that error. The refusal then loops on the database side, and a late retry can commit after its caller has timed out. Raise it with a code PostgREST does not retry (`PT409` for an HTTP conflict), keep a genuine serialization failure on `40001`, and test the refusal through the deployed version of PostgREST. Native SQL tests alone cannot show this. Evidence: [the record of 1 November 2026](docs/journeys/2026-11-01-instagram-http-fence-candidate.md).
+
 For every new table:
 
 - enable RLS,
