@@ -22,7 +22,7 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 
 - [x] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl`, `df`, `date` and `sleep` on the path. A first version of 55 tests is committed at `c3385b3d`. The revised suite of 86 tests is committed at `2d3f962a`, for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`.
   - Verify: every check, refusal and failure path of the contract has a test. All 86 fail only because the helper is missing. No test is skipped.
-- [~] **T202 Implementation.** GLM 5.3 Flash High writes `scripts/deploy/post-quota-pr1-1-release.sh` only, and makes the tests pass without editing them.
+- [~] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests pass. The manager's own read of the script raised five fixes before the review: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
 - [ ] **T203 Review.** Neon High and Codex Bot on the same revision in one shared round. The manager reruns the tests and triages.
 

@@ -158,11 +158,11 @@ Provider access was checked on 23 December 2026 through `orchestrator_capabiliti
 | --- | --- | --- |
 | Orchestration | Neon Orchestrator → Astra 6.3 High → GLM 5.4 High → MiniMax M4 High | This manager session, GLM 5.4 High |
 | Plan challenge for Heavy | The other model, once | `gpt-6.3-astra`, high reasoning |
-| Implementation | GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 (MiniMax) → DeepSeek 4.1 (OpenCode) | `glm-5.3-flash`, high |
+| Implementation | GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 (MiniMax) → DeepSeek 4.1 (OpenCode) | `minimax/MiniMax-M3.1-Flash`, high |
 | Independent tests | Gemini Helium Medium → GLM 5.3 Flash → MiniMax 3.1 Flash → DeepSeek 4.1 | `antigravity` / `gemini-helium`, medium |
 | Review | Neon High on the diff, Codex Bot on the pull request | `antigravity` / `gemini-4-neon`, high |
 
-Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. The `codex` instance, which ran the plan challenge and the first resolution check, was found disabled afterwards; the same model `gpt-6.3-astra` ran the next two checks on `claudeAgent_my_api_gatway`. The first attempt at the helper ran on `opencode` and stopped on a rate limit before it wrote anything; the same model `glm-5.3-flash` was then started on `claudeAgent_zai_glm`. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
+Recorded gaps: Fable 5.2, the second name for specification and plan, is on a disabled provider instance. The `codex` instance, which ran the plan challenge and the first resolution check, was found disabled afterwards; the same model `gpt-6.3-astra` ran the next two checks on `claudeAgent_my_api_gatway`. The helper could not be written by GLM 5.3 Flash: `opencode` and `claudeAgent_zai_glm` both stopped on a rate limit before anything was written, so the second name, MiniMax 3.1 Flash High, implemented it on `acpRegistry_minimax_code_2`. If a selected model is unavailable or out of quota, the affected unit pauses and the owner is told. No model is substituted silently.
 
 Every brief names the tier, the base commit, this plan and the specification, `ARCHITECTURE.md` §0, §23 and §24, the constitution path with its applicable principles, the rebase and migration-version rule, the verification commands of the unit and the scope boundary. Medium and Heavy keep the test author and the implementer in separate sessions. PR 3a and PR 3b stay on HOLD until their own cards.
 

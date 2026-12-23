@@ -35,16 +35,17 @@ Card B covers one apply that starts within 24 hours of it and while the catalog 
 
 ## The release helper
 
-`scripts/deploy/post-quota-pr1-1-release.sh <step> [minutes]`. On the host, read it from the fetched commit behind a hash gate, as the migration is read, and run it by path. Its commit and its SHA-256 are on both cards.
+`scripts/deploy/post-quota-pr1-1-release.sh <step> [minutes]`. The file is executable in the repository. On the host, read it from the fetched commit behind a hash gate, as the migration is read, and run it by path. Its commit and its SHA-256 are on both cards.
 
 ### Rules
 
 - `set -Eeuo pipefail` and `umask 077`. No step runs unless it is named.
 - **Two modes exist, and nothing else runs.** Production mode: `REHEARSAL` is unset and `DB_CONTAINER` is the production container. Rehearsal mode: `REHEARSAL=1`, `DB_CONTAINER` is named and is not the production container, and the container is identified as the isolated restore: `docker inspect` answers the network mode `none` and the image `supabase/postgres:17.6.1.138`. Every other combination exits `2` before any database call. The production container is attached to the compose network, so it can never pass that identification. Docker also accepts the start of a container ID as a reference, and a name must match in full. On production a 12-character ID prefix resolved to the production container, whose network mode is the compose network, so such a reference fails the same identification. The rehearsal flag alone relaxes no check on production.
 - Every database read runs in a session that PostgreSQL keeps read-only (`default_transaction_read_only = on`). Only `apply` and one claim call use a read-write session. The claim call runs inside a transaction that is rolled back.
-- Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`.
+- **One daemon and one compose project.** The helper refuses, with exit `2` before any call, when its environment holds a variable named `DOCKER_*` or `COMPOSE_*`. Such a variable can send every `docker` and `docker compose` call to another daemon or to the logs of another project. The operator's shell on production holds none of them, checked on 23 December 2026.
+- Every check prints `PASS <name>` or `FAIL <name>: <detail>`. A check that the current mode does not have prints `SKIP <name>: <reason>`. A refusal prints `REFUSED <reason>`.
 - Exit code `0`: every check passed. `1`: a check failed. `2`: refused, and nothing was executed.
-- A secret is never printed. The publishable key is read into a variable and sent as a header only.
+- A secret is never printed and never written to a file. The publishable key is read into a variable and is sent as a header only. It travels as an argument of each probe, so the process list of the host shows it while that probe runs. It is the publishable key, which every browser receives. No service key is ever read.
 
 ### Settings
 
@@ -122,8 +123,8 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | `function logs` | Lines matching `claim_`, `POST_QUOTA_`, `PGRST20`, `40001`, `55P03` or `not_claimable` in the window and in the window before it, printed with their counts |
 | `heartbeat` | At least one line containing `background-jobs-worker] tick` in each window |
 | `refusal log` | The same two counts as `verify`, for this window and the window before it. No new reason |
-| `lock errors` | No `55P03` and no `40001` in the window |
-| `schema cache errors` | No `PGRST202`, `PGRST204` and `PGRST205` in the window. These are the answers of a gateway whose schema cache lacks a function, a column or a table. Production logged none in the 24 hours to 23 December 2026, 14:15 UTC |
+| `lock errors` | No `55P03` and no `40001` in the window. The counts of the window before it are printed with `function logs` and are no verdict |
+| `schema cache errors` | No `PGRST202`, `PGRST204` and `PGRST205` in the window. These are the answers of a gateway whose schema cache lacks a function, a column or a table. Production logged none in the 24 hours to 23 December 2026, 14:15 UTC, in 94127 lines |
 
 **`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode.
 
@@ -131,7 +132,7 @@ The RPC probes are `POST $API/rest/v1/rpc/post_quota_status` with the body `{}`,
 | --- | --- |
 | `guard` | Exits `2` in production mode when `APPROVED_ROLLBACK` is not `1` |
 | `preconditions` | Exits `2` and makes no write call unless all of this holds. `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records, `functions-before.sql` included. The current catalog shows the applied state: the eight short rows equal `catalog-after.expected` in production mode, or `catalog-after.txt` in rehearsal mode. A database in any other state is not the one this artifact restores |
-| `replay` | `functions-before.sql` is applied as `supabase_admin`, in one transaction, with `ON_ERROR_STOP=1` and a lock wait bounded to 3 seconds, as the PR 1.1 rollback procedure requires. The artifact is the file the receipt verified |
+| `replay` | `functions-before.sql` is applied as `supabase_admin`, in one transaction, with `ON_ERROR_STOP=1` and a lock wait bounded to 3 seconds, as the PR 1.1 rollback procedure requires. The artifact is the file the receipt verified. The output goes to `replay.log` and the exit code to `replay.exit` in the set |
 | `restored` | The eight short rows equal the baseline, both counters back to `s`, and the settings are unchanged. The catalog is compared whatever the exit code of the replay was |
 
 ### Invocations
@@ -189,6 +190,7 @@ The migration replaces the first five. The last three are the advisory RPCs, whi
 | `catalog-after.expected` | the operator, from the rehearsal | The eight short rows the rehearsal measured after its apply. In rehearsal mode its role is taken by `catalog-after.txt` |
 | `apply.start` | `apply` | The UTC time the write call started. `verify` reads the PostgREST log from this time |
 | `apply.log`, `apply.exit` | `apply` | The output and the exit code of the apply |
+| `replay.log`, `replay.exit` | `rollback-rehearsal` | The output and the exit code of the rollback replay |
 
 No receipt means no apply. A file that no longer matches its receipt means no apply and no rollback replay.
 
