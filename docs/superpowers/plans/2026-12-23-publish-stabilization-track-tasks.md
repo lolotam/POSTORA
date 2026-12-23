@@ -26,8 +26,9 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
 - [x] **T203 Review.** Neon High and Codex Bot on the same revision, in shared rounds. The manager reran the tests and triaged. Three rounds were used, on `52b0edf2`, `fdb7e190` and `b2362ba5`. The last ended without an open P0 or P1. The findings and their triage are in the [log](#review-round-1-of-pr-768). Five P2 and P3 findings of the third round are deferred to issues #769 to #773 and to T203a.
 - [x] **T203a The deferred findings of round 3.** Issues #769, #770, #771, #772 and #773, each with its impact and its acceptance criteria. Tests first, then the fixes. PR #774 merged at `e2739f24` on 23 December 2026 after two shared rounds and closed the five issues. Two P3 of the second round are deferred to #775 and #776, which is T203b.
-- [ ] **T203b The two P3 of the second round of PR #774.** Issues #775 and #776. Tests first, then the fixes, in a small pull request before card B. Neither can reach card A: the rehearsal compares with no expected file, and the operator runs as root.
   - Verify: the acceptance criteria of the five issues, and the full suite green.
+- [ ] **T203b The two P3 of the second round of PR #774.** Issues #775 and #776. Tests first, then the fixes, in a small pull request before card B. Neither can reach card A: the rehearsal compares with no expected file, and the operator runs as root.
+  - Verify: the acceptance criteria of #775 and #776, and the full suite green.
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
@@ -44,15 +45,16 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 - [ ] **T210 Verify, watch, record.** `verify`, then `watch 30`. The apply time, exit code and answers on #731; close #731; save to `mem0`; report in Arabic.
   - Verify: every check `PASS`. A stop condition goes to the owner with nothing retried.
 
-### 2.2 US3 — retryable lock refusal (#760) · Medium
+### 2.2 US3 — retryable lock refusal (#760) · Heavy since the first review round of PR #777
 
-Starts when a US1 card (T205 or T208) is pending. Touches no production state.
+It was planned as a Medium unit that changes Edge code only. The first review round showed that its premise does not hold through PostgREST 12.2.11, so it now needs a migration and an owner card for the apply of that migration. The Edge half touches no production state before the migration is applied. It starts when a US1 card (T205 or T208) is pending.
 
-- [x] **T220 Unit specification and plan.** Astra 6.3 High wrote the [unit specification and plan](2026-12-23-post-quota-lock-refusal-760.md) on 23 December 2026: twelve scenarios, a test plan for the independent test author and an implementation plan. The design is a typed conflict from both entry points, HTTP 409 with `POST_QUOTA_LOCK_UNAVAILABLE` and `retryable: true`, and no retry inside the function. The manager read it and compared its quoted code with the base. One open question goes to the owner: whether the browser and the public n8n API should show the typed code.
+- [x] **T220 Unit specification and plan.** Astra 6.3 High wrote the [unit specification and plan](2026-12-23-post-quota-lock-refusal-760.md) on 23 December 2026: twelve scenarios, a test plan for the independent test author and an implementation plan. The design is a typed conflict from both entry points, HTTP 409 with `POST_QUOTA_LOCK_UNAVAILABLE` and `retryable: true`, and no retry inside the function. The manager read it and compared its quoted code with the base. One open question goes to the owner: whether the browser and the public n8n API should show the typed code. The first review round of PR #777 found the premise wrong through PostgREST. See T224.
   - Verify: each failing test reproduces one acceptance line.
-- [x] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it. Done at `712a58b3` on 23 December 2026, in the three files. The independent test author added the two stubs the handler test lacked at `aec26697`, in the test file only.
+- [~] **T224 Re-plan US3 after the first review round of PR #777.** The `40001` refusals of the #731 migration never reach an Edge function through PostgREST 12.2.11, which retries a transaction that fails with that code. A new specification and plan: a forward migration that answers with a code PostgREST does not retry, the SQL tests and a test through PostgREST, the Edge reader, and an owner card for the apply. One independent plan challenge before implementation.
+- [x] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it. Done at `712a58b3` on 23 December 2026, in the three files. The independent test author added the two stubs the handler test lacked at `aec26697`, in the test file only. This is the Edge half. It is on hold until the migration of T224 is applied, and it changes with the code that migration answers with.
   - Verify: the new tests pass; no duplicate enqueue, provider call or stale claim.
-- [~] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in shared rounds; merge. The manager reran both Deno blocks on `aec26697`: 199 and 878 tests pass, none fails. The pull request opened on 23 December 2026, and its first shared round is running.
+- [ ] **T222 Review and merge.** `npm run typecheck`, scoped ESLint, `git diff --check`; pull request; Neon High and Codex Bot in shared rounds; merge. The manager reran both Deno blocks on `aec26697`: 199 and 878 tests pass, none fails. PR #777 opened on 23 December 2026. Its first shared round found one P1, so the pull request stays a draft until T224 and the migration that follows it are done.
 - [ ] **T223 Release.** Verify the Edge sync by SHA-256 for each changed file; close #760.
 
 ### 2.3 US2 — consistent advisory hints (#759) · Heavy
@@ -66,7 +68,7 @@ Starts when a US1 card (T205 or T208) is pending. Touches no production state.
 ### 2.4 US4 — reservation mode (PR 3a) · Heavy
 
 - [ ] **T240 Unit specification, plan and tasks.** The eight inputs of the plan. Appendix A evidence per item. One plan challenge.
-- [ ] **T241 Deployment gate and prerequisites.** SHA-256 of the six handlers and their shared modules against the deployed `main` commit. The live bundle calls `post_quota_status`. The PR 0 conversion, the PR 1 operator verification, #759 applied and #760 deployed, each evidenced on production.
+- [ ] **T241 Deployment gate and prerequisites.** SHA-256 of the six handlers and their shared modules against the deployed `main` commit. The live bundle calls `post_quota_status`. The PR 0 conversion, the PR 1 operator verification, #759 applied and #760 closed with its migration applied and its Edge change deployed, each evidenced on production.
 - [ ] **T242 Compatibility gate and preflight.** Quota plan §5 on a snapshot restore. The read-only over-limit list and the audit preview for the card.
 - [ ] **T243 Tests, implementation and rehearsal.** Failing tests; the data-only migration; a rehearsal on a snapshot restore with the write stall measured.
 - [ ] **T244 Review.** PR ready with every Appendix A item satisfied or rebutted.
@@ -243,3 +245,15 @@ Head `c5a53cee`, on 23 December 2026. Codex Bot found nothing, as in round 1. Ne
 | Neon | P3 | The writes of `apply.exit` and `replay.exit` were not guarded, so a step could stop after the database write without its `OUTCOME` line | Reproduced by the reviewer | Deferred to #776 and T203b. The operator runs as root |
 
 PR #774 merged at `e2739f24`. The manager then placed that revision on the host behind the hash gate and ran `preflight` again.
+
+### Review round 1 of PR 777
+
+Head `c8fbe31c`, on 23 December 2026. Codex Bot found nothing. Neon High found one P1 and two P3. The manager verified each finding against the repository and accepted all three. The P1 blocks the merge: the pull request is a draft.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P1 | The unit assumes that the `40001` refusal reaches an Edge function. PostgREST 12.2.11, the version of production, retries a transaction that fails with `40001` and does not return that error. So the reader never matches, callers keep the `500`, and a retried request can commit after its caller has timed out | Read in the record of 1 November 2026 (`docs/journeys/2026-11-01-instagram-http-fence-candidate.md`), in the comment of `20261101023000_instagram_collection_http_fences.sql` and in the Meta analytics specification. The #731 migration raises `40001` at lines 505, 546 and 1236. Not reproduced on production: the probe would need a refused write and would start a retry loop on the live service | Accepted. US3 is planned again as a Heavy unit with a forward migration: T224 |
+| Neon | P3 | The S4 test passes even if the function retries the admission inside the request or falls back to the plain retry, because it counts no call | Reproduced by the reviewer with a scratch mutant | Accepted. Goes to the test author with the tests of the re-plan |
+| Neon | P3 | T203b carried the verify line of T203a, and the unit plan left its seven boxes unchecked | Read in the two documents | Accepted. The task list is corrected here. The unit document carries a status note until the re-plan |
+
+What this does not change: the release of #731. In `creation_date` mode the admission functions take no quota lock, so the retry cannot start before reservation mode is switched on.

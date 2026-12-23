@@ -1,5 +1,7 @@
 # Retryable post quota lock refusal (#760): specification and plan
 
+> **Status, 23 December 2026, after the first review round of PR #777.** Sections 2 and 3 assume that the `40001` refusal reaches an Edge function. That does not hold through PostgREST 12.2.11, which retries a transaction that fails with `40001` and does not return that error. The Edge change of this document is on hold, and the unit is planned again as T224 of the [track task list](2026-12-23-publish-stabilization-track-tasks.md). Read [the record of 1 November 2026](../../journeys/2026-11-01-instagram-http-fence-candidate.md) for the evidence.
+
 ## 1. Scope and tier
 
 This is the **Medium** unit for [US3](../../specs/2026-12-23-publish-stabilization-track.md#L99-L101), based on `origin/main` at `25f850cc` on 23 December 2026. A caller retrying a failed post must be able to distinguish a temporary admission conflict from a full quota or an operation whose outcome is unknown. This is a bounded error-mapping fix, not a change to who may publish or how quota is charged. It can run during the US1 approval wait and precedes US2 ([track decisions D2 and D3](2026-12-23-publish-stabilization-track.md#L34-L35)).
