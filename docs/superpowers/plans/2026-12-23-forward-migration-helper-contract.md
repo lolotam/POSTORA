@@ -36,9 +36,8 @@ A plain text file with one `KEY=VALUE` on each line. A line that starts with `#`
 | `OWNER` | once | The owner of every function, `supabase_admin` |
 | `SEARCH_PATH` | once | The search path of every function, `public, pg_temp` |
 | `SECURITY_DEFINER` | once | `1`. Every function keeps its security definer |
-| `VOLATILITY` | once | The volatility of every function after the apply, `v` or `s` |
 | `STATEMENTS` | once | The only statement kind the migration may hold: `CREATE OR REPLACE FUNCTION` |
-| `FUNCTION` | once per function | Five fields separated by the vertical bar: the identity, `schema.name(argument types)` as PostgreSQL prints it for `regprocedure`; `change` or `keep`; the MD5 of the definition before the apply; the MD5 of the definition after the apply, the same value for `keep`; the ACL as the catalog prints it |
+| `FUNCTION` | once per function | Six fields separated by the vertical bar: the identity, `schema.name(argument types)` as PostgreSQL prints it for `regprocedure`; `change` or `keep`; the MD5 of the definition before the apply; the MD5 of the definition after the apply, the same value for `keep`; the ACL as the catalog prints it; the volatility of the function, `v` or `s`. The volatility is a field of the line and not a key of the manifest, because one migration can touch functions of different volatility: after #731 the five replaced functions are `v` and the three advisory functions are `s` |
 
 Rules of the manifest, each one a refusal with exit `2`:
 
@@ -47,6 +46,7 @@ Rules of the manifest, each one a refusal with exit `2`:
 - Two lines with the same identity, or an identity that is not of the form `schema.name(…)` with zero or more argument types.
 - A `change` line whose two hashes are equal. A hash that is not 32 hexadecimal digits.
 - A `keep` line whose two hashes differ.
+- A line without six fields, or a last field that is neither `v` nor `s`.
 
 ## How the catalog is read
 
@@ -55,7 +55,7 @@ The row is the row of #731: `name|OID|security definer|owner|search path|ACL|vol
 ## What counts as the state before, and as the state after
 
 - **The state before.** Every row has the owner, the search path, the security definer, the volatility and the ACL of its `FUNCTION` line, one definition, and the MD5 `before` of that line.
-- **The state after.** For a `change` line: the MD5 `after`, which differs from `before`, and every other field equal to the row of `catalog-before.txt`. For a `keep` line: the row equal to the row of `catalog-before.txt`. The volatility of every row equals `VOLATILITY`.
+- **The state after.** For a `change` line: the MD5 `after`, which differs from `before`, and every other field equal to the row of `catalog-before.txt`. For a `keep` line: the row equal to the row of `catalog-before.txt`.
 
 A file that is compared with a catalog must show the state after before it is trusted: `catalog-after.expected`, and `catalog-after.txt` wherever a step compares with it. So a rolled-back apply can never read as applied.
 
@@ -78,7 +78,8 @@ A migration that fails the class check is refused before any write call, in ever
 | `manifest` | The three settings are present and well formed. After `git fetch origin main`, `RELEASE_COMMIT` is an ancestor of `origin/main`. The manifest read from the commit hashes to `MANIFEST_SHA256` and passes its rules |
 | `file` | The migration read from the commit hashes to `MIGRATION_SHA256` |
 | `statements` | The migration passes the class check |
-| `disk`, `settings`, `volatility` | As for #731, with the volatility of every row of the manifest |
+| `disk`, `settings` | As for #731 |
+| `volatility` | Each row has the volatility of its `FUNCTION` line, and `post_quota_next_local_midnight = s` |
 | `catalog` | The rows show the state before |
 | `functions gateway`, `rest gateway`, `rpc routing`, `rest log` | As for #731 |
 
@@ -106,14 +107,14 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 
 | Check | Expected |
 | --- | --- |
-| `volatility` | Every row has the volatility of the manifest, and `post_quota_next_local_midnight = s` |
+| `volatility` | Each row has the volatility of its `FUNCTION` line, and `post_quota_next_local_midnight = s` |
 | `identity` | For every function the OID, the security attribute, the owner, the search path and the ACL equal `catalog-before.txt`. In rehearsal mode the OID is not compared |
 | `definitions` | The rows are saved as `catalog-after.txt`, on a mismatch too, by a write whose failure fails the check and stops no later check. They show the state after. In production mode they also equal `catalog-after.expected`, which must be readable and must show the state after itself |
 | `settings`, `functions gateway`, `rest gateway`, `rpc routing`, `schema cache`, `claim call`, `refusal log` | As for #731 |
 
 **`watch <minutes>`** — read-only, production mode only. The checks of #731, with one addition: `lock errors` also fails when the window holds a line with `PT409` and a `POST_QUOTA_` token together. In the mode of this release no quota conflict can occur, so there must be none. A `PT409` of another family is not counted.
 
-**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `guard` and `replay` as for #731. `restored` requires the state before, the volatility of the manifest and unchanged settings.
+**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `guard` and `replay` as for #731. `restored` requires the state before and unchanged settings.
 
 ## Included from its first revision
 
