@@ -25,14 +25,15 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 - [x] **T202 Implementation.** GLM 5.3 Flash stopped on a rate limit on both `opencode` and `claudeAgent_zai_glm` before it wrote anything. MiniMax 3.1 Flash High wrote `scripts/deploy/post-quota-pr1-1-release.sh` at `aa111310`, and 86 of 86 tests passed. The manager's own read of the script raised five fixes before the review, and they are committed at `1cd8a26c` and `6188c77e`: the file is executable, the `watch` verdicts follow the window of the contract, the replay output stays in the set, the helper refuses a redirected Docker or compose environment, and catalog fields are never subject to pathname expansion. The findings of review round 1 are fixed at `82153d6b`: the `OUTCOME` line, the eight rows rule, the refusal of a failed precondition, and the six smaller points of the log. The findings of review round 2 are fixed at `3cc9b703`: the expected catalog must show an applied state, the outcome after a read that is not a catalog, a file that cannot be read, and a rehearsal that makes no call to production. The findings deferred from round 3 are fixed at `c8e798ce`, and the first review round of PR #774 at `0701ba8b`. 231 of 231 tests pass.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
 - [x] **T203 Review.** Neon High and Codex Bot on the same revision, in shared rounds. The manager reran the tests and triaged. Three rounds were used, on `52b0edf2`, `fdb7e190` and `b2362ba5`. The last ended without an open P0 or P1. The findings and their triage are in the [log](#review-round-1-of-pr-768). Five P2 and P3 findings of the third round are deferred to issues #769 to #773 and to T203a.
-- [~] **T203a The deferred findings of round 3.** Issues #769, #770, #771, #772 and #773, each with its impact and its acceptance criteria. Tests first, then the fixes, in a second pull request with its own review rounds. The write steps of the helper, `backup` included, do not run before that pull request merges. `preflight` may run before it, because it is read-only.
+- [x] **T203a The deferred findings of round 3.** Issues #769, #770, #771, #772 and #773, each with its impact and its acceptance criteria. Tests first, then the fixes. PR #774 merged at `e2739f24` on 23 December 2026 after two shared rounds and closed the five issues. Two P3 of the second round are deferred to #775 and #776, which is T203b.
+- [ ] **T203b The two P3 of the second round of PR #774.** Issues #775 and #776. Tests first, then the fixes, in a small pull request before card B. Neither can reach card A: the rehearsal compares with no expected file, and the operator runs as root.
   - Verify: the acceptance criteria of the five issues, and the full suite green.
 
 ### 2.1b US1 — apply PR 1.1 to production (#731) · Heavy, reserved action
 
-- [ ] **T204 Pre-flight.** `preflight` on production. Read-only.
+- [x] **T204 Pre-flight.** `preflight` on production, read-only. It passed all ten checks twice on 23 December 2026: at 17:13 UTC with the helper of PR #768 and at 18:33 UTC with the helper of PR #774. Three refusals of the revised contract were also exercised on the host: a `DOCKER_*` variable, `watch 08`, and `apply` without `SET_DIR`.
   - Verify: every check prints `PASS`. Any `FAIL` stops the release and goes to the owner.
-- [!] **T205 Owner card A, the preparation.** Names the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers, the backup and the rehearsal as they run on the host, and the rollback path.
+- [!] **T205 Owner card A, the preparation.** Names the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers, the backup and the rehearsal as they run on the host, and the rollback path. The card was presented to the owner on 23 December 2026, and the answer is pending.
 - [ ] **T206 Backup.** `backup` on production.
   - Verify: a receipt with path, bytes and SHA-256 of every file. No receipt means no apply.
 - [ ] **T207 Rehearsal.** An isolated restore of the snapshot in a temporary container from `supabase/postgres:17.6.1.138`, with no network.
@@ -47,7 +48,7 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 
 Starts when a US1 card (T205 or T208) is pending. Touches no production state.
 
-- [ ] **T220 Unit specification and plan.** The issue acceptance as scenarios: both entry points, retry with media, the action claim, and the four Deno coverage classes. Failing tests from the independent test author.
+- [x] **T220 Unit specification and plan.** Astra 6.3 High wrote the [unit specification and plan](2026-12-23-post-quota-lock-refusal-760.md) on 23 December 2026: twelve scenarios, a test plan for the independent test author and an implementation plan. The design is a typed conflict from both entry points, HTTP 409 with `POST_QUOTA_LOCK_UNAVAILABLE` and `retryable: true`, and no retry inside the function. The manager read it and compared its quoted code with the base. One open question goes to the owner: whether the browser and the public n8n API should show the typed code.
   - Verify: each failing test reproduces one acceptance line.
 - [ ] **T221 Implementation.** GLM 5.3 Flash High, production code only: `supabase/functions/enqueue-post-publish/run.ts` and `_shared/postProcessingClaim.ts`, with `process-post/index.ts` only if the mapping needs it.
   - Verify: the new tests pass; no duplicate enqueue, provider call or stale claim.
@@ -231,3 +232,14 @@ Head `6a4121d4`, on 23 December 2026. Codex Bot found nothing. Neon High found t
 | Neon | P3 | Two codes that follow each other directly, as in `4000140001`, counted as one whole token | Reproduced by the reviewer | Accepted. Fixed at `0701ba8b` |
 | Neon | P3 | Issue #771 asks the survey and the verdict to share one rule, and the survey counted plain substrings | Read in the script and the issue | Accepted. The survey counts the two codes with the rule of the verdicts |
 | Neon | P3 | A row with a tenth column passed the applied-state check | Reproduced by the reviewer | Accepted. A row holds nine columns, or eight once the OID is dropped |
+
+### Review round 2 of PR 774
+
+Head `c5a53cee`, on 23 December 2026. Codex Bot found nothing, as in round 1. Neon High, a new reviewer, found no P0, no P1 and no P2, and two P3. The reviewer also confirmed that every acceptance criterion of #769 to #773 is met and proved by a test, and that a correct apply of the migration satisfies the applied-state check.
+
+| Source | Severity | Finding | Verification | Decision |
+| --- | --- | --- | --- | --- |
+| Neon | P3 | A catalog row with a stray vertical bar at its end passed the applied-state check, so a hand-edited expected file could end a healthy apply with `OUTCOME unexpected` | Reproduced by the reviewer | Deferred to #775 and T203b. It cannot reach card A |
+| Neon | P3 | The writes of `apply.exit` and `replay.exit` were not guarded, so a step could stop after the database write without its `OUTCOME` line | Reproduced by the reviewer | Deferred to #776 and T203b. The operator runs as root |
+
+PR #774 merged at `e2739f24`. The manager then placed that revision on the host behind the hash gate and ran `preflight` again.
