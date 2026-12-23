@@ -76,15 +76,19 @@ Also open: #759 and #760, which gate the reservation rollout; #732, #652, #647, 
 
 US1 is a Heavy unit. Its tool is the release helper `scripts/deploy/post-quota-pr1-1-release.sh`, delivered under the delivery policy with an independent test author, a review and a merge. Its procedure is [the runbook](../runbooks/post-quota-pr1-1-migration.md). Production is touched only through the helper.
 
-1. The helper passes its tests, which cover every refusal and failure path of its contract, and is merged.
-2. `preflight` passes on production: the migration file's SHA-256 is `5a991a56b2261a51652f0144c40939ba626f3de50f8f12e4fde14437a1b29145`; at least 10 GB free; both counters `STABLE`; the eight catalog rows and OIDs equal the runbook baseline; settings as in section 3; both gateways `200`.
-3. The owner approves by a card that names the migration file and its SHA-256, the helper and its SHA-256, the pre-flight answers, the rehearsal and the rollback path.
+The release has two owner cards. The rehearsal result cannot be on a card that is asked for before the rehearsal, so the preparation is approved first and the production migration after the rehearsal passed.
+
+1. The helper passes its tests, which cover every refusal and failure path of its contract, and is merged. Two of those paths: `REHEARSAL=1` never relaxes a check on the production database, and no step runs outside its mode.
+2. `preflight` passes on production: the migration file's SHA-256 is `5a991a56b2261a51652f0144c40939ba626f3de50f8f12e4fde14437a1b29145`; at least 10 GB free; both counters `STABLE`; the eight catalog rows and OIDs equal the runbook baseline; settings as in section 3; both gateways `200`; both RPC probes answer `401` with `42501`; the PostgREST log is readable and holds a schema cache load.
+3. The owner approves the preparation by card A. It names the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers, the backup and the rehearsal as they run on the host, and the rollback path.
 4. `backup` ends with a receipt: a `pg_dump -Fc` snapshot that lists, the five current function definitions each terminated with `;`, the catalog before the apply, and one complete copy of the migration whose hash was verified.
-5. The rehearsal on an isolated restore passes: `apply` runs there, `rollback-rehearsal` restores the baseline rows, and the expected catalog is recorded. The production `apply` refuses to run without it.
-6. The apply runs the verified copy in one transaction that stops on the first error, as `supabase_admin`. The catalog is reconciled afterwards whatever the exit code was, and an uncertain outcome is read from the catalog, never from the exit code alone.
-7. `verify` passes: the counters are `VOLATILE` and `post_quota_next_local_midnight` is still `STABLE`; the OID, owner, security attribute, search path and ACL of each function are unchanged; the eight rows equal the catalog the rehearsal recorded; settings are identical to section 3; both gateways answer `200`; the claim RPC answers `refused` with reason `not_found`; no new claim-refusal reason appears in `system_logs`.
-8. `watch` for 30 minutes passes: worker ticks in both windows, no `55P03` and no `40001`, no new refusal reason, and a scheduled post that falls due publishes normally. If none is due, the report says so. A stop condition goes to the owner with nothing retried.
-9. The receipt, apply time, exit code and verification answers are recorded on #731, and the issue is closed.
+5. The rehearsal on an isolated restore passes. The helper identifies the restore by its network mode and its image before it writes there. `apply` runs there, `rollback-rehearsal` restores the baseline rows, and the expected catalog is recorded. The production `apply` refuses to run without that catalog.
+6. The receipt, the rehearsal answers and the SHA-256 of the expected catalog are recorded on #731 and reported.
+7. The owner approves the production migration by card B. It carries the rehearsal result and the rollback path.
+8. The apply runs the verified copy in one transaction that stops on the first error, as `supabase_admin`. The catalog is reconciled afterwards whatever the exit code was, and an uncertain outcome is read from the catalog, never from the exit code alone.
+9. `verify` passes: the counters are `VOLATILE` and `post_quota_next_local_midnight` is still `STABLE`; the OID, owner, security attribute, search path and ACL of each function are unchanged; the eight rows equal the catalog the rehearsal recorded; settings are identical to section 3; both gateways answer `200`; both RPC probes answer `401` with `42501`; the PostgREST log shows a schema cache load after the apply started; the claim RPC answers `refused` with reason `not_found`; no new claim-refusal reason appears in `system_logs`. A `200` on the REST root is never read as proof of the reload.
+10. `watch` for 30 minutes passes: worker ticks in both windows, no `55P03` and no `40001`, no `PGRST202`, `PGRST204` or `PGRST205`, no new refusal reason, and a scheduled post that falls due publishes normally. If none is due, the report says so. A stop condition goes to the owner with nothing retried.
+11. The apply time, exit code and verification answers are recorded on #731, and the issue is closed.
 
 ### US2 — Advisory hints stay consistent during a timezone save (#759)
 
@@ -138,11 +142,11 @@ Neither is rebased, merged, closed or re-reviewed. Every report lists them as un
 
 ### US9 — Each stabilization ticket is closed with evidence or a recorded decision
 
-Every ticket starts with a re-triage on current `main`: reproduce or inspect it, confirm it is still open, and check that no other branch or session already addresses it. It then follows the delivery policy for its tier. A unit whose code needs a new function, column or constraint applies its migration by card before that code merges, because a merge deploys the code. Each TikTok ticket is triaged on its own. The order below is a recommendation, and the owner may reorder it.
+Every ticket starts with a re-triage on current `main`: reproduce or inspect it, confirm it is still open, and check that no other branch or session already addresses it. It then follows the delivery policy for its tier. A unit whose code needs a new function, column or constraint applies its migration by card before that code merges, because a merge deploys the code. That apply comes after the review and CI are green on the exact final SHA: a migration reaches production only from a reviewed commit, and the card names that commit and the file's SHA-256. Each TikTok ticket is triaged on its own. The order below is a recommendation, and the owner may reorder it.
 
 | Order | Ticket | Tier | Closing evidence | Owner decision |
 | --- | --- | --- | --- | --- |
-| 4.1 | [#538](https://github.com/lolotam/POSTORA/issues/538) item 3 — Instagram capability rows | Heavy if rows are backfilled; none if owners reconnect | 22 of 27 active accounts have a Story refused as unverified. Closed when every active account either has a capability row with `permission_read_state = 'ok'` or its owner was asked to reconnect | Backfill under the [backfill runbook](../runbooks/instagram-capability-backfill.md) with its three owner cards, or ask owners to reconnect. A backfill cannot grant a missing `instagram_content_publish` scope: an account without it still needs a reconnect before Stories work. On 23 December 2026 that was 17 of the 22 accounts, so a backfill can help at most 5 |
+| 4.1 | [#538](https://github.com/lolotam/POSTORA/issues/538) item 3 — Instagram capability rows | Heavy if rows are backfilled; none if owners reconnect | 22 of 27 active accounts have a Story refused as unverified. Closed when every active account is in one of three states: verified Story-ready, meaning a capability row with `permission_read_state = 'ok'`, non-null `scopes_read_at`, `login_kind = 'page_linked'` and `instagram_content_publish` in `granted_scopes`; covered by a documented owner-approved exception of the backfill runbook, which is an analytics-only Business success, `installed_inconclusive_exception` or `installed_non_business_exception`; or its owner was asked to reconnect | Backfill under the [backfill runbook](../runbooks/instagram-capability-backfill.md) with its three owner cards, each exception with its own card, or ask owners to reconnect. A backfill cannot grant a missing `instagram_content_publish` scope: an account without it still needs a reconnect before Stories work. On 23 December 2026 that was 17 of the 22 accounts, so a backfill can help at most 5 |
 | 4.2 | #538 item 5 — Arabic Story error explanations | Light or small Medium, fixed at triage | Every code in `src/components/history/errorExplanations.ts`, including `story_account_type_unverified`, has an Arabic text in the history dialog | None |
 | 4.3 | [#765](https://github.com/lolotam/POSTORA/issues/765) — repair after a refused recovered Unsplash submission | Medium | Acceptance of the issue: the same row is repaired and publishing is requested once | None |
 | 4.4 | #538 item 4 — `publish_kick_failed` context | Medium | The log row carries the post status and names the 20-minute stale threshold | None |
@@ -162,7 +166,8 @@ The manager merges every tier once its gates pass. The actions below stay with t
 
 | Action | Scenario | Approval |
 | --- | --- | --- |
-| Apply `20261219185000_post_quota_reservation_races_731.sql` to production | US1 | Card with the migration file and its SHA-256, the helper and its SHA-256, the pre-flight answers, the rehearsal result and the rollback path |
+| Prepare the #731 release on the host: `backup` and the rehearsal on an isolated restore | US1 | Card A with the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers and what the preparation does on the host |
+| Apply `20261219185000_post_quota_reservation_races_731.sql` to production | US1 | Card B with the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path |
 | Apply the #759 migration to production | US2 | Card, after a snapshot; follows the US1 apply |
 | Apply the PR 3a migration (guard on, reservation mode) | US4 | Card with the over-limit list and the audit preview |
 | Name or approve the test account for live verification | US4 | Owner |
@@ -170,7 +175,7 @@ The manager merges every tier once its gates pass. The actions below stay with t
 | Apply the PR 3b migration (TikTok cap on) | US6 | Card with the fallback policy for the unproven-target rows |
 | Backfill Instagram capability rows | 4.1 | Decision, then the three owner cards of the backfill runbook |
 | Partial post status; publishing the two timed-out Threads posts again | 4.12, 4.13 | Product decisions |
-| Apply a later Heavy migration to production (#538 item 1, #647, #692, #652, #743 and the TikTok forward migrations) | US9 | A card per migration, before the code that needs it merges |
+| Apply a later Heavy migration to production (#538 item 1, #647, #692, #652, #743 and the TikTok forward migrations) | US9 | A card per migration, after its review and CI and before the code that needs it merges |
 
 ## 8. Success criteria
 
@@ -184,9 +189,11 @@ The manager merges every tier once its gates pass. The actions below stay with t
 
 | Risk | Mitigation |
 | --- | --- |
-| A publisher regression right after the US1 apply, because the claim RPC is one of the five replaced functions | A tested release helper, one hash-verified copy applied in a single transaction, a fresh snapshot, a rollback artifact that the rehearsal replayed, a catalog compared with the catalog the rehearsal recorded, and a 30-minute log watch with stop conditions |
+| A publisher regression right after the US1 apply, because the claim RPC is one of the five replaced functions | A tested release helper, one hash-verified copy applied in a single transaction, a fresh snapshot, a rollback artifact that the rehearsal replayed and that is checked against the receipt before any replay, a catalog compared with the catalog the rehearsal recorded, and a 30-minute log watch with stop conditions |
 | A failed or interrupted apply leaves a state nobody expected | The catalog is reconciled after every apply, whatever the exit code was. The outcome is read from the catalog and never from the exit code alone |
-| Owner approvals are the critical path | Units that touch no production state (US3, unit specifications, read-only preflights) run inside the waits |
+| A schema cache reload of PostgREST fails without a gateway going down | The reload is proven by its own evidence: a `Schema cache loaded` line after the apply started, two RPC probes with a pinned answer, and no `PGRST202`, `PGRST204` or `PGRST205` in the watch window. A `200` on the REST root is availability only |
+| The rehearsal flag is used against the production database and skips the expected catalog | The helper has two modes only. A rehearsal container is identified by its network mode and its image before any rehearsal write, and the production container can never pass that identification |
+| Owner approvals are the critical path | US1 has two cards, preparation and production migration. Units that touch no production state (US3, US2 until its apply, unit specifications, read-only preflights) run inside the waits |
 | #753 has one shared review round left | One combined round of Neon High and Codex Bot on the final head. A P0 or P1 finding goes to an owner card |
 | The PR 3a cutover stalls post writes or deadlocks against a row-first retry writer | Its Appendix A items are merge conditions, and the migration is rehearsed on a snapshot restore |
 | The PR 3b inventory is not empty (8 rows in the full inventory) | The owner decides the fallback policy on the card, which carries the blocking subset |
@@ -197,7 +204,7 @@ The manager merges every tier once its gates pass. The actions below stay with t
 ## 10. Assumptions, gaps and open questions
 
 - **Spec Kit tooling is absent.** The stages were followed by hand in the repository's docs layout.
-- **Role order for this document.** The track documents are Light and were written by the manager, because the owner asked this thread for them. Astra 6.3 High challenged the plan once and returned BLOCK with nine objections. All nine were verified against the sources and resolved in these documents. The record is in the [task list](../superpowers/plans/2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log). Fable 5.2 is on a disabled provider instance.
+- **Role order for this document.** The track documents are Light and were written by the manager, because the owner asked this thread for them. Astra 6.3 High challenged the plan once and returned BLOCK with nine objections. Its first resolution check kept three of them open and raised three new problems. All twelve were verified against the sources, and where a fact was in question against production read-only, and resolved in these documents. The record is in the [task list](../superpowers/plans/2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log). Fable 5.2 is on a disabled provider instance.
 - **No separate staging database is known.** Rehearsals use a restore of a fresh snapshot in an isolated container on the Contabo host.
 - **Clarify record.** No question blocks US1. The questions below are asked on the card that needs the answer, not earlier.
 - **Open questions for later cards:** which test account the US4 verification uses; the fallback policy for the 8 unproven-target rows (US6); backfill or reconnect for capability rows (4.1); the partial-status product decision (4.12); whether to publish the two Threads posts again (4.13).

@@ -23,17 +23,17 @@ The Spec Kit scripts and templates under `.specify/` are absent, so this plan us
 | Account ownership is enforced structurally; a failed read never becomes an empty result (constitution I) | Unchanged by US1. Each later unit checks it at triage |
 | Refused work is recorded before returning early (constitution II) | US3 preserves refusal logging. The claim RPC writes one `system_logs` row per refusal, and the helper reads that table |
 | A separate test author owns every Medium and Heavy test change (constitution III) | Holds for the US1 helper, US2, US3, US4, US6, US7 and every Medium or Heavy unit of US9. US5 changes no code |
+| Approved prerequisites are applied before dependent code | Pass. A unit whose code needs a new database object applies its migration by card before that code merges, and only after its review and CI are green on the exact final SHA |
 | Holds stay; production migrations need separate approval; backup, staging and recovery procedures are preserved (constitution V) | Section 7 of the specification lists every reserved action. US1 keeps a snapshot with a receipt, a rehearsal on an isolated restore and a replayed rollback artifact. #589 and #389 stay on HOLD |
-| Approved prerequisites are applied before dependent code | A unit whose code needs a new database object applies its migration by card before that code merges |
 
 ## Phase 0 — research and decisions
 
 | # | Question | Decision | Alternative rejected, and why |
 | --- | --- | --- | --- |
 | D1 | What runs first | US1. It needs no application code and unblocks every later step: PR 3a cannot be applied before PR 1.1 is, and the #759 migration applies after it | Starting with #759 or #760. Neither shortens the critical path, which is the owner's approvals |
-| D2 | What runs while the US1 card is pending | The US3 unit. It is Medium, has no migration and touches no production state. One implementation unit is in flight at a time | An idle wait |
+| D2 | What runs while a US1 card is pending | The US3 unit. It is Medium, has no migration and touches no production state. One implementation unit is in flight at a time | An idle wait |
 | D3 | US3 or US2 next | US3, then US2. US3 ends with a merge. US2 is Heavy and its migration can be applied only after US1 | Building both at once. Both must close before PR 3a whatever the order |
-| D4 | Order of helper, pre-flight, card, backup, rehearsal and apply | Helper delivered, pre-flight, card, backup with a receipt, rehearsal on an isolated restore, apply. Nothing is written on the production host before approval, and nothing is applied before the rehearsal passes | Snapshot before the card, the order of the YouTube Stage 4 runbook. It writes to the host before approval and the card gains nothing from it |
+| D4 | Order of helper, pre-flight, cards, backup, rehearsal and apply | Helper delivered, pre-flight, card A for the preparation, backup with a receipt, rehearsal on an isolated restore, the result recorded, card B for the production migration, apply. Nothing is written on the production host before card A. Nothing is applied to production before card B, which carries the rehearsal result | One card asked for before the rehearsal, which cannot carry the rehearsal result it is required to carry. Snapshot before the card, the order of the YouTube Stage 4 runbook, which writes to the host before approval and the card gains nothing from it |
 | D5 | Rollback artifact for US1 | `functions-before.sql`: the five current definitions, each terminated with `;`, next to the catalog rows before the apply. It is relied on only after the rehearsal replayed it and reproduced the baseline. A rollback follows the PR 1.1 procedure and its own approval | Definitions concatenated without terminators, which cannot be replayed. The PR 1 schema migration, which holds the definitions as the repository had them |
 | D6 | How US1 is applied | Through the helper, never by typed commands. One complete copy of the migration is written from commit `add2b18b`, its file hash is verified, and that file is applied as `supabase_admin` with `psql -X --single-transaction -v ON_ERROR_STOP=1`. The catalog is reconciled afterwards whatever the exit code was | Hashing one stream and executing another. Reading the outcome from the exit code alone, which a truncated input or a lost commit acknowledgement makes unreliable |
 | D7 | Where PR #753 goes | Stage 3, as the owner ordered. It touches two CI script files that no other unit touches, so the owner can pull it forward into an approval wait without replanning | Closing it first by default |
@@ -51,9 +51,9 @@ The Spec Kit scripts and templates under `.specify/` are absent, so this plan us
 
 The unit has two parts.
 
-**The release helper.** Its contract is the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md): six steps (`preflight`, `backup`, `apply`, `verify`, `watch`, `rollback-rehearsal`), their checks, their expected answers, the output format and the exit codes. The independent test author writes the tests first, with a fake `docker`, `git`, `curl` and `df` on the path, and proves each refusal and failure path. The implementer writes the helper only and makes the tests pass.
+**The release helper.** Its contract is the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md): six steps (`preflight`, `backup`, `apply`, `verify`, `watch`, `rollback-rehearsal`), their checks, their expected answers, the output format, the exit codes and the two modes. The independent test author writes the tests first, with a fake `docker`, `git`, `curl` and `df` on the path, and proves each refusal and failure path. The implementer writes the helper only and makes the tests pass.
 
-**The release.** The manager follows the runbook's order and reports every answer. A pre-flight answer that differs from the runbook stops the release and goes to the owner. An apply outcome is read from the catalog, never from the exit code alone.
+**The release.** The manager follows the runbook's order and reports every answer. A pre-flight answer that differs from the runbook stops the release and goes to the owner. There are two cards. Card A authorises the preparation on the host: `backup`, and the rehearsal on an isolated restore. The receipt, the rehearsal answers and the SHA-256 of the expected catalog are recorded on #731. Card B authorises the production migration and carries that result. It covers one apply that starts within 24 hours of it. An apply outcome is read from the catalog, never from the exit code alone.
 
 ### US3 — retryable lock refusal (#760)
 
@@ -117,10 +117,13 @@ Each ticket of the specification's US9 table runs the same lifecycle, one at a t
 2. **Classify and specify.** Fix the tier. Write the specification and plan the tier needs: short for Medium, full with a challenge for Heavy. Resolve Appendix-style requirements by evidence.
 3. **Tests.** The independent test author writes the failing tests from the specification, for Medium and Heavy.
 4. **Implement.** The implementer owns production code, the guards and a scoped commit.
-5. **Prerequisites.** When the code needs a new database object, the owner's card applies the migration first, and the code merges after the apply is verified.
-6. **Review and merge.** One shared Neon High and Codex Bot round, at most three. The manager merges when the gates pass.
-7. **Release.** Edge and frontend deploy from the merge and are verified separately.
-8. **Close.** Record the closing evidence on the ticket, save the fix history to `mem0` and update the task list.
+5. **Review and CI.** One shared Neon High and Codex Bot round, at most three. The findings are resolved and CI is green on the exact final SHA before any production step of the unit.
+6. **Prerequisites.** When the code needs a new database object, the owner's card applies the migration at the reviewed commit, and the card names that commit and the file's SHA-256. The apply is verified.
+7. **Merge.** The manager merges when the gates pass, after the prerequisite is applied and verified.
+8. **Release.** Edge and frontend deploy from the merge and are verified separately.
+9. **Close.** Record the closing evidence on the ticket, save the fix history to `mem0` and update the task list.
+
+A migration that does not need to precede its code follows the same rule on the other side of the merge: it is applied only at a reviewed commit with a green CI, as US1 and US2 are.
 
 ## Migration version coordination
 
@@ -145,6 +148,7 @@ The quota plan owns the procedures: [§7 rollout](2026-12-04-post-quota-by-publi
 2. Rolling back PR 3a disables the TikTok cap in the same transaction. PR 3b restarts after a new live verification.
 3. Every apply in this track has a fresh snapshot with a recorded receipt and a rehearsal on an isolated restore.
 4. A rollback of a function-body migration restores the definitions saved before the apply, after the rehearsal replayed them. It never replays an older migration from the repository.
+5. A migration file reaches production only from a commit that passed the review rounds and CI on its exact SHA. The card names that commit and the file's SHA-256. After an apply the file is never edited: a finding that changes it is a new migration.
 
 ## Delegation and staffing
 
@@ -164,4 +168,6 @@ Every brief names the tier, the base commit, this plan and the specification, `A
 
 ## Plan challenge
 
-One independent challenge by Astra 6.3 High, as the delivery policy requires for a Heavy plan. It returned BLOCK with nine objections on 23 December 2026. The manager verified each against the sources, accepted all nine, and resolved them in these documents. Objections C-1 to C-4 changed the US1 runbook and produced decisions D5, D6, D12 and D13. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).
+One independent challenge by Astra 6.3 High, as the delivery policy requires for a Heavy plan. It returned BLOCK with nine objections on 23 December 2026. The manager verified each against the sources, accepted all nine, and resolved them in these documents. Objections C-1 to C-4 changed the US1 runbook and produced decisions D5, D6, D12 and D13.
+
+The first resolution check kept C-2, C-4 and C-9 open and raised three problems: the rehearsal flag on the production container, a card asked for before the result it must carry, and migrations applied before review. All six were verified and resolved. The rollback replay has a bounded lock wait and its artifact is checked against the receipt. The schema cache reload has its own evidence, because a `200` on the REST root proves availability only. Unit 4.1 takes the closing evidence of the backfill runbook. The helper has two modes only, and the production container can never pass as the rehearsal restore. US1 has two cards, and the stage 4 lifecycle reviews before it applies. The record is in the [task list](2026-12-23-publish-stabilization-track-tasks.md#review-and-challenge-log).

@@ -11,7 +11,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 - [x] **T003 Write the documents.** Specification, plan, this task list, the [PR 1.1 runbook](../../runbooks/post-quota-pr1-1-migration.md), and the pointer in the [5 December queue](../../plans/2026-12-05-remaining-tasks-queue.md).
   - Verify: link check over the changed files; `git diff --check origin/main...HEAD`.
 - [x] **T004 Plan challenge.** Astra 6.3 High challenged the plan once: BLOCK with nine objections. All nine verified against the sources, accepted and resolved in the documents. See the [log](#review-and-challenge-log).
-- [~] **T005 Confirm the resolution.** The same reviewer checks the revised documents against its nine objections.
+- [~] **T005 Confirm the resolution.** The same reviewer checks the revised documents. The first check kept C-2, C-4 and C-9 open and raised N-1 to N-3. All six were verified, accepted and resolved; the second check is pending. See the [log](#review-and-challenge-log).
 - [ ] **T006 Deliver the documents and the helper.** Scoped commits, push, pull request, green CI on the final SHA, one shared review round, merge by the manager. Completes with T203.
 
 ## Stage 2 — post-quota rollout
@@ -20,7 +20,7 @@ Status: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` waits for 
 
 Contract: the "release helper" section of the [runbook](../../runbooks/post-quota-pr1-1-migration.md).
 
-- [ ] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl` and `df` on the path.
+- [~] **T201 Failing tests.** The independent test author (`gemini-helium`, medium) writes `scripts/deploy/post-quota-pr1-1-release.test.mjs` with a fake `docker`, `git`, `curl` and `df` on the path. A first version of 55 tests is committed at `c3385b3d`. It is revised for the contract changes of the first resolution check: the two modes, the rollback preconditions, `rpc routing`, `rest log`, `schema cache` and `schema cache errors`.
   - Verify: every check, refusal and failure path of the contract has a test. The tests fail while the helper is missing.
 - [ ] **T202 Implementation.** GLM 5.3 Flash High writes `scripts/deploy/post-quota-pr1-1-release.sh` only, and makes the tests pass without editing them.
   - Verify: `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`; `bash -n scripts/deploy/post-quota-pr1-1-release.sh`; `git diff --check`.
@@ -30,20 +30,20 @@ Contract: the "release helper" section of the [runbook](../../runbooks/post-quot
 
 - [ ] **T204 Pre-flight.** `preflight` on production. Read-only.
   - Verify: every check prints `PASS`. Any `FAIL` stops the release and goes to the owner.
-- [!] **T205 Owner card.** Names the migration file and its SHA-256, the helper and its SHA-256, the pre-flight answers, the rehearsal and the rollback path.
+- [!] **T205 Owner card A, the preparation.** Names the migration file and its SHA-256, the helper's commit and its SHA-256, the pre-flight answers, the backup and the rehearsal as they run on the host, and the rollback path.
 - [ ] **T206 Backup.** `backup` on production.
   - Verify: a receipt with path, bytes and SHA-256 of every file. No receipt means no apply.
 - [ ] **T207 Rehearsal.** An isolated restore of the snapshot in a temporary container from `supabase/postgres:17.6.1.138`, with no network.
-  - Verify: `apply` passes there. `rollback-rehearsal` reproduces the baseline rows. `catalog-after.txt` is copied to the production set as `catalog-after.expected`. The container and its data are removed.
-- [ ] **T208 Apply.** `apply` on production. The catalog is reconciled whatever the exit code was.
+  - Verify: the helper identifies the container before its first write. `apply` passes there. `rollback-rehearsal` reproduces the baseline rows. `catalog-after.txt` becomes `catalog-after.expected` in the set. The container and its data are removed. The receipt, the rehearsal answers and the SHA-256 of `catalog-after.expected` are recorded on #731.
+- [!] **T208 Owner card B, the production migration.** Carries the receipt, the rehearsal result, the SHA-256 of the expected catalog and the rollback path. Covers one apply that starts within 24 hours of it.
+- [ ] **T209 Apply.** `apply` on production. The catalog is reconciled whatever the exit code was.
   - Verify: the outcome table of the runbook. An uncertain outcome is read from the catalog.
-- [ ] **T209 Verify and watch.** `verify`, then `watch 30`.
+- [ ] **T210 Verify, watch, record.** `verify`, then `watch 30`. The apply time, exit code and answers on #731; close #731; save to `mem0`; report in Arabic.
   - Verify: every check `PASS`. A stop condition goes to the owner with nothing retried.
-- [ ] **T210 Record and close.** Receipt, apply time, exit code and answers on #731; close #731; save to `mem0`; report in Arabic.
 
 ### 2.2 US3 — retryable lock refusal (#760) · Medium
 
-Starts when the T205 card is pending. Touches no production state.
+Starts when a US1 card (T205 or T208) is pending. Touches no production state.
 
 - [ ] **T220 Unit specification and plan.** The issue acceptance as scenarios: both entry points, retry with media, the action claim, and the four Deno coverage classes. Failing tests from the independent test author.
   - Verify: each failing test reproduces one acceptance line.
@@ -58,7 +58,7 @@ Starts when the T205 card is pending. Touches no production state.
 - [ ] **T231 Tests.** Deterministic two-session regression on the owner, service and admin paths from the independent test author. The fresh admission counts stay. The strict races rerun.
 - [ ] **T232 Implementation.** One migration for the four functions. `Postgres baseline plus delta` green; five consecutive race runs recorded.
 - [ ] **T233 Review and merge.** At most three shared rounds.
-- [!] **T234 Apply and close.** Owner card and snapshot after T209; apply; verify the catalog and settings; close #759.
+- [!] **T234 Apply and close.** Owner card and snapshot after T210; apply at the reviewed commit; verify the catalog and settings; close #759.
 
 ### 2.4 US4 — reservation mode (PR 3a) · Heavy
 
@@ -88,29 +88,30 @@ Starts when the T205 card is pending. Touches no production state.
 
 ## Stage 4 — stabilization backlog
 
-Each ticket follows the eight-step lifecycle of the plan. Rows are filled in as each ticket is re-triaged.
+Each ticket follows the nine-step lifecycle of the plan: review and green CI come before a production apply, and the merge follows the apply. Rows are filled in as each ticket is re-triaged.
 
-| Task | Ticket | Triage | Specify and plan | Tests | Implement | Prerequisite applied | Review and merge | Release verified | Closed |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T401 | #538 item 3 — capability rows | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T402 | #538 item 5 — Arabic Story messages | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
-| T403 | #765 — repair a refused recovered submission | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
-| T404 | #538 item 4 — `publish_kick_failed` context | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
-| T405 | #732 — PR 2 polish | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
-| T406 | #538 item 1 — Story retry that cannot help | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T407 | TikTok #740, #741, #742, #744, #745, #746, #749, one unit each | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T408 | #743 — credential revision (Heavy) | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T409 | #647 — row-revision fencing | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T410 | #692 — atomic Canvas RPC | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T411 | #652 — usage ledger | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T412 | #538 item 2 — partial post status | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
-| T413 | #538 item 6 — Threads media timeout | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
+| Task | Ticket | Triage | Specify and plan | Tests | Implement | Review and CI green | Prerequisite applied | Merged | Release verified | Closed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T401 | #538 item 3 — capability rows | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T402 | #538 item 5 — Arabic Story messages | [ ] | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
+| T403 | #765 — repair a refused recovered submission | [ ] | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
+| T404 | #538 item 4 — `publish_kick_failed` context | [ ] | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
+| T405 | #732 — PR 2 polish | [ ] | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
+| T406 | #538 item 1 — Story retry that cannot help | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T407 | TikTok #740, #741, #742, #744, #745, #746, #749, one unit each | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T408 | #743 — credential revision (Heavy) | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T409 | #647 — row-revision fencing | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T410 | #692 — atomic Canvas RPC | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T411 | #652 — usage ledger | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T412 | #538 item 2 — partial post status | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] |
+| T413 | #538 item 6 — Threads media timeout | [ ] | [ ] | [ ] | [ ] | [ ] | n/a | [ ] | [ ] | [ ] |
 
 ## Owner decision log
 
 | # | Decision needed | Needed at | State |
 | --- | --- | --- | --- |
-| O1 | Approve applying `20261219185000_post_quota_reservation_races_731.sql` to production, through the helper, after a rehearsal | T205 | Pending |
+| O1a | Approve the preparation on the host for `20261219185000_post_quota_reservation_races_731.sql`: `backup` and the rehearsal on an isolated restore | T205 | Pending |
+| O1b | Approve applying that migration to production, through the helper, after the rehearsal passed | T208 | Not requested |
 | O2 | Approve applying the #759 migration to production | T234 | Not requested |
 | O3 | Name or approve the test account for live verification | T246 | Not requested |
 | O4 | Approve PR 3a: apply and merge, with the over-limit list and the audit preview | T245 | Not requested |
@@ -129,7 +130,7 @@ Scope: the four track documents at `66c2099d`. Verdict **BLOCK**: the migration 
 
 | ID | Reviewer severity | Verification | Decision and where it is resolved |
 | --- | --- | --- | --- |
-| C-1 | blocker | Confirmed. PR 1.1 migration lines 1499–1502 and 1672–1690: a missing post returns `status = 'refused'` with `reason = 'not_found'`, and inserts one `system_logs` row | Accepted. The runbook's claim call asserts both fields inside a rolled-back transaction and no longer says nothing is written. US1.7, T208, T209 |
+| C-1 | blocker | Confirmed. PR 1.1 migration lines 1499–1502 and 1672–1690: a missing post returns `status = 'refused'` with `reason = 'not_found'`, and inserts one `system_logs` row | Accepted. The runbook's claim call asserts both fields inside a rolled-back transaction and no longer says nothing is written. US1.9, T210 |
 | C-2 | blocker | Confirmed. On production every `pg_get_functiondef` output ends with `$function$` and no terminator, so the concatenated file cannot be replayed | Accepted. `functions-before.sql` carries one terminated statement per function next to the catalog rows, and is relied on only after `rollback-rehearsal` reproduces the baseline. D5, T207 |
 | C-3 | blocker | Confirmed in the runbook's own shell: no fail-fast, a partial dump left in place, `tail` masking the listing, `grep -c` passing on any count, one stream hashed and another executed | Accepted. Typed commands are replaced by the helper with named steps, `set -Eeuo pipefail`, `umask 077`, explicit gates, and one hash-verified copy. The catalog is reconciled after every apply. D6, D12, T201, T202 |
 | C-4 | should-fix | Confirmed. `process-post/index.ts` lines 4154–4202 log claim refusals in `system_logs`. The compose directory is `…/code`. `vite.config.ts` lines 27–65 can return a null commit | Accepted. The pre-flight covers all eight functions, `verify` compares with the catalog the rehearsal recorded, both gateways are probed, the database log is compared, stop conditions are written, the path is corrected. US4.3 uses the bundle as the proof |
@@ -137,10 +138,23 @@ Scope: the four track documents at `66c2099d`. Verdict **BLOCK**: the migration 
 | C-6 | should-fix | Confirmed in quota plan §5 and §7 step 3. The PR 1 operator verification was then run read-only on production and passed | Accepted. US4 lists the deployment gate with shared dependencies, the prerequisite evidence, the compatibility gate and the Appendix A closure. US5 verifies the override wording |
 | C-7 | should-fix | Confirmed. PR 1.1 migration lines 323–328 and 544–546 refuse only a switch away from reservation mode. The PR 1 amendment log leaves the `platform_posts` `DELETE` revoke to PR 3b | Accepted. US4.2 states the one direction and requires the enabling procedure to serialize writers. US6 states the revoke and the settle-then-assert order |
 | C-8 | should-fix | Confirmed in the delivery policy: both reviewers on the same revision | Accepted. US7.3 and D8: Neon High and Codex Bot together on the rebased head as the third round |
-| C-9 | should-fix | Confirmed in the constitution, the backfill runbook (three owner cards) and the backfill plan (the no-Story-gain class). `20261216150000_tiktok_fanout_preflight_and_rotation.sql` exists | Accepted. The stage 4 lifecycle applies prerequisites before dependent merges. #743 is its own Heavy unit. Each TikTok ticket is triaged alone. 4.1 records that 17 of 22 accounts need a reconnect |
+| C-9 | should-fix | Confirmed in the constitution, the backfill runbook (three owner cards) and the backfill plan (the no-Story-gain class). `20261216150000_tiktok_fanout_preflight_and_rotation.sql` exists | Accepted. The stage 4 lifecycle reviews before it applies a prerequisite. #743 is its own Heavy unit. Each TikTok ticket is triaged alone. 4.1 records that 17 of 22 accounts need a reconnect |
 
 Production facts added while verifying, all read-only: the PR 1 operator verification passed with 8 unproven-target rows and 0 in the enabling scope of PR 3b; the REST gateway answers `200` with the publishable key; 5 worker ticks in 5 minutes; no lock or claim pattern in 60 minutes; 5 of the 22 accounts without a capability row carry the publish scope.
 
-### Resolution check — pending
+### Resolution check — first pass
 
-The same reviewer checks the revised documents against C-1 to C-9.
+Astra checked the four documents at `4d63b52a`: **STILL BLOCKED**. C-1, C-3, C-5, C-6, C-7 and C-8 were resolved. C-2, C-4 and C-9 stayed open, and three new problems were raised. The manager verified each against its source, and where the fact was in question against production read-only, and accepted all six.
+
+| ID | Reviewer severity | Why it was open or new | Verification | Resolution |
+| --- | --- | --- | --- | --- |
+| C-2 | blocker | The rollback replay had no bounded lock wait, and its artifact was not checked against the receipt | PR 1.1 plan, rollback step 3: "transactionally with a bounded lock wait". The replay invocation carried no timeout | The replay runs with `lock_timeout=3s` and `statement_timeout=60000`. `rollback-rehearsal` has a `preconditions` check: every file matches the receipt, and the catalog shows the applied state. T207 |
+| C-4 | should-fix | A `200` on the REST root was read as proof of the schema cache reload | Probed read-only: the reload is visible in the PostgREST log as `Schema cache loaded`, six loads in 72 hours. With the publishable key, `post_quota_status` and `claim_post_processing` answer `401` with `42501`. Function logs held no `PGRST` line in 24 hours | Checks `rpc routing`, `rest log` and `schema cache`; check `schema cache errors` in `watch`; stop conditions separated into availability and reload. T209, T210 |
+| C-9 | should-fix | 4.1 accepted `permission_read_state = 'ok'` alone | Backfill runbook, closing evidence: a verified Story-ready account needs four facts, and every other outcome is an owner-approved exception | 4.1 closing evidence takes the three states of the runbook. T401 |
+| N-1 | blocker | `REHEARSAL=1` with the production container skipped the expected catalog | Read in the runbook: the flag was not tied to the container. Production container: network `postorasupabase-supabase-j8axyh`, image `supabase/postgres:17.6.1.138` | Two modes only. A rehearsal container is identified by network `none` and the production image before any call. US1.1, US1.5, T201 |
+| N-2 | blocker | Section 7 wanted the rehearsal result on a card that was asked for before the rehearsal | Read in the runbook order, D4 and T205 to T207 | Two cards: A for the preparation, B for the production migration with the rehearsal result. D4, T205, T207, T208 |
+| N-3 | should-fix | Stage 4 applied a migration before its review and CI | Read in the lifecycle, steps 5 and 6 | Nine steps: review and green CI on the exact final SHA, then the card, the apply and the merge. Plan rule 5 of rollout and rollback |
+
+### Resolution check — second pass
+
+Pending. The same reviewer checks the six resolutions.
