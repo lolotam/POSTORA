@@ -3627,3 +3627,214 @@ describe("M. #773 four small contract drifts", () => {
     }
   });
 });
+
+describe("R. #775 trailing vertical bar rejected in state after", () => {
+  const trailingBarFullRows = AFTER_ROWS.map((row) =>
+    row.startsWith("claim_post_processing|") ? `${row}|` : row,
+  );
+  const trailingBarShortRows = AFTER_ROWS.map((row) => {
+    const s = shortRow(row);
+    return s.startsWith("claim_post_processing|") ? `${s}|` : s;
+  });
+  const trailingBarFullText = `${trailingBarFullRows.join("\n")}\n`;
+  const trailingBarShortText = `${trailingBarShortRows.join("\n")}\n`;
+
+  test("#775 production apply refuses catalog-after.expected with an 8-column short row plus trailing |", () => {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ catalogExpected: trailingBarShortText });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("#775 production apply refuses catalog-after.expected with a 9-column full row plus trailing |", () => {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ catalogExpected: trailingBarFullText });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("#775 production verify fails definitions when catalog-after.expected has a trailing | (8-col+| and 9-col+|)", () => {
+    for (const [label, expectedText, dbRows] of [
+      ["8-col+|", trailingBarShortText, trailingBarShortRows],
+      ["9-col+|", trailingBarFullText, trailingBarFullRows],
+    ]) {
+      const sb = createSandbox({
+        state: {
+          currentCatalogRows: dbRows,
+          volatilityRows: DEFAULT_VOLATILITY_AFTER,
+        },
+      });
+      try {
+        const setDir = sb.buildVerifiedSet({ includeApplyStart: true, catalogExpected: expectedText });
+        const res = sb.run(["verify"], { SET_DIR: setDir });
+        assert.equal(res.status, 1, `${label}\n${res.combined}`);
+        assertFailCheck(res, "definitions");
+      } finally {
+        sb.cleanup();
+      }
+    }
+  });
+
+  test("#775 rollback-rehearsal refuses trailing | in catalog-after.expected (production) and catalog-after.txt (rehearsal)", () => {
+    for (const [label, fileText, dbRows] of [
+      ["8-col+|", trailingBarShortText, trailingBarShortRows],
+      ["9-col+|", trailingBarFullText, trailingBarFullRows],
+    ]) {
+      // Production mode with APPROVED_ROLLBACK=1
+      {
+        const sb = createSandbox({ state: { currentCatalogRows: dbRows } });
+        try {
+          const setDir = sb.buildVerifiedSet({ catalogExpected: fileText });
+          const res = sb.run(["rollback-rehearsal"], {
+            SET_DIR: setDir,
+            DB_CONTAINER: PROD_CONTAINER,
+            APPROVED_ROLLBACK: "1",
+          });
+          assertRefused(res, /preconditions:/);
+          assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0, `${label} prod`);
+        } finally {
+          sb.cleanup();
+        }
+      }
+      // Rehearsal mode with REHEARSAL=1
+      {
+        const sb = createSandbox({
+          state: { inspectOutput: VALID_REHEARSAL_INSPECT, currentCatalogRows: dbRows },
+        });
+        try {
+          const setDir = sb.buildVerifiedSet({
+            includeExpected: false,
+            includeCatalogAfter: true,
+            catalogAfter: fileText,
+          });
+          const res = sb.run(["rollback-rehearsal"], {
+            SET_DIR: setDir,
+            DB_CONTAINER: REHEARSAL_CONTAINER,
+            REHEARSAL: "1",
+          });
+          assertRefused(res, /preconditions:/);
+          assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0, `${label} rehearsal`);
+        } finally {
+          sb.cleanup();
+        }
+      }
+    }
+  });
+
+  test("#775 rehearsal apply with post-write catalog trailing | fails definitions and prints OUTCOME unexpected", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        writeExit: 0,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: trailingBarFullRows,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assertOutcome(res, "unexpected");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("#775 short_row preserves a trailing | on a 9-column row", () => {
+    const scriptSource = readFileSync(SCRIPT_PATH, "utf8");
+    const match = scriptSource.match(/^short_row\(\)\s*\{[\s\S]*?^\}/m);
+    assert.ok(match, "could not extract short_row() from release helper");
+    const rowWithTrailingBar = "a|1|b|c|d|e|f|g|h|";
+    const healthyShortRow = "a|b|c|d|e|f|g|h";
+    const proc = spawnSync("bash", ["-c", `${match[0]}\nshort_row "$1"`, "--", rowWithTrailingBar], {
+      encoding: "utf8",
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+    assert.equal(proc.stdout, "a|b|c|d|e|f|g|h|");
+    assert.notEqual(proc.stdout, healthyShortRow);
+  });
+});
+
+describe("S. #776 unwritable apply.exit and replay.exit", () => {
+  test("#776 apply with unwritable apply.exit fails apply.exit without shell error, still runs verify, and ends with one OUTCOME line", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox({
+      state: {
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: AFTER_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    let target = null;
+    try {
+      const setDir = sb.buildVerifiedSet();
+      target = join(setDir, "apply.exit");
+      writeFileSync(target, "locked\n", { mode: 0o444 });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
+      assertFailCheck(res, "apply.exit");
+      assertNoShellError(res);
+      assertPassCheck(res, "volatility");
+      assertPassCheck(res, "definitions");
+      assertPassCheck(res, "refusal log");
+      const outcomeLines = res.combined.split("\n").filter((l) => l.startsWith("OUTCOME "));
+      assert.equal(outcomeLines.length, 1, `expected exactly one OUTCOME line:\n${res.combined}`);
+      const stdoutLines = res.stdout.trimEnd().split("\n");
+      assert.equal(stdoutLines[stdoutLines.length - 1], outcomeLines[0]);
+    } finally {
+      if (target && existsSync(target)) chmodSync(target, 0o600);
+      sb.cleanup();
+    }
+  });
+
+  test("#776 rollback-rehearsal (rehearsal mode) with unwritable replay.exit fails replay.exit without shell error and still runs restored", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        volatilityRows: DEFAULT_VOLATILITY_BEFORE,
+      },
+    });
+    let target = null;
+    try {
+      const setDir = sb.buildVerifiedSet({
+        includeExpected: false,
+        includeCatalogAfter: true,
+        catalogAfter: `${AFTER_ROWS.map(shortRow).join("\n")}\n`,
+      });
+      target = join(setDir, "replay.exit");
+      writeFileSync(target, "locked\n", { mode: 0o444 });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
+      assertFailCheck(res, "replay.exit");
+      assertNoShellError(res);
+      assertPassCheck(res, "restored");
+    } finally {
+      if (target && existsSync(target)) chmodSync(target, 0o600);
+      sb.cleanup();
+    }
+  });
+});
