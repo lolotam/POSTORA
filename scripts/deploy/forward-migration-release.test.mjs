@@ -6346,3 +6346,427 @@ describe("V. Round 4 scanner hardening (R4-1, R4-2)", () => {
     assertPreflightPassesStatements(wrapMigration(fnSql));
   });
 });
+
+// ===========================================================================
+// W. Round 5 scanner hardening (R5-1, R5-P3)
+// ===========================================================================
+describe("W. Round 5 scanner hardening (R5-1, R5-P3)", () => {
+  const FIRST_CHANGE_SQL = [
+    `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+    " RETURNS void",
+    " LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n");
+
+  function wrapMigration(secondFnSql) {
+    return [
+      "-- synthetic forward migration for round 5 scanner tests",
+      "SET lock_timeout = '3s';",
+      FIRST_CHANGE_SQL,
+      secondFnSql,
+      "NOTIFY pgrst, 'reload schema';",
+    ].join("\n\n") + "\n";
+  }
+
+  function wrapRollback(secondFnSql) {
+    return [FIRST_CHANGE_SQL, secondFnSql].join("\n\n") + "\n";
+  }
+
+  function buildSecondFnWithDefault(defaultExpr) {
+    return [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a uuid,",
+      `  p_b text DEFAULT ${defaultExpr}`,
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+  }
+
+  function rewriteReceiptedFile(setDir, fileName, newBytes) {
+    const filePath = join(setDir, fileName);
+    const oldBuf = readFileSync(filePath);
+    writeFileSync(filePath, newBytes, { mode: 0o600 });
+    const receiptPath = join(setDir, "receipt.txt");
+    const updatedReceipt = readFileSync(receiptPath, "utf8")
+      .split("\n")
+      .map((line) =>
+        line.includes(fileName)
+          ? line.replace(String(oldBuf.length), String(newBytes.length)).replace(sha256(oldBuf), sha256(newBytes))
+          : line,
+      )
+      .join("\n");
+    writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+  }
+
+  function rewriteReceiptedMigration(setDir, migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    rewriteReceiptedFile(setDir, "migration.sql", migrationBytes);
+    rewriteReceiptedFile(setDir, "manifest.txt", manifestBytes);
+    return sha256(manifestBytes);
+  }
+
+  function rewriteReceiptedFunctionsBefore(setDir, newSql) {
+    rewriteReceiptedFile(setDir, "functions-before.sql", Buffer.from(newSql, "utf8"));
+  }
+
+  function assertPreflightFailsStatements(migrationSql, extraEnv = {}) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"], extraEnv);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertPreflightPassesStatements(migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesMigration(migrationSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const newManifestSha = rewriteReceiptedMigration(setDir, migrationSql);
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        MANIFEST_SHA256: newManifestSha,
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertBackupFailsDefinitionsNoReceipt(badRollbackSql) {
+    const sb = createSandbox({ state: { definitionsSql: badRollbackSql } });
+    try {
+      const res = sb.run(["backup"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      const setDirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(setDirs.length, 1, `expected one backup dir, got ${setDirs}`);
+      assert.equal(
+        existsSync(join(sb.backupDir, setDirs[0], "receipt.txt")),
+        false,
+        "receipt.txt must not be written when definitions fails",
+      );
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesFunctionsBefore(badRollbackSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFunctionsBefore(setDir, badRollbackSql);
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertRollbackRehearsalRefusesFunctionsBefore(badRollbackSql) {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFunctionsBefore(setDir, badRollbackSql);
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: PROD_CONTAINER,
+        APPROVED_ROLLBACK: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  // ---- Group 1: R5-1 multi-line single-quoted continuation (<xqs>{quotecontinue}) ----
+  const r51DirectContinuationFn = buildSecondFnWithDefault("E'a'\n  'b\\'' \\! id '");
+
+  test("R5-1 migration direct continuation: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigration(r51DirectContinuationFn));
+  });
+
+  test("R5-1 migration direct continuation: refuses apply with zero writes", () => {
+    assertApplyRefusesMigration(wrapMigration(r51DirectContinuationFn));
+  });
+
+  const r51CommentDdlSmugglingFn = buildSecondFnWithDefault(
+    "E'a' -- comment\n\n  -- second comment\n  'b\\'') RETURNS void LANGUAGE sql BEGIN ATOMIC END; CREATE TABLE public.pwn(x int); CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(p_a uuid, p_b text DEFAULT '' --'",
+  );
+
+  test("R5-1 migration comment and blank-line DDL smuggling: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigration(r51CommentDdlSmugglingFn));
+  });
+
+  test("R5-1 migration comment and blank-line DDL smuggling: refuses apply with zero writes", () => {
+    assertApplyRefusesMigration(wrapMigration(r51CommentDdlSmugglingFn));
+  });
+
+  const r51Line1ToLine2Fn = [
+    "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(p_a uuid, p_b text DEFAULT E'a'",
+    "  'b\\'' \\! id ')",
+    "RETURNS void",
+    "LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n");
+
+  test("R5-1 migration line-1-to-line-2 continuation: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigration(r51Line1ToLine2Fn));
+  });
+
+  const r51ChainedContinuationFn = buildSecondFnWithDefault("(E'a'\n  'b'\n  'c\\'' \\! id ')");
+
+  test("R5-1 migration chained continuation: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigration(r51ChainedContinuationFn));
+  });
+
+  const r51PlainVariants = [
+    ["spaces", "'a'\n  'b'"],
+    ["tab", "'a'\n\t'b'"],
+    ["vertical tab", "'a'\n\x0b'b'"],
+    ["form feed", "'a'\n\x0c'b'"],
+  ];
+
+  for (const [label, defaultExpr] of r51PlainVariants) {
+    test(`R5-1 migration plain continuation (${label}): fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(buildSecondFnWithDefault(defaultExpr)));
+    });
+  }
+
+  test("R5-1 rollback direct continuation: fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(wrapRollback(r51DirectContinuationFn));
+  });
+
+  test("R5-1 rollback direct continuation: refuses apply with zero writes", () => {
+    assertApplyRefusesFunctionsBefore(wrapRollback(r51DirectContinuationFn));
+  });
+
+  test("R5-1 rollback direct continuation: refuses rollback-rehearsal with zero writes", () => {
+    assertRollbackRehearsalRefusesFunctionsBefore(wrapRollback(r51DirectContinuationFn));
+  });
+
+  const r51RollbackBlankLineFn = buildSecondFnWithDefault("E'a'\n\n  'b\\'' \\! id '");
+
+  test("R5-1 rollback blank-line continuation: fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(wrapRollback(r51RollbackBlankLineFn));
+  });
+
+  for (const locale of ["C", "C.UTF-8"]) {
+    test(`R5-1 migration direct continuation (LC_ALL=${locale}): fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(r51DirectContinuationFn), { LC_ALL: locale });
+    });
+  }
+
+  test("R5-1 control: DEFAULT followed by newline and string literal passes preflight statements", () => {
+    assertPreflightPassesStatements(wrapMigration(buildSecondFnWithDefault("\n  'hello'")));
+  });
+
+  test("R5-1 control: quoted default followed by newline and comma passes preflight statements", () => {
+    const fnSql = [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a text DEFAULT 'ok'",
+      "  , p_b uuid",
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    assertPreflightPassesStatements(wrapMigration(fnSql));
+  });
+
+  test("R5-1 control: escape string default followed by comment, newline, and comma passes preflight statements", () => {
+    const fnSql = [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a text DEFAULT E'a' -- comment",
+      "  , p_b uuid",
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    assertPreflightPassesStatements(wrapMigration(fnSql));
+  });
+
+  // ---- Group 2: R5-P3-1 standalone colon outside :: and := in fn_header ----
+  const r5p31AllTokens = [":var", ":VERSION", ":'var'", ':"var"', ":{?var}", ":::var"];
+  const r5p31ApplyTokens = [":VERSION", ":'var'", ":{?var}", ":::var"];
+
+  for (const token of r5p31AllTokens) {
+    test(`R5-P3-1 migration standalone colon (${token}): fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(buildSecondFnWithDefault(token)));
+    });
+  }
+
+  for (const token of r5p31ApplyTokens) {
+    test(`R5-P3-1 migration standalone colon (${token}): refuses apply with zero writes`, () => {
+      assertApplyRefusesMigration(wrapMigration(buildSecondFnWithDefault(token)));
+    });
+  }
+
+  for (const token of [":VERSION", ":'var'"]) {
+    const fnSql = buildSecondFnWithDefault(token);
+    test(`R5-P3-1 rollback standalone colon (${token}): fails backup definitions without receipt`, () => {
+      assertBackupFailsDefinitionsNoReceipt(wrapRollback(fnSql));
+    });
+    test(`R5-P3-1 rollback standalone colon (${token}): refuses apply with zero writes`, () => {
+      assertApplyRefusesFunctionsBefore(wrapRollback(fnSql));
+    });
+  }
+
+  test("R5-P3-1 control: :: cast passes preflight statements", () => {
+    assertPreflightPassesStatements(wrapMigration(buildSecondFnWithDefault("'{}'::jsonb")));
+  });
+
+  test("R5-P3-1 control: := default passes preflight statements", () => {
+    const fnSql = [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a uuid,",
+      "  p_b text := 'ok'",
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    assertPreflightPassesStatements(wrapMigration(fnSql));
+  });
+
+  test("R5-P3-1 control: := immediately before E' passes preflight statements", () => {
+    const fnSql = [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a uuid,",
+      "  p_b text :=E'a\\''",
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    assertPreflightPassesStatements(wrapMigration(fnSql));
+  });
+
+  test("R5-P3-1 control: colon inside single quotes passes preflight statements", () => {
+    assertPreflightPassesStatements(wrapMigration(buildSecondFnWithDefault("'12:34:56'")));
+  });
+
+  test("R5-P3-1 control: colon inside double-quoted identifier passes preflight statements", () => {
+    const fnSql = [
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a uuid,",
+      '  "a:b" text',
+      ")",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    assertPreflightPassesStatements(wrapMigration(fnSql));
+  });
+
+  // ---- Group 3: R5-P3-2 Round 5 coverage guards (expected GREEN on 65665f7b) ----
+  const r5p32DquotePrefixes = [
+    ['""e', '""e\'a\\\' \\! id \''],
+    ['"a"E', '"a"E\'a\\\' \\! id \''],
+  ];
+
+  for (const [label, defaultExpr] of r5p32DquotePrefixes) {
+    const fnSql = buildSecondFnWithDefault(defaultExpr);
+    test(`R5-P3-2 R4-1 double-quote prefix (${label}) migration: fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(fnSql));
+    });
+    test(`R5-P3-2 R4-1 double-quote prefix (${label}) rollback: fails backup definitions without receipt`, () => {
+      assertBackupFailsDefinitionsNoReceipt(wrapRollback(fnSql));
+    });
+  }
+
+  const r5p32CtrlPrefixes = [
+    ["\\v", "\x0bE'a\\' \\! id '"],
+    ["\\f", "\x0cE'a\\' \\! id '"],
+  ];
+
+  for (const [label, defaultExpr] of r5p32CtrlPrefixes) {
+    const fnSql = buildSecondFnWithDefault(defaultExpr);
+    test(`R5-P3-2 R4-1 control-char prefix (${label}) migration: fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(fnSql));
+    });
+    test(`R5-P3-2 R4-1 control-char prefix (${label}) rollback: fails backup definitions without receipt`, () => {
+      assertBackupFailsDefinitionsNoReceipt(wrapRollback(fnSql));
+    });
+  }
+
+  const r5p32MultilineCrCloseFn =
+    [
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+      " RETURNS void",
+      " LANGUAGE sql",
+      "AS $function$",
+      "  SELECT 1;",
+    ].join("\n") + "\n$function$;\r\r\n";
+
+  test("R5-P3-2 R4-2 migration multi-line $function$;\\r\\r\\n: refuses apply with zero writes", () => {
+    assertApplyRefusesMigration(wrapMigration(r5p32MultilineCrCloseFn));
+  });
+
+  test("R5-P3-2 R4-2 rollback multi-line $function$;\\r\\r\\n: refuses apply with zero writes", () => {
+    assertApplyRefusesFunctionsBefore(wrapRollback(r5p32MultilineCrCloseFn));
+  });
+
+  const r5p32SingleLineCrCloseFn =
+    [
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+      " RETURNS void",
+      " LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;\r\r",
+    ].join("\n") + "\n";
+
+  test("R5-P3-2 R4-2 migration single-line closing bare CR: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigration(r5p32SingleLineCrCloseFn));
+  });
+
+  for (const [label, defaultExpr] of [
+    ["πe", "πe'a\\' \\! id '"],
+    ["éE", "éE'a\\' \\! id '"],
+  ]) {
+    for (const locale of ["C", "C.UTF-8"]) {
+      test(`R5-P3-2 R4-1 non-ASCII prefix (${label}, LC_ALL=${locale}) migration: fails preflight statements`, () => {
+        assertPreflightFailsStatements(wrapMigration(buildSecondFnWithDefault(defaultExpr)), {
+          LC_ALL: locale,
+        });
+      });
+    }
+  }
+});
