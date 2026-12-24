@@ -29,7 +29,7 @@
 --     zero persistent helper functions in public.
 --   * Runs shared pg_temp.pqa_cleanup_fixtures() both before precheck and at
 --     the end, restoring app_settings to shipped defaults.
---   * Uses distinct barrier lock keys 101..108 and explicit COMMIT/ROLLBACK on
+--   * Uses distinct barrier lock keys 101..109 and explicit COMMIT/ROLLBACK on
 --     both dblink sessions after every case (F3).
 --   * Sets TIME ZONE 'UTC' explicitly on controller, Session A, and Session B
 --     (F7).
@@ -157,6 +157,19 @@ CREATE TEMP TABLE pqa_failures (
   id      serial PRIMARY KEY,
   case_id text NOT NULL,
   detail  text NOT NULL
+);
+
+-- Clock-anchor context table for Cases D and F (persists across top-level autocommitted statements)
+DROP TABLE IF EXISTS pg_temp.pqa_ctx;
+CREATE TEMP TABLE pqa_ctx (
+  case_id text PRIMARY KEY,
+  t_ref   timestamptz NOT NULL,
+  d       date NOT NULL,
+  m       date,
+  e       date,
+  ts_d    timestamptz NOT NULL,
+  ts_e    timestamptz,
+  ts_c    timestamptz
 );
 
 CREATE OR REPLACE FUNCTION pg_temp.pqa_record_failure(p_case text, p_detail text)
@@ -369,6 +382,19 @@ VALUES
 -- CASE A (S1): post_quota_check_service reservation mode (lock key 101)
 --   2027-01-31 22:30:00+00, UTC -> Asia/Kuwait, daily=2, monthly=100
 -- ===========================================================================
+UPDATE public.app_settings
+   SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
+
+-- Seed two posts via Rule 2 (publish_requested_at) — committed at top level
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+VALUES
+  ('f3000000-0000-4000-8000-000000000001'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz),
+  ('f3000000-0000-4000-8000-000000000002'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz);
+
 DO $case_a$
 DECLARE
   c_user     constant uuid := 'f1000000-0000-4000-8000-000000000001';
@@ -383,17 +409,6 @@ DECLARE
   v_during   jsonb;
   v_after    jsonb;
 BEGIN
-  UPDATE public.app_settings
-     SET value = '{"mode":"reservation","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
-
-  -- Seed two posts via Rule 2 (publish_requested_at) and verify reservation_at
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES
-    (c_p1, c_user, ARRAY['facebook'], 'scheduled', c_at),
-    (c_p2, c_user, ARRAY['facebook'], 'scheduled', c_at);
-
   PERFORM pg_temp.pqa_assert(
     (SELECT count(*) = 2 FROM public.posts WHERE id IN (c_p1, c_p2) AND reservation_at = c_at),
     'A-setup', 'Rule 2 publish_requested_at did not set reservation_at to 2027-01-31 22:30:00+00'
@@ -407,8 +422,10 @@ BEGIN
 
   -- Session B holds barrier lock 101
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   -- Session A opens transaction and waits at barrier gate
   PERFORM extensions.dblink_exec('pqa_sess_a', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
@@ -497,47 +514,45 @@ EXCEPTION WHEN OTHERS THEN
 END $case_a$;
 
 -- ===========================================================================
--- CASE B (S2): post_quota_check_self as authenticated (lock key 102)
+-- CASE B (S2): post_quota_check_self as authenticated (lock keys 102, 109)
 --   barrier with & without owner p_exclude_post_id, foreign exclude 42501,
 --   unauthenticated 42501
 -- ===========================================================================
-DO $case_b$
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
+
+-- Foreign post for ownership check (committed at top level)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+VALUES ('f3000000-0000-4000-8000-000000000003'::uuid, 'f1000000-0000-4000-8000-000000000002'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz)
+ON CONFLICT (id) DO NOTHING;
+
+DO $case_b1$
 DECLARE
-  c_user      constant uuid := 'f1000000-0000-4000-8000-000000000001';
-  c_foreign   constant uuid := 'f1000000-0000-4000-8000-000000000002';
-  c_p1        constant uuid := 'f3000000-0000-4000-8000-000000000001';
-  c_p_foreign constant uuid := 'f3000000-0000-4000-8000-000000000003';
-  c_at        constant timestamptz := '2027-01-31 22:30:00+00'::timestamptz;
-  c_lock_key  constant integer := 102;
-  v_pid_a     integer;
-  v_pid_b     integer;
-  v_blocked   boolean;
-  v_during    jsonb;
-  v_excl      jsonb;
-  v_after     jsonb;
-  v_err       text;
+  c_user     constant uuid := 'f1000000-0000-4000-8000-000000000001';
+  c_at       constant timestamptz := '2027-01-31 22:30:00+00'::timestamptz;
+  c_lock_key constant integer := 102;
+  v_pid_a    integer;
+  v_pid_b    integer;
+  v_blocked  boolean;
+  v_during   jsonb;
 BEGIN
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
-
-  -- Foreign post for ownership check
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES (c_p_foreign, c_foreign, ARRAY['facebook'], 'scheduled', c_at)
-  ON CONFLICT (id) DO NOTHING;
-
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
   SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
 
   -- Subcase B1: barrier without exclude_post_id
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', format($s$
     BEGIN;
     SET LOCAL TIME ZONE 'UTC';
     SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
+    SET LOCAL request.jwt.claim.sub = %L;
+    SET LOCAL request.jwt.claims = %L;
   $s$, c_user, json_build_object('sub', c_user, 'role', 'authenticated')::text));
 
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -566,17 +581,57 @@ BEGIN
   PERFORM 1 FROM extensions.dblink_get_result('pqa_sess_a') AS d(res jsonb);
   PERFORM extensions.dblink_exec('pqa_sess_a', 'COMMIT;');
 
-  -- Subcase B2: owner exclude_post_id under barrier (Asia/Kuwait -> UTC)
+  RAISE NOTICE 'CASE B1 (pidA=%, pidB=%): during=%', v_pid_a, v_pid_b, v_during;
+
+  PERFORM pg_temp.pqa_assert(
+    (v_during ->> 'timezone') = 'UTC'
+    AND (v_during -> 'daily' ->> 'day') = '2027-01-31'
+    AND (v_during -> 'daily' ->> 'used')::integer = 2
+    AND (v_during -> 'monthly' ->> 'used')::integer = 2
+    AND (v_during ->> 'allowed')::boolean = false,
+    'B-during', format('stale/mixed snapshot in post_quota_check_self: %s', v_during)
+  );
+
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.pqa_rollback_both();
+  PERFORM pg_temp.pqa_record_failure('B1-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_b1$;
+
+-- Ensure Asia/Kuwait is committed before Subcase B2
+UPDATE public.profiles
+   SET preferred_timezone = 'Asia/Kuwait'
+ WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
+
+DO $case_b2$
+DECLARE
+  c_user      constant uuid := 'f1000000-0000-4000-8000-000000000001';
+  c_p1        constant uuid := 'f3000000-0000-4000-8000-000000000001';
+  c_p_foreign constant uuid := 'f3000000-0000-4000-8000-000000000003';
+  c_at        constant timestamptz := '2027-01-31 22:30:00+00'::timestamptz;
+  c_lock_key  constant integer := 109;
+  v_pid_a     integer;
+  v_pid_b     integer;
+  v_blocked   boolean;
+  v_excl      jsonb;
+  v_after     jsonb;
+  v_err       text;
+BEGIN
+  SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
+  SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
+
+  -- Subcase B2: owner exclude_post_id under barrier (Asia/Kuwait -> UTC, distinct key 109)
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', format($s$
     BEGIN;
     SET LOCAL TIME ZONE 'UTC';
     SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
+    SET LOCAL request.jwt.claim.sub = %L;
+    SET LOCAL request.jwt.claims = %L;
   $s$, c_user, json_build_object('sub', c_user, 'role', 'authenticated')::text));
 
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -611,17 +666,8 @@ BEGIN
     ) AS r(res jsonb);
   PERFORM extensions.dblink_exec('pqa_sess_a', 'COMMIT;');
 
-  RAISE NOTICE 'CASE B (pidA=%, pidB=%): during=% | during_excl=% | after_excl=%',
-    v_pid_a, v_pid_b, v_during, v_excl, v_after;
-
-  PERFORM pg_temp.pqa_assert(
-    (v_during ->> 'timezone') = 'UTC'
-    AND (v_during -> 'daily' ->> 'day') = '2027-01-31'
-    AND (v_during -> 'daily' ->> 'used')::integer = 2
-    AND (v_during -> 'monthly' ->> 'used')::integer = 2
-    AND (v_during ->> 'allowed')::boolean = false,
-    'B-during', format('stale/mixed snapshot in post_quota_check_self: %s', v_during)
-  );
+  RAISE NOTICE 'CASE B2 (pidA=%, pidB=%): during_excl=% | after_excl=%',
+    v_pid_a, v_pid_b, v_excl, v_after;
 
   PERFORM pg_temp.pqa_assert(
     (v_excl ->> 'timezone') = 'Asia/Kuwait'
@@ -673,13 +719,17 @@ BEGIN
 
 EXCEPTION WHEN OTHERS THEN
   PERFORM pg_temp.pqa_rollback_both();
-  PERFORM pg_temp.pqa_record_failure('B-exception', format('%s: %s', SQLSTATE, SQLERRM));
-END $case_b$;
+  PERFORM pg_temp.pqa_record_failure('B2-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_b2$;
 
 -- ===========================================================================
 -- CASE C (S2): post_quota_status as authenticated (lock key 103)
 --   named args p_publish_at / p_exclude_post_id + default-arg call
 -- ===========================================================================
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
+
 DO $case_c$
 DECLARE
   c_user     constant uuid := 'f1000000-0000-4000-8000-000000000001';
@@ -693,21 +743,21 @@ DECLARE
   v_after    jsonb;
   v_default  jsonb;
 BEGIN
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
-
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
   SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
 
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', format($s$
     BEGIN;
     SET LOCAL TIME ZONE 'UTC';
     SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
+    SET LOCAL request.jwt.claim.sub = %L;
+    SET LOCAL request.jwt.claims = %L;
   $s$, c_user, json_build_object('sub', c_user, 'role', 'authenticated')::text));
 
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -785,17 +835,67 @@ END $case_c$;
 --   non-admin 42501, NULL/empty/duplicate/NULL-element arrays, ordering,
 --   creation_date mode reservation counting
 -- ===========================================================================
+-- (a) Reservation mode + UTC profiles (committed at top level)
+UPDATE public.app_settings
+   SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id IN ('f1000000-0000-4000-8000-000000000004'::uuid, 'f1000000-0000-4000-8000-000000000005'::uuid);
+
+-- (b) Open Session A FIRST and store its now() in pg_temp.pqa_ctx
+SELECT extensions.dblink_exec('pqa_sess_a', format($s$
+  BEGIN;
+  SET LOCAL TIME ZONE 'UTC';
+  SET LOCAL ROLE authenticated;
+  SET LOCAL request.jwt.claim.sub = %L;
+  SET LOCAL request.jwt.claims = %L;
+$s$, 'f1000000-0000-4000-8000-000000000003'::uuid,
+     json_build_object('sub', 'f1000000-0000-4000-8000-000000000003'::uuid, 'role', 'authenticated')::text));
+
+INSERT INTO pg_temp.pqa_ctx (case_id, t_ref, d, m, e, ts_d, ts_e, ts_c)
+SELECT 'D',
+       t.ts,
+       (t.ts AT TIME ZONE 'UTC')::date,
+       date_trunc('month', t.ts AT TIME ZONE 'UTC')::date,
+       (date_trunc('month', t.ts AT TIME ZONE 'UTC')::date + interval '1 month' - interval '1 day')::date,
+       ((t.ts AT TIME ZONE 'UTC')::date::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC',
+       (((date_trunc('month', t.ts AT TIME ZONE 'UTC')::date + interval '1 month' - interval '1 day')::date)::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC',
+       ((t.ts AT TIME ZONE 'UTC')::date::timestamp + interval '12 hours') AT TIME ZONE 'UTC'
+  FROM extensions.dblink('pqa_sess_a', 'SELECT now()') AS t(ts timestamptz)
+ON CONFLICT (case_id) DO UPDATE SET
+  t_ref = EXCLUDED.t_ref, d = EXCLUDED.d, m = EXCLUDED.m, e = EXCLUDED.e,
+  ts_d = EXCLUDED.ts_d, ts_e = EXCLUDED.ts_e, ts_c = EXCLUDED.ts_c;
+
+-- (c) Seed fixtures at top level (autocommits so Session A in READ COMMITTED & Session B see them)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+SELECT x.id, x.uid, ARRAY['facebook'], 'scheduled', x.ts
+  FROM pg_temp.pqa_ctx c
+ CROSS JOIN LATERAL (VALUES
+   ('f3000000-0000-4000-8000-000000000011'::uuid, 'f1000000-0000-4000-8000-000000000004'::uuid, c.ts_d),
+   ('f3000000-0000-4000-8000-000000000012'::uuid, 'f1000000-0000-4000-8000-000000000004'::uuid, c.ts_d),
+   ('f3000000-0000-4000-8000-000000000015'::uuid, 'f1000000-0000-4000-8000-000000000005'::uuid, c.ts_c)
+ ) AS x(id, uid, ts)
+ WHERE c.case_id = 'D';
+
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+SELECT x.id, 'f1000000-0000-4000-8000-000000000004'::uuid, ARRAY['facebook'], 'scheduled', c.ts_e
+  FROM pg_temp.pqa_ctx c
+ CROSS JOIN (VALUES
+   ('f3000000-0000-4000-8000-000000000013'::uuid),
+   ('f3000000-0000-4000-8000-000000000014'::uuid)
+ ) AS x(id)
+ WHERE c.case_id = 'D' AND c.e <> c.d;
+
 DO $case_d$
 DECLARE
   c_admin    constant uuid := 'f1000000-0000-4000-8000-000000000003';
   c_subj     constant uuid := 'f1000000-0000-4000-8000-000000000004';
   c_ctrl     constant uuid := 'f1000000-0000-4000-8000-000000000005';
-  c_nonadmin constant uuid := 'f1000000-0000-4000-8000-000000000002';
   c_d1       constant uuid := 'f3000000-0000-4000-8000-000000000011';
   c_d2       constant uuid := 'f3000000-0000-4000-8000-000000000012';
   c_e1       constant uuid := 'f3000000-0000-4000-8000-000000000013';
   c_e2       constant uuid := 'f3000000-0000-4000-8000-000000000014';
-  c_c1       constant uuid := 'f3000000-0000-4000-8000-000000000015';
   c_lock_key constant integer := 104;
   v_t_ref    timestamptz;
   v_t_after  timestamptz;
@@ -804,7 +904,6 @@ DECLARE
   v_e        date;
   v_ts_d     timestamptz;
   v_ts_e     timestamptz;
-  v_ts_c     timestamptz;
   v_pid_a    integer;
   v_pid_b    integer;
   v_blocked  boolean;
@@ -812,54 +911,18 @@ DECLARE
   v_during   jsonb;
   v_after    jsonb;
   v_edge     jsonb;
-  v_cmode    jsonb;
   v_exp_b_d  integer;
   v_exp_b_m  integer;
   v_exp_a_d  integer;
   v_exp_a_m  integer;
-  v_err      text;
 BEGIN
-  UPDATE public.app_settings
-     SET value = '{"mode":"reservation","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id IN (c_subj, c_ctrl);
+  SELECT t_ref, d, m, e, ts_d, ts_e
+    INTO v_t_ref, v_d, v_m, v_e, v_ts_d, v_ts_e
+    FROM pg_temp.pqa_ctx
+   WHERE case_id = 'D';
 
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
   SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
-
-  -- F2: Open Session A FIRST and read its transaction timestamp T_ref
-  PERFORM extensions.dblink_exec('pqa_sess_a', format($s$
-    BEGIN;
-    SET LOCAL TIME ZONE 'UTC';
-    SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
-  $s$, c_admin, json_build_object('sub', c_admin, 'role', 'authenticated')::text));
-
-  SELECT t.ts INTO v_t_ref
-    FROM extensions.dblink('pqa_sess_a', 'SELECT now()') AS t(ts timestamptz);
-
-  v_d := (v_t_ref AT TIME ZONE 'UTC')::date;
-  v_m := date_trunc('month', v_t_ref AT TIME ZONE 'UTC')::date;
-  v_e := (v_m + interval '1 month' - interval '1 day')::date;
-
-  v_ts_d := (v_d::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC';
-  v_ts_e := (v_e::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC';
-  v_ts_c := (v_d::timestamp + interval '12 hours') AT TIME ZONE 'UTC';
-
-  -- Seed fixtures on controller (committed so Session A/B see them in READ COMMITTED)
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES
-    (c_d1, c_subj, ARRAY['facebook'], 'scheduled', v_ts_d),
-    (c_d2, c_subj, ARRAY['facebook'], 'scheduled', v_ts_d),
-    (c_c1, c_ctrl, ARRAY['facebook'], 'scheduled', v_ts_c);
-
-  IF v_e <> v_d THEN
-    INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-    VALUES
-      (c_e1, c_subj, ARRAY['facebook'], 'scheduled', v_ts_e),
-      (c_e2, c_subj, ARRAY['facebook'], 'scheduled', v_ts_e);
-  END IF;
 
   PERFORM pg_temp.pqa_assert(
     (SELECT count(*) = 2 FROM public.posts WHERE id IN (c_d1, c_d2) AND reservation_at = v_ts_d)
@@ -885,8 +948,10 @@ BEGIN
 
   -- Session B holds lock 104
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   -- Session A waits at barrier gate (reverse arg order to verify ORDER BY uid)
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -920,8 +985,8 @@ BEGIN
     BEGIN;
     SET LOCAL TIME ZONE 'UTC';
     SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
+    SET LOCAL request.jwt.claim.sub = %L;
+    SET LOCAL request.jwt.claims = %L;
   $s$, c_admin, json_build_object('sub', c_admin, 'role', 'authenticated')::text));
   SELECT t.ts INTO v_t_after
     FROM extensions.dblink('pqa_sess_a', 'SELECT now()') AS t(ts timestamptz);
@@ -1007,10 +1072,27 @@ BEGIN
     'D-null-element', format('NULL element mismatch: %s', v_edge)
   );
 
-  -- Reservation-based counting even in creation_date mode
-  UPDATE public.app_settings
-     SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.pqa_rollback_both();
+  PERFORM pg_temp.pqa_record_failure('D-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_d$;
+
+-- Reservation-based counting even in creation_date mode + non-admin refusal
+UPDATE public.app_settings
+   SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+ WHERE key = 'post_quota_rollout';
+
+DO $case_d_cmode$
+DECLARE
+  c_admin    constant uuid := 'f1000000-0000-4000-8000-000000000003';
+  c_ctrl     constant uuid := 'f1000000-0000-4000-8000-000000000005';
+  c_nonadmin constant uuid := 'f1000000-0000-4000-8000-000000000002';
+  v_cmode    jsonb;
+  v_err      text;
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', c_admin::text, true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', c_admin, 'role', 'authenticated')::text, true);
+
   v_cmode := public.admin_post_quota_usage(ARRAY[c_ctrl]);
   PERFORM pg_temp.pqa_assert(
     (v_cmode -> 0 -> 'daily' ->> 'used')::integer = 1
@@ -1033,29 +1115,88 @@ BEGIN
     v_err = '42501', 'D-nonadmin',
     format('expected 42501 for non-admin, got %s', coalesce(v_err, '<no error>'))
   );
-
 EXCEPTION WHEN OTHERS THEN
-  PERFORM pg_temp.pqa_rollback_both();
-  PERFORM pg_temp.pqa_record_failure('D-exception', format('%s: %s', SQLSTATE, SQLERRM));
-END $case_d$;
+  PERFORM pg_temp.pqa_record_failure('D-cmode-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_d_cmode$;
 
 -- ===========================================================================
 -- CASE E (S4): TikTok hints (service lock 105, self lock 106)
 --   Both original post reservations (tiktok_reserved_account_ids) AND
 --   post_tiktok_retry_additions (reserved_at), plus excluded/inactive/foreign/failed
 -- ===========================================================================
-DO $case_e$
+UPDATE public.app_settings
+   SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+UPDATE public.app_settings
+   SET value = '{"enabled":true,"limit":5}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000006'::uuid;
+
+-- 1. Active original TikTok post at 2027-01-31 22:30+00
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+VALUES (
+  'f3000000-0000-4000-8000-000000000021'::uuid,
+  'f1000000-0000-4000-8000-000000000006'::uuid,
+  ARRAY['tiktok'],
+  'scheduled',
+  '2027-01-31 22:30:00+00'::timestamptz,
+  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+);
+
+-- 2. Active host post on a different day carrying a TikTok retry addition at 2027-01-31 22:30+00
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+VALUES (
+  'f3000000-0000-4000-8000-000000000022'::uuid,
+  'f1000000-0000-4000-8000-000000000006'::uuid,
+  ARRAY['facebook'],
+  'scheduled',
+  '2027-01-20 12:00:00+00'::timestamptz
+);
+INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
+VALUES (
+  'f3000000-0000-4000-8000-000000000022'::uuid,
+  'f2000000-0000-4000-8000-000000000001'::uuid,
+  '2027-01-31 22:30:00+00'::timestamptz
+);
+
+-- 3. Failed TikTok post (inserted scheduled so tiktok_reserved_account_ids populates, then marked failed)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+VALUES (
+  'f3000000-0000-4000-8000-000000000023'::uuid,
+  'f1000000-0000-4000-8000-000000000006'::uuid,
+  ARRAY['tiktok'],
+  'scheduled',
+  '2027-01-31 22:30:00+00'::timestamptz,
+  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+);
+UPDATE public.posts SET status = 'failed' WHERE id = 'f3000000-0000-4000-8000-000000000023'::uuid;
+
+-- 4. Failed post carrying a retry addition at 2027-01-31 22:30+00
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+VALUES (
+  'f3000000-0000-4000-8000-000000000024'::uuid,
+  'f1000000-0000-4000-8000-000000000006'::uuid,
+  ARRAY['facebook'],
+  'scheduled',
+  '2027-01-20 12:00:00+00'::timestamptz
+);
+INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
+VALUES (
+  'f3000000-0000-4000-8000-000000000024'::uuid,
+  'f2000000-0000-4000-8000-000000000001'::uuid,
+  '2027-01-31 22:30:00+00'::timestamptz
+);
+UPDATE public.posts SET status = 'failed' WHERE id = 'f3000000-0000-4000-8000-000000000024'::uuid;
+
+DO $case_e1$
 DECLARE
   c_user      constant uuid := 'f1000000-0000-4000-8000-000000000006';
   c_acct_act  constant uuid := 'f2000000-0000-4000-8000-000000000001';
-  c_acct_inact constant uuid := 'f2000000-0000-4000-8000-000000000002';
-  c_acct_for  constant uuid := 'f2000000-0000-4000-8000-000000000003';
   c_p_orig    constant uuid := 'f3000000-0000-4000-8000-000000000021';
   c_p_retry_h constant uuid := 'f3000000-0000-4000-8000-000000000022';
-  c_p_fail    constant uuid := 'f3000000-0000-4000-8000-000000000023';
-  c_p_fail_r  constant uuid := 'f3000000-0000-4000-8000-000000000024';
   c_at        constant timestamptz := '2027-01-31 22:30:00+00'::timestamptz;
-  c_other_day constant timestamptz := '2027-01-20 12:00:00+00'::timestamptz;
   v_pid_a     integer;
   v_pid_b     integer;
   v_blocked   boolean;
@@ -1063,41 +1204,7 @@ DECLARE
   v_svc_aft   jsonb;
   v_svc_ex1   jsonb;
   v_svc_ex2   jsonb;
-  v_self_dur  jsonb;
-  v_self_aft  jsonb;
 BEGIN
-  UPDATE public.app_settings
-     SET value = '{"mode":"reservation","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
-  UPDATE public.app_settings
-     SET value = '{"enabled":true,"limit":5}'::jsonb
-   WHERE key = 'tiktok_daily_post_cap';
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
-
-  -- 1. Active original TikTok post at 2027-01-31 22:30+00
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
-  VALUES (c_p_orig, c_user, ARRAY['tiktok'], 'scheduled', c_at,
-          jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct_act)));
-
-  -- 2. Active host post on a different day carrying a TikTok retry addition at 2027-01-31 22:30+00
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES (c_p_retry_h, c_user, ARRAY['facebook'], 'scheduled', c_other_day);
-  INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
-  VALUES (c_p_retry_h, c_acct_act, c_at);
-
-  -- 3. Failed TikTok post (inserted scheduled so tiktok_reserved_account_ids populates, then marked failed)
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
-  VALUES (c_p_fail, c_user, ARRAY['tiktok'], 'scheduled', c_at,
-          jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct_act)));
-  UPDATE public.posts SET status = 'failed' WHERE id = c_p_fail;
-
-  -- 4. Failed post carrying a retry addition at 2027-01-31 22:30+00
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES (c_p_fail_r, c_user, ARRAY['facebook'], 'scheduled', c_other_day);
-  INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
-  VALUES (c_p_fail_r, c_acct_act, c_at);
-  UPDATE public.posts SET status = 'failed' WHERE id = c_p_fail_r;
-
   PERFORM pg_temp.pqa_assert(
     (SELECT c_acct_act = ANY (tiktok_reserved_account_ids) AND reservation_at = c_at
        FROM public.posts WHERE id = c_p_orig),
@@ -1109,7 +1216,10 @@ BEGIN
 
   -- E1: post_quota_check_service barrier (lock key 105)
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b', 'SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), 105)');
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    'SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), 105)::text'
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -1139,19 +1249,68 @@ BEGIN
   SELECT public.post_quota_check_service(c_user, c_at, c_p_orig) INTO v_svc_ex1;
   SELECT public.post_quota_check_service(c_user, c_at, c_p_retry_h) INTO v_svc_ex2;
 
-  -- Reset to UTC for E2
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
+  RAISE NOTICE 'CASE E1: svc_dur=% | svc_aft=%', v_svc_dur -> 'tiktok', v_svc_aft -> 'tiktok';
+
+  -- Only active owned account appears (no inactive, no foreign)
+  PERFORM pg_temp.pqa_assert(
+    jsonb_array_length(v_svc_dur -> 'tiktok') = 1
+    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'account_id')::uuid = c_acct_act
+    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'limit')::integer = 5
+    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'used')::integer = 2
+    AND (v_svc_dur ->> 'timezone') = 'UTC',
+    'E1-during', format('stale/mixed TikTok hint in service barrier: %s', v_svc_dur)
+  );
+
+  PERFORM pg_temp.pqa_assert(
+    (v_svc_aft ->> 'timezone') = 'Asia/Kuwait'
+    AND (v_svc_aft -> 'tiktok' -> 0 ->> 'used')::integer = 2,
+    'E1-after', format('unexpected after TikTok hint: %s', v_svc_aft)
+  );
+
+  PERFORM pg_temp.pqa_assert(
+    (v_svc_ex1 -> 'tiktok' -> 0 ->> 'used')::integer = 1
+    AND (v_svc_ex2 -> 'tiktok' -> 0 ->> 'used')::integer = 1,
+    'E1-exclude', format('exclude failed for TikTok hint: ex_orig=%s ex_retry=%s',
+      v_svc_ex1 -> 'tiktok', v_svc_ex2 -> 'tiktok')
+  );
+
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.pqa_rollback_both();
+  PERFORM pg_temp.pqa_record_failure('E1-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_e1$;
+
+-- Reset to UTC at top level for E2 (committed before launching dblink sessions)
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000006'::uuid;
+
+DO $case_e2$
+DECLARE
+  c_user     constant uuid := 'f1000000-0000-4000-8000-000000000006';
+  c_acct_act constant uuid := 'f2000000-0000-4000-8000-000000000001';
+  c_at       constant timestamptz := '2027-01-31 22:30:00+00'::timestamptz;
+  v_pid_a    integer;
+  v_pid_b    integer;
+  v_blocked  boolean;
+  v_self_dur jsonb;
+  v_self_aft jsonb;
+BEGIN
+  SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
+  SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
 
   -- E2: post_quota_check_self barrier (lock key 106)
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b', 'SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), 106)');
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    'SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), 106)::text'
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', format($s$
     BEGIN;
     SET LOCAL TIME ZONE 'UTC';
     SET LOCAL ROLE authenticated;
-    SELECT set_config('request.jwt.claim.sub', %L, true);
-    SELECT set_config('request.jwt.claims', %L, true);
+    SET LOCAL request.jwt.claim.sub = %L;
+    SET LOCAL request.jwt.claims = %L;
   $s$, c_user, json_build_object('sub', c_user, 'role', 'authenticated')::text));
 
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -1180,31 +1339,7 @@ BEGIN
     ) AS r(res jsonb);
   PERFORM extensions.dblink_exec('pqa_sess_a', 'COMMIT;');
 
-  RAISE NOTICE 'CASE E: svc_dur=% | svc_aft=% | self_dur=% | self_aft=%',
-    v_svc_dur -> 'tiktok', v_svc_aft -> 'tiktok', v_self_dur -> 'tiktok', v_self_aft -> 'tiktok';
-
-  -- Only active owned account appears (no inactive, no foreign)
-  PERFORM pg_temp.pqa_assert(
-    jsonb_array_length(v_svc_dur -> 'tiktok') = 1
-    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'account_id')::uuid = c_acct_act
-    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'limit')::integer = 5
-    AND (v_svc_dur -> 'tiktok' -> 0 ->> 'used')::integer = 2
-    AND (v_svc_dur ->> 'timezone') = 'UTC',
-    'E1-during', format('stale/mixed TikTok hint in service barrier: %s', v_svc_dur)
-  );
-
-  PERFORM pg_temp.pqa_assert(
-    (v_svc_aft ->> 'timezone') = 'Asia/Kuwait'
-    AND (v_svc_aft -> 'tiktok' -> 0 ->> 'used')::integer = 2,
-    'E1-after', format('unexpected after TikTok hint: %s', v_svc_aft)
-  );
-
-  PERFORM pg_temp.pqa_assert(
-    (v_svc_ex1 -> 'tiktok' -> 0 ->> 'used')::integer = 1
-    AND (v_svc_ex2 -> 'tiktok' -> 0 ->> 'used')::integer = 1,
-    'E1-exclude', format('exclude failed for TikTok hint: ex_orig=%s ex_retry=%s',
-      v_svc_ex1 -> 'tiktok', v_svc_ex2 -> 'tiktok')
-  );
+  RAISE NOTICE 'CASE E2: self_dur=% | self_aft=%', v_self_dur -> 'tiktok', v_self_aft -> 'tiktok';
 
   PERFORM pg_temp.pqa_assert(
     jsonb_array_length(v_self_dur -> 'tiktok') = 1
@@ -1222,14 +1357,54 @@ BEGIN
 
 EXCEPTION WHEN OTHERS THEN
   PERFORM pg_temp.pqa_rollback_both();
-  PERFORM pg_temp.pqa_record_failure('E-exception', format('%s: %s', SQLSTATE, SQLERRM));
-END $case_e$;
+  PERFORM pg_temp.pqa_record_failure('E2-exception', format('%s: %s', SQLSTATE, SQLERRM));
+END $case_e2$;
 
 -- ===========================================================================
 -- CASE F (S5): creation_date mode under barrier (lock key 107, F2 T_ref)
 --   Plan counts keep creation_date semantics; TikTok hint stays consistent
 --   with the response's snapshot timezone
 -- ===========================================================================
+-- (a) Enable reservation mode BEFORE inserting TikTok fixture so Rule 2 populates
+--     reservation_at and tiktok_reserved_account_ids
+UPDATE public.app_settings
+   SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+UPDATE public.app_settings
+   SET value = '{"enabled":true,"limit":5}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000006'::uuid;
+
+-- (b) Open Session A FIRST and store its now() in pg_temp.pqa_ctx
+SELECT extensions.dblink_exec('pqa_sess_a', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
+
+INSERT INTO pg_temp.pqa_ctx (case_id, t_ref, d, ts_d)
+SELECT 'F',
+       t.ts,
+       (t.ts AT TIME ZONE 'UTC')::date,
+       ((t.ts AT TIME ZONE 'UTC')::date::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC'
+  FROM extensions.dblink('pqa_sess_a', 'SELECT now()') AS t(ts timestamptz)
+ON CONFLICT (case_id) DO UPDATE SET
+  t_ref = EXCLUDED.t_ref, d = EXCLUDED.d, ts_d = EXCLUDED.ts_d;
+
+-- (c) Insert TikTok fixture at top level while reservation mode is active
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+SELECT 'f3000000-0000-4000-8000-000000000031'::uuid,
+       'f1000000-0000-4000-8000-000000000006'::uuid,
+       ARRAY['tiktok'],
+       'scheduled',
+       c.ts_d,
+       jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+  FROM pg_temp.pqa_ctx c
+ WHERE c.case_id = 'F';
+
+-- (d) Switch to creation_date mode AFTER inserting fixture row (committed at top level)
+UPDATE public.app_settings
+   SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
+ WHERE key = 'post_quota_rollout';
+
 DO $case_f$
 DECLARE
   c_user     constant uuid := 'f1000000-0000-4000-8000-000000000006';
@@ -1248,32 +1423,17 @@ DECLARE
   v_exp_tt_a integer;
   v_t_after  timestamptz;
 BEGIN
-  UPDATE public.app_settings
-     SET value = '{"mode":"creation_date","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
-  UPDATE public.app_settings
-     SET value = '{"enabled":true,"limit":5}'::jsonb
-   WHERE key = 'tiktok_daily_post_cap';
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
+  SELECT t_ref, d, ts_d INTO v_t_ref, v_d, v_ts_d
+    FROM pg_temp.pqa_ctx
+   WHERE case_id = 'F';
 
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
   SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
 
-  -- F2: Open Session A FIRST and capture T_ref
-  PERFORM extensions.dblink_exec('pqa_sess_a', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  SELECT t.ts INTO v_t_ref
-    FROM extensions.dblink('pqa_sess_a', 'SELECT now()') AS t(ts timestamptz);
-
-  v_d := (v_t_ref AT TIME ZONE 'UTC')::date;
-  v_ts_d := (v_d::timestamp + interval '22 hours 30 minutes') AT TIME ZONE 'UTC';
-
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
-  VALUES (c_p_cd, c_user, ARRAY['tiktok'], 'scheduled', v_ts_d,
-          jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct_act)));
-
   PERFORM pg_temp.pqa_assert(
-    (SELECT reservation_at = v_ts_d FROM public.posts WHERE id = c_p_cd),
-    'F-setup', 'Rule 2 reservation_at mismatch for Case F post'
+    (SELECT reservation_at = v_ts_d AND c_acct_act = ANY (tiktok_reserved_account_ids)
+       FROM public.posts WHERE id = c_p_cd),
+    'F-setup', 'Rule 2 reservation_at / tiktok_reserved_account_ids mismatch for Case F post'
   );
 
   SELECT count(*)::integer INTO v_exp_tt_b
@@ -1285,8 +1445,10 @@ BEGIN
 
   -- Session B holds lock 107
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   PERFORM extensions.dblink_send_query('pqa_sess_a',
     format($q$
@@ -1357,11 +1519,26 @@ END $case_f$;
 --   TikTok retry addition while Session A waits at barrier. Session A must
 --   see S0 pre-barrier counts; next statement sees S1 counts.
 -- ===========================================================================
+UPDATE public.app_settings
+   SET value = '{"mode":"reservation","public_guard":true}'::jsonb
+ WHERE key = 'post_quota_rollout';
+UPDATE public.app_settings
+   SET value = '{"enabled":true,"limit":5}'::jsonb
+ WHERE key = 'tiktok_daily_post_cap';
+UPDATE public.profiles
+   SET preferred_timezone = 'UTC'
+ WHERE id = 'f1000000-0000-4000-8000-000000000007'::uuid;
+
+-- Baseline: 1 counting post + 1 retry host post on another day (committed at top level)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+VALUES
+  ('f3000000-0000-4000-8000-000000000041'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-10 12:00:00+00'::timestamptz),
+  ('f3000000-0000-4000-8000-000000000043'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-01 12:00:00+00'::timestamptz);
+
 DO $case_g$
 DECLARE
   c_user     constant uuid := 'f1000000-0000-4000-8000-000000000007';
   c_acct     constant uuid := 'f2000000-0000-4000-8000-000000000004';
-  c_p1       constant uuid := 'f3000000-0000-4000-8000-000000000041';
   c_p2       constant uuid := 'f3000000-0000-4000-8000-000000000042';
   c_p_retry  constant uuid := 'f3000000-0000-4000-8000-000000000043';
   c_at       constant timestamptz := '2027-02-10 12:00:00+00'::timestamptz;
@@ -1372,26 +1549,14 @@ DECLARE
   v_during   jsonb;
   v_after    jsonb;
 BEGIN
-  UPDATE public.app_settings
-     SET value = '{"mode":"reservation","public_guard":false}'::jsonb
-   WHERE key = 'post_quota_rollout';
-  UPDATE public.app_settings
-     SET value = '{"enabled":true,"limit":5}'::jsonb
-   WHERE key = 'tiktok_daily_post_cap';
-  UPDATE public.profiles SET preferred_timezone = 'UTC' WHERE id = c_user;
-
-  -- Baseline: 1 counting post + 1 retry host post on another day
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES
-    (c_p1, c_user, ARRAY['facebook'], 'scheduled', c_at),
-    (c_p_retry, c_user, ARRAY['facebook'], 'scheduled', '2027-02-01 12:00:00+00'::timestamptz);
-
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
   SELECT pid INTO v_pid_b FROM extensions.dblink('pqa_sess_b', 'SELECT pg_backend_pid()') AS t(pid integer);
 
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
-  PERFORM extensions.dblink_exec('pqa_sess_b',
-    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)', c_lock_key));
+  PERFORM 1 FROM extensions.dblink(
+    'pqa_sess_b',
+    format('SELECT pg_advisory_xact_lock(hashtext(''pqa_barrier''), %s)::text', c_lock_key)
+  ) AS t(v text);
 
   PERFORM extensions.dblink_exec('pqa_sess_a', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
   PERFORM extensions.dblink_send_query('pqa_sess_a',
@@ -1466,13 +1631,13 @@ DECLARE
   v_month    date;
 BEGIN
   UPDATE public.app_settings
-     SET value = '{"mode":"reservation","public_guard":false}'::jsonb
+     SET value = '{"mode":"reservation","public_guard":true}'::jsonb
    WHERE key = 'post_quota_rollout';
   UPDATE public.app_settings
      SET value = '{"enabled":true,"limit":5}'::jsonb
    WHERE key = 'tiktok_daily_post_cap';
 
-  -- Active post + failed post + NULL reservation_at post
+  -- Active post + failed post + NULL reservation_at post (Rule 7)
   INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
   VALUES
     (c_p_ok, c_user, ARRAY['tiktok'], 'scheduled', c_at,
@@ -1481,9 +1646,10 @@ BEGIN
      jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct)));
   UPDATE public.posts SET status = 'failed' WHERE id = c_p_fail;
 
-  INSERT INTO public.posts (id, user_id, platforms, status)
-  VALUES (c_p_null, c_user, ARRAY['facebook'], 'pending');
-  UPDATE public.posts SET reservation_rule_version = NULL WHERE id = c_p_null;
+  -- Rule 7: clear scheduled_at on a pending row (publish_requested_at left NULL) -> reservation_at = NULL
+  INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
+  VALUES (c_p_null, c_user, ARRAY['facebook'], 'pending', c_at);
+  UPDATE public.posts SET scheduled_at = NULL WHERE id = c_p_null;
 
   PERFORM pg_temp.pqa_assert(
     (SELECT reservation_at IS NULL FROM public.posts WHERE id = c_p_null),
