@@ -3330,7 +3330,7 @@ describe("G. rollback-rehearsal", () => {
     });
     try {
       const setDir = sb.buildVerifiedSet();
-      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      const alteredManifest = Buffer.from(`# earlier release manifest\n${VALID_MANIFEST_TEXT}`, "utf8");
       const mPath = join(setDir, "manifest.txt");
       const oldBuf = readFileSync(mPath);
       writeFileSync(mPath, alteredManifest, { mode: 0o600 });
@@ -3349,6 +3349,7 @@ describe("G. rollback-rehearsal", () => {
         APPROVED_ROLLBACK: "1",
       });
       assertExit2NoWrite(res);
+      assert.match(res.combined, /REFUSED preconditions:.*MANIFEST_SHA256/);
     } finally {
       sb.cleanup();
     }
@@ -3363,7 +3364,7 @@ describe("G. rollback-rehearsal", () => {
     });
     try {
       const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
-      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      const alteredManifest = Buffer.from(`# earlier release manifest\n${VALID_MANIFEST_TEXT}`, "utf8");
       const mPath = join(setDir, "manifest.txt");
       const oldBuf = readFileSync(mPath);
       writeFileSync(mPath, alteredManifest, { mode: 0o600 });
@@ -3383,6 +3384,7 @@ describe("G. rollback-rehearsal", () => {
         REHEARSAL: "1",
       });
       assertExit2NoWrite(res);
+      assert.match(res.combined, /REFUSED preconditions:.*MANIFEST_SHA256/);
     } finally {
       sb.cleanup();
     }
