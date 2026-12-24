@@ -117,6 +117,7 @@ declare -A MF_INDEX=()
 declare -A MF_ROW_BEFORE=()
 
 CLASS_CHECK_ERROR=""
+FUNCTIONS_BEFORE_ERROR=""
 CATALOG_SQL=""
 DEFINITIONS_SQL=""
 VOLATILITY_SQL=""
@@ -386,12 +387,83 @@ settings_are_expected() {
     [[ "$rollout" == "${EXPECTED_ROLLOUT// /}" && "$cap" == "${EXPECTED_DAILY_CAP// /}" ]]
 }
 
+# ------------------------------- signatures ----------------------------------
+# The signature of the text of one function header, on one line or on several:
+# it prints schema.name(count). The name is everything before the first
+# opening parenthesis with the whitespace removed; the count is the number of
+# top-level commas inside the parentheses plus one, and zero when the
+# parentheses hold nothing but whitespace. The text of the arguments is never
+# compared — the types stay pinned by the hash after the apply — so argument
+# names, array brackets and DEFAULT expressions with parentheses change
+# nothing. Prints nothing and returns 1 when the header holds no readable
+# name and argument list.
+header_signature() {
+    local text="$1" name open depth=0 i ch commas=0 close=-1 count inner
+    open=-1
+    for ((i = 0; i < ${#text}; i++)); do
+        if [[ "${text:i:1}" == "(" ]]; then
+            open="$i"
+            break
+        fi
+    done
+    if (( open < 0 )); then
+        return 1
+    fi
+    name="${text:0:open}"
+    name="${name//[[:space:]]/}"
+    if [[ -z "$name" ]]; then
+        return 1
+    fi
+    for ((i = open + 1; i < ${#text}; i++)); do
+        ch="${text:i:1}"
+        case "$ch" in
+            "(") depth=$((depth + 1)) ;;
+            ")")
+                if (( depth == 0 )); then
+                    close="$i"
+                    break
+                fi
+                depth=$((depth - 1))
+                ;;
+            ",") if (( depth == 0 )); then commas=$((commas + 1)); fi ;;
+        esac
+    done
+    if (( close < 0 )); then
+        return 1
+    fi
+    if (( commas == 0 )); then
+        inner="${text:open + 1: close - open - 1}"
+        inner="${inner//[[:space:]]/}"
+        if [[ -z "$inner" ]]; then
+            count=0
+        else
+            count=1
+        fi
+    else
+        count=$((commas + 1))
+    fi
+    printf '%s(%s)\n' "$name" "$count"
+}
+
+# The same signature, schema.name(count), for one identity of the manifest:
+# the identity is the one-line shape of a header, schema.name(argument
+# types), so it reads through the same rule as header_signature.
+identity_signature() {
+    header_signature "$1"
+}
+
 # True when the file holds exactly as many terminated CREATE OR REPLACE
-# FUNCTION public. statements as the manifest has change lines, each creating
-# one change identity, the shape the rollback artifact must have.
+# FUNCTION public. statements as the manifest has change lines, the shape the
+# rollback artifact must have. A header is matched to its change line by the
+# name of the function and the number of its arguments, printed as
+# schema.name(count) by header_signature — never by the text of the
+# arguments, because pg_get_functiondef names the arguments and the types
+# stay pinned by the hash after the apply. On a signature mismatch
+# FUNCTIONS_BEFORE_ERROR names the function and both counts.
 functions_before_is_valid() {
-    local file="$1" count=0 line trimmed="" block_last="" header
-    local -a got_headers=()
+    local file="$1" count=0 line trimmed="" block_last="" header i got exp gname ename gcount ecount
+    local -a got_sigs=() exp_sigs=()
+    FUNCTIONS_BEFORE_ERROR=""
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" == 'CREATE OR REPLACE FUNCTION public.'* ]]; then
             if (( count > 0 )) && [[ "$block_last" != *';' ]]; then
@@ -401,7 +473,13 @@ functions_before_is_valid() {
             block_last=""
             header="${line#"${line%%[![:space:]]*}"}"
             header="${header%"${header##*[![:space:]]}"}"
-            got_headers+=("$header")
+            header="${header#'CREATE OR REPLACE FUNCTION '}"
+            header="${header%"${header##*[![:space:]]}"}"
+            if ! got="$(header_signature "$header")"; then
+                FUNCTIONS_BEFORE_ERROR="cannot read the name and the argument count of the header: $header"
+                return 1
+            fi
+            got_sigs+=("$got")
         fi
         trimmed="${line//[[:space:]]/}"
         if [[ -n "$trimmed" ]]; then
@@ -414,24 +492,45 @@ functions_before_is_valid() {
     if (( count == 0 )); then
         return 1
     fi
-    local expected_headers="" i
     for ((i = 0; i < N_FUNCTIONS; i++)); do
         if [[ "${MF_ACTION[i]}" == "change" ]]; then
-            expected_headers+="CREATE OR REPLACE FUNCTION ${MF_IDENTITY[i]}"$'\n'
+            if ! exp="$(identity_signature "${MF_IDENTITY[i]}")"; then
+                FUNCTIONS_BEFORE_ERROR="cannot read the name and the argument count of the identity ${MF_IDENTITY[i]}"
+                return 1
+            fi
+            exp_sigs+=("$exp")
         fi
     done
-    printf '%s\n' "${got_headers[@]}" | LC_ALL=C sort > "$TMPWORK/fb-got.txt"
-    printf '%s' "$expected_headers" | LC_ALL=C sort > "$TMPWORK/fb-expected.txt"
-    if [[ "$(cat "$TMPWORK/fb-got.txt")" != "$(cat "$TMPWORK/fb-expected.txt")" ]]; then
+    printf '%s\n' "${got_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/fb-got.txt"
+    printf '%s\n' "${exp_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/fb-expected.txt"
+    for ((i = 0; i < N_CHANGES; i++)); do
+        got="$(sed -n "$((i + 1))p" "$TMPWORK/fb-got.txt")"
+        exp="$(sed -n "$((i + 1))p" "$TMPWORK/fb-expected.txt")"
+        if [[ "$got" == "$exp" ]]; then
+            continue
+        fi
+        gname="${got%%(*}"
+        ename="${exp%%(*}"
+        gcount="${got##*(}"
+        gcount="${gcount//[!0-9]/}"
+        ecount="${exp##*(}"
+        ecount="${ecount//[!0-9]/}"
+        if [[ "$gname" == "$ename" ]]; then
+            FUNCTIONS_BEFORE_ERROR="the header of $gname in functions-before.sql holds $gcount arguments, the manifest declares $ecount"
+        else
+            FUNCTIONS_BEFORE_ERROR="functions-before.sql holds the header of $gname with $gcount arguments where the manifest declares the change line $ename with $ecount arguments"
+        fi
         return 1
-    fi
+    done
     [[ "$block_last" == *';' ]]
 }
 
 # ------------------------------- manifest ------------------------------------
 # The manifest parser. One KEY=VALUE per line, a line that starts with # is a
 # comment. The file is read line by line; it is never sourced, never evaluated
-# and never expanded into a command. Every broken rule is a refusal with
+# and never expanded into a command. A value holds letters, digits, space and
+# _ - . / ( ) , : = | [ ] — the brackets because an argument type of an
+# identity can be an array, uuid[]. Every broken rule is a refusal with
 # exit 2 at the caller.
 parse_manifest_file() {
     local file="$1" line key value fname identity action before after acl vol
@@ -492,7 +591,7 @@ parse_manifest_file() {
             MANIFEST_ERROR="the value of $key is empty"
             return 1
         fi
-        if [[ ! "$value" =~ ^[A-Za-z0-9_\ ./\(\),:=|-]+$ ]]; then
+        if [[ ! "$value" =~ ^[]A-Za-z0-9_\ ./(),:=|[-]+$ ]]; then
             MANIFEST_ERROR="the value of $key holds a character outside the allowed set"
             return 1
         fi
@@ -660,11 +759,18 @@ manifest_state_before_text() {
 # comments and outside the bodies of the functions: exactly as many CREATE OR
 # REPLACE FUNCTION statements as there are change lines, each creating one
 # change identity; no statement of another kind; one SET lock_timeout; and one
-# NOTIFY pgrst, 'reload schema' at the end.
+# NOTIFY pgrst, 'reload schema' at the end. A header is matched to its change
+# line by the name of the function and the number of its arguments, printed
+# as schema.name(count) by header_signature — never by the text of the
+# arguments. A header that opens a parenthesis and does not close it on the
+# same line continues on the next lines until the depth returns to zero;
+# those lines are part of the header and are not statements. On a signature
+# mismatch CLASS_CHECK_ERROR names the function and both counts.
 class_check_migration() {
-    local file="$1" line trimmed lower first_word header in_body=0
+    local file="$1" line trimmed lower first_word header in_body=0 sig
     local stmt_no=0 lock_count=0 notify_count=0 notify_line=0
-    local -a headers=()
+    local pending_text="" pending_depth=0 base_len walk_idx consumed remainder
+    local -a headers=() expected_sigs=()
     CLASS_CHECK_ERROR=""
     while IFS= read -r line || [[ -n "$line" ]]; do
         trimmed="${line#"${line%%[![:space:]]*}"}"
@@ -685,6 +791,42 @@ class_check_migration() {
             in_body=1
             continue
         fi
+        if (( pending_depth > 0 )); then
+            # A continuation line of a header: it carries no statement of its
+            # own. When its characters bring the depth back to zero the header
+            # ends there and whatever follows on that one line is a line of
+            # its own again.
+            base_len=${#pending_text}
+            pending_text+=" $line"
+            for ((walk_idx = 0; walk_idx < ${#line}; walk_idx++)); do
+                case "${line:walk_idx:1}" in
+                    "(") pending_depth=$((pending_depth + 1)) ;;
+                    ")")
+                        pending_depth=$((pending_depth - 1))
+                        if (( pending_depth == 0 )); then
+                            break
+                        fi
+                        ;;
+                esac
+            done
+            if (( pending_depth > 0 )); then
+                continue
+            fi
+            consumed=$((base_len + 1 + walk_idx + 1))
+            header="${pending_text:0:consumed}"
+            remainder="${pending_text:consumed}"
+            pending_text=""
+            if ! sig="$(header_signature "$header")"; then
+                CLASS_CHECK_ERROR="cannot read the name and the argument count of the header: $header"
+                return 1
+            fi
+            headers+=("$sig")
+            trimmed="${remainder#"${remainder%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [[ -z "$trimmed" ]]; then
+                continue
+            fi
+        fi
         stmt_no=$((stmt_no + 1))
         first_word="${trimmed%%[[:space:]]*}"
         first_word="${first_word^^}"
@@ -700,7 +842,30 @@ class_check_migration() {
                 fi
                 header="${trimmed#'CREATE OR REPLACE FUNCTION '}"
                 header="${header%"${header##*[![:space:]]}"}"
-                headers+=("$header")
+                pending_text="$header"
+                pending_depth=0
+                for ((walk_idx = 0; walk_idx < ${#header}; walk_idx++)); do
+                    case "${header:walk_idx:1}" in
+                        "(") pending_depth=$((pending_depth + 1)) ;;
+                        ")")
+                            pending_depth=$((pending_depth - 1))
+                            if (( pending_depth == 0 )); then
+                                break
+                            fi
+                            ;;
+                    esac
+                done
+                if (( pending_depth > 0 )); then
+                    # The parenthesis is still open: the header continues on
+                    # the next lines.
+                    continue
+                fi
+                pending_text=""
+                if ! sig="$(header_signature "$header")"; then
+                    CLASS_CHECK_ERROR="cannot read the name and the argument count of the header: $header"
+                    return 1
+                fi
+                headers+=("$sig")
                 ;;
         esac
         lower="${trimmed,,}"
@@ -728,18 +893,37 @@ class_check_migration() {
         CLASS_CHECK_ERROR="the migration holds ${#headers[@]} CREATE OR REPLACE FUNCTION statements, the manifest declares $N_CHANGES change lines"
         return 1
     fi
-    local expected_headers="" i
+    local i got exp gname ename gcount ecount
     for ((i = 0; i < N_FUNCTIONS; i++)); do
         if [[ "${MF_ACTION[i]}" == "change" ]]; then
-            expected_headers+="${MF_IDENTITY[i]}"$'\n'
+            if ! exp="$(identity_signature "${MF_IDENTITY[i]}")"; then
+                CLASS_CHECK_ERROR="cannot read the name and the argument count of the identity ${MF_IDENTITY[i]}"
+                return 1
+            fi
+            expected_sigs+=("$exp")
         fi
     done
     printf '%s\n' "${headers[@]}" | LC_ALL=C sort > "$TMPWORK/class-got.txt"
-    printf '%s' "$expected_headers" | LC_ALL=C sort > "$TMPWORK/class-expected.txt"
-    if [[ "$(cat "$TMPWORK/class-got.txt")" != "$(cat "$TMPWORK/class-expected.txt")" ]]; then
-        CLASS_CHECK_ERROR="the CREATE OR REPLACE FUNCTION statements of the migration do not create exactly the change identities of the manifest"
+    printf '%s\n' "${expected_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/class-expected.txt"
+    for ((i = 0; i < N_CHANGES; i++)); do
+        got="$(sed -n "$((i + 1))p" "$TMPWORK/class-got.txt")"
+        exp="$(sed -n "$((i + 1))p" "$TMPWORK/class-expected.txt")"
+        if [[ "$got" == "$exp" ]]; then
+            continue
+        fi
+        gname="${got%%(*}"
+        ename="${exp%%(*}"
+        gcount="${got##*(}"
+        gcount="${gcount//[!0-9]/}"
+        ecount="${exp##*(}"
+        ecount="${ecount//[!0-9]/}"
+        if [[ "$gname" == "$ename" ]]; then
+            CLASS_CHECK_ERROR="the header of $gname in the migration holds $gcount arguments, the manifest declares $ecount"
+        else
+            CLASS_CHECK_ERROR="the migration creates $gname with $gcount arguments where the manifest declares the change line $ename with $ecount arguments"
+        fi
         return 1
-    fi
+    done
     return 0
 }
 
@@ -1661,7 +1845,7 @@ step_backup() {
     fi
     if ! functions_before_is_valid "$set/functions-before.sql"; then
         rm -f "$set/functions-before.sql"
-        fail definitions "the definitions do not hold exactly $N_CHANGES terminated CREATE OR REPLACE FUNCTION statements of the change lines"
+        fail definitions "the definitions do not hold exactly $N_CHANGES terminated CREATE OR REPLACE FUNCTION statements of the change lines${FUNCTIONS_BEFORE_ERROR:+: $FUNCTIONS_BEFORE_ERROR}"
         return
     fi
     pass definitions
@@ -1718,7 +1902,7 @@ check_apply_preconditions() {
         return 1
     fi
     if ! functions_before_is_valid "$SET_DIR/functions-before.sql"; then
-        refuse_preconditions "functions-before.sql does not hold exactly $N_CHANGES terminated CREATE OR REPLACE FUNCTION statements of the change lines"
+        refuse_preconditions "functions-before.sql does not hold exactly $N_CHANGES terminated CREATE OR REPLACE FUNCTION statements of the change lines${FUNCTIONS_BEFORE_ERROR:+: $FUNCTIONS_BEFORE_ERROR}"
         return 1
     fi
     if [[ ! -r "$SET_DIR/catalog-before.txt" ]]; then
