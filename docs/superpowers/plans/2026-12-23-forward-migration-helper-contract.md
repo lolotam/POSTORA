@@ -108,7 +108,7 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 
 | Check | Expected |
 | --- | --- |
-| `preconditions` | `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records. `migration.sql` also hashes to `MIGRATION_SHA256` and `manifest.txt` to `MANIFEST_SHA256`. The migration passes the class check against the manifest in the set. `functions-before.sql` holds exactly the `change` statements. The current catalog equals `catalog-before.txt`. In production mode `catalog-after.expected` exists, is readable, holds one non-empty row per `FUNCTION` line and shows the state after. In rehearsal mode it is not needed |
+| `preconditions` | `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records. `migration.sql` also hashes to `MIGRATION_SHA256` and `manifest.txt` to `MANIFEST_SHA256`. The migration passes the class check against the manifest in the set. `functions-before.sql` holds exactly the `change` statements. `catalog-before.txt` shows the state before that the manifest records, and the current catalog equals `catalog-before.txt`. The rollout and daily-cap settings equal the expected values (`creation_date`, guard off, cap off). In production mode `catalog-after.expected` exists, is readable, holds one non-empty row per `FUNCTION` line and shows the state after. In rehearsal mode it is not needed |
 | `apply`, `reconcile` | As for #731 |
 
 **`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode. Before operational calls, `verify` checks that `SET_DIR/manifest.txt` is readable, hashes to `MANIFEST_SHA256`, and passes the manifest rules (refusing with exit `2` when it does not). When `SET_DIR` is not a directory, no manifest is read or trusted, the set-dependent checks fail with no shell error, and the production-only checks still run (preserving #770).
@@ -122,7 +122,7 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 
 **`watch <minutes>`** — read-only, production mode only. The checks of #731, with two additions: `lock errors` also fails when the window holds whole-token `POST_QUOTA_LOCK_UNAVAILABLE` or `POST_QUOTA_MODE_CHANGED` (R11), in addition to `55P03`, `40001`, and a line with whole-token `PT409` and a `POST_QUOTA_` token together. In the mode of this release no quota conflict can occur, so there must be none. A `PT409` of another family is not counted.
 
-**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `preconditions` also checks that `SET_DIR/manifest.txt` hashes to `MANIFEST_SHA256`, `migration.sql` hashes to `MIGRATION_SHA256`, and `functions-before.sql` passes the `definitions` check. `guard` and `replay` as for #731. `restored` requires the state before and unchanged settings.
+**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `preconditions` also checks that `SET_DIR/manifest.txt` hashes to `MANIFEST_SHA256`, `migration.sql` hashes to `MIGRATION_SHA256`, `functions-before.sql` passes the `definitions` check, and the rollout and daily-cap settings equal the expected values (`creation_date`, guard off, cap off) before any write. `guard` and `replay` as for #731. `restored` requires the state before and unchanged settings.
 
 ## Included from its first revision
 
