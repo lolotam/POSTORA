@@ -430,14 +430,19 @@ settings_are_expected() {
 # inside it. A -- outside every quote ends the line. A $, a ; or a \ outside
 # every quote stops the pass as refused: none of the three is part of a name,
 # a type or a DEFAULT, and a dollar-quoted string would hide the rest of the
-# line from the pass while PostgreSQL reads it. Prints eight numbers: the
+# line from the pass while PostgreSQL reads it. A : outside every quote stops
+# the pass as refused too, all but as the :: of a cast and as the := of a
+# DEFAULT: psql replaces :name, :'name' and :"name" with the value of a psql
+# variable before the server reads the line, so the pass and psql would not
+# read one header the same way. Prints eight numbers: the
 # depth at the end, 1 when a literal is still open, 1 when that literal is an
 # escape string, the index of the parenthesis that brings the depth back to
 # zero (-1 when the list is still open at the end of the text), the index
-# where the text stops being part of the list (that of the $, the ;, the \
-# or the quote that follows an ambiguous E when one is refused), the number
-# of commas, 1 when a double-quoted identifier is still open, and 1 when a
-# $, a ;, a \ or an ambiguous E prefix is refused.
+# where the text stops being part of the list (that of the $, the ;, the \,
+# the standalone : or the quote that follows an ambiguous E when one is
+# refused), the number of commas, 1 when a double-quoted identifier is still
+# open, and 1 when a $, a ;, a \, a standalone : or an ambiguous E prefix is
+# refused.
 scan_argument_list() {
     local depth="$1" in_quote="$2" quote_escape="$3" text="$4"
     local i ch prev commas=0 closed_at=-1 in_dquote=0 bad=0
@@ -530,6 +535,22 @@ scan_argument_list() {
                 fi
                 ;;
             ",") if (( depth == 1 )); then commas=$((commas + 1)); fi ;;
+            :)
+                # The :: of a cast and the := of a DEFAULT are the two ways
+                # a colon belongs to a header outside quotes, and each of
+                # the two is read as one step over two characters. Any other
+                # colon stops the pass as refused: outside those two, psql
+                # can read a colon as the start of a variable, which it
+                # replaces before the server reads the line.
+                if [[ "${text:i + 1:1}" == ":" && "${text:i + 2:1}" != ":" ]]; then
+                    i=$((i + 1))
+                elif [[ "${text:i + 1:1}" == "=" ]]; then
+                    i=$((i + 1))
+                else
+                    bad=1
+                    break
+                fi
+                ;;
             '$'|';'|'\')
                 bad=1
                 break
@@ -555,9 +576,9 @@ scan_argument_list() {
 # DEFAULT 'a)' closes no parenthesis and a DEFAULT 'x, y' adds no argument,
 # and a double-quoted identifier is skipped the same way.
 # Prints nothing and returns 1 when the header holds no readable name and
-# argument list, when its parentheses never close, when a $, a ; or a \ stands
-# outside quotes, or when a literal or a quoted identifier is still open
-# where the text ends.
+# argument list, when its parentheses never close, when a $, a ;, a \ or a
+# standalone : stands outside quotes, or when a literal or a quoted
+# identifier is still open where the text ends.
 header_signature() {
     local text="$1" name open=-1 i depth in_quote quote_escape closed_at cut commas in_dquote bad inner count
     for ((i = 0; i < ${#text}; i++)); do
@@ -617,9 +638,11 @@ identity_signature() {
 #   fn_header      The argument list is open. Its parentheses and its quoted
 #                  tokens are counted on the following lines until the list
 #                  closes. A literal and a quoted identifier close on their
-#                  own line, a $ and a ; stand in none of it outside quotes,
-#                  and a -- comment outside quotes ends a line of it. The
-#                  lines of a header are no statements.
+#                  own line and a literal never continues on the next line, a
+#                  $, a ;, a \, a standalone : and an ambiguous E prefix stand
+#                  in none of it outside quotes, and a -- comment outside
+#                  quotes ends a line of it. The lines of a header are no
+#                  statements.
 #   fn_attrs       The lines between the header and the body: PostgreSQL
 #                  function attribute lines only, none with a semicolon, up
 #                  to AS $<tag>$, which opens the body.
@@ -750,6 +773,11 @@ scan_function_file() {
     local line text trimmed rest after_close sig
     local state="top" body_tag="" header_text=""
     local depth=0 in_quote=0 quote_escape=0 closed_at=-1 cut=0 commas=0 in_dquote=0 bad=0
+    # prev_squote is 1 while the last line that fn_header read, with the
+    # argument list still open, ended with the quote that closes a literal:
+    # to PostgreSQL and psql a quote on the next line then continues that
+    # literal.
+    local prev_squote=0 lead line_body
     local dispatch=0
     local re_lock_timeout='^[Ss][Ee][Tt][[:space:]]+[Ll][Oo][Cc][Kk]_[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]]*(=|[Tt][Oo])[[:space:]]*'"'"'[0-9]+[[:space:]]*(ms|s|min|h|d)?'"'"'[[:space:]]*;[[:space:]]*$'
     local re_notify='^[Nn][Oo][Tt][Ii][Ff][Yy][[:space:]]+pgrst[[:space:]]*,[[:space:]]*'"'"'reload schema'"'"'[[:space:]]*;[[:space:]]*$'
@@ -876,6 +904,7 @@ scan_function_file() {
                         depth=0
                         in_quote=0
                         quote_escape=0
+                        prev_squote=0
                         dispatch=1
                     else
                         if [[ "$kind" == "migration" ]]; then
@@ -888,6 +917,27 @@ scan_function_file() {
                     fi
                     ;;
                 fn_header)
+                    # A quote at the start of a line of a header does not
+                    # always open a new literal to PostgreSQL and psql: a
+                    # literal that closes at the end of a line continues on
+                    # a quote that follows it on a later line, with nothing
+                    # between the two but whitespace, blank lines and line
+                    # comments. The pass would read that quote as the start
+                    # of a new literal, and from there the two would disagree
+                    # on what stands inside a literal and what outside it: a
+                    # CREATE TABLE that the pass reads inside a literal
+                    # stands outside it to the server. So a line of a header
+                    # that ends with the quote that closes a literal is
+                    # remembered in prev_squote, and a next line that starts
+                    # with a quote is refused. Blank lines and line comments
+                    # are skipped before this state is reached, and they
+                    # clear nothing.
+                    lead="${text#"${text%%[![:space:]]*}"}"
+                    if (( prev_squote != 0 )) && [[ "$lead" == "'"* ]]; then
+                        SCAN_ERROR="a single-quoted literal of a function header continues across lines: ${header_text} ${text}"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
                     # A literal and a quoted identifier of a header close on
                     # their own line, so every line of a header starts outside
                     # quotes and is read from there. A literal that stays
@@ -900,6 +950,7 @@ scan_function_file() {
                             '$') SCAN_ERROR="a dollar sign stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                             "'") SCAN_ERROR="an ambiguous escape-string prefix stands in the header of a function: ${header_text} ${text:0:cut}" ;;
                             '\') SCAN_ERROR="a backslash stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
+                            ':') SCAN_ERROR="a standalone colon stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                             *) SCAN_ERROR="a semicolon stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                         esac
                         SCAN_STATE="$state"
@@ -932,6 +983,21 @@ scan_function_file() {
                         # The argument list is still open: the header
                         # continues on the next line.
                         header_text+=" ${text:0:cut}"
+                        # What the end of this line decides is whether a
+                        # quote at the start of the next one continues a
+                        # literal: the part of the line that the pass read,
+                        # before its -- comment and without its trailing
+                        # whitespace, is remembered when it ends with the
+                        # quote that closes a literal.
+                        line_body="${text:0:cut}"
+                        line_body="${line_body%"${line_body##*[![:space:]]}"}"
+                        if [[ -n "$line_body" ]]; then
+                            if [[ "$line_body" == *"'" ]]; then
+                                prev_squote=1
+                            else
+                                prev_squote=0
+                            fi
+                        fi
                     else
                         # The leading space keeps the last token of this line
                         # apart from the end of the line before it, for the
@@ -952,6 +1018,7 @@ scan_function_file() {
                         fi
                         SCAN_HEADERS+=("$sig")
                         state="fn_attrs"
+                        prev_squote=0
                         if [[ -n "$trimmed" && "$trimmed" != '--'* ]]; then
                             dispatch=1
                         fi
