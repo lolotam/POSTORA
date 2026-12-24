@@ -273,8 +273,16 @@ if (tool === "git") {
     record({ kind: "git_fetch", repo: args[1] });
     process.exit(state.gitFetchExit ?? 0);
   }
-  if (args[0] === "-C" && args.length === 6 && args[2] === "merge-base" && args[3] === "--is-ancestor" && args[5] === "origin/main") {
-    record({ kind: "git_is_ancestor", repo: args[1], commit: args[4] });
+  if (
+    args[0] === "-C" &&
+    args[2] === "merge-base" &&
+    args[3] === "--is-ancestor" &&
+    ((args.length === 6 && args[5] === "origin/main") ||
+      (args.length === 7 && args[4] === "--" && args[6] === "origin/main"))
+  ) {
+    const hasSeparator = args.length === 7;
+    const commit = hasSeparator ? args[5] : args[4];
+    record({ kind: "git_is_ancestor", repo: args[1], commit, hasSeparator });
     process.exit(state.gitAncestorExit ?? 0);
   }
   if (args[0] === "-C" && args.length === 4 && args[2] === "show") {
@@ -289,9 +297,29 @@ if (tool === "git") {
       process.exit(0);
     }
     if (rel === state.migrationRel) {
-      record({ kind: "git_show", repo: args[1], spec });
+      const priorShows = (() => {
+        try {
+          return readFileSync(callsFile, "utf8")
+            .trim()
+            .split("\\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .filter((e) => e.kind === "git_show").length;
+        } catch {
+          return 0;
+        }
+      })();
+      const attempt = priorShows + 1;
+      record({ kind: "git_show", repo: args[1], spec, attempt });
       if ((state.gitShowExit ?? 0) !== 0) process.exit(state.gitShowExit);
-      process.stdout.write(readFileSync(state.migrationFixtureFile));
+      if (Array.isArray(state.migrationBytesSequence) && state.migrationBytesSequence.length > 0) {
+        const idx = Math.min(priorShows, state.migrationBytesSequence.length - 1);
+        process.stdout.write(state.migrationBytesSequence[idx]);
+      } else if (state.corruptMigrationOnCall === attempt) {
+        process.stdout.write("-- corrupted copy\\n");
+      } else {
+        process.stdout.write(readFileSync(state.migrationFixtureFile));
+      }
       process.exit(0);
     }
     failLoud("unexpected git show path: " + rel);
@@ -494,6 +522,12 @@ if (tool === "docker") {
         }
       } catch {}
       record({ kind: "compose_logs", since, until, service, window: win });
+      if (state.functionsLogsStderr) {
+        process.stderr.write(state.functionsLogsStderr);
+      }
+      if ((state.functionsLogsExit ?? 0) !== 0) {
+        process.exit(state.functionsLogsExit);
+      }
       const text = win === "before" ? (state.logsBefore ?? "") : (state.logsAfter ?? "");
       process.stdout.write(text);
       process.exit(0);
@@ -1642,7 +1676,10 @@ describe("C. backup", () => {
   });
 
   test("fails migration copy with no receipt and removes migration.sql when hash differs", () => {
-    const sb = createSandbox({ migrationBytes: Buffer.from("-- corrupted copy\n") });
+    const sb = createSandbox({
+      migrationBytes: VALID_MIGRATION_BYTES,
+      state: { corruptMigrationOnCall: 2 },
+    });
     try {
       const res = sb.run(["backup"]);
       assert.equal(res.status, 1, res.combined);
@@ -1654,6 +1691,77 @@ describe("C. backup", () => {
       sb.cleanup();
     }
   });
+
+  test("F8: backup aborts on check_statements failure before creating fwd-* dir or running pg_dump", () => {
+    const badSql = buildMigrationSql({ extraStatementsAfter: "DROP TABLE public.posts;" });
+    const badBytes = Buffer.from(badSql, "utf8");
+    const badManifest = Buffer.from(buildManifestText({ migrationSha256: sha256(badBytes) }), "utf8");
+    const sb = createSandbox({ migrationBytes: badBytes, manifestBytes: badManifest });
+    try {
+      const res = sb.run(["backup"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+      const dirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(dirs.length, 0, `expected zero fwd-* dirs, got ${dirs.join(", ")}`);
+      assert.equal(res.calls.filter((c) => c.kind === "pg_dump").length, 0, "must not run pg_dump");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F8: backup aborts on check_file failure before creating fwd-* dir or running pg_dump", () => {
+    const sb = createSandbox({ migrationBytes: Buffer.from("-- hash mismatch\n", "utf8") });
+    try {
+      const res = sb.run(["backup"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "file");
+      const dirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(dirs.length, 0, `expected zero fwd-* dirs, got ${dirs.join(", ")}`);
+      assert.equal(res.calls.filter((c) => c.kind === "pg_dump").length, 0, "must not run pg_dump");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  const f5BadDefinitionsCases = [
+    [
+      "definition truncated mid-body on semicolon line",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  v_mode text;\n`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "leading SQL before first CREATE OR REPLACE FUNCTION public.",
+      `DROP TABLE public.posts;\n\n${VALID_FUNCTIONS_BEFORE}`,
+    ],
+    [
+      "non-public function definition",
+      [
+        `CREATE OR REPLACE FUNCTION auth.evil()\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "trailing SQL after closing $function$;",
+      VALID_FUNCTIONS_BEFORE.replace("$function$;", "$function$; DROP TABLE public.posts;"),
+    ],
+  ];
+
+  for (const [label, badDefs] of f5BadDefinitionsCases) {
+    test(`F5: backup fails definitions with no receipt for: ${label}`, () => {
+      const sb = createSandbox({ state: { definitionsSql: badDefs } });
+      try {
+        const res = sb.run(["backup"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "definitions");
+        const setDir = findOnlySetDir(sb.backupDir);
+        assert.equal(existsSync(join(setDir, "receipt.txt")), false);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 
   test("fails catalog with no receipt when catalog differs from baseline", () => {
     const drifted = [...BASELINE_ROWS];
@@ -1705,12 +1813,18 @@ function badAppliedCatalogs() {
       ? row.replace(AFTER_MD5.claim_post_processing, "not-a-valid-md5-hash")
       : row,
   );
+  const wrongAfterHash = afterShort.map((row) =>
+    row.startsWith("claim_post_processing|")
+      ? row.replace(AFTER_MD5.claim_post_processing, "a".repeat(32))
+      : row,
+  );
 
   return [
     ["baseline", `${baselineShort.join("\n")}\n`],
     ["replaced function keeps baseline hash", `${oneReplacedBaseline.join("\n")}\n`],
     ["keep row differs from before state", `${oneKeepDrifted.join("\n")}\n`],
     ["non-32-hex hash", `${invalidMd5.join("\n")}\n`],
+    ["replaced function has valid 32-hex hash differing from both before and after", `${wrongAfterHash.join("\n")}\n`],
   ];
 }
 
@@ -2149,6 +2263,88 @@ describe("D. apply", () => {
       sb.cleanup();
     }
   });
+
+  test("F1: rehearsal apply rejects valid 32-hex hash differing from both before and after with OUTCOME unexpected", () => {
+    const wrongAfterRows = AFTER_ROWS.map((row) =>
+      row.startsWith("claim_post_processing|")
+        ? row.replace(AFTER_MD5.claim_post_processing, "a".repeat(32))
+        : row,
+    );
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        writeExit: 0,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: wrongAfterRows,
+        volatilityRows: DEFAULT_VOLATILITY_AFTER,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assertOutcome(res, "unexpected");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  const f5ApplyDefinitionsCases = [
+    [
+      "definition truncated mid-body on semicolon line",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  v_mode text;\n`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "leading SQL before first CREATE OR REPLACE FUNCTION public.",
+      `DROP TABLE public.posts;\n\n${VALID_FUNCTIONS_BEFORE}`,
+    ],
+    [
+      "non-public function definition",
+      [
+        `CREATE OR REPLACE FUNCTION auth.evil()\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "trailing SQL after closing $function$;",
+      VALID_FUNCTIONS_BEFORE.replace("$function$;", "$function$; DROP TABLE public.posts;"),
+    ],
+  ];
+
+  for (const [label, badDefs] of f5ApplyDefinitionsCases) {
+    test(`F5: apply refuses receipted functions-before.sql for: ${label}`, () => {
+      const sb = createSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet();
+        const fPath = join(setDir, "functions-before.sql");
+        const oldBuf = readFileSync(fPath);
+        const newBuf = Buffer.from(badDefs, "utf8");
+        writeFileSync(fPath, newBuf, { mode: 0o600 });
+        const receiptPath = join(setDir, "receipt.txt");
+        const updatedReceipt = readFileSync(receiptPath, "utf8")
+          .split("\n")
+          .map((line) =>
+            line.includes("functions-before.sql")
+              ? line.replace(String(oldBuf.length), String(newBuf.length)).replace(sha256(oldBuf), sha256(newBuf))
+              : line,
+          )
+          .join("\n");
+        writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+        const res = sb.run(["apply"], { SET_DIR: setDir });
+        assertExit2NoWrite(res);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 });
 
 // ===========================================================================
@@ -2506,6 +2702,79 @@ describe("E. verify", () => {
       }
     });
   }
+
+  test("F1: rehearsal verify fails definitions when change function has valid 32-hex hash differing from both before and after", () => {
+    const wrongAfterRows = AFTER_ROWS.map((row) =>
+      row.startsWith("claim_post_processing|")
+        ? row.replace(AFTER_MD5.claim_post_processing, "a".repeat(32))
+        : row,
+    );
+    const sb = afterSandbox({
+      inspectOutput: VALID_REHEARSAL_INSPECT,
+      currentCatalogRows: wrongAfterRows,
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["verify"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: verify in production mode refuses when manifest.txt does not hash to MANIFEST_SHA256", () => {
+    const sb = afterSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      const mPath = join(setDir, "manifest.txt");
+      writeFileSync(mPath, alteredManifest, { mode: 0o600 });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assertRefused(res);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_read" || c.kind === "psql_write" || c.kind === "psql_claim").length, 0);
+      assert.equal(res.calls.filter((c) => c.tool === "curl").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: verify in rehearsal mode refuses when manifest.txt does not hash to MANIFEST_SHA256", () => {
+    const sb = afterSandbox({ inspectOutput: VALID_REHEARSAL_INSPECT });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      writeFileSync(join(setDir, "manifest.txt"), alteredManifest, { mode: 0o600 });
+      const res = sb.run(["verify"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_read" || c.kind === "psql_write" || c.kind === "psql_claim").length, 0);
+      assert.equal(res.calls.filter((c) => c.tool === "curl").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: verify refuses when manifest.txt is missing", () => {
+    const sb = afterSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet({ includeApplyStart: true });
+      rmSync(join(setDir, "manifest.txt"));
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assertRefused(res);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_read" || c.kind === "psql_write" || c.kind === "psql_claim").length, 0);
+      assert.equal(res.calls.filter((c) => c.tool === "curl").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 // ===========================================================================
@@ -2652,6 +2921,42 @@ describe("F. watch", () => {
       assertFailCheck(res, "lock errors");
       assertFailCheck(res, "schema cache errors");
       assertFailCheck(res, "refusal log");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F9e: watch fails function logs cleanly when docker compose logs functions exits nonzero", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\n",
+        functionsLogsExit: 1,
+        functionsLogsStderr: "service functions not running\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "function logs");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F9e: watch ignores stderr compose warnings on functions logs without false lock errors", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\n",
+        functionsLogsExit: 0,
+        functionsLogsStderr: 'time="2026-12-23T14:20:00Z" level=warning msg="version is obsolete 40001 POST_QUOTA_LOCK_UNAVAILABLE"\n',
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "lock errors");
     } finally {
       sb.cleanup();
     }
@@ -3014,6 +3319,108 @@ describe("G. rollback-rehearsal", () => {
       });
       assert.equal(res.status, 1, res.combined);
       assertFailCheck(res, "restored");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: rollback-rehearsal in production mode refuses when manifest.txt does not hash to MANIFEST_SHA256", () => {
+    const sb = createSandbox({
+      state: { currentCatalogRows: AFTER_ROWS },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      const mPath = join(setDir, "manifest.txt");
+      const oldBuf = readFileSync(mPath);
+      writeFileSync(mPath, alteredManifest, { mode: 0o600 });
+      const receiptPath = join(setDir, "receipt.txt");
+      const updatedReceipt = readFileSync(receiptPath, "utf8")
+        .split("\n")
+        .map((line) =>
+          line.includes("manifest.txt")
+            ? line.replace(String(oldBuf.length), String(alteredManifest.length)).replace(sha256(oldBuf), sha256(alteredManifest))
+            : line,
+        )
+        .join("\n");
+      writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        APPROVED_ROLLBACK: "1",
+      });
+      assertExit2NoWrite(res);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: rollback-rehearsal in rehearsal mode refuses when manifest.txt does not hash to MANIFEST_SHA256", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const alteredManifest = Buffer.from(buildManifestText({ searchPath: "public, pg_temp, pg_catalog" }), "utf8");
+      const mPath = join(setDir, "manifest.txt");
+      const oldBuf = readFileSync(mPath);
+      writeFileSync(mPath, alteredManifest, { mode: 0o600 });
+      const receiptPath = join(setDir, "receipt.txt");
+      const updatedReceipt = readFileSync(receiptPath, "utf8")
+        .split("\n")
+        .map((line) =>
+          line.includes("manifest.txt")
+            ? line.replace(String(oldBuf.length), String(alteredManifest.length)).replace(sha256(oldBuf), sha256(alteredManifest))
+            : line,
+        )
+        .join("\n");
+      writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertExit2NoWrite(res);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F4: rollback-rehearsal refuses receipted functions-before.sql that fails definitions check", () => {
+    const truncatedBefore = [
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  v_mode text;\n`,
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+    ].join("\n\n") + "\n";
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const fPath = join(setDir, "functions-before.sql");
+      const oldBuf = readFileSync(fPath);
+      const newBuf = Buffer.from(truncatedBefore, "utf8");
+      writeFileSync(fPath, newBuf, { mode: 0o600 });
+      const receiptPath = join(setDir, "receipt.txt");
+      const updatedReceipt = readFileSync(receiptPath, "utf8")
+        .split("\n")
+        .map((line) =>
+          line.includes("functions-before.sql")
+            ? line.replace(String(oldBuf.length), String(newBuf.length)).replace(sha256(oldBuf), sha256(newBuf))
+            : line,
+        )
+        .join("\n");
+      writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertExit2NoWrite(res);
     } finally {
       sb.cleanup();
     }
@@ -3870,6 +4277,44 @@ describe("O. forward-helper settings and manifest rules", () => {
       sb.cleanup();
     }
   });
+
+  test("F9a: manifest rule refusal: FUNCTION line with trailing | exits 2 with zero DB calls", () => {
+    const manifestText = buildManifestText({
+      functions: [],
+      extraLines: [
+        `FUNCTION=${MANIFEST_FUNCTIONS[0].identity}|change|${MANIFEST_FUNCTIONS[0].beforeMd5}|${MANIFEST_FUNCTIONS[0].afterMd5}|${BASE_ACL}|v|`,
+      ],
+    });
+    const sb = createSandbox({ manifestBytes: Buffer.from(manifestText, "utf8") });
+    try {
+      const res = sb.run(["preflight"]);
+      assertRefused(res);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_read" || c.kind === "psql_write").length, 0);
+      assert.equal(res.calls.filter((c) => c.tool === "curl").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F9e: preflight passes -- separator and exact RELEASE_COMMIT to merge-base and git show", () => {
+    const sb = createSandbox();
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 0, res.combined);
+      const mbCall = res.calls.find((c) => c.kind === "git_is_ancestor");
+      assert.ok(mbCall, `expected merge-base call:\n${res.combined}`);
+      assert.equal(mbCall.hasSeparator, true, `expected -- separator in merge-base args: ${JSON.stringify(mbCall.args)}`);
+      assert.equal(mbCall.commit, DEFAULT_COMMIT);
+      const showManifest = res.calls.find((c) => c.kind === "git_show_manifest");
+      const showMigration = res.calls.find((c) => c.kind === "git_show");
+      assert.ok(showManifest, "expected git show for manifest");
+      assert.ok(showMigration, "expected git show for migration");
+      assert.equal(showManifest.spec, `${DEFAULT_COMMIT}:${MANIFEST_REL}`);
+      assert.equal(showMigration.spec, `${DEFAULT_COMMIT}:${MIGRATION_REL}`);
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 // ===========================================================================
@@ -3918,6 +4363,79 @@ describe("P. migration class check", () => {
     ["DO block", buildMigrationSql({ extraStatementsAfter: "DO $$ BEGIN PERFORM 1; END $$;" })],
     ["missing SET lock_timeout", buildMigrationSql({ includeLockTimeout: false })],
     ["missing trailing NOTIFY pgrst, 'reload schema'", buildMigrationSql({ includeNotify: false })],
+    [
+      "F3: trailing statement after body close on same line",
+      buildMigrationSql().replace("$function$;", "$function$; DROP TABLE public.posts;"),
+    ],
+    [
+      "F3: trailing statement after NOTIFY on same line",
+      buildMigrationSql().replace("NOTIFY pgrst, 'reload schema';", "NOTIFY pgrst, 'reload schema'; DROP TABLE public.posts;"),
+    ],
+    [
+      "F3: trailing statement after SET lock_timeout on same line",
+      buildMigrationSql().replace("SET lock_timeout = '3s';", "SET lock_timeout = '3s'; DROP TABLE public.posts;"),
+    ],
+    [
+      "F3: trailing statement after single-line header",
+      buildMigrationSql({
+        extraStatementsAfter: "CREATE OR REPLACE FUNCTION public.f(); DROP TABLE public.posts;",
+      }),
+    ],
+    [
+      "F3: DO$$ without whitespace",
+      buildMigrationSql({ extraStatementsAfter: "DO$$ BEGIN PERFORM 1; END $$;" }),
+    ],
+    [
+      "F3: block comment smuggling",
+      buildMigrationSql({ extraStatementsAfter: "/* c */ DROP TABLE public.posts;" }),
+    ],
+    [
+      "F3: unclosed dollar-quoted body at EOF",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+        " RETURNS void",
+        " LANGUAGE plpgsql",
+        "AS $function$",
+        "BEGIN",
+        "  RETURN;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "F3: unclosed multi-line header at EOF",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+        " RETURNS void",
+        " LANGUAGE plpgsql",
+        "AS $function$ BEGIN RETURN; END; $function$;",
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b integer",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "F3: disallowed top-level statement outside old denylist",
+      buildMigrationSql({ extraStatementsAfter: "SELECT pg_terminate_backend(1);" }),
+    ],
+    [
+      "F3: quoted DEFAULT header with extra argument (negative counterpart)",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid DEFAULT 'a)',",
+        "  p_b integer DEFAULT 'x, y',",
+        "  p_extra text",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
   ];
 
   for (const [label, sql] of badMigrations) {
@@ -3973,6 +4491,57 @@ describe("P. migration class check", () => {
       sb.cleanup();
     }
   });
+
+  const goodMigrations = [
+    [
+      "F3: custom dollar-quote tag $body$ containing UPDATE",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $body$\nBEGIN\n  UPDATE public.posts SET status = status WHERE false;\nEND;\n$body$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $body$\nBEGIN\n  RETURN;\nEND;\n$body$;`,
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "F3: literal $function$ inside AS $$ body followed by DROP text",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE plpgsql\nAS $$\nBEGIN\n  PERFORM '$function$';\n  PERFORM 'DROP TABLE public.posts;';\nEND;\n$$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $$ SELECT 1; $$;`,
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n\n") + "\n",
+    ],
+    [
+      "F3: multi-line header with quoted DEFAULT 'a)' and DEFAULT 'x, y' matching exact arg count",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid DEFAULT 'a)',",
+        "  p_b integer DEFAULT 'x, y'",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+  ];
+
+  for (const [label, sql] of goodMigrations) {
+    test(`class check passes statements in preflight for: ${label}`, () => {
+      const bytes = Buffer.from(sql, "utf8");
+      const manifestBytes = Buffer.from(buildManifestText({ migrationSha256: sha256(bytes) }), "utf8");
+      const sb = createSandbox({ migrationBytes: bytes, manifestBytes });
+      try {
+        const res = sb.run(["preflight"]);
+        assert.equal(res.status, 0, res.combined);
+        assertPassCheck(res, "statements");
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
 });
 
 // ===========================================================================
@@ -4008,6 +4577,77 @@ describe("Q. watch PT409 and POST_QUOTA_ pairing", () => {
       assertPassCheck(res, "lock errors");
     } finally {
       sb.cleanup();
+    }
+  });
+
+  test("F6: watch fails lock errors on standalone POST_QUOTA_LOCK_UNAVAILABLE without PT409", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nERROR POST_QUOTA_LOCK_UNAVAILABLE\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "lock errors");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F6: watch fails lock errors on standalone POST_QUOTA_MODE_CHANGED without PT409", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nERROR POST_QUOTA_MODE_CHANGED\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "lock errors");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F6: watch passes lock errors when POST_QUOTA_LOCK_UNAVAILABLE is embedded in a longer identifier", () => {
+    const sb = createSandbox({
+      state: {
+        logsBefore: "[background-jobs-worker] tick ok\n",
+        logsAfter: "[background-jobs-worker] tick ok\nINFO X_POST_QUOTA_LOCK_UNAVAILABLE POST_QUOTA_LOCK_UNAVAILABLE_V2\n",
+      },
+    });
+    try {
+      const res = sb.run(["watch", "30"]);
+      assert.equal(res.status, 0, res.combined);
+      assertPassCheck(res, "lock errors");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("F9d: watch lock errors failure message has no double space before PT409", () => {
+    for (const [label, line] of [
+      ["PT409+POST_QUOTA_ alone", "ERROR PT409 POST_QUOTA_LOCK_BUSY\n"],
+      ["PT409+POST_QUOTA_ combined with 40001", "ERROR 40001\nERROR PT409 POST_QUOTA_LOCK_BUSY\n"],
+    ]) {
+      const sb = createSandbox({
+        state: {
+          logsBefore: "[background-jobs-worker] tick ok\n",
+          logsAfter: `[background-jobs-worker] tick ok\n${line}`,
+        },
+      });
+      try {
+        const res = sb.run(["watch", "30"]);
+        assert.equal(res.status, 1, `${label}:\n${res.combined}`);
+        const lockLine = res.combined.split("\n").find((l) => l.startsWith("FAIL lock errors:"));
+        assert.ok(lockLine, `${label}: missing FAIL lock errors line:\n${res.combined}`);
+        assert.doesNotMatch(lockLine, /  PT409/, `${label}: unexpected double space before PT409 in: ${lockLine}`);
+      } finally {
+        sb.cleanup();
+      }
     }
   });
 });
@@ -4151,6 +4791,24 @@ describe("S. #776 unwritable apply.exit and replay.exit", () => {
       assert.equal(res.status, 1, res.combined);
       assert.match(res.combined, /replay\.exit/, res.combined);
       assertPassCheck(res, "restored");
+      assertNoShellError(res);
+    } finally {
+      if (target && existsSync(target)) chmodSync(target, 0o600);
+      sb.cleanup();
+    }
+  });
+
+  test("F9c: apply with unwritable apply.start exits 1, prints FAIL apply.start:, makes zero writes, and prints no shell error", { skip: process.getuid?.() === 0 }, () => {
+    const sb = createSandbox();
+    let target = null;
+    try {
+      const setDir = sb.buildVerifiedSet();
+      target = join(setDir, "apply.start");
+      writeFileSync(target, "locked\n", { mode: 0o444 });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "apply.start");
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0, "must make zero psql_write calls");
       assertNoShellError(res);
     } finally {
       if (target && existsSync(target)) chmodSync(target, 0o600);
@@ -4660,5 +5318,62 @@ describe("T. Real shapes", () => {
     } finally {
       sb.cleanup();
     }
+  });
+
+  test("T10 (F1): rehearsal apply rejects wrong 32-hex after hash on real manifest with OUTCOME unexpected", () => {
+    const wrongAfterRows = REAL_AFTER_ROWS.map((row) =>
+      row.startsWith("post_admit_retry_targets|")
+        ? row.replace(REAL_FUNCTIONS.find((f) => f.name === "post_admit_retry_targets").afterMd5, "a".repeat(32))
+        : row,
+    );
+    const sb = createSandbox({
+      manifestRel: REAL_MANIFEST_REL,
+      migrationRel: REAL_MIGRATION_REL,
+      manifestBytes: REAL_MANIFEST_BYTES,
+      migrationBytes: REAL_MIGRATION_BYTES,
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: REAL_BASELINE_ROWS,
+        volatilityRows: REAL_VOLATILITY_BEFORE,
+        definitionsSql: REAL_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_DUMP_TOC,
+        writeExit: 0,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: wrongAfterRows,
+      },
+    });
+    try {
+      const setDir = writeRealBackupSet(sb, { functionsBefore: REAL_FUNCTIONS_BEFORE });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      assertOutcome(res, "unexpected");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T11 (F2): real manifest ACLs and volatilities match independent #731 baseline table", () => {
+    const expectedBaseAcl = "supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin";
+    const expectedSelfAcl = `${expectedBaseAcl},authenticated=X/supabase_admin`;
+    const expectedTable = {
+      post_quota_check_self: { acl: expectedSelfAcl, volatility: "s" },
+      post_quota_status: { acl: expectedSelfAcl, volatility: "s" },
+      post_quota_check_service: { acl: expectedBaseAcl, volatility: "s" },
+      claim_post_processing: { acl: expectedBaseAcl, volatility: "v" },
+      post_admit_retry_targets: { acl: expectedBaseAcl, volatility: "v" },
+      post_quota_usage: { acl: expectedBaseAcl, volatility: "v" },
+      post_tiktok_daily_usage: { acl: expectedBaseAcl, volatility: "v" },
+      posts_admit_reservations: { acl: expectedBaseAcl, volatility: "v" },
+    };
+
+    const actualTable = Object.fromEntries(
+      REAL_FUNCTIONS.map((f) => [f.name, { acl: f.acl, volatility: f.volatility }]),
+    );
+    assert.deepEqual(actualTable, expectedTable);
   });
 });
