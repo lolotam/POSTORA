@@ -423,7 +423,10 @@ settings_are_expected() {
 # its own level and nothing that a single-quoted literal holds, by the rules
 # of PostgreSQL: '' inside a literal is one quote, and a literal that starts
 # with E or e, the escape string, takes a backslash as the escape of the next
-# character; a double-quoted identifier is one token, with "" as one quote
+# character — but only where PostgreSQL reads the E as the start of that
+# literal, which it decides by the character in front of it; where psql or
+# PostgreSQL can read that character in more than one way, the pass stops as
+# refused. A double-quoted identifier is one token, with "" as one quote
 # inside it. A -- outside every quote ends the line. A $, a ; or a \ outside
 # every quote stops the pass as refused: none of the three is part of a name,
 # a type or a DEFAULT, and a dollar-quoted string would hide the rest of the
@@ -431,12 +434,13 @@ settings_are_expected() {
 # depth at the end, 1 when a literal is still open, 1 when that literal is an
 # escape string, the index of the parenthesis that brings the depth back to
 # zero (-1 when the list is still open at the end of the text), the index
-# where the text stops being part of the list (that of the $, the ; or
-# the \ when one is refused), the number of commas, 1 when a double-quoted
-# identifier is still open, and 1 when a $, a ; or a \ is refused.
+# where the text stops being part of the list (that of the $, the ;, the \
+# or the quote that follows an ambiguous E when one is refused), the number
+# of commas, 1 when a double-quoted identifier is still open, and 1 when a
+# $, a ;, a \ or an ambiguous E prefix is refused.
 scan_argument_list() {
     local depth="$1" in_quote="$2" quote_escape="$3" text="$4"
-    local i ch commas=0 closed_at=-1 in_dquote=0 bad=0
+    local i ch prev commas=0 closed_at=-1 in_dquote=0 bad=0
     for ((i = 0; i < ${#text}; i++)); do
         ch="${text:i:1}"
         if (( in_dquote )); then
@@ -473,10 +477,46 @@ scan_argument_list() {
                 in_quote=1
                 quote_escape=0
                 # E' is the escape string only when the E is a letter of its
-                # own and not the end of a longer name.
+                # own and not the end of a longer name. PostgreSQL decides
+                # that by the one character in front of the E, so that
+                # character is sorted here into three sets. Every set names
+                # its characters one by one and never as a range: a range
+                # follows the locale of the shell, and a range of ASCII
+                # letters can match a letter outside ASCII there, which
+                # PostgreSQL reads as a letter of the name.
                 if (( i >= 1 )) && [[ "${text:i - 1:1}" == [Ee] ]]; then
-                    if (( i < 2 )) || [[ ! "${text:i - 2:1}" =~ [A-Za-z0-9_$] ]]; then
+                    if (( i < 2 )); then
                         quote_escape=1
+                    else
+                        prev="${text:i - 2:1}"
+                        case "$prev" in
+                            # The E starts a token of its own, so the literal
+                            # is an escape string.
+                            ' '|$'\t'|'!'|'#'|'%'|'&'|\'|'('|')'|'*'|'+'|','|'-'|'/'|'<'|'='|'>'|'?'|'@'|'['|']'|'^'|'`'|'{'|'|'|'}'|'~')
+                                quote_escape=1
+                                ;;
+                            # The E ends a longer name, date'..' or a1', so
+                            # the literal is a standard string. PostgreSQL 17
+                            # refuses a digit that ends a number without the
+                            # digits of its exponent, and reads no escape
+                            # string behind a digit.
+                            [0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz])
+                                quote_escape=0
+                                ;;
+                            # Anything else is refused, because it is not
+                            # read one way: psql replaces :e with the value of
+                            # a variable of that name before the server reads
+                            # the line; a dot can end a number that PostgreSQL
+                            # refuses; two double quotes close a zero-length
+                            # identifier that PostgreSQL refuses; and a
+                            # control or a non-ASCII character is read by
+                            # PostgreSQL by the encoding of the database,
+                            # which this pass never reads.
+                            *)
+                                bad=1
+                                break
+                                ;;
+                        esac
                     fi
                 fi
                 ;;
@@ -786,6 +826,18 @@ scan_function_file() {
             dispatch=0
             case "$state" in
                 closing)
+                    # The line was read inside the body, where a line is
+                    # never read character by character, so the check of the
+                    # lines outside a body has not seen its end. What follows
+                    # the tag is outside the body: the carriage return of a
+                    # CRLF line ending is taken off, and any other one is
+                    # refused there, as it is on every other such line.
+                    after_close="${after_close%$'\r'}"
+                    if [[ "$after_close" == *$'\r'* ]]; then
+                        SCAN_ERROR="a bare carriage return stands outside the body of a function"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
                     after_close="${after_close#"${after_close%%[![:space:]]*}"}"
                     after_close="${after_close%"${after_close##*[![:space:]]}"}"
                     if [[ "$after_close" == ";" ]]; then
@@ -846,6 +898,7 @@ scan_function_file() {
                     if (( bad != 0 )); then
                         case "${text:cut:1}" in
                             '$') SCAN_ERROR="a dollar sign stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
+                            "'") SCAN_ERROR="an ambiguous escape-string prefix stands in the header of a function: ${header_text} ${text:0:cut}" ;;
                             '\') SCAN_ERROR="a backslash stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                             *) SCAN_ERROR="a semicolon stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                         esac
