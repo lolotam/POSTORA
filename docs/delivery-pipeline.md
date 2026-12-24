@@ -1,6 +1,6 @@
 # Unified delivery pipeline v1.0
 
-The project manager classifies and starts each new task automatically. Record the tier, reason, scope, acceptance checks and exceptions in the brief and PR. Reclassify when risk changes. Ask the owner in Arabic about unresolved business choices, exceptions or reserved actions. Keep work already reviewed and carry forward the review count.
+The project manager classifies and starts each new task automatically. Record the tier, reason, scope, acceptance checks and exceptions in the brief and PR. Reclassify when risk changes. Ask the owner in Arabic about unresolved business choices, exceptions or reserved actions. Present every such request, decision card, or recommendation via the interactive input card tool with the recommended option first per [Constitution Principle IV](../.specify/memory/constitution.md#iv-owner-communication). Keep work already reviewed and carry forward the review count.
 
 This policy supersedes prior tier cards, role assignments, review budgets and routine merge approvals. Project-specific checks, constitutions, release constraints and explicit holds still apply. The policy guides agents. It does not configure branch protection, provision models or activate deployments.
 

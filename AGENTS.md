@@ -71,6 +71,7 @@ Keep [release checks and migration reservations](docs/decisions/2026-11-19-deliv
 
 - **Plan summary after every merge**, in three parts: «ما تم» (main tasks done, with PR numbers), «الباقي» (each remaining main task with its sub-tasks underneath and their status), «التوصية». Side tasks are folded into the plan under their main task, and any roadmap or status file is kept in sync. Every report ends with these headings exactly: «المطلوب منك»، «الخطوة الجاية اللي أنصح بيها»، «ملاحظة» (write «مفيش» when there is nothing).
 - **Opening sessions.** Every session the manager opens for work (implementer or reviewer) is opened with `delegate_task`, because `delegate_task` notifies the manager automatically when the work finishes. If another tool is ever unavoidable, the brief must say "message me when done" with the manager thread's link. Never poll a running session (`task_status`, `sleep`, watchers): its completion wakes the manager. Waleed, 2026-11-20.
+- **Owner decisions and recommendations as interactive input cards.** Whenever a reply asks the owner for a request, approval, decision, confirmation, or choice on a recommendation, always present it through the interactive input card tool (`ask_question` / `AskUserQuestion`, or the session's equivalent interactive choice card) with concrete options and the recommended option first (prefixed with `(Recommended)`), rather than plain text bullets alone. Waleed, 2026-12-24.
 
 ## Project Overview
 
