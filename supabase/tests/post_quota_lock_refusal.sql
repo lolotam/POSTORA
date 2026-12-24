@@ -54,8 +54,8 @@ BEGIN
   DROP FUNCTION IF EXISTS public.post_quota_lr_try_multi_insert(text, uuid, uuid, uuid, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_lr_try_reschedule(text, uuid, timestamptz);
   DROP FUNCTION IF EXISTS public.post_quota_lr_try_retry_raw(text, uuid, uuid, uuid);
-  DROP FUNCTION IF EXISTS public.post_quota_lr_rr_insert(text, uuid, uuid, timestamptz);
-  DROP FUNCTION IF EXISTS public.post_quota_lr_rr_retry(text, uuid, uuid, uuid);
+  DROP FUNCTION IF EXISTS public.post_quota_lr_rr_insert(uuid, uuid, timestamptz);
+  DROP FUNCTION IF EXISTS public.post_quota_lr_rr_retry(uuid, uuid, uuid);
 
   DROP TABLE IF EXISTS public.post_quota_lr_outcomes;
   DROP SEQUENCE IF EXISTS public.post_quota_lr_hold;
