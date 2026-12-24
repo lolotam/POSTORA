@@ -29,15 +29,18 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO = resolve(SCRIPT_DIR, "../..");
 const CHECKER_RELATIVE = "scripts/check-i18n-coverage.mjs";
+const TEMP_RUN_NAME = /^postora-lint-i18n-([1-9]\d*)-(\d{13})$/;
+const TEMP_RUN_MARKER = ".postora-lint-i18n-owner";
+const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1000;
 export const STRUCTURED_START = "// STRUCTURED_OUTPUT_REGION\n";
 export const STRUCTURED_END = "// END_STRUCTURED_OUTPUT_REGION\n";
 
@@ -1152,6 +1155,50 @@ export function assertSafeTemp(dir) {
   }
 }
 
+function removeTempRun(dir) {
+  assertSafeTemp(dir);
+  const expected = resolve(realpathSync(tmpdir()), relative(resolve(tmpdir()), resolve(dir)));
+  if (!existsSync(dir)) return;
+  if (relative(expected, realpathSync(dir)) !== "") throw new GateError("unsafe_temp", dir);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+function processIsGone(pid) {
+  if (pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === "ESRCH";
+  }
+}
+
+function sweepStaleTempRuns(root, cutoff) {
+  // Some temp roots allow creating a private directory but deny listing siblings.
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (err) {
+    process.stderr.write(`lint temp sweep skipped: ${err.code}\n`);
+    return;
+  }
+  for (const entry of entries) {
+    const match = TEMP_RUN_NAME.exec(entry.name);
+    if (!entry.isDirectory() || !match || Number(match[2]) >= cutoff) continue;
+    const dir = join(root, entry.name);
+    try {
+      const marker = join(dir, TEMP_RUN_MARKER);
+      if (!lstatSync(dir).isDirectory() || lstatSync(dir).mtimeMs >= cutoff) continue;
+      const markerStat = lstatSync(marker);
+      if (!markerStat.isFile() || markerStat.mtimeMs >= cutoff) continue;
+      if (readFileSync(marker, "utf8") !== `${hostname()}\n${entry.name}\n`) continue;
+      if (processIsGone(Number(match[1]))) removeTempRun(dir);
+    } catch (err) {
+      if (err.code !== "ENOENT") process.stderr.write(`lint temp cleanup failed: ${err.message}\n`);
+    }
+  }
+}
+
 function runGit(repo, args, maxBuffer = GIT_DIFF_MAX_BUFFER) {
   return spawnSync("git", args, { cwd: repo, encoding: "utf8", maxBuffer, windowsHide: true });
 }
@@ -1651,9 +1698,12 @@ export function applyComparisonOutcome(report, {
 
 export async function runRegression(options) {
   const repo = resolve(options.repo || DEFAULT_REPO);
-  const owned = options.workDir || join(tmpdir(), `postora-lint-i18n-${process.pid}-${Date.now()}`);
-  mkdirSync(owned, { recursive: true });
+  const startedAt = Date.now();
+  const runName = `postora-lint-i18n-${process.pid}-${startedAt}`;
+  const owned = options.workDir || join(tmpdir(), runName);
   assertSafeTemp(owned);
+  if (!options.workDir) sweepStaleTempRuns(tmpdir(), startedAt - STALE_TEMP_AGE_MS);
+  mkdirSync(owned, { recursive: Boolean(options.workDir) });
   let reportPath = options.report
     ? resolve(options.report)
     : join(tmpdir(), `postora-lint-i18n-report-${process.pid}-${Date.now()}.json`);
@@ -1682,6 +1732,9 @@ export async function runRegression(options) {
     lanes: null,
   };
   try {
+    if (!options.workDir && !options.keepWorkDir) {
+      writeFileSync(join(owned, TEMP_RUN_MARKER), `${hostname()}\n${runName}\n`, { flag: "wx" });
+    }
     const reportRelative = relative(owned, reportPath);
     if (reportRelative === "" || (!reportRelative.startsWith("..") && !isAbsolute(reportRelative))) {
       throw new GateError("usage", "report path must stay outside the temporary work directory");
@@ -1823,8 +1876,7 @@ export async function runRegression(options) {
       process.stderr.write(`report write failed: ${err.message}\n`);
     }
     if (!options.keepWorkDir) {
-      assertSafeTemp(owned);
-      rmSync(owned, { recursive: true, force: true });
+      removeTempRun(owned);
     }
   }
 }
