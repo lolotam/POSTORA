@@ -424,16 +424,16 @@ settings_are_expected() {
 # of PostgreSQL: '' inside a literal is one quote, and a literal that starts
 # with E or e, the escape string, takes a backslash as the escape of the next
 # character; a double-quoted identifier is one token, with "" as one quote
-# inside it. A -- outside every quote ends the line. A $ or a ; outside every
-# quote stops the pass as refused: neither is part of a name, a type or a
-# DEFAULT, and a dollar-quoted string would hide the rest of the line from
-# the pass while PostgreSQL reads it. Prints eight numbers: the depth at the
-# end, 1 when a literal is still open, 1 when that literal is an escape
-# string, the index of the parenthesis that brings the depth back to zero
-# (-1 when the list is still open at the end of the text), the index where
-# the text stops being part of the list (that of the $ or the ; when one is
-# refused), the number of commas, 1 when a double-quoted identifier is still
-# open, and 1 when a $ or a ; is refused.
+# inside it. A -- outside every quote ends the line. A $, a ; or a \ outside
+# every quote stops the pass as refused: none of the three is part of a name,
+# a type or a DEFAULT, and a dollar-quoted string would hide the rest of the
+# line from the pass while PostgreSQL reads it. Prints eight numbers: the
+# depth at the end, 1 when a literal is still open, 1 when that literal is an
+# escape string, the index of the parenthesis that brings the depth back to
+# zero (-1 when the list is still open at the end of the text), the index
+# where the text stops being part of the list (that of the $, the ; or
+# the \ when one is refused), the number of commas, 1 when a double-quoted
+# identifier is still open, and 1 when a $, a ; or a \ is refused.
 scan_argument_list() {
     local depth="$1" in_quote="$2" quote_escape="$3" text="$4"
     local i ch commas=0 closed_at=-1 in_dquote=0 bad=0
@@ -490,7 +490,7 @@ scan_argument_list() {
                 fi
                 ;;
             ",") if (( depth == 1 )); then commas=$((commas + 1)); fi ;;
-            '$'|';')
+            '$'|';'|'\')
                 bad=1
                 break
                 ;;
@@ -515,7 +515,7 @@ scan_argument_list() {
 # DEFAULT 'a)' closes no parenthesis and a DEFAULT 'x, y' adds no argument,
 # and a double-quoted identifier is skipped the same way.
 # Prints nothing and returns 1 when the header holds no readable name and
-# argument list, when its parentheses never close, when a $ or a ; stands
+# argument list, when its parentheses never close, when a $, a ; or a \ stands
 # outside quotes, or when a literal or a quoted identifier is still open
 # where the text ends.
 header_signature() {
@@ -621,7 +621,7 @@ SCAN_NOTIFY_LINE=0
 # case and with the characters of a type already checked.
 returns_type_is_plain() {
     local rest="$1" i ch word="" depth=0 in_dquote=0
-    local re_keyword='^(as|set|language|security|external|volatile|stable|immutable|strict|called|leakproof|not|parallel|cost|rows|support|transform|window|begin|return|select|drop|alter|create|grant|revoke|do)$'
+    local re_keyword='^(as|set|reset|returns|language|security|external|volatile|stable|immutable|strict|called|leakproof|not|parallel|cost|rows|support|transform|window|begin|return|select|drop|alter|create|grant|revoke|do)$'
     # The pass runs one step past the end of the text, where the last word
     # ends.
     for ((i = 0; i <= ${#rest}; i++)); do
@@ -746,6 +746,19 @@ scan_function_file() {
             after_close="${line#*"$body_tag"}"
             state="closing"
         else
+            # A line may end with one carriage return before its newline, and
+            # that one is taken off before the line is read. Any other one is
+            # refused: PostgreSQL ends the line at it, so it would end a --
+            # comment and start a statement that the scanner reads as part of
+            # the comment. The text is set again after it: a line of a header
+            # is scanned by its text and not by its trim.
+            line="${line%$'\r'}"
+            if [[ "$line" == *$'\r'* ]]; then
+                SCAN_ERROR="a bare carriage return stands outside the body of a function"
+                SCAN_STATE="$state"
+                return 1
+            fi
+            text="$line"
             trimmed="${line#"${line%%[![:space:]]*}"}"
             trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
             if [[ -z "$trimmed" ]]; then
@@ -833,6 +846,7 @@ scan_function_file() {
                     if (( bad != 0 )); then
                         case "${text:cut:1}" in
                             '$') SCAN_ERROR="a dollar sign stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
+                            '\') SCAN_ERROR="a backslash stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                             *) SCAN_ERROR="a semicolon stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
                         esac
                         SCAN_STATE="$state"
