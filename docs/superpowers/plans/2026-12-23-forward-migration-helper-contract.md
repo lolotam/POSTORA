@@ -111,7 +111,7 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 | `preconditions` | `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records. `migration.sql` also hashes to `MIGRATION_SHA256` and `manifest.txt` to `MANIFEST_SHA256`. The migration passes the class check against the manifest in the set. `functions-before.sql` holds exactly the `change` statements. The current catalog equals `catalog-before.txt`. In production mode `catalog-after.expected` exists, is readable, holds one non-empty row per `FUNCTION` line and shows the state after. In rehearsal mode it is not needed |
 | `apply`, `reconcile` | As for #731 |
 
-**`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode. Before operational calls, `verify` checks that `SET_DIR/manifest.txt` is readable, hashes to `MANIFEST_SHA256`, and passes the manifest rules (refusing with exit `2` when it does not).
+**`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode. Before operational calls, `verify` checks that `SET_DIR/manifest.txt` is readable, hashes to `MANIFEST_SHA256`, and passes the manifest rules (refusing with exit `2` when it does not). When `SET_DIR` is not a directory, no manifest is read or trusted, the set-dependent checks fail with no shell error, and the production-only checks still run (preserving #770).
 
 | Check | Expected |
 | --- | --- |
