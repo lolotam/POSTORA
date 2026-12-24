@@ -71,7 +71,7 @@ Outside line comments (`--`) and dollar-quoted function bodies (`AS $<tag>$ ... 
 
 The number of arguments of a header is the number of top-level commas inside its parentheses, plus one, and zero for `()`. It is counted the same way for the header and for the identity of the manifest. A header that opens a parenthesis and does not close it on the same line continues on the next lines until the depth returns to zero, and those lines are not statements.
 
-Single-quoted literals and double-quoted identifiers inside a header (such as a quoted `DEFAULT`) are tracked while counting parentheses and commas; each quoted token must close on the same line, `$` and `;` outside quotes in a header are refused, and an unclosed quote, header or body is refused.
+Single-quoted literals and double-quoted identifiers inside a header (such as a quoted `DEFAULT`) are tracked while counting parentheses and commas; each quoted token must close on the same line, `$`, `;` and `\` outside quotes in a header are refused, bare carriage returns (`\r` outside CRLF line endings) outside function bodies are refused, and an unclosed quote, header or body is refused.
 
 These rules of 24 December 2026 replace a comparison by text. The 286 tests of the first revision passed, and the first real manifest was refused for its brackets and the first real migration for a header on several lines with argument names. [Suite T](../../runbooks/forward-migration-release.md#what-the-rehearsal-proves-and-what-it-does-not) now reads the real files of the repository.
 
