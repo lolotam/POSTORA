@@ -1,0 +1,21 @@
+# Release manifest of the migration 20261224135000_post_quota_advisory_consistency_759.sql (#759).
+# Read by scripts/deploy/forward-migration-release.sh from a fetched commit. Never run as shell.
+# Contract: docs/superpowers/plans/2026-12-23-forward-migration-helper-contract.md
+# A FUNCTION line holds: identity, change or keep, hash before, hash after, ACL, volatility.
+# Each hash is md5(pg_get_functiondef(oid)), captured on exact production supabase/postgres:17.6.1.138 after #760.
+# The nine functions cover the eight of the #760 baseline plus public.admin_post_quota_usage(uuid[]).
+MIGRATION=supabase/migrations/20261224135000_post_quota_advisory_consistency_759.sql
+MIGRATION_SHA256=3ae7d57abeb57e4fb66e8280a896e45a2103f1be56e606f2f0bcadeaaff7b09c
+OWNER=supabase_admin
+SEARCH_PATH=public, pg_temp
+SECURITY_DEFINER=1
+STATEMENTS=CREATE OR REPLACE FUNCTION
+FUNCTION=public.admin_post_quota_usage(uuid[])|change|36d8ca21a5ed08aa865c506e33cda3e5|1f5ce0af28a6ac499e98bac2541cf3b5|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin,authenticated=X/supabase_admin|s
+FUNCTION=public.claim_post_processing(uuid,timestamp with time zone,boolean,timestamp with time zone)|keep|1fd334510535aae14cef3c2da488dc12|1fd334510535aae14cef3c2da488dc12|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|v
+FUNCTION=public.post_admit_retry_targets(uuid,uuid,uuid[])|keep|3c458ae2d0e5d6b845300bbbb8a185d6|3c458ae2d0e5d6b845300bbbb8a185d6|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|v
+FUNCTION=public.post_quota_check_self(timestamp with time zone,uuid)|keep|02f08c3de365cb0d42bacd9ace30d23c|02f08c3de365cb0d42bacd9ace30d23c|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin,authenticated=X/supabase_admin|s
+FUNCTION=public.post_quota_check_service(uuid,timestamp with time zone,uuid)|change|fd5c0fccbd685cbde1e7021837be9f9f|f1da3f497c29ff6e4fcc1cdcab8b0ebe|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|s
+FUNCTION=public.post_quota_status(timestamp with time zone,uuid)|keep|4a4f7147ff2d5f0157a39c57565e6461|4a4f7147ff2d5f0157a39c57565e6461|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin,authenticated=X/supabase_admin|s
+FUNCTION=public.post_quota_usage(uuid,date,text,uuid)|keep|ab80865a3772262edd5692773cb07679|ab80865a3772262edd5692773cb07679|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|v
+FUNCTION=public.post_tiktok_daily_usage(uuid,uuid,date,uuid)|keep|826ae6cbcef301ea6e733b57645eb4ee|826ae6cbcef301ea6e733b57645eb4ee|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|v
+FUNCTION=public.posts_admit_reservations()|keep|bbe66ffe811755727935266815f6ff1e|bbe66ffe811755727935266815f6ff1e|supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin|v

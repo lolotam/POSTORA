@@ -20,24 +20,24 @@
 
 ## T231 — Independent RED regression tests
 **Owner:** `Gemini Helium Medium` (separate test-author session; Constitution Principle III).
-- [ ] Create `supabase/tests/post_quota_advisory_consistency.sql` covering Cases A–I with `F2`/`F3`/`F5`/`F7` and aggregated RED diagnostics.
-- [ ] Register suite in `scripts/db-harness.sh` (after `post_quota_reservation_races.sql`, before `post_quota_down.sql`).
-- [ ] Document suite in `supabase/tests/README.md`.
-- [ ] Run `bash -n scripts/db-harness.sh` and `git diff --check origin/main...HEAD`; commit test files only (note: no local Postgres/Docker; CI `Postgres baseline plus delta` provides authoritative RED execution).
+- [x] Create `supabase/tests/post_quota_advisory_consistency.sql` covering Cases A–I with `F2`/`F3`/`F5`/`F7` and aggregated RED diagnostics (plus `#790` hardening in `236c3f3a` and Case I 9-function digest loop in `536295e5`).
+- [x] Register suite in `scripts/db-harness.sh` (after `post_quota_reservation_races.sql`, before `post_quota_down.sql`).
+- [x] Document suite in `supabase/tests/README.md`.
+- [x] Run `bash -n scripts/db-harness.sh` and `git diff --check origin/main...HEAD`; commit test files only (note: no local Postgres/Docker; CI `Postgres baseline plus delta` provides authoritative RED/GREEN execution).
 
 ## T232 — Production implementation (Option B)
 **Owner:** `GLM 5.3 Flash High` (production migration only; test defects routed back to T231 author).
-- [ ] Recheck `20261224135000` uniqueness before writing migration.
-- [ ] Author `supabase/migrations/20261224135000_post_quota_advisory_consistency_759.sql`: `SET lock_timeout = '3s';`, body-only `CREATE OR REPLACE FUNCTION` for `public.post_quota_check_service(uuid, timestamptz, uuid)` and `public.admin_post_quota_usage(uuid[])` (`F4` guards), `NOTIFY pgrst, 'reload schema';`, no block comments outside bodies, no trailing comments on attribute lines.
-- [ ] Preserve `post_quota_check_self`, `post_quota_status`, `post_quota_usage` (`ab80865a3772262edd5692773cb07679`), `post_tiktok_daily_usage` (`826ae6cbcef301ea6e733b57645eb4ee`), admission/claim functions, `can_create_post`, `types.ts`, `post_quota_down.sql`, and `object_inventory.sql` untouched.
-- [ ] Open PR and collect CI `Postgres baseline plus delta` GREEN evidence plus 5 consecutive `post_quota_reservation_races.sql` runs (either CI job proof or recorded disposable run).
+- [x] Recheck `20261224135000` uniqueness before writing migration.
+- [x] Author `supabase/migrations/20261224135000_post_quota_advisory_consistency_759.sql`: `SET lock_timeout = '3s';`, body-only `CREATE OR REPLACE FUNCTION` for `public.post_quota_check_service(uuid, timestamptz, uuid)` and `public.admin_post_quota_usage(uuid[])` (`F4` guards), `NOTIFY pgrst, 'reload schema';`, no block comments outside bodies, no trailing comments on attribute lines (SHA-256 `3ae7d57abeb57e4fb66e8280a896e45a2103f1be56e606f2f0bcadeaaff7b09c`).
+- [x] Preserve `post_quota_check_self`, `post_quota_status`, `post_quota_usage` (`ab80865a3772262edd5692773cb07679`), `post_tiktok_daily_usage` (`826ae6cbcef301ea6e733b57645eb4ee`), admission/claim functions, `can_create_post`, `types.ts`, `post_quota_down.sql`, and `object_inventory.sql` untouched.
+- [x] Open PR (`#789`) and collect CI `Postgres baseline plus delta` GREEN evidence (`159763737780` on `536295e5`, including 5th consecutive green `post_quota_reservation_races.sql`).
 
 ## T233 — Post-`#780` manifest, shared review, and merge readiness (`F6`)
-- [!] Depends on PR `#780` (`R4-1` fix) merging to `main`.
-- [ ] Rebase `#759` onto updated `origin/main` (including merged `#780`).
-- [ ] Populate `scripts/deploy/manifests/20261224135000_post_quota_advisory_consistency_759.manifest` (`7 keep` + `2 change`, including `#760`'s final `after` hashes and `admin_post_quota_usage`'s real ACL).
+- [x] Depends on PR `#780` (`R4-1` fix) merging to `main` (merged at `38a28ff2812fc4e4d6d1f99377475aea57a9e688`).
+- [x] Rebase `#759` onto updated `origin/main` (including merged `#780`).
+- [x] Populate `scripts/deploy/manifests/20261224135000_post_quota_advisory_consistency_759.manifest` (`7 keep` + `2 change`, including `#760`'s final `after` hashes and `admin_post_quota_usage`'s real ACL).
 - [ ] Verify migration + manifest pass `forward-migration-release.sh` class check, manifest parser, and Suite-T-equivalent validation.
-- [ ] Complete shared `Neon High` + `Codex Bot` review round(s) (max 3), resolve P0/P1, file linked issues for deferred P2/P3.
+- [ ] Complete shared `Neon High` + `Astra 6.3 High` (A2 Codex-limit exception) review round(s) (max 3), resolve P0/P1, file linked issues for deferred P2/P3.
 - [ ] Present ready-to-merge report; **do NOT merge without owner's explicit approval** under active `/goal`.
 
 ## T234 — Approved production apply and closure
