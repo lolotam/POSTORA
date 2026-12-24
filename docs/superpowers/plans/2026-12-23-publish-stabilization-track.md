@@ -1,6 +1,6 @@
 # Implementation plan — publish stabilization track
 
-23 December 2026 · tiers per scenario: Heavy for US1 (its release helper included), US2, US4, US5 and US6; Medium for US3 and US7; Light for the track documents · [specification](../../specs/2026-12-23-publish-stabilization-track.md) · [tasks](2026-12-23-publish-stabilization-track-tasks.md) · branch `docs/publish-stabilization-track` from `341ff20c`
+23 December 2026 · tiers per scenario: Heavy for US1 (its release helper included), US2, US4, US5 and US6, and for US3 since its re-plan of 23 December 2026; Medium for US7; Light for the track documents · [specification](../../specs/2026-12-23-publish-stabilization-track.md) · [tasks](2026-12-23-publish-stabilization-track-tasks.md) · branch `docs/publish-stabilization-track` from `341ff20c`
 
 The Spec Kit scripts and templates under `.specify/` are absent, so this plan uses the repository's docs layout. Scenario numbers (US1 to US9) refer to the specification.
 
@@ -8,7 +8,7 @@ The Spec Kit scripts and templates under `.specify/` are absent, so this plan us
 
 ## Technical context
 
-- **Change types:** one migration already merged and waiting to be applied (US1), with a release helper and its test; one new function-body migration with SQL tests (US2); Edge Function code with Deno tests (US3); two data-only migrations (US4, US6), one of them with a privilege revoke; one production data write (US5); one CI script change that is already written (US7); per-ticket changes (US9).
+- **Change types:** one migration already merged and waiting to be applied (US1), with a release helper and its test; one new function-body migration with SQL tests (US2); a second function-body migration with SQL tests, a transport proof in CI and a helper for forward migrations, then Edge Function code with Deno tests (US3, re-planned on 23 December 2026); two data-only migrations (US4, US6), one of them with a privilege revoke; one production data write (US5); one CI script change that is already written (US7); per-ticket changes (US9).
 - **This branch adds no application code.** It holds the track documents, the pointer in the [5 December queue](../../plans/2026-12-05-remaining-tasks-queue.md), `scripts/deploy/post-quota-pr1-1-release.sh` and `scripts/deploy/post-quota-pr1-1-release.test.mjs`. No automation runs the helper. It is an operator tool and runs only in an approved window.
 - **Production has no migration ledger.** An applied state is proven per object against the catalog. A newer migration is never applied before an older unapplied one.
 - **Environment limits:** this workspace has Node and no PostgreSQL, Docker or Deno. CI is the authority for SQL and Deno suites. The helper is proven against real PostgreSQL only in the rehearsal and in the approved window.
@@ -31,8 +31,8 @@ The Spec Kit scripts and templates under `.specify/` are absent, so this plan us
 | # | Question | Decision | Alternative rejected, and why |
 | --- | --- | --- | --- |
 | D1 | What runs first | US1. It needs no application code and unblocks every later step: PR 3a cannot be applied before PR 1.1 is, and the #759 migration applies after it | Starting with #759 or #760. Neither shortens the critical path, which is the owner's approvals |
-| D2 | What runs while a US1 card is pending | The US3 unit. It is Medium, has no migration and touches no production state. One implementation unit is in flight at a time | An idle wait |
-| D3 | US3 or US2 next | US3, then US2. US3 ends with a merge. US2 is Heavy and its migration can be applied only after US1 | Building both at once. Both must close before PR 3a whatever the order |
+| D2 | What runs while a US1 card is pending | The US3 unit, in its design, its tests and its code, which touch no production state. One implementation unit is in flight at a time. Revised on 23 December 2026: US3 was planned as Medium without a migration. Its first review round found that the `40001` refusal never reaches an Edge function through PostgREST 12.2.11, so it is Heavy with a forward migration and two owner cards of its own | An idle wait. Planning US3 as Edge code only, which [its re-plan](2026-12-23-post-quota-lock-refusal-sqlstate-760.md) withdrew |
+| D3 | US3 or US2 next | US3, then US2. Since 23 December 2026 the migration of US3 applies after the #731 apply and before the migration of US2. US2 is Heavy and its migration can be applied only after US1 | Building both at once. Both must close before PR 3a whatever the order |
 | D4 | Order of helper, pre-flight, cards, backup, rehearsal and apply | Helper delivered, pre-flight, card A for the preparation, backup with a receipt, rehearsal on an isolated restore, the result recorded, card B for the production migration, apply. Nothing is written on the production host before card A. Nothing is applied to production before card B, which carries the rehearsal result | One card asked for before the rehearsal, which cannot carry the rehearsal result it is required to carry. Snapshot before the card, the order of the YouTube Stage 4 runbook, which writes to the host before approval and the card gains nothing from it |
 | D5 | Rollback artifact for US1 | `functions-before.sql`: the five current definitions, each terminated with `;`, next to the catalog rows before the apply. It is relied on only after the rehearsal replayed it and reproduced the baseline. A rollback follows the PR 1.1 procedure and its own approval | Definitions concatenated without terminators, which cannot be replayed. The PR 1 schema migration, which holds the definitions as the repository had them |
 | D6 | How US1 is applied | Through the helper, never by typed commands. One complete copy of the migration is written from commit `add2b18b`, its file hash is verified, and that file is applied as `supabase_admin` with `psql -X --single-transaction -v ON_ERROR_STOP=1`. The catalog is reconciled afterwards whatever the exit code was | Hashing one stream and executing another. Reading the outcome from the exit code alone, which a truncated input or a lost commit acknowledgement makes unreliable |
@@ -57,7 +57,7 @@ The unit has two parts.
 
 ### US3 — retryable lock refusal (#760)
 
-A Medium unit. Its specification is the acceptance of the issue turned into scenarios. The independent test author writes the failing Deno tests first. The implementer changes production code only.
+Planned as a Medium unit of Edge code, and re-planned as Heavy on 23 December 2026: the `40001` refusal of the #731 migration never reaches an Edge function, because PostgREST 12.2.11 retries it. [The current plan](2026-12-23-post-quota-lock-refusal-sqlstate-760.md) adds a forward migration that answers with `PT409`, a transport proof in CI and one helper for forward migrations, before the Edge code. The Edge half is unchanged in substance: the independent test author writes the failing Deno tests first, and the implementer changes production code only.
 
 | Entry point | Today | After |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ A migration that does not need to precede its code follows the same rule on the 
 
 ## Migration version coordination
 
-New migrations in this track: US2, US4, US6, and later 4.6, 4.7 where a forward migration is needed, 4.8, 4.9, 4.10 and 4.11. Reserve each as a 14-digit UTC timestamp at minute `50`, newer than every migration on the current base and than any migration it depends on. Before each merge: fetch, compare prefixes on `origin/main`, open pull requests and active branches, and renumber only a file that is unmerged, unapplied and owned by this track.
+New migrations in this track: US3 (added on 23 December 2026), US2, US4, US6, and later 4.6, 4.7 where a forward migration is needed, 4.8, 4.9, 4.10 and 4.11. Reserve each as a 14-digit UTC timestamp at minute `50`, newer than every migration on the current base and than any migration it depends on. Before each merge: fetch, compare prefixes on `origin/main`, open pull requests and active branches, and renumber only a file that is unmerged, unapplied and owned by this track.
 
 ## Verification quickstart
 
@@ -136,19 +136,20 @@ New migrations in this track: US2, US4, US6, and later 4.6, 4.7 where a forward 
 | Track documents | Link check over the changed files, `git diff --check origin/main...HEAD` | Green on the final SHA | None |
 | US1 helper | `node --test scripts/deploy/post-quota-pr1-1-release.test.mjs`, `bash -n scripts/deploy/post-quota-pr1-1-release.sh` | Green on the final SHA | `preflight` is read-only and runs first. The rest runs in the rehearsal and the approved window |
 | US1 migration | File SHA-256 against `origin/main` | `Postgres baseline plus delta` on `main`, which carries the same file | Runbook pre-flight, rehearsal, apply, verify and watch |
-| US3 | `npm run typecheck`, scoped ESLint | Deno service and publishing suites | SHA-256 of each changed Edge file |
+| US3 | `npm run typecheck`, scoped ESLint, `node --test` of the forward-migration helper | `Postgres baseline plus delta`, the transport proof workflow, Deno service and publishing suites | The migration through its helper: pre-flight, rehearsal, apply, verify and watch. Then SHA-256 of each changed Edge file |
 | US2, US4, US6 | `git diff --check` | `Postgres baseline plus delta` | Catalog and settings comparison after each apply |
 | US7 | `node --test scripts/ci/lint-i18n-regression.test.mjs` | All jobs on the final SHA | Lint/i18n job on the next `main` run |
 
 ## Rollout and rollback
 
-The quota plan owns the procedures: [§7 rollout](2026-12-04-post-quota-by-publish-date.md#7-rollout), [§8 rollback](2026-12-04-post-quota-by-publish-date.md#8-rollback) and the [PR 1.1 function restoration](2026-12-19-post-quota-races-731.md#rollout-and-rollback). This track adds five rules.
+The quota plan owns the procedures: [§7 rollout](2026-12-04-post-quota-by-publish-date.md#7-rollout), [§8 rollback](2026-12-04-post-quota-by-publish-date.md#8-rollback) and the [PR 1.1 function restoration](2026-12-19-post-quota-races-731.md#rollout-and-rollback). This track adds six rules.
 
 1. A rule is always disabled before the code that depends on it is reverted.
 2. Rolling back PR 3a disables the TikTok cap in the same transaction. PR 3b restarts after a new live verification.
 3. Every apply in this track has a fresh snapshot with a recorded receipt and a rehearsal on an isolated restore.
 4. A rollback of a function-body migration restores the definitions saved before the apply, after the rehearsal replayed them. It never replays an older migration from the repository.
 5. A migration file reaches production only from a commit that passed the review rounds and CI on its exact SHA. The card names that commit and the file's SHA-256. After an apply the file is never edited: a finding that changes it is a new migration.
+6. A refusal that a caller must see is raised with a code PostgREST does not retry, and is tested through the deployed version of PostgREST. US3 is the first case.
 
 ## Delegation and staffing
 
