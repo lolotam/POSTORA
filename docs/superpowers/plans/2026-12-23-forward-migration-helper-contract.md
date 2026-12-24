@@ -27,7 +27,7 @@ One migration that replaces the bodies of functions that already exist, and does
 
 ## The manifest
 
-A plain text file with one `KEY=VALUE` on each line. A line that starts with `#` is a comment. A value holds letters, digits and these characters only: `_ - . / ( ) , : = |` and the space. The helper reads it line by line. It never runs it as shell and never evaluates a value.
+A plain text file with one `KEY=VALUE` on each line. A line that starts with `#` is a comment. A value holds letters, digits and these characters only: `_ - . / ( ) , : = | [ ]` and the space. The brackets are there for an argument type that is an array. The helper reads it line by line. It never runs it as shell and never evaluates a value.
 
 | Key | How often | Value |
 | --- | --- | --- |
@@ -63,9 +63,17 @@ A file that is compared with a catalog must show the state after before it is tr
 
 The migration is read from `RELEASE_COMMIT`, never from a working tree, and its SHA-256 must equal `MIGRATION_SHA256`. Then its text must hold, outside comments and outside the bodies of the functions:
 
-- exactly as many `CREATE OR REPLACE FUNCTION` statements as there are `change` lines, and each one creates the identity of a `change` line;
+- exactly as many `CREATE OR REPLACE FUNCTION` statements as there are `change` lines, and each one creates the function of one `change` line. A header is matched to a `change` line by the name of the function and by the number of its arguments, never by the text of the arguments: the migration may write a header on several lines and may name its arguments, and the types are pinned by the hash after the apply;
 - no statement of another kind: nothing that begins with `CREATE` without `OR REPLACE`, `ALTER`, `DROP`, `GRANT`, `REVOKE`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `CREATE INDEX`, `CREATE TRIGGER`, `CREATE TYPE`, `CREATE EXTENSION` or `DO`;
 - one `SET lock_timeout`, and one `NOTIFY pgrst, 'reload schema'` at the end.
+
+Outside line comments (`--`) and dollar-quoted function bodies (`AS $<tag>$ ... <tag>;` or `<tag>` followed by `;`), only those allowed statement forms and PostgreSQL function attribute lines are accepted. Block comments (`/*`), trailing statements on the same line (including after closing a body tag, `SET lock_timeout`, or `NOTIFY`), `DO$` without whitespace, and unclosed headers or bodies at the end of the file are refused.
+
+The number of arguments of a header is the number of top-level commas inside its parentheses, plus one, and zero for `()`. It is counted the same way for the header and for the identity of the manifest. A header that opens a parenthesis and does not close it on the same line continues on the next lines until the depth returns to zero, and those lines are not statements.
+
+Single-quoted literals and double-quoted identifiers inside a header (such as a quoted `DEFAULT`) are tracked while counting parentheses and commas; each quoted token must close on the same line, multi-line single-quoted literal continuations (a header line ending with `'` before trailing whitespace or a `--` comment, followed by a continuation line starting with `'`, even across blank or comment lines) are refused, `$`, `;`, `\` and standalone `:` (outside `::` casts and `:=` defaults) outside quotes in a header are refused, ambiguous escape-string prefixes (`:`, `.`, `"`, control, or non-ASCII characters immediately before `E'`/`e'`) in a header are refused, bare carriage returns (`\r` outside CRLF line endings) outside function bodies (including after a closing body tag) are refused, and an unclosed quote, header or body is refused.
+
+These rules of 24 December 2026 replace a comparison by text. The 286 tests of the first revision passed, and the first real manifest was refused for its brackets and the first real migration for a header on several lines with argument names. [Suite T](../../runbooks/forward-migration-release.md#what-the-rehearsal-proves-and-what-it-does-not) now reads the real files of the repository.
 
 A migration that fails the class check is refused before any write call, in every mode.
 
@@ -89,10 +97,10 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 
 | Check | Expected |
 | --- | --- |
-| `manifest`, `file`, `statements`, `disk` | As in `preflight` |
+| `manifest`, `file`, `statements`, `disk` | As in `preflight`. A failure in `file`, `statements` or `disk` stops `backup` before creating `fwd-*` or running `pg_dump` |
 | `migration copy` | `migration.sql` is written from the commit and hashes to `MIGRATION_SHA256`. `manifest.txt` is written from the commit and hashes to `MANIFEST_SHA256`. A mismatch removes the file and fails |
 | `dump`, `listing` | As for #731 |
-| `definitions` | `functions-before.sql` holds exactly as many statements as there are `change` lines. Each starts with `CREATE OR REPLACE FUNCTION` of one `change` identity, and each ends with `;` |
+| `definitions` | `functions-before.sql` holds exactly as many statements as there are `change` lines. Each starts with `CREATE OR REPLACE FUNCTION public.` for one `change` line, matched by the name and by the number of arguments as the class check matches them, because PostgreSQL prints a definition with the names of its arguments. Each opens a dollar-quoted body (`AS $<tag>$`) and closes with the matching `<tag>` followed by `;` (on the same line or the next non-blank line), with no leading SQL, non-`public.` functions, or trailing tokens |
 | `catalog` | The rows are stored as `catalog-before.txt` and show the state before |
 | `receipt` | The path, the byte size and the SHA-256 of every file, `manifest.txt` included |
 
@@ -100,10 +108,10 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 
 | Check | Expected |
 | --- | --- |
-| `preconditions` | `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records. `migration.sql` also hashes to `MIGRATION_SHA256` and `manifest.txt` to `MANIFEST_SHA256`. The migration passes the class check against the manifest in the set. `functions-before.sql` holds exactly the `change` statements. The current catalog equals `catalog-before.txt`. In production mode `catalog-after.expected` exists, is readable, holds one non-empty row per `FUNCTION` line and shows the state after. In rehearsal mode it is not needed |
+| `preconditions` | `SET_DIR` holds a receipt, and every file the receipt lists has the byte size and the SHA-256 it records. `migration.sql` also hashes to `MIGRATION_SHA256` and `manifest.txt` to `MANIFEST_SHA256`. The migration passes the class check against the manifest in the set. `functions-before.sql` holds exactly the `change` statements. `catalog-before.txt` shows the state before that the manifest records, and the current catalog equals `catalog-before.txt`. The rollout and daily-cap settings equal the expected values (`creation_date`, guard off, cap off). In production mode `catalog-after.expected` exists, is readable, holds one non-empty row per `FUNCTION` line and shows the state after. In rehearsal mode it is not needed |
 | `apply`, `reconcile` | As for #731 |
 
-**`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode.
+**`verify`** — read-only, plus the one rolled-back claim call. Production and rehearsal mode. Before operational calls, `verify` checks that `SET_DIR/manifest.txt` is readable, hashes to `MANIFEST_SHA256`, and passes the manifest rules (refusing with exit `2` when it does not). When `SET_DIR` is not a directory, no manifest is read or trusted, the set-dependent checks fail with no shell error, and the production-only checks still run (preserving #770).
 
 | Check | Expected |
 | --- | --- |
@@ -112,9 +120,9 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 | `definitions` | The rows are saved as `catalog-after.txt`, on a mismatch too, by a write whose failure fails the check and stops no later check. They show the state after. In production mode they also equal `catalog-after.expected`, which must be readable and must show the state after itself |
 | `settings`, `functions gateway`, `rest gateway`, `rpc routing`, `schema cache`, `claim call`, `refusal log` | As for #731 |
 
-**`watch <minutes>`** — read-only, production mode only. The checks of #731, with one addition: `lock errors` also fails when the window holds a line with `PT409` and a `POST_QUOTA_` token together. In the mode of this release no quota conflict can occur, so there must be none. A `PT409` of another family is not counted.
+**`watch <minutes>`** — read-only, production mode only. The checks of #731, with two additions: `lock errors` also fails when the window holds whole-token `POST_QUOTA_LOCK_UNAVAILABLE` or `POST_QUOTA_MODE_CHANGED` (R11), in addition to `55P03`, `40001`, and a line with whole-token `PT409` and a `POST_QUOTA_` token together. In the mode of this release no quota conflict can occur, so there must be none. A `PT409` of another family is not counted.
 
-**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `guard` and `replay` as for #731. `restored` requires the state before and unchanged settings.
+**`rollback-rehearsal`** — replays the rollback artifact. Production and rehearsal mode. `preconditions` also checks that `SET_DIR/manifest.txt` hashes to `MANIFEST_SHA256`, `migration.sql` hashes to `MIGRATION_SHA256`, `functions-before.sql` passes the `definitions` check, and the rollout and daily-cap settings equal the expected values (`creation_date`, guard off, cap off) before any write. `guard` and `replay` as for #731. `restored` requires the state before and unchanged settings.
 
 ## Included from its first revision
 
@@ -127,5 +135,5 @@ The two findings that the second review round of #774 left open are fixed here f
 
 ## Tests and runbook
 
-- `scripts/deploy/forward-migration-release.test.mjs`, with fake commands in the shape of the invocations, written by the independent test author and run with `node --test`.
+- `scripts/deploy/forward-migration-release.test.mjs`, with fake commands in the shape of the invocations, written by the independent test author and run with `node --test`. Its last suite, `T. Real shapes`, reads the manifest, the migration and a rollback artifact in the shape PostgreSQL writes, and the tests of that suite were red before the rules above were written.
 - `docs/runbooks/forward-migration-release.md`, written with the helper: the order of a release, the content of the two owner cards, the rehearsal and the recovery, and the cards that the first manifest gives.

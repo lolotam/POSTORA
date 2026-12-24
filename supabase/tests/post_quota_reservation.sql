@@ -2687,7 +2687,7 @@ RESET ROLE;
 --     source, whose old row must never exempt the destination's addition
 --     (r4990159855);
 --   * a quota row that cannot be locked: three misses refuse BOTH functions
---     with the typed 40001 and leave nothing behind, and the proof is reset
+--     with the typed PT409 (PostgREST 12.2.11 retries 40001) and leave nothing behind, and the proof is reset
 --     for every user of a multi-owner statement (GR2-001).
 -- ---------------------------------------------------------------------------
 DO $pr11$
@@ -2999,7 +2999,8 @@ BEGIN
   -- check, and BOTH functions admitted on an unlocked read (reproduced: a
   -- post insert and a retry both accepted with zero quota rows in the
   -- database). The fix captures the PERFORM's result in v_locked, a flag
-  -- reset for every user and every loop, and refuses with the typed 40001.
+  -- reset for every user and every loop, and refuses with the typed PT409
+  -- (PostgREST 12.2.11 retries 40001).
   --
   -- The miss is simulated WITHOUT concurrency, deterministically: a fixture
   -- trigger of THIS transaction cancels the quota-row INSERT of one absent
@@ -3037,11 +3038,11 @@ BEGIN
     VALUES (p_nl_admit, u_nl, ARRAY['facebook'], 'pending', now());
     RAISE EXCEPTION 'R43 an un-lockable quota row admitted a post';
   EXCEPTION
-    WHEN serialization_failure THEN
+    WHEN SQLSTATE 'PT409' THEN
       GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
                               v_message  = MESSAGE_TEXT;
-      ASSERT v_sqlstate = '40001',
-        'R44 the admission refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT v_sqlstate = 'PT409',
+        'R44 the admission refusal carries SQLSTATE PT409, and not ' || v_sqlstate;
       ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
         'R45 the admission refusal names the unavailable lock: ' || v_message;
   END;
@@ -3063,11 +3064,11 @@ BEGIN
     v_result := public.post_admit_retry_targets(p_nl_retry, u_nl, ARRAY[acct_nl]);
     RAISE EXCEPTION 'R47 an un-lockable quota row admitted a retry: %', v_result;
   EXCEPTION
-    WHEN serialization_failure THEN
+    WHEN SQLSTATE 'PT409' THEN
       GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
                               v_message  = MESSAGE_TEXT;
-      ASSERT v_sqlstate = '40001',
-        'R48 the retry refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT v_sqlstate = 'PT409',
+        'R48 the retry refusal carries SQLSTATE PT409, and not ' || v_sqlstate;
       ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
         'R49 the retry refusal names the unavailable lock: ' || v_message;
   END;
@@ -3091,11 +3092,11 @@ BEGIN
                u_nl)) AS x(id, owner);
     RAISE EXCEPTION 'R51 an un-lockable second owner admitted a multi-owner insert';
   EXCEPTION
-    WHEN serialization_failure THEN
+    WHEN SQLSTATE 'PT409' THEN
       GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE,
                               v_message  = MESSAGE_TEXT;
-      ASSERT v_sqlstate = '40001',
-        'R52 the multi-owner refusal carries SQLSTATE 40001, and not ' || v_sqlstate;
+      ASSERT v_sqlstate = 'PT409',
+        'R52 the multi-owner refusal carries SQLSTATE PT409, and not ' || v_sqlstate;
       ASSERT starts_with(v_message, 'POST_QUOTA_LOCK_UNAVAILABLE'),
         'R53 the multi-owner refusal names the unavailable lock: ' || v_message;
   END;

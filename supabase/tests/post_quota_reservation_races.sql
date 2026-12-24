@@ -52,16 +52,18 @@
 --   PR 1.1 REVIEW ROUND 3 ADDED THREE CASES of its own:
 --     M   the rollout mode switches reservation -> creation_date while an
 --         admission waits for the quota row. The waiter is refused with the
---         retryable 40001 POST_QUOTA_MODE_CHANGED (a silent skip would admit
---         a reserved post unchecked: the legacy trigger of the new mode
---         checks the creation date only), and the day ends with exactly one
---         post. A retried insert under the new mode is admitted by the
+--         retryable PT409 POST_QUOTA_MODE_CHANGED (PostgREST 12.2.11 retries
+--         40001 and never returns it, so refusals use PT409; a silent skip
+--         would admit a reserved post unchecked: the legacy trigger of the new
+--         mode checks the creation date only), and the day ends with exactly
+--         one post. A retried insert under the new mode is admitted by the
 --         legacy path, which is what the refusal hands the caller to.
 --     L   the quota row is held open by a live writer while the waiter's own
 --         lock_timeout is 150 ms. The three bounded attempts answer with the
---         typed 40001 POST_QUOTA_LOCK_UNAVAILABLE, never a raw 55P03, the
---         caller's session setting is unchanged, and nothing is admitted;
---         the release then commits the holder normally.
+--         typed PT409 POST_QUOTA_LOCK_UNAVAILABLE (not 40001, which PostgREST
+--         12.2.11 retries), never a raw 55P03, the caller's session setting is
+--         unchanged, and nothing is admitted; the release then commits the
+--         holder normally.
 --     G   a profile save is blocked for as long as an open admission holds
 --         the quota row (the FOR SHARE that freezes the admission zone),
 --         lands only after the admission's transaction commits, and the
@@ -546,7 +548,7 @@ $$;
 -- The holder of the MODE TRANSITION case: it takes its slot under the
 -- reservation rule, and then switches the rollout to creation_date while the
 -- waiter is blocked on the quota row. The waiter must be refused atomically
--- with the retryable 40001 (r4990159850): returning silently would admit its
+-- with the retryable PT409 (r4990159850; PostgREST 12.2.11 retries 40001): returning silently would admit its
 -- already-written rows unchecked, because the legacy trigger of the new mode
 -- enforces the creation date only.
 CREATE FUNCTION public.post_quota_race_hold_switch_mode(p_label text, p_id uuid, p_user uuid, p_at timestamptz)
@@ -679,7 +681,8 @@ END;
 $$;
 
 -- The SAME retry admission, but the RAW answer of a RAISE: the retry
--- function answers a lock it cannot take with the typed 40001 exception,
+-- function answers a lock it cannot take with the typed PT409 exception
+-- (PostgREST 12.2.11 retries 40001),
 -- which this write records the way try_insert records one, so the case can
 -- assert the sqlstate. The normal path is identical to try_retry above.
 CREATE FUNCTION public.post_quota_race_try_retry_raw(p_label text, p_post uuid, p_user uuid, p_account uuid)
@@ -963,7 +966,7 @@ END; $b5$;
 -- silent RETURN would admit them unchecked, because the legacy trigger of
 -- the new mode enforces the creation date only and this post is reserved
 -- for a future day. The fix refuses the whole statement atomically with the
--- retryable 40001 POST_QUOTA_MODE_CHANGED: the day must end with exactly
+-- retryable PT409 POST_QUOTA_MODE_CHANGED (PostgREST 12.2.11 retries 40001): the day must end with exactly
 -- one post, and a retried insert under the new mode must be admitted by the
 -- legacy path, which is what the refusal hands the caller to.
 -- ---------------------------------------------------------------------------
@@ -1004,7 +1007,7 @@ DO $m$ DECLARE v_count integer; v_used integer; v_holder text; v_waiter text;
 
   ASSERT v_holder = 'committed',
     'M1 the holder commits its slot under the reservation rule: ' || coalesce(v_holder, '<none>');
-  ASSERT v_waiter LIKE 'refused: 40001 %POST_QUOTA_MODE_CHANGED%',
+  ASSERT v_waiter LIKE 'refused: PT409 %POST_QUOTA_MODE_CHANGED%',
     'M2 the waiter is refused with the retryable mode code, and not ' || coalesce(v_waiter, '<none>');
   ASSERT v_count = 1,
     'M3 zero over-admission: the day holds exactly one post after the mode switch, and not ' || v_count;
@@ -1041,8 +1044,8 @@ END; $m_retry$;
 -- trigger, and a waiter whose caller set none waited forever on a holder
 -- that never commits. The fix bounds every attempt of BOTH admission
 -- functions: the caller's own timeout is honoured when it is the shorter
--- one, three attempts answer with the typed 40001
--- POST_QUOTA_LOCK_UNAVAILABLE, the caller's settings are left as they were,
+-- one, three attempts answer with the typed PT409
+-- POST_QUOTA_LOCK_UNAVAILABLE (PostgREST 12.2.11 retries 40001), the caller's settings are left as they were,
 -- nothing is admitted, and the release still commits the holder normally.
 -- The wait-then-acquire path (a holder that commits INSIDE the bounded
 -- wait) is what cases B, B5, M, D, D5 and F already exercise.
@@ -1052,7 +1055,7 @@ END; $m_retry$;
 -- 450 ms that three honoured 150 ms attempts take and far below the three
 -- seconds the attempts would need if the code ignored a shorter caller and
 -- capped each at one second. Ignoring the caller therefore kills the
--- statement with a 57014 long before any 40001 could land, and the case
+-- statement with a 57014 long before any PT409 could land, and the case
 -- fails loudly.
 -- ---------------------------------------------------------------------------
 DELETE FROM public.posts WHERE user_id = 'e1000000-0000-4000-8000-000000000001';
@@ -1077,7 +1080,7 @@ SELECT public.post_quota_race_wait('public.post_quota_race_hold'::regclass);
 -- The waiter's caller set a SHORT lock_timeout of its own: 150 ms, under an
 -- outer statement_timeout of 800 ms (see above). The attempts must honour
 -- it, convert nothing into a silent admission, and answer with the typed
--- 40001.
+-- PT409.
 SELECT extensions.dblink_exec('quota_race_b', 'SET lock_timeout = ''150ms''');
 SELECT extensions.dblink_exec('quota_race_b', 'SET statement_timeout = ''800ms''');
 SELECT extensions.dblink_send_query('quota_race_b',
@@ -1113,7 +1116,7 @@ SELECT * FROM extensions.dblink_get_result('quota_race_b') AS drained(outcome te
 
 -- THE SAME HOLDER, THE RETRY PATH: the retry admission of the failed post
 -- onto a new destination reaches the quota row the holder still holds, and
--- its own three bounded attempts answer with the same typed 40001.
+-- its own three bounded attempts answer with the same typed PT409.
 SELECT extensions.dblink_send_query('quota_race_b',
   'SELECT public.post_quota_race_try_retry_raw(''l-retry'', ''e3000000-0000-4000-8000-00000000000c'', ''e1000000-0000-4000-8000-000000000001'', ''e2000000-0000-4000-8000-000000000002'')');
 SELECT public.post_quota_race_wait_lock(:'quota_race_sess1_app', :'quota_race_sess2_app');
@@ -1167,12 +1170,12 @@ DO $l$ DECLARE v_holder text; v_waiter text; v_retry text; v_timeout text;
 
   ASSERT v_holder = 'committed',
     'L1 the holder still commits when the release comes: ' || coalesce(v_holder, '<none>');
-  ASSERT v_waiter LIKE 'refused: 40001 %POST_QUOTA_LOCK_UNAVAILABLE%'
+  ASSERT v_waiter LIKE 'refused: PT409 %POST_QUOTA_LOCK_UNAVAILABLE%'
      AND v_waiter NOT LIKE '%55P03%' AND v_waiter NOT LIKE '%57014%',
-    'L2 the insert answers with the typed 40001 within the caller''s own limits, never a raw 55P03 or a 57014: ' || coalesce(v_waiter, '<none>');
-  ASSERT v_retry LIKE 'refused: 40001 %POST_QUOTA_LOCK_UNAVAILABLE%'
+    'L2 the insert answers with the typed PT409 within the caller''s own limits, never a raw 55P03 or a 57014: ' || coalesce(v_waiter, '<none>');
+  ASSERT v_retry LIKE 'refused: PT409 %POST_QUOTA_LOCK_UNAVAILABLE%'
      AND v_retry NOT LIKE '%55P03%' AND v_retry NOT LIKE '%57014%',
-    'L3 the retry answers with the same typed 40001, never a raw 55P03 or a 57014: ' || coalesce(v_retry, '<none>');
+    'L3 the retry answers with the same typed PT409, never a raw 55P03 or a 57014: ' || coalesce(v_retry, '<none>');
   ASSERT v_timeout = '150ms / 800ms',
     'L4 the caller''s own lock_timeout and statement_timeout are unchanged after the refusals, and not ' || coalesce(v_timeout, '<none>');
   ASSERT v_count = 1,
