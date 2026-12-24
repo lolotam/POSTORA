@@ -4438,6 +4438,190 @@ describe("P. migration class check", () => {
         "NOTIFY pgrst, 'reload schema';",
       ].join("\n") + "\n",
     ],
+    [
+      "R2-1: SET search_path body-opening desync (AS $a$ ... AS $b$)",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        " SET search_path = public, pg_temp AS $a$ SELECT CASE WHEN '",
+        "AS $b$",
+        "$a$;",
+        "DROP TABLE public.posts;",
+        "-- $b$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: extra SET clause on SET search_path line",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        " SET search_path = public, pg_temp SET role = postgres",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: RETURNS void SET role = postgres",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void SET role = postgres",
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: RETURNS void AS $a$ SELECT 1; $a$",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void AS $a$ SELECT 1; $a$",
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: RETURNS void LANGUAGE sql",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: RETURNS void BEGIN ATOMIC",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void BEGIN ATOMIC",
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2a: -- line inside multi-line DEFAULT string literal in fn_header",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid DEFAULT '",
+        "-- ', p_b integer) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$",
+        "',",
+        "  p_b integer",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $b$ SELECT 1; $b$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2a: unclosed single-quoted DEFAULT spanning across newline in fn_header",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a text DEFAULT 'unclosed",
+        "line',",
+        "  p_b integer",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: double-quoted \"a'b\" parameter hiding injected payload",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  \"a'b\" integer) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$ '",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $b$ SELECT 1; $b$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: dollar-quoted DEFAULT $d$'$d$ hiding injected payload",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b text DEFAULT $d$'$d$) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$ '",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $b$ SELECT 1; $b$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: semicolon outside quotes inside fn_header",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b integer;",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: unclosed double-quote at EOL inside fn_header",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  \"p_a",
+        "  uuid,",
+        "  p_b integer",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-3(i): digit-prefixed dollar tag AS $1$",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE plpgsql",
+        "AS $1$",
+        "BEGIN RETURN; END;",
+        "$1$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
   ];
 
   for (const [label, sql] of badMigrations) {
@@ -4521,6 +4705,70 @@ describe("P. migration class check", () => {
         "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
         "  p_a uuid DEFAULT 'a)',",
         "  p_b integer DEFAULT 'x, y'",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: valid SET search_path = \"$user\", public and TO 'public', 'pg_temp' with RETURNS variants",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+        " RETURNS timestamp with time zone",
+        " LANGUAGE sql",
+        " SET search_path = \"$user\", public",
+        "AS $function$ SELECT now(); $function$;",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS TABLE(id uuid, name text)",
+        " LANGUAGE sql",
+        " SET search_path TO 'public', 'pg_temp'",
+        "AS $function$ SELECT null::uuid, null::text; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: valid RETURNS SETOF public.posts",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+        " RETURNS SETOF public.posts",
+        " LANGUAGE sql",
+        " SET search_path TO 'public', 'pg_temp'",
+        "AS $function$ SELECT * FROM public.posts WHERE false; $function$;",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        " SET search_path = \"$user\", public",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: legitimate double-quoted parameter named \"a'b\" uuid",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  \"a'b\" uuid,",
+        "  p_b integer",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: single-line DEFAULT E'a\\')' matching exact arg count",
+      [
+        "SET lock_timeout = '3s';",
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a text DEFAULT E'a\\')',",
+        "  p_b integer",
         ")",
         "RETURNS void",
         "LANGUAGE sql",
@@ -5377,5 +5625,133 @@ describe("T. Real shapes", () => {
       REAL_FUNCTIONS.map((f) => [f.name, { acl: f.acl, volatility: f.volatility }]),
     );
     assert.deepEqual(actualTable, expectedTable);
+  });
+});
+
+// ===========================================================================
+// U. Round 2 rollback-mode scanner desync and verify manifest-dir edge cases
+// ===========================================================================
+describe("U. Round 2 rollback and verify edge cases", () => {
+  function rewriteReceiptedFunctionsBefore(setDir, newSql) {
+    const fbFile = join(setDir, "functions-before.sql");
+    const oldBuf = readFileSync(fbFile);
+    const newBuf = Buffer.from(newSql, "utf8");
+    writeFileSync(fbFile, newBuf, { mode: 0o600 });
+    const receiptPath = join(setDir, "receipt.txt");
+    const updatedReceipt = readFileSync(receiptPath, "utf8")
+      .split("\n")
+      .map((line) =>
+        line.includes("functions-before.sql")
+          ? line.replace(String(oldBuf.length), String(newBuf.length)).replace(sha256(oldBuf), sha256(newBuf))
+          : line,
+      )
+      .join("\n");
+    writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+  }
+
+  const rollbackBypassCases = [
+    [
+      "R2-1: SET search_path body-opening desync (AS $a$ ... AS $b$)",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        " SET search_path = public, pg_temp AS $a$ SELECT CASE WHEN '",
+        "AS $b$",
+        "$a$;",
+        "DROP TABLE public.posts;",
+        "-- $b$;",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-1: extra SET clause on SET search_path line",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        " SET search_path = public, pg_temp SET role = postgres",
+        "AS $function$ SELECT 1; $function$;",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: double-quoted \"a'b\" parameter hiding injected payload",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  \"a'b\" integer) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$ '",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $b$ SELECT 1; $b$;",
+      ].join("\n") + "\n",
+    ],
+    [
+      "R2-2b: dollar-quoted DEFAULT $d$'$d$ hiding injected payload",
+      [
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b text DEFAULT $d$'$d$) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$ '",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $b$ SELECT 1; $b$;",
+      ].join("\n") + "\n",
+    ],
+  ];
+
+  for (const [label, badSql] of rollbackBypassCases) {
+    test(`${label} fails backup definitions without receipt`, () => {
+      const sb = createSandbox({ state: { definitionsSql: badSql } });
+      try {
+        const res = sb.run(["backup"]);
+        assert.equal(res.status, 1, res.combined);
+        assertFailCheck(res, "definitions");
+        const setDirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+        assert.equal(setDirs.length, 1, `expected one backup dir, got ${setDirs}`);
+        assert.equal(
+          existsSync(join(sb.backupDir, setDirs[0], "receipt.txt")),
+          false,
+          "receipt.txt must not be written when definitions fails",
+        );
+      } finally {
+        sb.cleanup();
+      }
+    });
+
+    test(`${label} refuses apply with exit 2 and zero writes`, () => {
+      const sb = createSandbox();
+      try {
+        const setDir = sb.buildVerifiedSet();
+        rewriteReceiptedFunctionsBefore(setDir, badSql);
+        const res = sb.run(["apply"], { SET_DIR: setDir });
+        assertRefused(res, /preconditions:/);
+        assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  test("R2-3(iii): verify refuses directory-shaped SET_DIR/manifest.txt with exit 2, zero psql/curl calls, and no Is a directory error", () => {
+    const sb = createSandbox();
+    try {
+      const setDir = join(sb.backupDir, "fwd-dir-manifest");
+      mkdirSync(join(setDir, "manifest.txt"), { recursive: true, mode: 0o700 });
+      const res = sb.run(["verify"], { SET_DIR: setDir });
+      assertRefused(res);
+      assert.equal(
+        res.calls.filter((c) => c.kind === "psql_read" || c.kind === "psql_write" || c.kind === "psql_claim").length,
+        0,
+        `expected zero psql calls, got ${JSON.stringify(res.calls)}`,
+      );
+      assert.equal(res.calls.filter((c) => c.tool === "curl").length, 0, "expected zero curl calls");
+      assert.doesNotMatch(res.combined, /Is a directory/i, res.combined);
+    } finally {
+      sb.cleanup();
+    }
   });
 });
