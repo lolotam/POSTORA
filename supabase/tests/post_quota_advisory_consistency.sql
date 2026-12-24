@@ -925,8 +925,10 @@ DECLARE
   v_edge     jsonb;
   v_exp_b_d  integer;
   v_exp_b_m  integer;
-  v_exp_a_d  integer;
-  v_exp_a_m  integer;
+  v_exp_a_d    integer;
+  v_exp_a_m    integer;
+  v_exp_ctrl_d integer;
+  v_exp_ctrl_m integer;
 BEGIN
   SELECT t_ref, d, m, e, ts_d, ts_e
     INTO v_t_ref, v_d, v_m, v_e, v_ts_d, v_ts_e
@@ -1018,8 +1020,22 @@ BEGIN
      AND date_trunc('month', reservation_at AT TIME ZONE 'Asia/Kuwait')
          = date_trunc('month', v_t_after AT TIME ZONE 'Asia/Kuwait');
 
-  RAISE NOTICE 'CASE D (D=%, E=%, exp_before=%/%, exp_after=%/%): before=% | during=% | after=%',
-    v_d, v_e, v_exp_b_d, v_exp_b_m, v_exp_a_d, v_exp_a_m, v_before, v_during, v_after;
+  SELECT count(*)::integer INTO v_exp_ctrl_d
+    FROM public.posts p
+   WHERE p.user_id = c_ctrl
+     AND p.reservation_at IS NOT NULL
+     AND p.status IS DISTINCT FROM 'failed'
+     AND (p.reservation_at AT TIME ZONE 'UTC')::date = (v_t_after AT TIME ZONE 'UTC')::date;
+  SELECT count(*)::integer INTO v_exp_ctrl_m
+    FROM public.posts p
+   WHERE p.user_id = c_ctrl
+     AND p.reservation_at IS NOT NULL
+     AND p.status IS DISTINCT FROM 'failed'
+     AND date_trunc('month', p.reservation_at AT TIME ZONE 'UTC')
+         = date_trunc('month', v_t_after AT TIME ZONE 'UTC');
+
+  RAISE NOTICE 'CASE D (D=%, E=%, exp_before=%/%, exp_after=%/%, exp_ctrl_after=%/%): before=% | during=% | after=%',
+    v_d, v_e, v_exp_b_d, v_exp_b_m, v_exp_a_d, v_exp_a_m, v_exp_ctrl_d, v_exp_ctrl_m, v_before, v_during, v_after;
 
   -- Ordering check: index 0 is c_subj (...0004), index 1 is c_ctrl (...0005)
   PERFORM pg_temp.pqa_assert(
@@ -1044,16 +1060,16 @@ BEGIN
       v_during, v_exp_b_d, v_exp_b_m)
   );
 
-  -- After save: Kuwait snapshot counts
+  -- After save: Kuwait snapshot counts (control user anchored to v_t_after in UTC)
   PERFORM pg_temp.pqa_assert(
     (v_after -> 0 ->> 'user_id')::uuid = c_subj
     AND (v_after -> 1 ->> 'user_id')::uuid = c_ctrl
     AND (v_after -> 0 -> 'daily' ->> 'used')::integer = v_exp_a_d
     AND (v_after -> 0 -> 'monthly' ->> 'used')::integer = v_exp_a_m
-    AND (v_after -> 1 -> 'daily' ->> 'used')::integer = 1
-    AND (v_after -> 1 -> 'monthly' ->> 'used')::integer = 1,
-    'D-after', format('unexpected after admin_post_quota_usage: %s (expected %s/%s)',
-      v_after, v_exp_a_d, v_exp_a_m)
+    AND (v_after -> 1 -> 'daily' ->> 'used')::integer = v_exp_ctrl_d
+    AND (v_after -> 1 -> 'monthly' ->> 'used')::integer = v_exp_ctrl_m,
+    'D-after', format('unexpected after admin_post_quota_usage: %s (expected subj=%s/%s ctrl=%s/%s)',
+      v_after, v_exp_a_d, v_exp_a_m, v_exp_ctrl_d, v_exp_ctrl_m)
   );
 
   -- Edge contracts (as admin)
@@ -1096,20 +1112,38 @@ UPDATE public.app_settings
 
 DO $case_d_cmode$
 DECLARE
-  c_admin    constant uuid := 'f1000000-0000-4000-8000-000000000003';
-  c_ctrl     constant uuid := 'f1000000-0000-4000-8000-000000000005';
-  c_nonadmin constant uuid := 'f1000000-0000-4000-8000-000000000002';
-  v_cmode    jsonb;
-  v_err      text;
+  c_admin      constant uuid := 'f1000000-0000-4000-8000-000000000003';
+  c_ctrl       constant uuid := 'f1000000-0000-4000-8000-000000000005';
+  c_nonadmin   constant uuid := 'f1000000-0000-4000-8000-000000000002';
+  v_t_cmode    timestamptz := now();
+  v_exp_ctrl_d integer;
+  v_exp_ctrl_m integer;
+  v_cmode      jsonb;
+  v_err        text;
 BEGIN
   PERFORM set_config('request.jwt.claim.sub', c_admin::text, true);
   PERFORM set_config('request.jwt.claims', json_build_object('sub', c_admin, 'role', 'authenticated')::text, true);
 
+  SELECT count(*)::integer INTO v_exp_ctrl_d
+    FROM public.posts p
+   WHERE p.user_id = c_ctrl
+     AND p.reservation_at IS NOT NULL
+     AND p.status IS DISTINCT FROM 'failed'
+     AND (p.reservation_at AT TIME ZONE 'UTC')::date = (v_t_cmode AT TIME ZONE 'UTC')::date;
+  SELECT count(*)::integer INTO v_exp_ctrl_m
+    FROM public.posts p
+   WHERE p.user_id = c_ctrl
+     AND p.reservation_at IS NOT NULL
+     AND p.status IS DISTINCT FROM 'failed'
+     AND date_trunc('month', p.reservation_at AT TIME ZONE 'UTC')
+         = date_trunc('month', v_t_cmode AT TIME ZONE 'UTC');
+
   v_cmode := public.admin_post_quota_usage(ARRAY[c_ctrl]);
   PERFORM pg_temp.pqa_assert(
-    (v_cmode -> 0 -> 'daily' ->> 'used')::integer = 1
-    AND (v_cmode -> 0 -> 'monthly' ->> 'used')::integer = 1,
-    'D-creation-mode', format('admin_post_quota_usage must keep reservation counts in creation_date mode: %s', v_cmode)
+    (v_cmode -> 0 -> 'daily' ->> 'used')::integer = v_exp_ctrl_d
+    AND (v_cmode -> 0 -> 'monthly' ->> 'used')::integer = v_exp_ctrl_m,
+    'D-creation-mode', format('admin_post_quota_usage must keep reservation counts in creation_date mode: %s (expected %s/%s)',
+      v_cmode, v_exp_ctrl_d, v_exp_ctrl_m)
   );
 
   -- Non-admin refusal -> 42501
@@ -1478,12 +1512,24 @@ BEGIN
     'F-setup', 'fixture reservation_at / tiktok_reserved_account_ids mismatch for Case F post'
   );
 
-  SELECT count(*)::integer INTO v_exp_tt_b
-    FROM public.posts
-   WHERE user_id = c_user AND status IS DISTINCT FROM 'failed'
-     AND reservation_at IS NOT NULL
-     AND c_acct_act = ANY (tiktok_reserved_account_ids)
-     AND (reservation_at AT TIME ZONE 'UTC')::date = (v_t_ref AT TIME ZONE 'UTC')::date;
+  SELECT (
+    SELECT count(*)::integer
+      FROM public.posts p
+     WHERE p.user_id = c_user
+       AND p.reservation_at IS NOT NULL
+       AND p.status IS DISTINCT FROM 'failed'
+       AND p.tiktok_reserved_account_ids IS NOT NULL
+       AND c_acct_act = ANY (p.tiktok_reserved_account_ids)
+       AND (p.reservation_at AT TIME ZONE 'UTC')::date = (v_t_ref AT TIME ZONE 'UTC')::date
+  ) + (
+    SELECT count(*)::integer
+      FROM public.post_tiktok_retry_additions ra
+      JOIN public.posts p ON p.id = ra.post_id
+     WHERE p.user_id = c_user
+       AND p.status IS DISTINCT FROM 'failed'
+       AND ra.account_id = c_acct_act
+       AND (ra.reserved_at AT TIME ZONE 'UTC')::date = (v_t_ref AT TIME ZONE 'UTC')::date
+  ) INTO v_exp_tt_b;
 
   -- Session B holds lock 107
   PERFORM extensions.dblink_exec('pqa_sess_b', 'BEGIN; SET LOCAL TIME ZONE ''UTC'';');
@@ -1523,12 +1569,24 @@ BEGIN
     ) AS r(res jsonb);
   PERFORM extensions.dblink_exec('pqa_sess_a', 'COMMIT;');
 
-  SELECT count(*)::integer INTO v_exp_tt_a
-    FROM public.posts
-   WHERE user_id = c_user AND status IS DISTINCT FROM 'failed'
-     AND reservation_at IS NOT NULL
-     AND c_acct_act = ANY (tiktok_reserved_account_ids)
-     AND (reservation_at AT TIME ZONE 'Asia/Kuwait')::date = (v_t_after AT TIME ZONE 'UTC')::date;
+  SELECT (
+    SELECT count(*)::integer
+      FROM public.posts p
+     WHERE p.user_id = c_user
+       AND p.reservation_at IS NOT NULL
+       AND p.status IS DISTINCT FROM 'failed'
+       AND p.tiktok_reserved_account_ids IS NOT NULL
+       AND c_acct_act = ANY (p.tiktok_reserved_account_ids)
+       AND (p.reservation_at AT TIME ZONE 'Asia/Kuwait')::date = (v_t_after AT TIME ZONE 'UTC')::date
+  ) + (
+    SELECT count(*)::integer
+      FROM public.post_tiktok_retry_additions ra
+      JOIN public.posts p ON p.id = ra.post_id
+     WHERE p.user_id = c_user
+       AND p.status IS DISTINCT FROM 'failed'
+       AND ra.account_id = c_acct_act
+       AND (ra.reserved_at AT TIME ZONE 'Asia/Kuwait')::date = (v_t_after AT TIME ZONE 'UTC')::date
+  ) INTO v_exp_tt_a;
 
   RAISE NOTICE 'CASE F (exp_tt_before=%, exp_tt_after=%): during=% | after=%',
     v_exp_tt_b, v_exp_tt_a, v_during, v_after;
@@ -1536,7 +1594,12 @@ BEGIN
   PERFORM pg_temp.pqa_assert(
     (v_during ->> 'mode') = 'creation_date'
     AND (v_during ->> 'timezone') = 'UTC'
-    AND (v_during -> 'daily' ->> 'used')::integer = public.post_quota_usage_creation_date(c_user, 'daily')
+    AND (v_during -> 'daily' ->> 'used')::integer = (
+      SELECT count(*)::integer
+        FROM public.posts p
+       WHERE p.user_id = c_user
+         AND p.created_at >= date_trunc('day', v_t_ref AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    )
     AND (v_during -> 'tiktok' -> 0 ->> 'used')::integer = v_exp_tt_b,
     'F-during', format('creation_date mode TikTok hint inconsistent during barrier: %s (expected %s)',
       v_during -> 'tiktok', v_exp_tt_b)
