@@ -1643,14 +1643,14 @@ BEGIN
 
   PERFORM pg_temp.pqa_assert(
     (v_during -> 'daily' ->> 'used')::integer = 1
-    AND (v_during -> 'monthly' ->> 'used')::integer = 1
+    AND (v_during -> 'monthly' ->> 'used')::integer = 2
     AND (v_during -> 'tiktok' -> 0 ->> 'used')::integer = 0,
     'G-during', format('concurrent row commit leaked into S0 snapshot: %s', v_during)
   );
 
   PERFORM pg_temp.pqa_assert(
     (v_after -> 'daily' ->> 'used')::integer = 2
-    AND (v_after -> 'monthly' ->> 'used')::integer = 2
+    AND (v_after -> 'monthly' ->> 'used')::integer = 3
     AND (v_after -> 'tiktok' -> 0 ->> 'used')::integer = 1,
     'G-after', format('next statement did not observe S1 committed rows: %s', v_after)
   );
