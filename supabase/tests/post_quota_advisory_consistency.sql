@@ -1853,6 +1853,7 @@ END $case_h$;
 DO $case_i$
 DECLARE
   v_rec    record;
+  v_cat    record;
   v_hash   text;
   v_err    text;
   v_ok     boolean;
@@ -1966,6 +1967,43 @@ BEGIN
     ),
     'I-can-create-post', 'can_create_post(uuid) must remain VOLATILE SECURITY INVOKER'
   );
+
+  -- Read-only 9-function catalog digest for #759 release manifest verification (F6 / T233)
+  FOR v_cat IN
+    SELECT concat_ws(
+             '|',
+             p.proname,
+             pg_get_function_identity_arguments(p.oid),
+             p.prosecdef,
+             pg_get_userbyid(p.proowner),
+             (SELECT string_agg(replace(v, 'search_path=', ''), ', ')
+                FROM unnest(p.proconfig) v
+               WHERE v LIKE 'search_path=%'),
+             array_to_string(p.proacl, ','),
+             p.provolatile,
+             md5(pg_get_functiondef(p.oid)),
+             (SELECT count(*)
+                FROM pg_catalog.pg_proc q
+               WHERE q.proname = p.proname
+                 AND q.pronamespace = p.pronamespace)
+           ) AS row
+      FROM pg_catalog.pg_proc p
+     WHERE p.pronamespace = 'public'::regnamespace
+       AND p.proname IN (
+         'admin_post_quota_usage',
+         'claim_post_processing',
+         'post_admit_retry_targets',
+         'post_quota_check_self',
+         'post_quota_check_service',
+         'post_quota_status',
+         'post_quota_usage',
+         'post_tiktok_daily_usage',
+         'posts_admit_reservations'
+       )
+     ORDER BY p.proname
+  LOOP
+    RAISE NOTICE 'CASE I CATALOG: %', v_cat.row;
+  END LOOP;
 
 EXCEPTION WHEN OTHERS THEN
   RESET ROLE;
