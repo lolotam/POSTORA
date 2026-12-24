@@ -423,16 +423,33 @@ settings_are_expected() {
 # its own level and nothing that a single-quoted literal holds, by the rules
 # of PostgreSQL: '' inside a literal is one quote, and a literal that starts
 # with E or e, the escape string, takes a backslash as the escape of the next
-# character. A -- outside every literal ends the line. Prints six numbers:
-# the depth at the end, 1 when a literal is still open, 1 when that literal is
-# an escape string, the index of the parenthesis that brings the depth back
-# to zero (-1 when the list is still open at the end of the text), the index
-# where the text stops being part of the list, and the number of commas.
+# character; a double-quoted identifier is one token, with "" as one quote
+# inside it. A -- outside every quote ends the line. A $ or a ; outside every
+# quote stops the pass as refused: neither is part of a name, a type or a
+# DEFAULT, and a dollar-quoted string would hide the rest of the line from
+# the pass while PostgreSQL reads it. Prints eight numbers: the depth at the
+# end, 1 when a literal is still open, 1 when that literal is an escape
+# string, the index of the parenthesis that brings the depth back to zero
+# (-1 when the list is still open at the end of the text), the index where
+# the text stops being part of the list (that of the $ or the ; when one is
+# refused), the number of commas, 1 when a double-quoted identifier is still
+# open, and 1 when a $ or a ; is refused.
 scan_argument_list() {
     local depth="$1" in_quote="$2" quote_escape="$3" text="$4"
-    local i ch commas=0 closed_at=-1
+    local i ch commas=0 closed_at=-1 in_dquote=0 bad=0
     for ((i = 0; i < ${#text}; i++)); do
         ch="${text:i:1}"
+        if (( in_dquote )); then
+            # "" inside a quoted identifier is one quote.
+            if [[ "$ch" == '"' ]]; then
+                if [[ "${text:i + 1:1}" == '"' ]]; then
+                    i=$((i + 1))
+                    continue
+                fi
+                in_dquote=0
+            fi
+            continue
+        fi
         if (( in_quote )); then
             if (( quote_escape )) && [[ "$ch" == '\' ]]; then
                 # The backslash escapes the next character, a quote included.
@@ -449,6 +466,9 @@ scan_argument_list() {
             continue
         fi
         case "$ch" in
+            '"')
+                in_dquote=1
+                ;;
             "'")
                 in_quote=1
                 quote_escape=0
@@ -470,6 +490,10 @@ scan_argument_list() {
                 fi
                 ;;
             ",") if (( depth == 1 )); then commas=$((commas + 1)); fi ;;
+            '$'|';')
+                bad=1
+                break
+                ;;
             -)
                 if [[ "${text:i + 1:1}" == "-" ]]; then
                     break
@@ -477,7 +501,7 @@ scan_argument_list() {
                 ;;
         esac
     done
-    printf '%s %s %s %s %s %s\n' "$depth" "$in_quote" "$quote_escape" "$closed_at" "$i" "$commas"
+    printf '%s %s %s %s %s %s %s %s\n' "$depth" "$in_quote" "$quote_escape" "$closed_at" "$i" "$commas" "$in_dquote" "$bad"
 }
 
 # The signature of the text of one function header, on one line or on several:
@@ -488,12 +512,14 @@ scan_argument_list() {
 # compared — the types stay pinned by the hash after the apply — so argument
 # names, array brackets and DEFAULT expressions with parentheses change
 # nothing. A single-quoted literal inside the parentheses is skipped, so a
-# DEFAULT 'a)' closes no parenthesis and a DEFAULT 'x, y' adds no argument.
+# DEFAULT 'a)' closes no parenthesis and a DEFAULT 'x, y' adds no argument,
+# and a double-quoted identifier is skipped the same way.
 # Prints nothing and returns 1 when the header holds no readable name and
-# argument list, when its parentheses never close, or when a literal is still
-# open where the text ends.
+# argument list, when its parentheses never close, when a $ or a ; stands
+# outside quotes, or when a literal or a quoted identifier is still open
+# where the text ends.
 header_signature() {
-    local text="$1" name open=-1 i depth in_quote quote_escape closed_at cut commas inner count
+    local text="$1" name open=-1 i depth in_quote quote_escape closed_at cut commas in_dquote bad inner count
     for ((i = 0; i < ${#text}; i++)); do
         if [[ "${text:i:1}" == "(" ]]; then
             open="$i"
@@ -508,8 +534,8 @@ header_signature() {
     if [[ -z "$name" ]]; then
         return 1
     fi
-    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas <<< "$(scan_argument_list 1 0 0 "${text:open + 1}")"
-    if (( closed_at < 0 || in_quote != 0 )); then
+    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas in_dquote bad <<< "$(scan_argument_list 1 0 0 "${text:open + 1}")"
+    if (( bad != 0 || closed_at < 0 || in_quote != 0 || in_dquote != 0 )); then
         return 1
     fi
     if (( commas == 0 )); then
@@ -543,14 +569,17 @@ identity_signature() {
 #   top            Nothing is open. The migration accepts, each on a line of
 #                  its own and over the whole line, SET lock_timeout,
 #                  NOTIFY pgrst, 'reload schema' and CREATE OR REPLACE
-#                  FUNCTION with the argument list opened on the same line.
-#                  Every other statement is refused there, DO$$ and a
-#                  trailing statement included. The rollback artifact accepts
-#                  blank lines and CREATE OR REPLACE FUNCTION public. only.
+#                  FUNCTION schema.name(, a plain name with the argument
+#                  list opened on the same line. Every other statement is
+#                  refused there, DO$$ and a trailing statement included. The
+#                  rollback artifact accepts blank lines and CREATE OR
+#                  REPLACE FUNCTION public. only.
 #   fn_header      The argument list is open. Its parentheses and its quoted
-#                  literals are counted on the following lines until the list
-#                  closes, and a -- comment ends a line of it. The lines of a
-#                  header are no statements.
+#                  tokens are counted on the following lines until the list
+#                  closes. A literal and a quoted identifier close on their
+#                  own line, a $ and a ; stand in none of it outside quotes,
+#                  and a -- comment outside quotes ends a line of it. The
+#                  lines of a header are no statements.
 #   fn_attrs       The lines between the header and the body: PostgreSQL
 #                  function attribute lines only, none with a semicolon, up
 #                  to AS $<tag>$, which opens the body.
@@ -584,6 +613,52 @@ SCAN_LOCK_COUNT=0
 SCAN_NOTIFY_COUNT=0
 SCAN_NOTIFY_LINE=0
 
+# True when the type of a RETURNS line is one type: its parentheses and its
+# double-quoted identifiers are balanced, and no word of it outside them is
+# the keyword of a function attribute, of the start of a body or of a
+# statement. RETURNS void LANGUAGE sql and RETURNS void BEGIN ATOMIC hold
+# only the characters of a type, and are not one. The text arrives in lower
+# case and with the characters of a type already checked.
+returns_type_is_plain() {
+    local rest="$1" i ch word="" depth=0 in_dquote=0
+    local re_keyword='^(as|set|language|security|external|volatile|stable|immutable|strict|called|leakproof|not|parallel|cost|rows|support|transform|window|begin|return|select|drop|alter|create|grant|revoke|do)$'
+    # The pass runs one step past the end of the text, where the last word
+    # ends.
+    for ((i = 0; i <= ${#rest}; i++)); do
+        ch="${rest:i:1}"
+        if (( in_dquote )); then
+            # "" inside a quoted identifier is one quote.
+            if [[ "$ch" == '"' ]]; then
+                if [[ "${rest:i + 1:1}" == '"' ]]; then
+                    i=$((i + 1))
+                    continue
+                fi
+                in_dquote=0
+            fi
+            continue
+        fi
+        if [[ "$ch" == [a-z0-9_] ]]; then
+            if (( depth == 0 )); then
+                word+="$ch"
+            fi
+            continue
+        fi
+        if [[ -n "$word" && "$word" =~ $re_keyword ]]; then
+            return 1
+        fi
+        word=""
+        case "$ch" in
+            '"') in_dquote=1 ;;
+            "(") depth=$((depth + 1)) ;;
+            ")")
+                depth=$((depth - 1))
+                (( depth >= 0 )) || return 1
+                ;;
+        esac
+    done
+    (( depth == 0 && in_dquote == 0 ))
+}
+
 # True when the line is a function attribute line of PostgreSQL, spelled as
 # the catalog prints it: RETURNS <type>, LANGUAGE <name>, the volatility, the
 # null handling, LEAKPROOF and NOT LEAKPROOF, [EXTERNAL] SECURITY DEFINER or
@@ -591,11 +666,18 @@ SCAN_NOTIFY_LINE=0
 # and SET search_path. The letters may be of either case. Every other line is
 # refused, a SET of another setting included: the manifest pins the search
 # path and no other setting of a function is part of the contract.
+#
+# Three of them hold one thing and nothing else, because a line that reads as
+# an attribute to a check of its characters can read as more to PostgreSQL,
+# up to the opening of a body: the type of RETURNS is one type, the name of
+# LANGUAGE is one identifier, and the value of SET search_path is a list of
+# identifiers and quoted names.
 function_attribute_is_allowed() {
     local lower="${1,,}" rest
     local re_type='^[][a-z0-9_".,()[:space:]]+$'
-    local re_name='^[a-z0-9_".]+$'
-    local re_search_path='^set[[:space:]]+search_path([[:space:]]*=[[:space:]]*|[[:space:]]+to[[:space:]]+)[]a-z0-9_"$,.'"'"'[:space:]]+$'
+    local re_name='^([a-z_][a-z0-9_]*|"[a-z_][a-z0-9_]*")$'
+    local re_sp_item='([a-z_][a-z0-9_]*|"[a-z0-9_$]+"|'"'"'[a-z0-9_$]+'"'"')'
+    local re_search_path="^set[[:space:]]+search_path([[:space:]]*=[[:space:]]*|[[:space:]]+to[[:space:]]+)${re_sp_item}([[:space:]]*,[[:space:]]*${re_sp_item})*$"
     if [[ "$lower" =~ ^(volatile|stable|immutable|leakproof|not[[:space:]]+leakproof|strict|called[[:space:]]+on[[:space:]]+null[[:space:]]+input|returns[[:space:]]+null[[:space:]]+on[[:space:]]+null[[:space:]]+input|(external[[:space:]]+)?security[[:space:]]+(definer|invoker)|parallel[[:space:]]+(unsafe|restricted|safe))$ ]]; then
         return 0
     fi
@@ -603,7 +685,8 @@ function_attribute_is_allowed() {
         returns[[:space:]]*)
             rest="${lower#returns}"
             rest="${rest#"${rest%%[![:space:]]*}"}"
-            [[ "$rest" =~ $re_type ]]
+            [[ "$rest" =~ $re_type ]] || return 1
+            returns_type_is_plain "$rest"
             ;;
         language[[:space:]]*)
             rest="${lower#language}"
@@ -626,11 +709,18 @@ scan_function_file() {
     local file="$1" kind="$2"
     local line text trimmed rest after_close sig
     local state="top" body_tag="" header_text=""
-    local depth=0 in_quote=0 quote_escape=0 closed_at=-1 cut=0 commas=0
+    local depth=0 in_quote=0 quote_escape=0 closed_at=-1 cut=0 commas=0 in_dquote=0 bad=0
     local dispatch=0
     local re_lock_timeout='^[Ss][Ee][Tt][[:space:]]+[Ll][Oo][Cc][Kk]_[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]]*(=|[Tt][Oo])[[:space:]]*'"'"'[0-9]+[[:space:]]*(ms|s|min|h|d)?'"'"'[[:space:]]*;[[:space:]]*$'
     local re_notify='^[Nn][Oo][Tt][Ii][Ff][Yy][[:space:]]+pgrst[[:space:]]*,[[:space:]]*'"'"'reload schema'"'"'[[:space:]]*;[[:space:]]*$'
-    local re_as_body='^[Aa][Ss][[:space:]]+(\$[A-Za-z0-9_]*\$)(.*)$'
+    # The tag of a dollar quote follows the rule of an identifier, so it
+    # starts with no digit: $1$ is a parameter and a dollar sign to
+    # PostgreSQL, and opens no body.
+    local re_as_body='^[Aa][Ss][[:space:]]+(\$([A-Za-z_][A-Za-z0-9_]*)?\$)(.*)$'
+    local re_create='^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\('
+    if [[ "$kind" == "rollback" ]]; then
+        re_create='^public\.[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\('
+    fi
     SCAN_ERROR=""
     SCAN_STATE="top"
     SCAN_HEADERS=()
@@ -709,13 +799,18 @@ scan_function_file() {
                             SCAN_STATE="$state"
                             return 1
                         fi
+                        text="${trimmed#'CREATE OR REPLACE FUNCTION '}"
+                        if [[ ! "$text" =~ $re_create ]]; then
+                            SCAN_ERROR="the name of a function is not a plain schema.name followed by its argument list: $trimmed"
+                            SCAN_STATE="$state"
+                            return 1
+                        fi
                         SCAN_STATEMENTS=$((SCAN_STATEMENTS + 1))
                         state="fn_header"
                         header_text=""
                         depth=0
                         in_quote=0
                         quote_escape=0
-                        text="${trimmed#'CREATE OR REPLACE FUNCTION '}"
                         dispatch=1
                     else
                         if [[ "$kind" == "migration" ]]; then
@@ -728,9 +823,41 @@ scan_function_file() {
                     fi
                     ;;
                 fn_header)
-                    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas <<< "$(scan_argument_list "$depth" "$in_quote" "$quote_escape" "$text")"
+                    # A literal and a quoted identifier of a header close on
+                    # their own line, so every line of a header starts outside
+                    # quotes and is read from there. A literal that stays
+                    # open would make a -- at the start of the next line a
+                    # comment to the scanner and a part of the literal to
+                    # PostgreSQL.
+                    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas in_dquote bad <<< "$(scan_argument_list "$depth" 0 0 "$text")"
+                    if (( bad != 0 )); then
+                        case "${text:cut:1}" in
+                            '$') SCAN_ERROR="a dollar sign stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
+                            *) SCAN_ERROR="a semicolon stands in the header of a function outside quotes: ${header_text} ${text:0:cut}" ;;
+                        esac
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    if (( in_quote != 0 )); then
+                        SCAN_ERROR="a single-quoted literal of a function header does not close on its own line: ${header_text} ${text}"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    if (( in_dquote != 0 )); then
+                        SCAN_ERROR="a double-quoted identifier of a function header does not close on its own line: ${header_text} ${text}"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
                     if (( depth < 0 )); then
                         SCAN_ERROR="the argument list of a function header closes before it opens: $header_text"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    if [[ "$kind" == "rollback" && "$closed_at" -lt 0 && "$cut" -lt "${#text}" ]]; then
+                        # The pass stopped before the end of the line on
+                        # something that is neither a quote nor a $ nor a ;:
+                        # a line comment, which pg_get_functiondef never writes.
+                        SCAN_ERROR="a line comment stands inside the header of a function: $text"
                         SCAN_STATE="$state"
                         return 1
                     fi
@@ -739,7 +866,18 @@ scan_function_file() {
                         # continues on the next line.
                         header_text+=" ${text:0:cut}"
                     else
-                        header_text+="${text:0:closed_at + 1}"
+                        # The leading space keeps the last token of this line
+                        # apart from the end of the line before it, for the
+                        # pass of header_signature over the whole header.
+                        header_text+=" ${text:0:closed_at + 1}"
+                        trimmed="${text:closed_at + 1}"
+                        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+                        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                        if [[ "$kind" == "rollback" && "$trimmed" == '--'* ]]; then
+                            SCAN_ERROR="a line comment stands inside the header of a function: $trimmed"
+                            SCAN_STATE="$state"
+                            return 1
+                        fi
                         if ! sig="$(header_signature "$header_text")"; then
                             SCAN_ERROR="cannot read the name and the argument count of the header: $header_text"
                             SCAN_STATE="$state"
@@ -747,9 +885,6 @@ scan_function_file() {
                         fi
                         SCAN_HEADERS+=("$sig")
                         state="fn_attrs"
-                        trimmed="${text:closed_at + 1}"
-                        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
-                        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
                         if [[ -n "$trimmed" && "$trimmed" != '--'* ]]; then
                             dispatch=1
                         fi
@@ -758,7 +893,7 @@ scan_function_file() {
                 fn_attrs)
                     if [[ "$trimmed" =~ $re_as_body ]]; then
                         body_tag="${BASH_REMATCH[1]}"
-                        rest="${BASH_REMATCH[2]}"
+                        rest="${BASH_REMATCH[3]}"
                         if [[ "$rest" == *"$body_tag"* ]]; then
                             # A body that opens and closes on the same line.
                             after_close="${rest#*"$body_tag"}"
@@ -894,7 +1029,9 @@ parse_manifest_file() {
     MF_ROW_BEFORE=()
     local -A seen_scalar=()
     local -A seen_identity=()
-    if [[ ! -r "$file" ]]; then
+    # A regular file and no directory: a directory passes -r, and reading it
+    # would fail with an error of the shell.
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
         MANIFEST_ERROR="the manifest is missing or unreadable"
         return 1
     fi
@@ -2290,7 +2427,7 @@ step_verify() {
         run_verify_checks
         return
     fi
-    if [[ ! -r "$SET_DIR/manifest.txt" ]]; then
+    if [[ ! -f "$SET_DIR/manifest.txt" || ! -r "$SET_DIR/manifest.txt" ]]; then
         refuse "manifest.txt is missing or unreadable in $SET_DIR"
     fi
     if [[ "$(sha256_of "$SET_DIR/manifest.txt")" != "$MANIFEST_SHA256" ]]; then
