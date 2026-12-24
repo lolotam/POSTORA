@@ -329,12 +329,12 @@ row_field() {
 # A catalog row without its OID. A restore renumbers the OIDs, so the short row
 # is the only form that can be compared across a restore.
 short_row() {
-    local row="$1"
-    local IFS='|'
-    local -a fields=()
-    IFS='|' read -r -a fields <<< "$row"
-    if (( ${#fields[@]} > 8 )); then
-        printf '%s' "${fields[0]}|${fields[*]:2}"
+    local row="$1" bars first rest
+    bars="${row//[^|]/}"
+    if (( ${#bars} + 1 > 8 )); then
+        first="${row%%|*}"
+        rest="${row#*|}"
+        printf '%s|%s' "$first" "${rest#*|}"
     else
         printf '%s' "$row"
     fi
@@ -433,6 +433,9 @@ shows_applied_state() {
     while IFS= read -r line; do
         if [[ -z "$line" ]]; then
             continue
+        fi
+        if [[ "$line" == *'|' ]]; then
+            return 1
         fi
         columns="$(row_columns "$line")"
         if (( columns != 9 && columns != 8 )); then
@@ -1337,7 +1340,11 @@ step_apply() {
     else
         rc=$?
     fi
-    printf '%s\n' "$rc" > "$SET_DIR/apply.exit"
+    # A write of the exit file that fails is reported by the helper, and the
+    # step still runs verify and prints its one OUTCOME line.
+    if ! { printf '%s\n' "$rc" > "$SET_DIR/apply.exit"; } 2>/dev/null; then
+        fail "apply.exit" "the exit code of the write call could not be written to $SET_DIR/apply.exit"
+    fi
     if (( rc == 0 )); then
         pass apply
     else
@@ -1525,7 +1532,11 @@ step_rollback_rehearsal() {
     else
         rc=$?
     fi
-    printf '%s\n' "$rc" > "$SET_DIR/replay.exit"
+    # A write of the exit file that fails is reported by the helper, and the
+    # restored comparison still runs.
+    if ! { printf '%s\n' "$rc" > "$SET_DIR/replay.exit"; } 2>/dev/null; then
+        fail "replay.exit" "the exit code of the replay could not be written to $SET_DIR/replay.exit"
+    fi
     if (( rc == 0 )); then
         pass replay
     else
