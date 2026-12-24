@@ -779,6 +779,11 @@ scan_function_file() {
     # literal.
     local prev_squote=0 lead line_body
     local dispatch=0
+    # saw_nl is 1 when the line the loop read ended with its newline. The
+    # carriage return of a CRLF line ending is taken off a line only then: a
+    # carriage return that ends the file, with no newline after it, is a bare
+    # one, and a bare one is refused as it is on every other such line.
+    local saw_nl=1
     local re_lock_timeout='^[Ss][Ee][Tt][[:space:]]+[Ll][Oo][Cc][Kk]_[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]]*(=|[Tt][Oo])[[:space:]]*'"'"'[0-9]+[[:space:]]*(ms|s|min|h|d)?'"'"'[[:space:]]*;[[:space:]]*$'
     local re_notify='^[Nn][Oo][Tt][Ii][Ff][Yy][[:space:]]+pgrst[[:space:]]*,[[:space:]]*'"'"'reload schema'"'"'[[:space:]]*;[[:space:]]*$'
     # The tag of a dollar quote follows the rule of an identifier, so it
@@ -800,7 +805,15 @@ scan_function_file() {
         SCAN_ERROR="the file is missing or unreadable"
         return 1
     fi
-    while IFS= read -r line || [[ -n "$line" ]]; do
+    while true; do
+        if IFS= read -r line; then
+            saw_nl=1
+        elif [[ -n "$line" ]]; then
+            # The file ends without a newline after its last line.
+            saw_nl=0
+        else
+            break
+        fi
         dispatch=1
         text="$line"
         if [[ "$state" == "in_body" ]]; then
@@ -820,7 +833,9 @@ scan_function_file() {
             # comment and start a statement that the scanner reads as part of
             # the comment. The text is set again after it: a line of a header
             # is scanned by its text and not by its trim.
-            line="${line%$'\r'}"
+            if (( saw_nl )); then
+                line="${line%$'\r'}"
+            fi
             if [[ "$line" == *$'\r'* ]]; then
                 SCAN_ERROR="a bare carriage return stands outside the body of a function"
                 SCAN_STATE="$state"
@@ -860,7 +875,9 @@ scan_function_file() {
                     # the tag is outside the body: the carriage return of a
                     # CRLF line ending is taken off, and any other one is
                     # refused there, as it is on every other such line.
-                    after_close="${after_close%$'\r'}"
+                    if (( saw_nl )); then
+                        after_close="${after_close%$'\r'}"
+                    fi
                     if [[ "$after_close" == *$'\r'* ]]; then
                         SCAN_ERROR="a bare carriage return stands outside the body of a function"
                         SCAN_STATE="$state"
@@ -2427,7 +2444,7 @@ step_backup() {
 }
 
 check_apply_preconditions() {
-    local name current
+    local name current settings
 
     if ! load_receipt; then
         refuse_preconditions "no readable receipt in $SET_DIR"
@@ -2463,6 +2480,15 @@ check_apply_preconditions() {
         refuse_preconditions "catalog-before.txt does not hold $N_FUNCTIONS non-empty rows"
         return 1
     fi
+    # The receipt proves that catalog-before.txt holds the bytes of the backup,
+    # and not that the file shows the state before that the manifest records:
+    # the two can be rewritten together. The backup writes the receipt only
+    # when the file did, so a file that differs is not the baseline of the
+    # backup, whatever the current catalog equals.
+    if [[ "$(short_rows "$(< "$SET_DIR/catalog-before.txt")")" != "$(manifest_state_before_text)" ]]; then
+        refuse_preconditions "catalog-before.txt differs from the state before the apply that the manifest records"
+        return 1
+    fi
     if ! current="$(db_read "$CATALOG_SQL")"; then
         refuse_preconditions "the catalog read failed"
         return 1
@@ -2492,6 +2518,19 @@ check_apply_preconditions() {
     fi
     if ! class_check_migration "$SET_DIR/migration.sql"; then
         refuse_preconditions "migration.sql does not pass the class check of the manifest: $CLASS_CHECK_ERROR"
+        return 1
+    fi
+    # The settings are read before the write, and not only after it in verify:
+    # the release runs in creation_date with the guard off and the cap off,
+    # the values the runbook records, and an apply under other settings would
+    # run a path that was not rehearsed. The read after the write stays, for a
+    # change during the apply.
+    if ! settings="$(db_read "$SETTINGS_SQL")"; then
+        refuse_preconditions "the settings read failed"
+        return 1
+    fi
+    if ! settings_are_expected "$settings"; then
+        refuse_preconditions "the rollout or the daily cap differs from the values the runbook records"
         return 1
     fi
     pass preconditions
@@ -2680,7 +2719,7 @@ count_pt409_post_quota() {
 }
 
 check_rollback_preconditions() {
-    local name current expected_file
+    local name current expected_file settings
 
     if ! load_receipt; then
         refuse_preconditions "no readable receipt in $SET_DIR"
@@ -2736,6 +2775,17 @@ check_rollback_preconditions() {
     fi
     if [[ "$(short_rows "$current")" != "$(short_rows "$(< "$expected_file")")" ]]; then
         refuse_preconditions "the catalog does not show the applied state this artifact restores"
+        return 1
+    fi
+    # The settings are read before the replay, as before the apply: a replay
+    # under other settings than creation_date, the guard off and the cap off
+    # was not rehearsed. The read after the replay stays, in restored.
+    if ! settings="$(db_read "$SETTINGS_SQL")"; then
+        refuse_preconditions "the settings read failed"
+        return 1
+    fi
+    if ! settings_are_expected "$settings"; then
+        refuse_preconditions "the rollout or the daily cap differs from the values the runbook records"
         return 1
     fi
     pass preconditions
