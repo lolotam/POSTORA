@@ -27,7 +27,7 @@ One migration that replaces the bodies of functions that already exist, and does
 
 ## The manifest
 
-A plain text file with one `KEY=VALUE` on each line. A line that starts with `#` is a comment. A value holds letters, digits and these characters only: `_ - . / ( ) , : = |` and the space. The helper reads it line by line. It never runs it as shell and never evaluates a value.
+A plain text file with one `KEY=VALUE` on each line. A line that starts with `#` is a comment. A value holds letters, digits and these characters only: `_ - . / ( ) , : = | [ ]` and the space. The brackets are there for an argument type that is an array. The helper reads it line by line. It never runs it as shell and never evaluates a value.
 
 | Key | How often | Value |
 | --- | --- | --- |
@@ -63,9 +63,15 @@ A file that is compared with a catalog must show the state after before it is tr
 
 The migration is read from `RELEASE_COMMIT`, never from a working tree, and its SHA-256 must equal `MIGRATION_SHA256`. Then its text must hold, outside comments and outside the bodies of the functions:
 
-- exactly as many `CREATE OR REPLACE FUNCTION` statements as there are `change` lines, and each one creates the identity of a `change` line;
+- exactly as many `CREATE OR REPLACE FUNCTION` statements as there are `change` lines, and each one creates the function of one `change` line. A header is matched to a `change` line by the name of the function and by the number of its arguments, never by the text of the arguments: the migration may write a header on several lines and may name its arguments, and the types are pinned by the hash after the apply;
 - no statement of another kind: nothing that begins with `CREATE` without `OR REPLACE`, `ALTER`, `DROP`, `GRANT`, `REVOKE`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `CREATE INDEX`, `CREATE TRIGGER`, `CREATE TYPE`, `CREATE EXTENSION` or `DO`;
 - one `SET lock_timeout`, and one `NOTIFY pgrst, 'reload schema'` at the end.
+
+The number of arguments of a header is the number of top-level commas inside its parentheses, plus one, and zero for `()`. It is counted the same way for the header and for the identity of the manifest. A header that opens a parenthesis and does not close it on the same line continues on the next lines until the depth returns to zero, and those lines are not statements.
+
+The count does not read string literals: a parenthesis or a comma inside a quoted `DEFAULT` of a header changes it, and the check then refuses. A header that is still open at the end of the file is not counted, and the check refuses.
+
+These rules of 24 December 2026 replace a comparison by text. The 286 tests of the first revision passed, and the first real manifest was refused for its brackets and the first real migration for a header on several lines with argument names. [Suite T](../../runbooks/forward-migration-release.md#what-the-rehearsal-proves-and-what-it-does-not) now reads the real files of the repository.
 
 A migration that fails the class check is refused before any write call, in every mode.
 
@@ -92,7 +98,7 @@ The check `oids` of #731 compared the OIDs with a recorded baseline. There is no
 | `manifest`, `file`, `statements`, `disk` | As in `preflight` |
 | `migration copy` | `migration.sql` is written from the commit and hashes to `MIGRATION_SHA256`. `manifest.txt` is written from the commit and hashes to `MANIFEST_SHA256`. A mismatch removes the file and fails |
 | `dump`, `listing` | As for #731 |
-| `definitions` | `functions-before.sql` holds exactly as many statements as there are `change` lines. Each starts with `CREATE OR REPLACE FUNCTION` of one `change` identity, and each ends with `;` |
+| `definitions` | `functions-before.sql` holds exactly as many statements as there are `change` lines. Each starts with `CREATE OR REPLACE FUNCTION` for one `change` line, matched by the name and by the number of arguments as the class check matches them, because PostgreSQL prints a definition with the names of its arguments. Each ends with `;` |
 | `catalog` | The rows are stored as `catalog-before.txt` and show the state before |
 | `receipt` | The path, the byte size and the SHA-256 of every file, `manifest.txt` included |
 
@@ -127,5 +133,5 @@ The two findings that the second review round of #774 left open are fixed here f
 
 ## Tests and runbook
 
-- `scripts/deploy/forward-migration-release.test.mjs`, with fake commands in the shape of the invocations, written by the independent test author and run with `node --test`.
+- `scripts/deploy/forward-migration-release.test.mjs`, with fake commands in the shape of the invocations, written by the independent test author and run with `node --test`. Its last suite, `T. Real shapes`, reads the manifest, the migration and a rollback artifact in the shape PostgreSQL writes, and the tests of that suite were red before the rules above were written.
 - `docs/runbooks/forward-migration-release.md`, written with the helper: the order of a release, the content of the two owner cards, the rehearsal and the recovery, and the cards that the first manifest gives.
