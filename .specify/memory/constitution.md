@@ -27,7 +27,10 @@ Use Arabic for every message to the owner, including progress updates, questions
 cards, explanations and final reports, even when the request is in English. Keep English
 only for technical terms, tool and model names, commands, paths, code identifiers, exact
 UI labels and errors. Explain their meaning in Arabic. Keep project conventions for code,
-commits and repository documentation.
+commits and repository documentation. Present every owner request, decision card,
+confirmation or recommendation that calls for a choice through the interactive input card
+tool (such as `ask_question` / `AskUserQuestion`) with concrete options and the recommended
+option placed first (prefixed with `(Recommended)`), rather than plain prose bullets alone.
 
 ### V. Release authority
 
@@ -61,4 +64,4 @@ and the patch version for clarifications. Update the amendment date and check th
 in [AGENTS.md](../../AGENTS.md) and [CLAUDE.md](../../CLAUDE.md). An unresolved conflict
 with an owner decision or a hold must be raised with the owner before the affected action.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-22 | **Last Amended**: 2026-12-22
+**Version**: 1.1.0 | **Ratified**: 2026-12-22 | **Last Amended**: 2026-12-24
