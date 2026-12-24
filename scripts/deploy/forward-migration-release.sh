@@ -306,6 +306,36 @@ count_whole_token() {
     printf '%s' "$count"
 }
 
+# Counts an identifier only when the characters on both sides of it are not
+# letters, digits or underscores, so a code that is part of a longer
+# identifier is not counted: X_POST_QUOTA_LOCK_UNAVAILABLE and
+# POST_QUOTA_LOCK_UNAVAILABLE_V2 do not hold the code POST_QUOTA_LOCK_UNAVAILABLE.
+count_whole_ident() {
+    local text="$1" token="$2" count=0 line rest head tail before_char after_char prev_char
+    while IFS= read -r line; do
+        rest="$line"
+        prev_char=""
+        while [[ "$rest" == *"$token"* ]]; do
+            head="${rest%%"$token"*}"
+            tail="${rest#*"$token"}"
+            # The character in front of an occurrence is the last character of
+            # the occurrence before it, when the text in front is empty.
+            if [[ -n "$head" ]]; then
+                before_char="${head: -1}"
+            else
+                before_char="$prev_char"
+            fi
+            after_char="${tail:0:1}"
+            if [[ ! "$before_char" =~ [A-Za-z0-9_] && ! "$after_char" =~ [A-Za-z0-9_] ]]; then
+                count=$((count + 1))
+            fi
+            prev_char="${token: -1}"
+            rest="$tail"
+        done
+    done <<< "$text"
+    printf '%s' "$count"
+}
+
 count_nonempty_lines() {
     local text="$1" count=0 line
     while IFS= read -r line; do
@@ -388,6 +418,68 @@ settings_are_expected() {
 }
 
 # ------------------------------- signatures ----------------------------------
+# One pass over an argument list, from where its opening parenthesis stands.
+# It counts the parentheses that open and close inside the list, the commas of
+# its own level and nothing that a single-quoted literal holds, by the rules
+# of PostgreSQL: '' inside a literal is one quote, and a literal that starts
+# with E or e, the escape string, takes a backslash as the escape of the next
+# character. A -- outside every literal ends the line. Prints six numbers:
+# the depth at the end, 1 when a literal is still open, 1 when that literal is
+# an escape string, the index of the parenthesis that brings the depth back
+# to zero (-1 when the list is still open at the end of the text), the index
+# where the text stops being part of the list, and the number of commas.
+scan_argument_list() {
+    local depth="$1" in_quote="$2" quote_escape="$3" text="$4"
+    local i ch commas=0 closed_at=-1
+    for ((i = 0; i < ${#text}; i++)); do
+        ch="${text:i:1}"
+        if (( in_quote )); then
+            if (( quote_escape )) && [[ "$ch" == '\' ]]; then
+                # The backslash escapes the next character, a quote included.
+                i=$((i + 1))
+                continue
+            fi
+            if [[ "$ch" == "'" ]]; then
+                if [[ "${text:i + 1:1}" == "'" ]]; then
+                    i=$((i + 1))
+                    continue
+                fi
+                in_quote=0
+            fi
+            continue
+        fi
+        case "$ch" in
+            "'")
+                in_quote=1
+                quote_escape=0
+                # E' is the escape string only when the E is a letter of its
+                # own and not the end of a longer name.
+                if (( i >= 1 )) && [[ "${text:i - 1:1}" == [Ee] ]]; then
+                    if (( i < 2 )) || [[ ! "${text:i - 2:1}" =~ [A-Za-z0-9_$] ]]; then
+                        quote_escape=1
+                    fi
+                fi
+                ;;
+            "(") depth=$((depth + 1)) ;;
+            ")")
+                depth=$((depth - 1))
+                if (( depth == 0 )); then
+                    closed_at="$i"
+                    i=$((i + 1))
+                    break
+                fi
+                ;;
+            ",") if (( depth == 1 )); then commas=$((commas + 1)); fi ;;
+            -)
+                if [[ "${text:i + 1:1}" == "-" ]]; then
+                    break
+                fi
+                ;;
+        esac
+    done
+    printf '%s %s %s %s %s %s\n' "$depth" "$in_quote" "$quote_escape" "$closed_at" "$i" "$commas"
+}
+
 # The signature of the text of one function header, on one line or on several:
 # it prints schema.name(count). The name is everything before the first
 # opening parenthesis with the whitespace removed; the count is the number of
@@ -395,11 +487,13 @@ settings_are_expected() {
 # parentheses hold nothing but whitespace. The text of the arguments is never
 # compared — the types stay pinned by the hash after the apply — so argument
 # names, array brackets and DEFAULT expressions with parentheses change
-# nothing. Prints nothing and returns 1 when the header holds no readable
-# name and argument list.
+# nothing. A single-quoted literal inside the parentheses is skipped, so a
+# DEFAULT 'a)' closes no parenthesis and a DEFAULT 'x, y' adds no argument.
+# Prints nothing and returns 1 when the header holds no readable name and
+# argument list, when its parentheses never close, or when a literal is still
+# open where the text ends.
 header_signature() {
-    local text="$1" name open depth=0 i ch commas=0 close=-1 count inner
-    open=-1
+    local text="$1" name open=-1 i depth in_quote quote_escape closed_at cut commas inner count
     for ((i = 0; i < ${#text}; i++)); do
         if [[ "${text:i:1}" == "(" ]]; then
             open="$i"
@@ -414,25 +508,12 @@ header_signature() {
     if [[ -z "$name" ]]; then
         return 1
     fi
-    for ((i = open + 1; i < ${#text}; i++)); do
-        ch="${text:i:1}"
-        case "$ch" in
-            "(") depth=$((depth + 1)) ;;
-            ")")
-                if (( depth == 0 )); then
-                    close="$i"
-                    break
-                fi
-                depth=$((depth - 1))
-                ;;
-            ",") if (( depth == 0 )); then commas=$((commas + 1)); fi ;;
-        esac
-    done
-    if (( close < 0 )); then
+    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas <<< "$(scan_argument_list 1 0 0 "${text:open + 1}")"
+    if (( closed_at < 0 || in_quote != 0 )); then
         return 1
     fi
     if (( commas == 0 )); then
-        inner="${text:open + 1: close - open - 1}"
+        inner="${text:open + 1:closed_at}"
         inner="${inner//[[:space:]]/}"
         if [[ -z "$inner" ]]; then
             count=0
@@ -452,44 +533,297 @@ identity_signature() {
     header_signature "$1"
 }
 
-# True when the file holds exactly as many terminated CREATE OR REPLACE
-# FUNCTION public. statements as the manifest has change lines, the shape the
-# rollback artifact must have. A header is matched to its change line by the
-# name of the function and the number of its arguments, printed as
-# schema.name(count) by header_signature — never by the text of the
-# arguments, because pg_get_functiondef names the arguments and the types
-# stay pinned by the hash after the apply. On a signature mismatch
-# FUNCTIONS_BEFORE_ERROR names the function and both counts.
-functions_before_is_valid() {
-    local file="$1" count=0 line trimmed="" block_last="" header i got exp gname ename gcount ecount
-    local -a got_sigs=() exp_sigs=()
-    FUNCTIONS_BEFORE_ERROR=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" == 'CREATE OR REPLACE FUNCTION public.'* ]]; then
-            if (( count > 0 )) && [[ "$block_last" != *';' ]]; then
-                return 1
-            fi
-            count=$((count + 1))
-            block_last=""
-            header="${line#"${line%%[![:space:]]*}"}"
-            header="${header%"${header##*[![:space:]]}"}"
-            header="${header#'CREATE OR REPLACE FUNCTION '}"
-            header="${header%"${header##*[![:space:]]}"}"
-            if ! got="$(header_signature "$header")"; then
-                FUNCTIONS_BEFORE_ERROR="cannot read the name and the argument count of the header: $header"
-                return 1
-            fi
-            got_sigs+=("$got")
-        fi
-        trimmed="${line//[[:space:]]/}"
-        if [[ -n "$trimmed" ]]; then
-            block_last="$trimmed"
-        fi
-    done < "$file"
-    if (( count != N_CHANGES )); then
+# ------------------------------- function texts ------------------------------
+# The one scanner of the two texts of the helper that hold function
+# definitions and nothing else: the migration (kind "migration") and the
+# rollback artifact functions-before.sql, the shape pg_get_functiondef writes
+# (kind "rollback"). It is an allowlist with five states, and every line that
+# is not a line of a body has to be one of the few things its state accepts:
+#
+#   top            Nothing is open. The migration accepts, each on a line of
+#                  its own and over the whole line, SET lock_timeout,
+#                  NOTIFY pgrst, 'reload schema' and CREATE OR REPLACE
+#                  FUNCTION with the argument list opened on the same line.
+#                  Every other statement is refused there, DO$$ and a
+#                  trailing statement included. The rollback artifact accepts
+#                  blank lines and CREATE OR REPLACE FUNCTION public. only.
+#   fn_header      The argument list is open. Its parentheses and its quoted
+#                  literals are counted on the following lines until the list
+#                  closes, and a -- comment ends a line of it. The lines of a
+#                  header are no statements.
+#   fn_attrs       The lines between the header and the body: PostgreSQL
+#                  function attribute lines only, none with a semicolon, up
+#                  to AS $<tag>$, which opens the body.
+#   in_body        The body, from $<tag>$ to its first next occurrence, as
+#                  PostgreSQL reads it. A line of a body is never read
+#                  character by character: the exact tag is looked for in it
+#                  and nothing else.
+#   fn_after_body  The tag closed the body and its semicolon stands on the
+#                  next line, the shape of pg_get_functiondef(oid) || ';'.
+#
+# A sixth state, closing, lasts inside one line only: it reads what follows
+# the tag that closed a body on that line and decides between top and
+# fn_after_body.
+#
+# Outside a body a /* or */ is refused, whatever else its line holds, and the
+# rollback artifact refuses a -- comment there too. After the tag that closes
+# a body only the semicolon may follow, on the same line or on the next one:
+# any other token is refused.
+#
+# The result is left in the SCAN_ variables: SCAN_ERROR (empty when the text
+# passed the scanner), SCAN_STATE (the state in which the text ends; a text
+# that ends well ends in top), SCAN_HEADERS (schema.name(count) of every
+# header, in the order of the text), SCAN_STATEMENTS, SCAN_LOCK_COUNT,
+# SCAN_NOTIFY_COUNT and SCAN_NOTIFY_LINE (the number of the NOTIFY statement
+# among the statements).
+SCAN_ERROR=""
+SCAN_STATE="top"
+SCAN_HEADERS=()
+SCAN_STATEMENTS=0
+SCAN_LOCK_COUNT=0
+SCAN_NOTIFY_COUNT=0
+SCAN_NOTIFY_LINE=0
+
+# True when the line is a function attribute line of PostgreSQL, spelled as
+# the catalog prints it: RETURNS <type>, LANGUAGE <name>, the volatility, the
+# null handling, LEAKPROOF and NOT LEAKPROOF, [EXTERNAL] SECURITY DEFINER or
+# INVOKER, PARALLEL UNSAFE, RESTRICTED or SAFE, COST <number>, ROWS <number>
+# and SET search_path. The letters may be of either case. Every other line is
+# refused, a SET of another setting included: the manifest pins the search
+# path and no other setting of a function is part of the contract.
+function_attribute_is_allowed() {
+    local lower="${1,,}" rest
+    local re_type='^[][a-z0-9_".,()[:space:]]+$'
+    local re_name='^[a-z0-9_".]+$'
+    local re_search_path='^set[[:space:]]+search_path([[:space:]]*=[[:space:]]*|[[:space:]]+to[[:space:]]+)[]a-z0-9_"$,.'"'"'[:space:]]+$'
+    if [[ "$lower" =~ ^(volatile|stable|immutable|leakproof|not[[:space:]]+leakproof|strict|called[[:space:]]+on[[:space:]]+null[[:space:]]+input|returns[[:space:]]+null[[:space:]]+on[[:space:]]+null[[:space:]]+input|(external[[:space:]]+)?security[[:space:]]+(definer|invoker)|parallel[[:space:]]+(unsafe|restricted|safe))$ ]]; then
+        return 0
+    fi
+    case "$lower" in
+        returns[[:space:]]*)
+            rest="${lower#returns}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            [[ "$rest" =~ $re_type ]]
+            ;;
+        language[[:space:]]*)
+            rest="${lower#language}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            [[ "$rest" =~ $re_name ]]
+            ;;
+        cost[[:space:]]*|rows[[:space:]]*)
+            [[ "$lower" =~ ^(cost|rows)[[:space:]]+[0-9]+([.][0-9]+)?$ ]]
+            ;;
+        set[[:space:]]*)
+            [[ "$lower" =~ $re_search_path ]]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+scan_function_file() {
+    local file="$1" kind="$2"
+    local line text trimmed rest after_close sig
+    local state="top" body_tag="" header_text=""
+    local depth=0 in_quote=0 quote_escape=0 closed_at=-1 cut=0 commas=0
+    local dispatch=0
+    local re_lock_timeout='^[Ss][Ee][Tt][[:space:]]+[Ll][Oo][Cc][Kk]_[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]]*(=|[Tt][Oo])[[:space:]]*'"'"'[0-9]+[[:space:]]*(ms|s|min|h|d)?'"'"'[[:space:]]*;[[:space:]]*$'
+    local re_notify='^[Nn][Oo][Tt][Ii][Ff][Yy][[:space:]]+pgrst[[:space:]]*,[[:space:]]*'"'"'reload schema'"'"'[[:space:]]*;[[:space:]]*$'
+    local re_as_body='^[Aa][Ss][[:space:]]+(\$[A-Za-z0-9_]*\$)(.*)$'
+    SCAN_ERROR=""
+    SCAN_STATE="top"
+    SCAN_HEADERS=()
+    SCAN_STATEMENTS=0
+    SCAN_LOCK_COUNT=0
+    SCAN_NOTIFY_COUNT=0
+    SCAN_NOTIFY_LINE=0
+    if [[ ! -r "$file" ]]; then
+        SCAN_ERROR="the file is missing or unreadable"
         return 1
     fi
-    if (( count == 0 )); then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        dispatch=1
+        text="$line"
+        if [[ "$state" == "in_body" ]]; then
+            # A line of a body is never read character by character. A line
+            # without the exact tag of the dollar quote is a line of the body
+            # and nothing else, whatever it holds. The first occurrence of the
+            # tag closes the body, as it does for PostgreSQL.
+            if [[ "$line" != *"$body_tag"* ]]; then
+                continue
+            fi
+            after_close="${line#*"$body_tag"}"
+            state="closing"
+        else
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [[ -z "$trimmed" ]]; then
+                continue
+            fi
+            if [[ "$trimmed" == '--'* ]]; then
+                if [[ "$kind" == "rollback" ]]; then
+                    SCAN_ERROR="a line comment stands outside the body of a function: $trimmed"
+                    SCAN_STATE="$state"
+                    return 1
+                fi
+                continue
+            fi
+            if [[ "$line" == *'/*'* || "$line" == *'*/'* ]]; then
+                SCAN_ERROR="a block comment marker stands outside the body of a function: $trimmed"
+                SCAN_STATE="$state"
+                return 1
+            fi
+        fi
+        # A state that changes on a line is handled on the same line: the
+        # rest of a line that closes a header is a line of the attributes,
+        # and the rest of a line that closes a body is its semicolon or a
+        # refusal.
+        while (( dispatch )); do
+            dispatch=0
+            case "$state" in
+                closing)
+                    after_close="${after_close#"${after_close%%[![:space:]]*}"}"
+                    after_close="${after_close%"${after_close##*[![:space:]]}"}"
+                    if [[ "$after_close" == ";" ]]; then
+                        state="top"
+                    elif [[ -z "$after_close" ]]; then
+                        state="fn_after_body"
+                    else
+                        SCAN_ERROR="another token stands after the body of a function besides its semicolon: $after_close"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    ;;
+                top)
+                    if [[ "$kind" == "migration" && "$trimmed" =~ $re_lock_timeout ]]; then
+                        SCAN_STATEMENTS=$((SCAN_STATEMENTS + 1))
+                        SCAN_LOCK_COUNT=$((SCAN_LOCK_COUNT + 1))
+                    elif [[ "$kind" == "migration" && "$trimmed" =~ $re_notify ]]; then
+                        SCAN_STATEMENTS=$((SCAN_STATEMENTS + 1))
+                        SCAN_NOTIFY_COUNT=$((SCAN_NOTIFY_COUNT + 1))
+                        SCAN_NOTIFY_LINE="$SCAN_STATEMENTS"
+                    elif [[ ("$kind" == "migration" && "$trimmed" == 'CREATE OR REPLACE FUNCTION '*) || "$trimmed" == 'CREATE OR REPLACE FUNCTION public.'* ]]; then
+                        if [[ "$trimmed" != *'('* ]]; then
+                            SCAN_ERROR="the header of a function opens no argument list on its first line: $trimmed"
+                            SCAN_STATE="$state"
+                            return 1
+                        fi
+                        SCAN_STATEMENTS=$((SCAN_STATEMENTS + 1))
+                        state="fn_header"
+                        header_text=""
+                        depth=0
+                        in_quote=0
+                        quote_escape=0
+                        text="${trimmed#'CREATE OR REPLACE FUNCTION '}"
+                        dispatch=1
+                    else
+                        if [[ "$kind" == "migration" ]]; then
+                            SCAN_ERROR="a statement that is neither SET lock_timeout, NOTIFY pgrst, 'reload schema' nor CREATE OR REPLACE FUNCTION: $trimmed"
+                        else
+                            SCAN_ERROR="a line that is not a CREATE OR REPLACE FUNCTION public. definition: $trimmed"
+                        fi
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    ;;
+                fn_header)
+                    IFS=' ' read -r depth in_quote quote_escape closed_at cut commas <<< "$(scan_argument_list "$depth" "$in_quote" "$quote_escape" "$text")"
+                    if (( depth < 0 )); then
+                        SCAN_ERROR="the argument list of a function header closes before it opens: $header_text"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    if (( closed_at < 0 )); then
+                        # The argument list is still open: the header
+                        # continues on the next line.
+                        header_text+=" ${text:0:cut}"
+                    else
+                        header_text+="${text:0:closed_at + 1}"
+                        if ! sig="$(header_signature "$header_text")"; then
+                            SCAN_ERROR="cannot read the name and the argument count of the header: $header_text"
+                            SCAN_STATE="$state"
+                            return 1
+                        fi
+                        SCAN_HEADERS+=("$sig")
+                        state="fn_attrs"
+                        trimmed="${text:closed_at + 1}"
+                        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+                        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                        if [[ -n "$trimmed" && "$trimmed" != '--'* ]]; then
+                            dispatch=1
+                        fi
+                    fi
+                    ;;
+                fn_attrs)
+                    if [[ "$trimmed" =~ $re_as_body ]]; then
+                        body_tag="${BASH_REMATCH[1]}"
+                        rest="${BASH_REMATCH[2]}"
+                        if [[ "$rest" == *"$body_tag"* ]]; then
+                            # A body that opens and closes on the same line.
+                            after_close="${rest#*"$body_tag"}"
+                            state="closing"
+                            dispatch=1
+                        else
+                            state="in_body"
+                        fi
+                    elif [[ "$trimmed" == *';'* ]]; then
+                        SCAN_ERROR="a function attribute line holds a semicolon: $trimmed"
+                        SCAN_STATE="$state"
+                        return 1
+                    elif ! function_attribute_is_allowed "$trimmed"; then
+                        SCAN_ERROR="a line between the header and the body of a function is not a PostgreSQL function attribute: $trimmed"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    ;;
+                fn_after_body)
+                    if [[ "$trimmed" != ";" ]]; then
+                        SCAN_ERROR="another token follows the body of a function before its semicolon: $trimmed"
+                        SCAN_STATE="$state"
+                        return 1
+                    fi
+                    state="top"
+                    ;;
+            esac
+        done
+    done < "$file"
+    SCAN_STATE="$state"
+    return 0
+}
+
+# True when the file holds exactly as many terminated CREATE OR REPLACE
+# FUNCTION public. statements as the manifest has change lines, the shape the
+# rollback artifact must have, and nothing else: no statement in front of the
+# definitions, no definition of another schema, no comment outside a body and
+# no token after the semicolon of a definition. A header is matched to its
+# change line by the name of the function and the number of its arguments,
+# printed as schema.name(count) by header_signature — never by the text of
+# the arguments, because pg_get_functiondef names the arguments and the types
+# stay pinned by the hash after the apply. A definition may close its body
+# with $function$; on one line or with $function$ on one line and the
+# semicolon on the next, the two shapes of pg_get_functiondef. On a signature
+# mismatch FUNCTIONS_BEFORE_ERROR names the function and both counts.
+functions_before_is_valid() {
+    local file="$1" count=0 i got exp gname ename gcount ecount
+    local -a exp_sigs=()
+    FUNCTIONS_BEFORE_ERROR=""
+    if ! scan_function_file "$file" rollback; then
+        FUNCTIONS_BEFORE_ERROR="$SCAN_ERROR"
+        return 1
+    fi
+    if [[ "$SCAN_STATE" != "top" ]]; then
+        case "$SCAN_STATE" in
+            fn_header) FUNCTIONS_BEFORE_ERROR="functions-before.sql ends inside the header of a function" ;;
+            fn_attrs) FUNCTIONS_BEFORE_ERROR="functions-before.sql ends between the header and the body of a function" ;;
+            in_body) FUNCTIONS_BEFORE_ERROR="functions-before.sql ends inside the body of a function that is never closed" ;;
+            *) FUNCTIONS_BEFORE_ERROR="functions-before.sql ends after the body of a function without its semicolon" ;;
+        esac
+        return 1
+    fi
+    count=${#SCAN_HEADERS[@]}
+    if (( count != N_CHANGES || count == 0 )); then
+        FUNCTIONS_BEFORE_ERROR="functions-before.sql holds $count CREATE OR REPLACE FUNCTION public. definitions, the manifest declares $N_CHANGES change lines"
         return 1
     fi
     for ((i = 0; i < N_FUNCTIONS; i++)); do
@@ -501,11 +835,15 @@ functions_before_is_valid() {
             exp_sigs+=("$exp")
         fi
     done
-    printf '%s\n' "${got_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/fb-got.txt"
-    printf '%s\n' "${exp_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/fb-expected.txt"
+    printf '%s\n' "${SCAN_HEADERS[@]}" | LC_ALL=C sort > "$TMPWORK/fb-got.txt" || { FUNCTIONS_BEFORE_ERROR="the signatures of the definitions in functions-before.sql could not be sorted"; return 1; }
+    printf '%s\n' "${exp_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/fb-expected.txt" || { FUNCTIONS_BEFORE_ERROR="the signatures of the change lines of the manifest could not be sorted"; return 1; }
     for ((i = 0; i < N_CHANGES; i++)); do
-        got="$(sed -n "$((i + 1))p" "$TMPWORK/fb-got.txt")"
-        exp="$(sed -n "$((i + 1))p" "$TMPWORK/fb-expected.txt")"
+        got="$(sed -n "$((i + 1))p" "$TMPWORK/fb-got.txt")" || { FUNCTIONS_BEFORE_ERROR="a signature of the definitions in functions-before.sql could not be read back"; return 1; }
+        exp="$(sed -n "$((i + 1))p" "$TMPWORK/fb-expected.txt")" || { FUNCTIONS_BEFORE_ERROR="a signature of the change lines of the manifest could not be read back"; return 1; }
+        if [[ -z "$got" || -z "$exp" ]]; then
+            FUNCTIONS_BEFORE_ERROR="a signature of the definitions in functions-before.sql or of the change lines of the manifest is empty"
+            return 1
+        fi
         if [[ "$got" == "$exp" ]]; then
             continue
         fi
@@ -522,7 +860,7 @@ functions_before_is_valid() {
         fi
         return 1
     done
-    [[ "$block_last" == *';' ]]
+    return 0
 }
 
 # ------------------------------- manifest ------------------------------------
@@ -615,6 +953,12 @@ parse_manifest_file() {
                 STATEMENTS_VALUE="$value"
                 ;;
             FUNCTION)
+                # A trailing vertical bar would be read as no field at all,
+                # and a line of six fields and an empty seventh would pass.
+                if [[ "$value" == *'|' ]]; then
+                    MANIFEST_ERROR="the FUNCTION line ends with a trailing '|': $value"
+                    return 1
+                fi
                 local IFS='|'
                 local -a fields=()
                 IFS='|' read -r -a fields <<< "$value"
@@ -759,141 +1103,57 @@ manifest_state_before_text() {
 # comments and outside the bodies of the functions: exactly as many CREATE OR
 # REPLACE FUNCTION statements as there are change lines, each creating one
 # change identity; no statement of another kind; one SET lock_timeout; and one
-# NOTIFY pgrst, 'reload schema' at the end. A header is matched to its change
-# line by the name of the function and the number of its arguments, printed
-# as schema.name(count) by header_signature — never by the text of the
-# arguments. A header that opens a parenthesis and does not close it on the
-# same line continues on the next lines until the depth returns to zero;
-# those lines are part of the header and are not statements. On a signature
-# mismatch CLASS_CHECK_ERROR names the function and both counts.
+# NOTIFY pgrst, 'reload schema' at the end. The text is read by
+# scan_function_file, an allowlist: outside the bodies it accepts a line
+# comment, SET lock_timeout over the whole of its line, NOTIFY pgrst,
+# 'reload schema' over the whole of its line, a function header, a PostgreSQL
+# function attribute line and AS $<tag>$, and nothing else. So a statement of
+# another kind is refused there, also when it has no whitespace after its
+# first word (DO$$), when it hides behind a block comment, or when it follows
+# a SET, a NOTIFY, a header or the tag that closes a body on the same line.
+# A header is matched to its change line by the name of the function and the
+# number of its arguments, printed as schema.name(count) by
+# header_signature — never by the text of the arguments. A header that opens
+# a parenthesis and does not close it on the same line continues on the next
+# lines until the depth returns to zero; those lines are part of the header
+# and are not statements. The body of a function ends at the first next
+# occurrence of its own tag, so a literal that holds another tag changes
+# nothing. A text that ends inside a header, between a header and its body,
+# inside a body or after a body without its semicolon is refused. On a
+# signature mismatch CLASS_CHECK_ERROR names the function and both counts.
 class_check_migration() {
-    local file="$1" line trimmed lower first_word header in_body=0 sig
-    local stmt_no=0 lock_count=0 notify_count=0 notify_line=0
-    local pending_text="" pending_depth=0 base_len walk_idx consumed remainder
-    local -a headers=() expected_sigs=()
+    local file="$1" i got exp gname ename gcount ecount
+    local -a expected_sigs=()
     CLASS_CHECK_ERROR=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-        if [[ -z "$trimmed" ]]; then
-            continue
-        fi
-        if [[ "$trimmed" == '--'* ]]; then
-            continue
-        fi
-        if (( in_body != 0 )); then
-            if [[ "$trimmed" == *'$function$'* || "$trimmed" == *'$$'* ]]; then
-                in_body=0
-            fi
-            continue
-        fi
-        if [[ "$trimmed" == 'AS $function$' || "$trimmed" == 'AS $$' ]]; then
-            in_body=1
-            continue
-        fi
-        if (( pending_depth > 0 )); then
-            # A continuation line of a header: it carries no statement of its
-            # own. When its characters bring the depth back to zero the header
-            # ends there and whatever follows on that one line is a line of
-            # its own again.
-            base_len=${#pending_text}
-            pending_text+=" $line"
-            for ((walk_idx = 0; walk_idx < ${#line}; walk_idx++)); do
-                case "${line:walk_idx:1}" in
-                    "(") pending_depth=$((pending_depth + 1)) ;;
-                    ")")
-                        pending_depth=$((pending_depth - 1))
-                        if (( pending_depth == 0 )); then
-                            break
-                        fi
-                        ;;
-                esac
-            done
-            if (( pending_depth > 0 )); then
-                continue
-            fi
-            consumed=$((base_len + 1 + walk_idx + 1))
-            header="${pending_text:0:consumed}"
-            remainder="${pending_text:consumed}"
-            pending_text=""
-            if ! sig="$(header_signature "$header")"; then
-                CLASS_CHECK_ERROR="cannot read the name and the argument count of the header: $header"
-                return 1
-            fi
-            headers+=("$sig")
-            trimmed="${remainder#"${remainder%%[![:space:]]*}"}"
-            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-            if [[ -z "$trimmed" ]]; then
-                continue
-            fi
-        fi
-        stmt_no=$((stmt_no + 1))
-        first_word="${trimmed%%[[:space:]]*}"
-        first_word="${first_word^^}"
-        case "$first_word" in
-            ALTER|DROP|GRANT|REVOKE|INSERT|UPDATE|DELETE|TRUNCATE|DO)
-                CLASS_CHECK_ERROR="a $first_word statement is not allowed in a forward migration: $trimmed"
-                return 1
-                ;;
-            CREATE)
-                if [[ "$trimmed" != 'CREATE OR REPLACE FUNCTION '* ]]; then
-                    CLASS_CHECK_ERROR="a CREATE statement that is not CREATE OR REPLACE FUNCTION: $trimmed"
-                    return 1
-                fi
-                header="${trimmed#'CREATE OR REPLACE FUNCTION '}"
-                header="${header%"${header##*[![:space:]]}"}"
-                pending_text="$header"
-                pending_depth=0
-                for ((walk_idx = 0; walk_idx < ${#header}; walk_idx++)); do
-                    case "${header:walk_idx:1}" in
-                        "(") pending_depth=$((pending_depth + 1)) ;;
-                        ")")
-                            pending_depth=$((pending_depth - 1))
-                            if (( pending_depth == 0 )); then
-                                break
-                            fi
-                            ;;
-                    esac
-                done
-                if (( pending_depth > 0 )); then
-                    # The parenthesis is still open: the header continues on
-                    # the next lines.
-                    continue
-                fi
-                pending_text=""
-                if ! sig="$(header_signature "$header")"; then
-                    CLASS_CHECK_ERROR="cannot read the name and the argument count of the header: $header"
-                    return 1
-                fi
-                headers+=("$sig")
-                ;;
+    if ! scan_function_file "$file" migration; then
+        CLASS_CHECK_ERROR="$SCAN_ERROR"
+        return 1
+    fi
+    if [[ "$SCAN_STATE" != "top" ]]; then
+        case "$SCAN_STATE" in
+            fn_header) CLASS_CHECK_ERROR="the migration ends inside the header of a function" ;;
+            fn_attrs) CLASS_CHECK_ERROR="the migration ends between the header and the body of a function" ;;
+            in_body) CLASS_CHECK_ERROR="the migration ends inside the body of a function that is never closed" ;;
+            *) CLASS_CHECK_ERROR="the migration ends after the body of a function without its semicolon" ;;
         esac
-        lower="${trimmed,,}"
-        if [[ "$lower" == 'set lock_timeout'* ]]; then
-            lock_count=$((lock_count + 1))
-        fi
-        if [[ "$trimmed" == "NOTIFY pgrst, 'reload schema'"* ]]; then
-            notify_count=$((notify_count + 1))
-            notify_line=$stmt_no
-        fi
-    done < "$file"
-    if (( lock_count != 1 )); then
-        CLASS_CHECK_ERROR="the migration holds $lock_count 'SET lock_timeout' lines, expected exactly 1"
         return 1
     fi
-    if (( notify_count != 1 )); then
-        CLASS_CHECK_ERROR="the migration holds $notify_count 'NOTIFY pgrst, 'reload schema'' lines, expected exactly 1"
+    if (( SCAN_LOCK_COUNT != 1 )); then
+        CLASS_CHECK_ERROR="the migration holds $SCAN_LOCK_COUNT 'SET lock_timeout' lines, expected exactly 1"
         return 1
     fi
-    if (( notify_line != stmt_no )); then
+    if (( SCAN_NOTIFY_COUNT != 1 )); then
+        CLASS_CHECK_ERROR="the migration holds $SCAN_NOTIFY_COUNT 'NOTIFY pgrst, 'reload schema'' lines, expected exactly 1"
+        return 1
+    fi
+    if (( SCAN_NOTIFY_LINE != SCAN_STATEMENTS )); then
         CLASS_CHECK_ERROR="'NOTIFY pgrst, 'reload schema'' is not the last statement of the migration"
         return 1
     fi
-    if (( ${#headers[@]} != N_CHANGES )); then
-        CLASS_CHECK_ERROR="the migration holds ${#headers[@]} CREATE OR REPLACE FUNCTION statements, the manifest declares $N_CHANGES change lines"
+    if (( ${#SCAN_HEADERS[@]} != N_CHANGES )); then
+        CLASS_CHECK_ERROR="the migration holds ${#SCAN_HEADERS[@]} CREATE OR REPLACE FUNCTION statements, the manifest declares $N_CHANGES change lines"
         return 1
     fi
-    local i got exp gname ename gcount ecount
     for ((i = 0; i < N_FUNCTIONS; i++)); do
         if [[ "${MF_ACTION[i]}" == "change" ]]; then
             if ! exp="$(identity_signature "${MF_IDENTITY[i]}")"; then
@@ -903,11 +1163,18 @@ class_check_migration() {
             expected_sigs+=("$exp")
         fi
     done
-    printf '%s\n' "${headers[@]}" | LC_ALL=C sort > "$TMPWORK/class-got.txt"
-    printf '%s\n' "${expected_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/class-expected.txt"
+    # The two lists are sorted into files and read back line by line. A sort
+    # or a read that fails is a failed check, and two empty answers are never
+    # a match.
+    printf '%s\n' "${SCAN_HEADERS[@]}" | LC_ALL=C sort > "$TMPWORK/class-got.txt" || { CLASS_CHECK_ERROR="the signatures of the headers of the migration could not be sorted"; return 1; }
+    printf '%s\n' "${expected_sigs[@]}" | LC_ALL=C sort > "$TMPWORK/class-expected.txt" || { CLASS_CHECK_ERROR="the signatures of the change lines of the manifest could not be sorted"; return 1; }
     for ((i = 0; i < N_CHANGES; i++)); do
-        got="$(sed -n "$((i + 1))p" "$TMPWORK/class-got.txt")"
-        exp="$(sed -n "$((i + 1))p" "$TMPWORK/class-expected.txt")"
+        got="$(sed -n "$((i + 1))p" "$TMPWORK/class-got.txt")" || { CLASS_CHECK_ERROR="a signature of the headers of the migration could not be read back"; return 1; }
+        exp="$(sed -n "$((i + 1))p" "$TMPWORK/class-expected.txt")" || { CLASS_CHECK_ERROR="a signature of the change lines of the manifest could not be read back"; return 1; }
+        if [[ -z "$got" || -z "$exp" ]]; then
+            CLASS_CHECK_ERROR="a signature of the headers of the migration or of the change lines of the manifest is empty"
+            return 1
+        fi
         if [[ "$got" == "$exp" ]]; then
             continue
         fi
@@ -949,9 +1216,12 @@ catalog_hashes_are_valid() {
 # or eight once the OID is dropped; each function of a change line with the
 # security definer, the owner, the search path and the ACL of its FUNCTION
 # line, the volatility of the line, a definition count of 1 and a definition
-# hash of 32 hexadecimal digits that differs from the hash before; and each
+# hash of 32 hexadecimal digits that is exactly the hash after of its change
+# line — so it differs from the hash before, and any other definition, with
+# a valid hash of its own or without one, is not the state after; and each
 # function of a keep line equal to the row before. A catalog that shows the
-# state before was never applied to.
+# state before was never applied to, and a catalog with a third definition of
+# a replaced function was not applied to either.
 shows_applied_state() {
     local text="$1" name row_current short_current hash line columns i
     if ! holds_rows "$text" "$N_FUNCTIONS"; then
@@ -981,6 +1251,13 @@ shows_applied_state() {
         if [[ "${MF_ACTION[i]}" == "change" ]]; then
             hash="$(row_hash "$row_current")"
             if [[ ! "$hash" =~ ^[0-9a-f]{32}$ ]]; then
+                return 1
+            fi
+            # The hash after the apply is the one the manifest names for this
+            # change line. It is compared with the whole hash: a hash that
+            # differs from the hash before and from the hash after is a third
+            # definition, and it is not the state after.
+            if [[ "$hash" != "${MF_AFTER[i]}" ]]; then
                 return 1
             fi
             if [[ "$hash" == "${MF_BEFORE[i]}" ]]; then
@@ -1249,7 +1526,9 @@ run_manifest_stage() {
     if ! git -C "$REPO" fetch origin main >/dev/null 2>&1; then
         refuse "git fetch origin main failed in $REPO"
     fi
-    if ! git -C "$REPO" merge-base --is-ancestor "$RELEASE_COMMIT" origin/main >/dev/null 2>&1; then
+    # The -- ends the options of git, so a RELEASE_COMMIT that is spelled like
+    # an option is never read as one.
+    if ! git -C "$REPO" merge-base --is-ancestor -- "$RELEASE_COMMIT" origin/main >/dev/null 2>&1; then
         refuse "RELEASE_COMMIT $RELEASE_COMMIT is not an ancestor of origin/main in $REPO"
     fi
     local manifest_copy="$TMPWORK/manifest-from-commit.txt"
@@ -1753,18 +2032,18 @@ step_preflight() {
 }
 
 step_backup() {
-    local set rc failed_before_disk
+    local set rc
 
     run_manifest_stage
     check_file
     check_statements
-
-    # The disk is checked before anything is written. Only a failure of this
-    # check stops the step here; a failed file or statements check is reported
-    # and the migration copy below still runs its own hash gate.
-    failed_before_disk=$FAILED
     check_disk
-    if (( FAILED != failed_before_disk )); then
+
+    # The disk is checked before anything is written. A failure of any of the
+    # four checks above stops the step here, before the fwd-* directory is
+    # created and before pg_dump runs: a migration that cannot be read or
+    # that is not of the class leaves nothing behind.
+    if (( FAILED != 0 )); then
         return
     fi
 
@@ -1955,7 +2234,14 @@ step_apply() {
         exit 2
     fi
 
-    utc_stamp > "$SET_DIR/apply.start"
+    # The start of the write call is recorded first, and no error of the shell
+    # reaches the output. A start time that cannot be written leaves the
+    # start of the write call unknown to verify, so the write call does not
+    # run.
+    if ! { utc_stamp > "$SET_DIR/apply.start"; } 2>/dev/null; then
+        fail "apply.start" "the start time could not be written to $SET_DIR/apply.start"
+        return
+    fi
 
     if docker exec -i "$DB_CONTAINER" psql -U supabase_admin -d postgres -X --single-transaction -v ON_ERROR_STOP=1 -f - < "$SET_DIR/migration.sql" > "$SET_DIR/apply.log" 2>&1; then
         rc=0
@@ -1988,10 +2274,31 @@ step_apply() {
 }
 
 step_verify() {
-    # The manifest comes from the set. A set whose manifest cannot be parsed
-    # is reported by the checks that need it; the manifest-independent checks
-    # still run.
-    parse_manifest_file "$SET_DIR/manifest.txt" || true
+    # The manifest comes from the set. A set is proven before any operational
+    # call, as apply and rollback-rehearsal prove it: its manifest.txt must be
+    # readable, it must hash to MANIFEST_SHA256, and it must pass the manifest
+    # rules. A set that fails one of the three is refused with exit 2, and no
+    # database, gateway or log call is made for it. A manifest that is not
+    # the one the owner card names would define another state after, and
+    # every check that needs it would answer for that one.
+    #
+    # A SET_DIR that is not a directory is not a set. It holds no manifest, so
+    # none is read and none is trusted: the checks that need the set report
+    # what is missing and the checks that need production only still run.
+    if [[ ! -d "$SET_DIR" ]]; then
+        parse_manifest_file "$SET_DIR/manifest.txt" || true
+        run_verify_checks
+        return
+    fi
+    if [[ ! -r "$SET_DIR/manifest.txt" ]]; then
+        refuse "manifest.txt is missing or unreadable in $SET_DIR"
+    fi
+    if [[ "$(sha256_of "$SET_DIR/manifest.txt")" != "$MANIFEST_SHA256" ]]; then
+        refuse "manifest.txt does not hash to MANIFEST_SHA256 ($MANIFEST_SHA256)"
+    fi
+    if ! parse_manifest_file "$SET_DIR/manifest.txt"; then
+        refuse "manifest.txt does not pass the manifest rules: $MANIFEST_ERROR"
+    fi
     run_verify_checks
 }
 
@@ -2005,11 +2312,15 @@ step_watch() {
     since_before="$(utc_stamp_at "$((epoch - minutes * 2 * 60))")"
     until_before="$(utc_stamp_at "$((epoch - minutes * 60))")"
 
-    if ! after_text="$(cd "$STACK" && docker compose logs --since "$since_after" --until "$until_after" --no-log-prefix functions 2>&1)"; then
+    # Only what the functions service logged reaches the windows. The Docker
+    # Compose CLI writes its own warnings to stderr; they go to a file of the
+    # step and are never read as a line of a log, so a code that a warning
+    # names is not a lock error.
+    if ! after_text="$(cd "$STACK" && docker compose logs --since "$since_after" --until "$until_after" --no-log-prefix functions 2> "$TMPWORK/compose-after.err")"; then
         fail "function logs" "the function logs of the window failed"
         return
     fi
-    if ! before_text="$(cd "$STACK" && docker compose logs --since "$since_before" --until "$until_before" --no-log-prefix functions 2>&1)"; then
+    if ! before_text="$(cd "$STACK" && docker compose logs --since "$since_before" --until "$until_before" --no-log-prefix functions 2> "$TMPWORK/compose-before.err")"; then
         fail "function logs" "the function logs of the window before failed"
         return
     fi
@@ -2039,6 +2350,18 @@ step_watch() {
             detail="$detail$pattern appears $count $(plural "$count") in the window"
         fi
     done
+    # A refusal code of the post-quota family is a lock error on its own too,
+    # with no PT409 and no SQLSTATE on its line. It is counted as a whole
+    # identifier, so a longer identifier that holds the code is not the code.
+    for pattern in POST_QUOTA_LOCK_UNAVAILABLE POST_QUOTA_MODE_CHANGED; do
+        count="$(count_whole_ident "$after_text" "$pattern")"
+        if (( count > 0 )); then
+            if [[ -n "$detail" ]]; then
+                detail="$detail; "
+            fi
+            detail="$detail$pattern appears $count $(plural "$count") in the window"
+        fi
+    done
     # In the mode of this release no quota conflict can occur, so a line that
     # holds the whole token PT409 and a POST_QUOTA_ token together is a lock
     # error too. A PT409 of another family is not counted.
@@ -2047,7 +2370,7 @@ step_watch() {
         if [[ -n "$detail" ]]; then
             detail="$detail; "
         fi
-        detail="$detail PT409 with POST_QUOTA_ appears $pt409_quota $(plural "$pt409_quota") in the window"
+        detail="${detail}PT409 with POST_QUOTA_ appears $pt409_quota $(plural "$pt409_quota") in the window"
     fi
     if [[ -n "$detail" ]]; then
         fail "lock errors" "$detail"
@@ -2098,8 +2421,25 @@ check_rollback_preconditions() {
             return 1
         fi
     done
+    # The receipt proves that the files are those of the backup, and a
+    # receipt is rewritten together with a file. So the manifest is also
+    # proven against the hash the owner card names, the migration against the
+    # hash the manifest declares, and the rollback artifact against the change
+    # lines: the artifact is what the replay sends to the database.
+    if [[ "$(sha256_of "$SET_DIR/manifest.txt")" != "$MANIFEST_SHA256" ]]; then
+        refuse_preconditions "manifest.txt does not hash to MANIFEST_SHA256 ($MANIFEST_SHA256)"
+        return 1
+    fi
     if ! parse_manifest_file "$SET_DIR/manifest.txt"; then
         refuse_preconditions "manifest.txt does not pass the manifest rules: $MANIFEST_ERROR"
+        return 1
+    fi
+    if [[ "$(sha256_of "$SET_DIR/migration.sql")" != "$MIGRATION_SHA256" ]]; then
+        refuse_preconditions "migration.sql does not hash to $MIGRATION_SHA256, the hash the manifest declares"
+        return 1
+    fi
+    if ! functions_before_is_valid "$SET_DIR/functions-before.sql"; then
+        refuse_preconditions "functions-before.sql does not hold exactly $N_CHANGES terminated CREATE OR REPLACE FUNCTION statements of the change lines${FUNCTIONS_BEFORE_ERROR:+: $FUNCTIONS_BEFORE_ERROR}"
         return 1
     fi
     if [[ "$MODE" == "production" ]]; then
