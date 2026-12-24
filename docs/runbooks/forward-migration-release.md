@@ -16,7 +16,7 @@
 
 1. **Merged.** The migration, its manifest, the helper and this runbook are on `main`. A merge applies nothing.
 2. **On the host.** The helper is read from the fetched commit with `git show` into `/root/postora-tools/`, with mode `0700`, and its SHA-256 is compared with the one on the card before it is run by path. It is never run from a working tree.
-3. **`preflight`.** Read-only, on production. Every check answers `PASS`. The check `catalog` proves here that production holds the eight functions with the hashes the manifest names as the state before. For the first manifest that state is the catalog after the apply of #731, so `preflight` refuses while #731 is not applied.
+3. **`preflight`.** Read-only, on production. Every check answers `PASS`. The check `catalog` proves here that production holds the eight functions with the hashes the manifest names as the state before. For the first manifest that state is the catalog after the apply of #731, so `preflight` fails `catalog` while #731 is not applied.
 4. **Owner card C, the preparation.** It names the commit, the path of the manifest and the SHA-256 of the manifest, of the migration and of the helper, the answers of `preflight`, and the host impact: the disk of the backup set and the memory of the rehearsal container. It asks for the approval of two things: the backup set, and the rehearsal on an isolated restore. No host write happens before it.
 5. **On approval of card C.** Wait for a quiet host: at least 3 GB of memory available and a load under 4. Run `backup`. Then run the rehearsal as the runbook of #731 describes it, with the commands of this page: a temporary container from `supabase/postgres:17.6.1.138`, `--network none`, no published port, a restore of the dump, `apply` and `rollback-rehearsal` there. Record the result on the issue. Remove the container and its data directory: the copy holds customer data and stays on the host until then.
 6. **Owner card D, the apply.** It names the same commit and hashes, the backup set, the result of the rehearsal, the SHA-256 of `catalog-after.expected`, the window of the apply and the recovery path. It covers one apply that starts within 24 hours while the catalog still matches.
@@ -35,8 +35,8 @@ A retry of `apply` needs a new card D, with the log and the exit of the attempt 
 | Rehearse the apply | `<release> REHEARSAL=1 DB_CONTAINER=<isolated restore> SET_DIR=<set> /root/postora-tools/forward-migration-release.sh apply` | rehearsal |
 | Rehearse the rollback | `<release> REHEARSAL=1 DB_CONTAINER=<isolated restore> SET_DIR=<set> /root/postora-tools/forward-migration-release.sh rollback-rehearsal` | rehearsal |
 | Apply | `<release> SET_DIR=<set> /root/postora-tools/forward-migration-release.sh apply` | production, after card D |
-| Verify again | `<release> SET_DIR=<set> /root/postora-tools/forward-migration-release.sh verify` | both |
-| Watch | `/root/postora-tools/forward-migration-release.sh watch 30` | production only |
+| Verify again | `<release> SET_DIR=<set> /root/postora-tools/forward-migration-release.sh verify` (add `REHEARSAL=1 DB_CONTAINER=<isolated restore>` in rehearsal mode) | both |
+| Watch | `<release> /root/postora-tools/forward-migration-release.sh watch 30` | production only |
 
 The backup set is `/root/postora-backups/fwd-<UTC time>`. Before the production `apply`, `catalog-after.txt` of the rehearsal is copied into the set as `catalog-after.expected`, and its SHA-256 goes on card D.
 
