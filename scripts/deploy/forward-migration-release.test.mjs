@@ -5755,3 +5755,315 @@ describe("U. Round 2 rollback and verify edge cases", () => {
     }
   });
 });
+
+// ===========================================================================
+// U. Round 3 scanner hardening (R3-1, R3-2, R3-3)
+// ===========================================================================
+describe("U. Round 3 scanner hardening (R3-1, R3-2, R3-3)", () => {
+  const FIRST_CHANGE_SQL = [
+    `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+    " RETURNS void",
+    " LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n");
+
+  function wrapMigration(secondFnSql) {
+    return [
+      "-- synthetic forward migration for round 3 scanner tests",
+      "SET lock_timeout = '3s';",
+      FIRST_CHANGE_SQL,
+      secondFnSql,
+      "NOTIFY pgrst, 'reload schema';",
+    ].join("\n\n") + "\n";
+  }
+
+  function wrapRollback(secondFnSql) {
+    return [FIRST_CHANGE_SQL, secondFnSql].join("\n\n") + "\n";
+  }
+
+  function rewriteReceiptedFile(setDir, fileName, newBytes) {
+    const filePath = join(setDir, fileName);
+    const oldBuf = readFileSync(filePath);
+    writeFileSync(filePath, newBytes, { mode: 0o600 });
+    const receiptPath = join(setDir, "receipt.txt");
+    const updatedReceipt = readFileSync(receiptPath, "utf8")
+      .split("\n")
+      .map((line) =>
+        line.includes(fileName)
+          ? line.replace(String(oldBuf.length), String(newBytes.length)).replace(sha256(oldBuf), sha256(newBytes))
+          : line,
+      )
+      .join("\n");
+    writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+  }
+
+  function rewriteReceiptedMigration(setDir, migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    rewriteReceiptedFile(setDir, "migration.sql", migrationBytes);
+    rewriteReceiptedFile(setDir, "manifest.txt", manifestBytes);
+    return sha256(manifestBytes);
+  }
+
+  function rewriteReceiptedFunctionsBefore(setDir, newSql) {
+    rewriteReceiptedFile(setDir, "functions-before.sql", Buffer.from(newSql, "utf8"));
+  }
+
+  function assertPreflightFailsStatements(migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesMigration(migrationSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const newManifestSha = rewriteReceiptedMigration(setDir, migrationSql);
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        MANIFEST_SHA256: newManifestSha,
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertBackupFailsDefinitionsNoReceipt(badRollbackSql) {
+    const sb = createSandbox({ state: { definitionsSql: badRollbackSql } });
+    try {
+      const res = sb.run(["backup"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      const setDirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(setDirs.length, 1, `expected one backup dir, got ${setDirs}`);
+      assert.equal(
+        existsSync(join(sb.backupDir, setDirs[0], "receipt.txt")),
+        false,
+        "receipt.txt must not be written when definitions fails",
+      );
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesFunctionsBefore(badRollbackSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFunctionsBefore(setDir, badRollbackSql);
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  // ---- R3-1: bare \r inside -- comments (migration mode) ----
+  const r31BareCrCases = [
+    [
+      "top",
+      [
+        "-- harmless comment\rDROP TABLE public.posts;",
+        "SET lock_timeout = '3s';",
+        FIRST_CHANGE_SQL,
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}\n RETURNS void\n LANGUAGE sql\nAS $function$ SELECT 1; $function$;`,
+        "NOTIFY pgrst, 'reload schema';",
+      ].join("\n") + "\n",
+    ],
+    [
+      "fn_attrs",
+      wrapMigration([
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " -- harmless comment\rDROP TABLE public.posts;",
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+      ].join("\n")),
+    ],
+    [
+      "fn_after_body",
+      wrapMigration([
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        " RETURNS void",
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$",
+        "-- harmless comment\rDROP TABLE public.posts;",
+        ";",
+      ].join("\n")),
+    ],
+  ];
+
+  for (const [position, sql] of r31BareCrCases) {
+    test(`R3-1 (a) ${position}: bare CR in -- comment fails preflight statements`, () => {
+      assertPreflightFailsStatements(sql);
+    });
+
+    test(`R3-1 (a) ${position}: bare CR in -- comment refuses apply with zero writes`, () => {
+      assertApplyRefusesMigration(sql);
+    });
+  }
+
+  const r31HeaderInlineCrSql = wrapMigration([
+    "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+    "  p_a uuid, p_b integer -- ok\r) RETURNS void LANGUAGE sql AS $a$ SELECT 1; $a$; DROP TABLE public.posts; SELECT $b$",
+    ")",
+    "RETURNS void",
+    "LANGUAGE sql",
+    "AS $b$ SELECT 1; $b$;",
+  ].join("\n"));
+
+  test("R3-1 (b): bare CR in fn_header -- comment fails preflight statements", () => {
+    assertPreflightFailsStatements(r31HeaderInlineCrSql);
+  });
+
+  test("R3-1 (b): bare CR in fn_header -- comment refuses apply with zero writes", () => {
+    assertApplyRefusesMigration(r31HeaderInlineCrSql);
+  });
+
+  const r31AfterCloseCrSql = wrapMigration([
+    "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(p_a uuid, p_b integer) -- ok\rDROP TABLE public.posts;",
+    "RETURNS void",
+    "LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n"));
+
+  test("R3-1 (c): bare CR after ) on header line fails preflight statements", () => {
+    assertPreflightFailsStatements(r31AfterCloseCrSql);
+  });
+
+  test("R3-1 control: valid migration with CRLF line endings passes preflight statements", () => {
+    const crlfMigration = Buffer.from(buildMigrationSql().replaceAll("\n", "\r\n"), "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(crlfMigration) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes: crlfMigration });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  // ---- R3-2: unquoted backslash psql metacommand inside fn_header ----
+  const r32BackslashCases = [
+    [
+      "\\! id",
+      [
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b integer",
+        "  \\! id",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+      ].join("\n"),
+    ],
+    [
+      "\\i /tmp/pwn.sql",
+      [
+        "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+        "  p_a uuid,",
+        "  p_b integer",
+        "  \\i /tmp/pwn.sql",
+        ")",
+        "RETURNS void",
+        "LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+      ].join("\n"),
+    ],
+  ];
+
+  for (const [label, fnSql] of r32BackslashCases) {
+    test(`R3-2 migration (${label}): fails preflight statements`, () => {
+      assertPreflightFailsStatements(wrapMigration(fnSql));
+    });
+
+    test(`R3-2 migration (${label}): refuses apply with zero writes`, () => {
+      assertApplyRefusesMigration(wrapMigration(fnSql));
+    });
+  }
+
+  const r32RollbackSql = wrapRollback(r32BackslashCases[0][1]);
+
+  test("R3-2 rollback (\\! id): fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(r32RollbackSql);
+  });
+
+  test("R3-2 rollback (\\! id): refuses apply with zero writes", () => {
+    assertApplyRefusesFunctionsBefore(r32RollbackSql);
+  });
+
+  test("R3-2 control: backslash inside single-quoted DEFAULT E'a\\\\') passes preflight statements", () => {
+    const sql = wrapMigration([
+      "CREATE OR REPLACE FUNCTION public.post_admit_retry_targets(",
+      "  p_a uuid,",
+      "  p_b text DEFAULT E'a\\\\')",
+      "RETURNS void",
+      "LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n"));
+    const migrationBytes = Buffer.from(sql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  // ---- R3-3: RETURNS void RESET ... / RETURNS void RETURNS NULL ON NULL INPUT ----
+  for (const returnsLine of [
+    " RETURNS void RESET ALL",
+    " RETURNS void RETURNS NULL ON NULL INPUT",
+  ]) {
+    test(`R3-3 migration (${returnsLine.trim()}): fails preflight statements`, () => {
+      const sql = wrapMigration([
+        `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+        returnsLine,
+        " LANGUAGE sql",
+        "AS $function$ SELECT 1; $function$;",
+      ].join("\n"));
+      assertPreflightFailsStatements(sql);
+    });
+  }
+
+  const r33RollbackSql = wrapRollback([
+    `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+    " RETURNS void RESET search_path",
+    " LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n"));
+
+  test("R3-3 rollback (RETURNS void RESET search_path): fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(r33RollbackSql);
+  });
+
+  test("R3-3 rollback (RETURNS void RESET search_path): refuses apply with zero writes", () => {
+    assertApplyRefusesFunctionsBefore(r33RollbackSql);
+  });
+});
