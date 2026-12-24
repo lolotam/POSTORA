@@ -795,6 +795,12 @@ SELECT * FROM extensions.dblink_get_result('lock_refusal_a') AS drained(outcome 
 SELECT * FROM extensions.dblink_get_result('lock_refusal_b') AS t(outcome text);
 SELECT * FROM extensions.dblink_get_result('lock_refusal_b') AS drained(outcome text);
 
+DO $d1_no_row$
+BEGIN
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts WHERE id = 'f3000000-0000-4000-8000-000000000005'),
+    'D2 refused mode-switch insert left no row';
+END; $d1_no_row$;
+
 -- Remove holder's future-dated row so the fresh legacy insert can run cleanly.
 DELETE FROM public.posts WHERE id = 'f3000000-0000-4000-8000-000000000004';
 SELECT extensions.dblink_send_query('lock_refusal_b',
@@ -839,8 +845,6 @@ BEGIN
 
   ASSERT v_d1 LIKE 'refused: PT409 %POST_QUOTA_MODE_CHANGED%',
     'D1 growing insert after mode switch answers PT409 POST_QUOTA_MODE_CHANGED: ' || coalesce(v_d1, '<none>');
-  ASSERT NOT EXISTS (SELECT 1 FROM public.posts WHERE id = 'f3000000-0000-4000-8000-000000000005'),
-    'D2 refused mode-switch insert left no row';
   ASSERT v_d1_fresh = 'committed',
     'D3 fresh insert passes legacy check: ' || coalesce(v_d1_fresh, '<none>');
   ASSERT v_d2 ->> 'status' = 'accepted',

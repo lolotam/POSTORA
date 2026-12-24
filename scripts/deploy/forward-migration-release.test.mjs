@@ -671,7 +671,37 @@ if (tool === "docker") {
           output = (state.volatilityRows || []).join("\\n") + "\\n";
         } else if (sqlLower.includes("app_settings") || sqlLower.includes("post_quota_rollout") || sqlLower.includes("tiktok_daily_post_cap")) {
           queryKind = "settings";
-          output = (state.settingsRows || []).join("\\n") + "\\n";
+          if ((state.settingsReadExit ?? 0) !== 0) {
+            record({
+              kind: "psql_read",
+              queryKind,
+              container,
+              interactive,
+              user,
+              db,
+              hasX,
+              onErrorStop,
+              quiet,
+              at,
+              sep,
+              pgOptions,
+              readOnly,
+              sql: sqlArg,
+            });
+            process.stderr.write("ERROR: connection lost reading settings\\n");
+            process.exit(state.settingsReadExit);
+          }
+          let hasWrite = false;
+          try {
+            hasWrite = readFileSync(callsFile, "utf8")
+              .trim()
+              .split("\\n")
+              .some((line) => line && JSON.parse(line).kind === "psql_write");
+          } catch {}
+          const sRows = (hasWrite && state.settingsRowsAfterWrite !== undefined)
+            ? state.settingsRowsAfterWrite
+            : (state.settingsRows || []);
+          output = sRows.length === 0 ? "" : sRows.join("\\n") + "\\n";
         } else if (sqlLower.includes("system_logs")) {
           queryKind = "refusal_log";
           if (typeof state.refusalLogRaw === "string") {
@@ -3304,7 +3334,8 @@ describe("G. rollback-rehearsal", () => {
         currentCatalogRows: AFTER_ROWS,
         writeUpdatesCatalog: true,
         catalogAfterWrite: BASELINE_ROWS,
-        settingsRows: [
+        settingsRows: DEFAULT_SETTINGS_ROWS,
+        settingsRowsAfterWrite: [
           `post_quota_rollout|{"mode": "publish_date", "public_guard": false}`,
           `tiktok_daily_post_cap|{"limit": 10, "enabled": false}`,
         ],
@@ -6769,4 +6800,477 @@ describe("W. Round 5 scanner hardening (R5-1, R5-P3)", () => {
       });
     }
   }
+});
+
+// ===========================================================================
+// X. Round 6 preconditions & EOF CR hardening (GR-001, GR-003, GR-004)
+// ===========================================================================
+describe("X. Round 6 preconditions & EOF CR hardening (GR-001, GR-003, GR-004)", () => {
+  const FIRST_CHANGE_SQL = [
+    `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[0].identity}`,
+    " RETURNS void",
+    " LANGUAGE sql",
+    "AS $function$ SELECT 1; $function$;",
+  ].join("\n");
+
+  const RESERVATION_SETTINGS_ROWS = [
+    `post_quota_rollout|{"mode": "reservation", "public_guard": true}`,
+    `tiktok_daily_post_cap|{"limit": 10, "enabled": false}`,
+  ];
+
+  const CAP_ENABLED_SETTINGS_ROWS = [
+    `post_quota_rollout|{"mode": "creation_date", "public_guard": false}`,
+    `tiktok_daily_post_cap|{"limit": 10, "enabled": true}`,
+  ];
+
+  const DRIFTED_SETTINGS_ROWS = [
+    `post_quota_rollout|{"mode": "publish_date", "public_guard": false}`,
+    `tiktok_daily_post_cap|{"limit": 10, "enabled": false}`,
+  ];
+
+  function wrapMigrationWithNotify(notifyTail) {
+    const secondFnSql = [
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+      " RETURNS void",
+      " LANGUAGE sql",
+      "AS $function$ SELECT 1; $function$;",
+    ].join("\n");
+    return (
+      [
+        "-- synthetic forward migration for round 6 EOF CR tests",
+        "SET lock_timeout = '3s';",
+        FIRST_CHANGE_SQL,
+        secondFnSql,
+        `NOTIFY pgrst, 'reload schema';`,
+      ].join("\n\n") + notifyTail
+    );
+  }
+
+  function wrapRollbackWithClose(closingTail) {
+    const secondFnSql = [
+      `CREATE OR REPLACE FUNCTION ${CHANGE_FUNCTIONS[1].identity}`,
+      " RETURNS void",
+      " LANGUAGE sql",
+      "AS $function$",
+      "  SELECT 1;",
+    ].join("\n");
+    return `${FIRST_CHANGE_SQL}\n\n${secondFnSql}\n${closingTail}`;
+  }
+
+  function rewriteReceiptedFile(setDir, fileName, newBytes) {
+    const filePath = join(setDir, fileName);
+    const oldBuf = readFileSync(filePath);
+    writeFileSync(filePath, newBytes, { mode: 0o600 });
+    const receiptPath = join(setDir, "receipt.txt");
+    const updatedReceipt = readFileSync(receiptPath, "utf8")
+      .split("\n")
+      .map((line) =>
+        line.includes(fileName)
+          ? line.replace(String(oldBuf.length), String(newBytes.length)).replace(sha256(oldBuf), sha256(newBytes))
+          : line,
+      )
+      .join("\n");
+    writeFileSync(receiptPath, updatedReceipt, { mode: 0o600 });
+  }
+
+  function rewriteReceiptedMigration(setDir, migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    rewriteReceiptedFile(setDir, "migration.sql", migrationBytes);
+    rewriteReceiptedFile(setDir, "manifest.txt", manifestBytes);
+    return sha256(manifestBytes);
+  }
+
+  function rewriteReceiptedFunctionsBefore(setDir, newSql) {
+    rewriteReceiptedFile(setDir, "functions-before.sql", Buffer.from(newSql, "utf8"));
+  }
+
+  function assertPreflightFailsStatements(migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertPreflightPassesStatements(migrationSql) {
+    const migrationBytes = Buffer.from(migrationSql, "utf8");
+    const manifestBytes = Buffer.from(
+      buildManifestText({ migrationSha256: sha256(migrationBytes) }),
+      "utf8",
+    );
+    const sb = createSandbox({ manifestBytes, migrationBytes });
+    try {
+      const res = sb.run(["preflight"]);
+      assertPassCheck(res, "statements");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesMigration(migrationSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const newManifestSha = rewriteReceiptedMigration(setDir, migrationSql);
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        MANIFEST_SHA256: newManifestSha,
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertBackupFailsDefinitionsNoReceipt(badRollbackSql) {
+    const sb = createSandbox({ state: { definitionsSql: badRollbackSql } });
+    try {
+      const res = sb.run(["backup"]);
+      assert.equal(res.status, 1, res.combined);
+      assertFailCheck(res, "definitions");
+      const setDirs = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(setDirs.length, 1, `expected one backup dir, got ${setDirs}`);
+      assert.equal(
+        existsSync(join(sb.backupDir, setDirs[0], "receipt.txt")),
+        false,
+        "receipt.txt must not be written when definitions fails",
+      );
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertBackupPassesDefinitions(validRollbackSql) {
+    const sb = createSandbox({ state: { definitionsSql: validRollbackSql } });
+    try {
+      const res = sb.run(["backup"]);
+      assertPassCheck(res, "definitions");
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  function assertApplyRefusesFunctionsBefore(badRollbackSql) {
+    const sb = createSandbox();
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFunctionsBefore(setDir, badRollbackSql);
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  }
+
+  // ---- R6-GR-001: Pre-write settings validation in apply and rollback-rehearsal ----
+  test("R6-GR-001 apply production refuses when reservation mode is enabled", () => {
+    const sb = createSandbox({ state: { settingsRows: RESERVATION_SETTINGS_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 apply rehearsal refuses when reservation mode is enabled", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        settingsRows: RESERVATION_SETTINGS_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 apply production refuses when tiktok_daily_post_cap is enabled", () => {
+    const sb = createSandbox({ state: { settingsRows: CAP_ENABLED_SETTINGS_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 apply production refuses when settings rows are missing", () => {
+    const sb = createSandbox({ state: { settingsRows: [] } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 apply production refuses when settings read fails", () => {
+    const sb = createSandbox({ state: { settingsReadExit: 1 } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 control: apply writes once and fails verify settings when settings drift after write", () => {
+    const sb = createSandbox({
+      state: {
+        settingsRows: DEFAULT_SETTINGS_ROWS,
+        settingsRowsAfterWrite: DRIFTED_SETTINGS_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 1, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 1);
+      assertFailCheck(res, "settings");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 rollback-rehearsal production refuses when reservation mode is enabled", () => {
+    const sb = createSandbox({
+      state: {
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        settingsRows: RESERVATION_SETTINGS_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: PROD_CONTAINER,
+        APPROVED_ROLLBACK: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 rollback-rehearsal rehearsal refuses when reservation mode is enabled", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        settingsRows: RESERVATION_SETTINGS_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 rollback-rehearsal rehearsal refuses when tiktok_daily_post_cap is enabled", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        settingsRows: CAP_ENABLED_SETTINGS_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 rollback-rehearsal rehearsal refuses when settings rows are missing", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        settingsRows: [],
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-001 rollback-rehearsal rehearsal refuses when settings read fails", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: BASELINE_ROWS,
+        settingsReadExit: 1,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false, includeCatalogAfter: true });
+      const res = sb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  // ---- R6-GR-003: apply validates catalog-before.txt against manifest_state_before_text ----
+  test("R6-GR-003 apply production refuses when receipted catalog-before.txt holds AFTER_ROWS", () => {
+    const sb = createSandbox({ state: { currentCatalogRows: AFTER_ROWS } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFile(setDir, "catalog-before.txt", Buffer.from(`${AFTER_ROWS.join("\n")}\n`, "utf8"));
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-003 apply rehearsal refuses when receipted catalog-before.txt holds AFTER_ROWS", () => {
+    const sb = createSandbox({
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: AFTER_ROWS,
+      },
+    });
+    try {
+      const setDir = sb.buildVerifiedSet({ includeExpected: false });
+      rewriteReceiptedFile(setDir, "catalog-before.txt", Buffer.from(`${AFTER_ROWS.join("\n")}\n`, "utf8"));
+      const res = sb.run(["apply"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("R6-GR-003 apply production refuses when receipted catalog-before.txt and live catalog share drifted hash/ACL", () => {
+    const driftedRows = BASELINE_ROWS.map((row, idx) =>
+      idx === 0
+        ? row.replace(MANIFEST_FUNCTIONS[0].beforeMd5, "deadbeefdeadbeefdeadbeefdeadbeef")
+        : row,
+    );
+    const sb = createSandbox({ state: { currentCatalogRows: driftedRows } });
+    try {
+      const setDir = sb.buildVerifiedSet();
+      rewriteReceiptedFile(setDir, "catalog-before.txt", Buffer.from(`${driftedRows.join("\n")}\n`, "utf8"));
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assertRefused(res, /preconditions:/);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  // ---- R6-GR-004: bare \r at EOF without trailing \n ----
+  test("R6-GR-004 migration EOF bare \\r after NOTIFY: fails preflight statements", () => {
+    assertPreflightFailsStatements(wrapMigrationWithNotify("\r"));
+  });
+
+  test("R6-GR-004 migration EOF bare \\r after NOTIFY: refuses apply with zero writes", () => {
+    assertApplyRefusesMigration(wrapMigrationWithNotify("\r"));
+  });
+
+  test("R6-GR-004 rollback EOF bare \\r after $function$;: fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(wrapRollbackWithClose("$function$;\r"));
+  });
+
+  test("R6-GR-004 rollback EOF bare \\r after $function$;: refuses apply with zero writes", () => {
+    assertApplyRefusesFunctionsBefore(wrapRollbackWithClose("$function$;\r"));
+  });
+
+  test("R6-GR-004 rollback EOF bare \\r on $function$\\n;\\r line: fails backup definitions without receipt", () => {
+    assertBackupFailsDefinitionsNoReceipt(wrapRollbackWithClose("$function$\n;\r"));
+  });
+
+  test("R6-GR-004 control: migration EOF CRLF (\\r\\n) passes preflight statements", () => {
+    assertPreflightPassesStatements(wrapMigrationWithNotify("\r\n"));
+  });
+
+  test("R6-GR-004 control: rollback EOF CRLF (\\r\\n) passes backup definitions", () => {
+    assertBackupPassesDefinitions(wrapRollbackWithClose("$function$;\r\n"));
+  });
+
+  test("R6-GR-004 control: migration EOF without trailing newline or CR passes preflight statements", () => {
+    assertPreflightPassesStatements(wrapMigrationWithNotify(""));
+  });
+
+  test("R6-GR-004 control: rollback EOF without trailing newline or CR passes backup definitions", () => {
+    assertBackupPassesDefinitions(wrapRollbackWithClose("$function$;"));
+  });
 });
