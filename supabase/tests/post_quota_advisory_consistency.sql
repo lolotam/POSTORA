@@ -389,11 +389,15 @@ UPDATE public.profiles
    SET preferred_timezone = 'UTC'
  WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
 
--- Seed two posts via Rule 2 (publish_requested_at) — committed at top level
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+-- Seed two posts with pinned reservation_at (replica role bypasses trg_posts_pin_publish_requested_at)
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES
-  ('f3000000-0000-4000-8000-000000000001'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz),
-  ('f3000000-0000-4000-8000-000000000002'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz);
+  ('f3000000-0000-4000-8000-000000000001'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz, now(), '2027-01-31 22:30:00+00'::timestamptz, 2, ARRAY[]::uuid[]),
+  ('f3000000-0000-4000-8000-000000000002'::uuid, 'f1000000-0000-4000-8000-000000000001'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz, now(), '2027-01-31 22:30:00+00'::timestamptz, 2, ARRAY[]::uuid[]);
+SET LOCAL session_replication_role = 'origin';
+COMMIT;
 
 DO $case_a$
 DECLARE
@@ -411,7 +415,7 @@ DECLARE
 BEGIN
   PERFORM pg_temp.pqa_assert(
     (SELECT count(*) = 2 FROM public.posts WHERE id IN (c_p1, c_p2) AND reservation_at = c_at),
-    'A-setup', 'Rule 2 publish_requested_at did not set reservation_at to 2027-01-31 22:30:00+00'
+    'A-setup', 'fixture reservation_at was not pinned to 2027-01-31 22:30:00+00'
   );
 
   SELECT pid INTO v_pid_a FROM extensions.dblink('pqa_sess_a', 'SELECT pg_backend_pid()') AS t(pid integer);
@@ -522,10 +526,14 @@ UPDATE public.profiles
    SET preferred_timezone = 'UTC'
  WHERE id = 'f1000000-0000-4000-8000-000000000001'::uuid;
 
--- Foreign post for ownership check (committed at top level)
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-VALUES ('f3000000-0000-4000-8000-000000000003'::uuid, 'f1000000-0000-4000-8000-000000000002'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz)
+-- Foreign post for ownership check (committed at top level with pinned reservation_at)
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+VALUES ('f3000000-0000-4000-8000-000000000003'::uuid, 'f1000000-0000-4000-8000-000000000002'::uuid, ARRAY['facebook'], 'scheduled', '2027-01-31 22:30:00+00'::timestamptz, now(), '2027-01-31 22:30:00+00'::timestamptz, 2, ARRAY[]::uuid[])
 ON CONFLICT (id) DO NOTHING;
+SET LOCAL session_replication_role = 'origin';
+COMMIT;
 
 DO $case_b1$
 DECLARE
@@ -867,9 +875,11 @@ ON CONFLICT (case_id) DO UPDATE SET
   t_ref = EXCLUDED.t_ref, d = EXCLUDED.d, m = EXCLUDED.m, e = EXCLUDED.e,
   ts_d = EXCLUDED.ts_d, ts_e = EXCLUDED.ts_e, ts_c = EXCLUDED.ts_c;
 
--- (c) Seed fixtures at top level (autocommits so Session A in READ COMMITTED & Session B see them)
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-SELECT x.id, x.uid, ARRAY['facebook'], 'scheduled', x.ts
+-- (c) Seed fixtures at top level with pinned reservation_at (replica role bypasses trg_posts_pin_publish_requested_at)
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+SELECT x.id, x.uid, ARRAY['facebook'], 'scheduled', x.ts, now(), x.ts, 2, ARRAY[]::uuid[]
   FROM pg_temp.pqa_ctx c
  CROSS JOIN LATERAL (VALUES
    ('f3000000-0000-4000-8000-000000000011'::uuid, 'f1000000-0000-4000-8000-000000000004'::uuid, c.ts_d),
@@ -878,14 +888,16 @@ SELECT x.id, x.uid, ARRAY['facebook'], 'scheduled', x.ts
  ) AS x(id, uid, ts)
  WHERE c.case_id = 'D';
 
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-SELECT x.id, 'f1000000-0000-4000-8000-000000000004'::uuid, ARRAY['facebook'], 'scheduled', c.ts_e
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+SELECT x.id, 'f1000000-0000-4000-8000-000000000004'::uuid, ARRAY['facebook'], 'scheduled', c.ts_e, now(), c.ts_e, 2, ARRAY[]::uuid[]
   FROM pg_temp.pqa_ctx c
  CROSS JOIN (VALUES
    ('f3000000-0000-4000-8000-000000000013'::uuid),
    ('f3000000-0000-4000-8000-000000000014'::uuid)
  ) AS x(id)
  WHERE c.case_id = 'D' AND c.e <> c.d;
+SET LOCAL session_replication_role = 'origin';
+COMMIT;
 
 DO $case_d$
 DECLARE
@@ -927,7 +939,7 @@ BEGIN
   PERFORM pg_temp.pqa_assert(
     (SELECT count(*) = 2 FROM public.posts WHERE id IN (c_d1, c_d2) AND reservation_at = v_ts_d)
     AND (v_e = v_d OR (SELECT count(*) = 2 FROM public.posts WHERE id IN (c_e1, c_e2) AND reservation_at = v_ts_e)),
-    'D-setup', format('Rule 2 reservation_at mismatch (D=%, E=%)', v_d, v_e)
+    'D-setup', format('fixture reservation_at mismatch (D=%s, E=%s)', v_d, v_e)
   );
 
   SELECT count(*)::integer INTO v_exp_b_d
@@ -1134,61 +1146,83 @@ UPDATE public.profiles
    SET preferred_timezone = 'UTC'
  WHERE id = 'f1000000-0000-4000-8000-000000000006'::uuid;
 
+-- Seed TikTok fixtures with pinned reservation_at (replica role bypasses trg_posts_pin_publish_requested_at)
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+
 -- 1. Active original TikTok post at 2027-01-31 22:30+00
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES (
   'f3000000-0000-4000-8000-000000000021'::uuid,
   'f1000000-0000-4000-8000-000000000006'::uuid,
   ARRAY['tiktok'],
   'scheduled',
   '2027-01-31 22:30:00+00'::timestamptz,
-  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid)),
+  now(),
+  '2027-01-31 22:30:00+00'::timestamptz,
+  2,
+  ARRAY['f2000000-0000-4000-8000-000000000001'::uuid]
 );
 
 -- 2. Active host post on a different day carrying a TikTok retry addition at 2027-01-31 22:30+00
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES (
   'f3000000-0000-4000-8000-000000000022'::uuid,
   'f1000000-0000-4000-8000-000000000006'::uuid,
   ARRAY['facebook'],
   'scheduled',
-  '2027-01-20 12:00:00+00'::timestamptz
-);
-INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
-VALUES (
-  'f3000000-0000-4000-8000-000000000022'::uuid,
-  'f2000000-0000-4000-8000-000000000001'::uuid,
-  '2027-01-31 22:30:00+00'::timestamptz
+  '2027-01-20 12:00:00+00'::timestamptz,
+  now(),
+  '2027-01-20 12:00:00+00'::timestamptz,
+  2,
+  ARRAY[]::uuid[]
 );
 
--- 3. Failed TikTok post (inserted scheduled so tiktok_reserved_account_ids populates, then marked failed)
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+-- 3. Failed TikTok post (keeps tiktok_reserved_account_ids, excluded by status IS DISTINCT FROM 'failed')
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES (
   'f3000000-0000-4000-8000-000000000023'::uuid,
   'f1000000-0000-4000-8000-000000000006'::uuid,
   ARRAY['tiktok'],
-  'scheduled',
+  'failed',
   '2027-01-31 22:30:00+00'::timestamptz,
-  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+  jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid)),
+  now(),
+  '2027-01-31 22:30:00+00'::timestamptz,
+  2,
+  ARRAY['f2000000-0000-4000-8000-000000000001'::uuid]
 );
-UPDATE public.posts SET status = 'failed' WHERE id = 'f3000000-0000-4000-8000-000000000023'::uuid;
 
 -- 4. Failed post carrying a retry addition at 2027-01-31 22:30+00
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES (
   'f3000000-0000-4000-8000-000000000024'::uuid,
   'f1000000-0000-4000-8000-000000000006'::uuid,
   ARRAY['facebook'],
-  'scheduled',
-  '2027-01-20 12:00:00+00'::timestamptz
+  'failed',
+  '2027-01-20 12:00:00+00'::timestamptz,
+  now(),
+  '2027-01-20 12:00:00+00'::timestamptz,
+  2,
+  ARRAY[]::uuid[]
 );
+
+SET LOCAL session_replication_role = 'origin';
+
 INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
-VALUES (
-  'f3000000-0000-4000-8000-000000000024'::uuid,
-  'f2000000-0000-4000-8000-000000000001'::uuid,
-  '2027-01-31 22:30:00+00'::timestamptz
-);
-UPDATE public.posts SET status = 'failed' WHERE id = 'f3000000-0000-4000-8000-000000000024'::uuid;
+VALUES
+  (
+    'f3000000-0000-4000-8000-000000000022'::uuid,
+    'f2000000-0000-4000-8000-000000000001'::uuid,
+    '2027-01-31 22:30:00+00'::timestamptz
+  ),
+  (
+    'f3000000-0000-4000-8000-000000000024'::uuid,
+    'f2000000-0000-4000-8000-000000000001'::uuid,
+    '2027-01-31 22:30:00+00'::timestamptz
+  );
+COMMIT;
 
 DO $case_e1$
 DECLARE
@@ -1389,16 +1423,24 @@ SELECT 'F',
 ON CONFLICT (case_id) DO UPDATE SET
   t_ref = EXCLUDED.t_ref, d = EXCLUDED.d, ts_d = EXCLUDED.ts_d;
 
--- (c) Insert TikTok fixture at top level while reservation mode is active
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+-- (c) Insert TikTok fixture at top level with pinned reservation_at and created_at = t_ref
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 SELECT 'f3000000-0000-4000-8000-000000000031'::uuid,
        'f1000000-0000-4000-8000-000000000006'::uuid,
        ARRAY['tiktok'],
        'scheduled',
        c.ts_d,
-       jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid))
+       jsonb_build_object('selected_account_ids', jsonb_build_array('f2000000-0000-4000-8000-000000000001'::uuid)),
+       c.t_ref,
+       c.ts_d,
+       2,
+       ARRAY['f2000000-0000-4000-8000-000000000001'::uuid]
   FROM pg_temp.pqa_ctx c
  WHERE c.case_id = 'F';
+SET LOCAL session_replication_role = 'origin';
+COMMIT;
 
 -- (d) Switch to creation_date mode AFTER inserting fixture row (committed at top level)
 UPDATE public.app_settings
@@ -1433,7 +1475,7 @@ BEGIN
   PERFORM pg_temp.pqa_assert(
     (SELECT reservation_at = v_ts_d AND c_acct_act = ANY (tiktok_reserved_account_ids)
        FROM public.posts WHERE id = c_p_cd),
-    'F-setup', 'Rule 2 reservation_at / tiktok_reserved_account_ids mismatch for Case F post'
+    'F-setup', 'fixture reservation_at / tiktok_reserved_account_ids mismatch for Case F post'
   );
 
   SELECT count(*)::integer INTO v_exp_tt_b
@@ -1529,11 +1571,15 @@ UPDATE public.profiles
    SET preferred_timezone = 'UTC'
  WHERE id = 'f1000000-0000-4000-8000-000000000007'::uuid;
 
--- Baseline: 1 counting post + 1 retry host post on another day (committed at top level)
-INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
+-- Baseline: 1 counting post + 1 retry host post on another day (committed with pinned reservation_at)
+BEGIN;
+SET LOCAL session_replication_role = 'replica';
+INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
 VALUES
-  ('f3000000-0000-4000-8000-000000000041'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-10 12:00:00+00'::timestamptz),
-  ('f3000000-0000-4000-8000-000000000043'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-01 12:00:00+00'::timestamptz);
+  ('f3000000-0000-4000-8000-000000000041'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-10 12:00:00+00'::timestamptz, now(), '2027-02-10 12:00:00+00'::timestamptz, 2, ARRAY[]::uuid[]),
+  ('f3000000-0000-4000-8000-000000000043'::uuid, 'f1000000-0000-4000-8000-000000000007'::uuid, ARRAY['facebook'], 'scheduled', '2027-02-01 12:00:00+00'::timestamptz, now(), '2027-02-01 12:00:00+00'::timestamptz, 2, ARRAY[]::uuid[]);
+SET LOCAL session_replication_role = 'origin';
+COMMIT;
 
 DO $case_g$
 DECLARE
@@ -1574,14 +1620,16 @@ BEGIN
   v_blocked := pg_temp.pqa_wait_blocked(v_pid_b, v_pid_a);
   PERFORM pg_temp.pqa_assert(v_blocked, 'G-barrier', 'Session A not blocked by Session B on lock 108');
 
-  -- Session B inserts a new counting post + TikTok retry addition and commits
+  -- Session B inserts a new counting post (replica role pins reservation_at) + TikTok retry addition (origin) and commits
   PERFORM extensions.dblink_exec('pqa_sess_b', format($b$
-    INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-    VALUES (%L::uuid, %L::uuid, ARRAY['facebook'], 'scheduled', %L::timestamptz);
+    SET LOCAL session_replication_role = 'replica';
+    INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+    VALUES (%L::uuid, %L::uuid, ARRAY['facebook'], 'scheduled', %L::timestamptz, now(), %L::timestamptz, 2, ARRAY[]::uuid[]);
+    SET LOCAL session_replication_role = 'origin';
     INSERT INTO public.post_tiktok_retry_additions (post_id, account_id, reserved_at)
     VALUES (%L::uuid, %L::uuid, %L::timestamptz);
     COMMIT;
-  $b$, c_p2, c_user, c_at, c_p_retry, c_acct, c_at));
+  $b$, c_p2, c_user, c_at, c_at, c_p_retry, c_acct, c_at));
 
   SELECT r.res INTO v_during FROM extensions.dblink_get_result('pqa_sess_a') AS r(res jsonb);
   PERFORM 1 FROM extensions.dblink_get_result('pqa_sess_a') AS d(res jsonb);
@@ -1637,14 +1685,15 @@ BEGIN
      SET value = '{"enabled":true,"limit":5}'::jsonb
    WHERE key = 'tiktok_daily_post_cap';
 
-  -- Active post + failed post + NULL reservation_at post (Rule 7)
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata)
+  -- Active post + failed post with pinned reservation_at (replica role bypasses trg_posts_pin_publish_requested_at)
+  PERFORM set_config('session_replication_role', 'replica', true);
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, metadata, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
   VALUES
     (c_p_ok, c_user, ARRAY['tiktok'], 'scheduled', c_at,
-     jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct))),
-    (c_p_fail, c_user, ARRAY['tiktok'], 'scheduled', c_at,
-     jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct)));
-  UPDATE public.posts SET status = 'failed' WHERE id = c_p_fail;
+     jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct)), now(), c_at, 2, ARRAY[c_acct]),
+    (c_p_fail, c_user, ARRAY['tiktok'], 'failed', c_at,
+     jsonb_build_object('selected_account_ids', jsonb_build_array(c_acct)), now(), c_at, 2, ARRAY[c_acct]);
+  PERFORM set_config('session_replication_role', 'origin', true);
 
   -- Rule 7: clear scheduled_at on a pending row (publish_requested_at left NULL) -> reservation_at = NULL
   INSERT INTO public.posts (id, user_id, platforms, status, scheduled_at)
@@ -1688,8 +1737,10 @@ BEGIN
   END LOOP;
 
   -- Extreme offsets: Pacific/Kiritimati (+14) and Pacific/Niue (-11)
-  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at)
-  VALUES (c_p_ext, c_user_ext, ARRAY['facebook'], 'scheduled', c_at);
+  PERFORM set_config('session_replication_role', 'replica', true);
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+  VALUES (c_p_ext, c_user_ext, ARRAY['facebook'], 'scheduled', c_at, now(), c_at, 2, ARRAY[]::uuid[]);
+  PERFORM set_config('session_replication_role', 'origin', true);
 
   UPDATE public.profiles SET preferred_timezone = 'Pacific/Kiritimati' WHERE id = c_user_ext;
   v_res := public.post_quota_check_service(c_user_ext, c_at, NULL);
