@@ -71,11 +71,10 @@ function isLoopbackHost(hostname) {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
 }
 
-/**
- * Validates environment strictly before any Docker, SQL, or HTTP call.
- * Throws an Error describing the refusal (caller exits 2).
- */
-export function validateEnv(env) {
+const ADMISSION_RESERVATIONS_SIG = "public.posts_admit_reservations()";
+const ADMISSION_RETRY_SIG = "public.post_admit_retry_targets(uuid,uuid,uuid[])";
+
+function validateTargetEnv(env) {
   const dockerKeys = Object.keys(env).filter((k) => k.startsWith("DOCKER_") && String(env[k] ?? "").trim() !== "");
   if (dockerKeys.length > 0) {
     throw new Error(`Refusing: DOCKER_* environment variables are set (${dockerKeys.sort().join(", ")})`);
@@ -85,15 +84,10 @@ export function validateEnv(env) {
     throw new Error(`Refusing: COMPOSE_* environment variables are set (${composeKeys.sort().join(", ")})`);
   }
 
-  for (const key of REQUIRED_ENV) {
+  for (const key of ["PROOF_PG_CONTAINER", "PROOF_DB_NAME"]) {
     if (!env[key] || String(env[key]).trim() === "") {
       throw new Error(`Refusing: missing required environment variable ${key}`);
     }
-  }
-
-  const expect = String(env.PROOF_EXPECT).trim();
-  if (!VALID_EXPECT.has(expect)) {
-    throw new Error(`Refusing: PROOF_EXPECT must be 'retry' or 'conflict', got '${expect}'`);
   }
 
   const container = String(env.PROOF_PG_CONTAINER).trim();
@@ -120,6 +114,32 @@ export function validateEnv(env) {
     throw new Error(`Refusing: PROOF_DB_NAME='${dbName}' is reserved for the isolated SQL suite`);
   }
 
+  const psqlUser = env.PROOF_PSQL_USER ? String(env.PROOF_PSQL_USER).trim() : "supabase_admin";
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(psqlUser)) {
+    throw new Error(`Refusing: PROOF_PSQL_USER '${psqlUser}' is not a valid identifier`);
+  }
+
+  return { container, dbName, psqlUser };
+}
+
+/**
+ * Validates environment strictly before any Docker, SQL, or HTTP call.
+ * Throws an Error describing the refusal (caller exits 2).
+ */
+export function validateEnv(env) {
+  const { container, dbName, psqlUser } = validateTargetEnv(env);
+
+  for (const key of REQUIRED_ENV) {
+    if (!env[key] || String(env[key]).trim() === "") {
+      throw new Error(`Refusing: missing required environment variable ${key}`);
+    }
+  }
+
+  const expect = String(env.PROOF_EXPECT).trim();
+  if (!VALID_EXPECT.has(expect)) {
+    throw new Error(`Refusing: PROOF_EXPECT must be 'retry' or 'conflict', got '${expect}'`);
+  }
+
   let parsedUrl;
   try {
     parsedUrl = new URL(String(env.PROOF_REST_URL).trim());
@@ -141,11 +161,6 @@ export function validateEnv(env) {
   const deadlineMs = env.PROOF_DEADLINE_MS ? Number(env.PROOF_DEADLINE_MS) : 12000;
   if (!Number.isFinite(deadlineMs) || deadlineMs < 1000 || deadlineMs > 120000) {
     throw new Error(`Refusing: PROOF_DEADLINE_MS must be between 1000 and 120000 (got '${env.PROOF_DEADLINE_MS}')`);
-  }
-
-  const psqlUser = env.PROOF_PSQL_USER ? String(env.PROOF_PSQL_USER).trim() : "supabase_admin";
-  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(psqlUser)) {
-    throw new Error(`Refusing: PROOF_PSQL_USER '${psqlUser}' is not a valid identifier`);
   }
 
   return {
@@ -186,15 +201,52 @@ export function buildDirectInsertBody(ids) {
 }
 
 /**
- * Derives expected wire behavior from the catalog ERRCODE counts across both
- * admission functions (post_admit_retry_targets and posts_admit_reservations).
+ * Derives expected wire behavior from per-function ERRCODE counts (with `--`
+ * comments stripped). The #731 migration fixes two raises in
+ * posts_admit_reservations and one in post_admit_retry_targets.
  */
-export function deriveExpectedFromCounts(pt409Count, sql40001Count) {
-  if (pt409Count === 3 && sql40001Count === 0) return "conflict";
-  if (pt409Count === 0 && sql40001Count === 3) return "retry";
+export function deriveExpectedFromFunctionCounts(rows) {
+  const bySig = new Map(Array.isArray(rows) ? rows.map((r) => [r?.signature, r]) : []);
+  const res = bySig.get(ADMISSION_RESERVATIONS_SIG);
+  const retry = bySig.get(ADMISSION_RETRY_SIG);
+  const fmt = (sig, r) =>
+    !r || r.exists !== true ? `${sig}=missing` : `${sig}=PT409:${r.pt409}|40001:${r.sql40001}`;
+  const detail = `${fmt(ADMISSION_RESERVATIONS_SIG, res)}, ${fmt(ADMISSION_RETRY_SIG, retry)}`;
+
+  if (
+    res?.exists === true &&
+    retry?.exists === true &&
+    res.pt409 === 2 &&
+    res.sql40001 === 0 &&
+    retry.pt409 === 1 &&
+    retry.sql40001 === 0
+  ) {
+    return "conflict";
+  }
+  if (
+    res?.exists === true &&
+    retry?.exists === true &&
+    res.pt409 === 0 &&
+    res.sql40001 === 2 &&
+    retry.pt409 === 0 &&
+    retry.sql40001 === 1
+  ) {
+    return "retry";
+  }
   throw new Error(
-    `Unexpected admission ERRCODE counts (PT409=${pt409Count}, 40001=${sql40001Count}); expected 3|0 or 0|3`,
+    `Unexpected admission ERRCODE counts (${detail}); expected 2|0 and 1|0 (conflict) or 0|2 and 0|1 (retry)`,
   );
+}
+
+/**
+ * Throws if draining an aborted probe did not succeed so no later probe runs.
+ */
+export function assertDrainSucceeded(drain, afterRpc) {
+  if (!drain || drain.drained !== true) {
+    throw new Error(
+      `Drain failed after ${afterRpc}: drained=${drain?.drained}, rounds=${drain?.rounds ?? 0}, remainingInTx=${drain?.remainingInTx ?? "unknown"}, waitedMs=${drain?.waitedMs ?? 0}`,
+    );
+  }
 }
 
 /**
@@ -341,10 +393,12 @@ function assertContainerLabel(container) {
   }
 }
 
-function psql(config, sql, { tuplesOnly = true } = {}) {
-  const args = [
-    "exec",
-    "-i",
+function psql(config, sql, { tuplesOnly = true, pgOptions = null } = {}) {
+  const args = ["exec", "-i"];
+  if (pgOptions) {
+    args.push("-e", `PGOPTIONS=${pgOptions}`);
+  }
+  args.push(
     config.container,
     "psql",
     "-U",
@@ -354,7 +408,7 @@ function psql(config, sql, { tuplesOnly = true } = {}) {
     "-X",
     "-v",
     "ON_ERROR_STOP=1",
-  ];
+  );
   if (tuplesOnly) {
     args.push("-A", "-t");
   }
@@ -692,13 +746,7 @@ function countAuthenticatorInTransaction(config) {
   );
 }
 
-/**
- * Terminates every backend whose session user is authenticator and waits until
- * the attempt sequence has been quiet for quietMs and none remain in a transaction.
- */
-async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxWaitMs = DRAIN_MAX_WAIT_MS) {
-  const start = Date.now();
-  let terminated = 0;
+function terminateActiveAuthenticatorBackends(config) {
   try {
     const raw = psql(
       config,
@@ -707,12 +755,24 @@ async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxW
           FROM pg_catalog.pg_stat_activity
          WHERE pid <> pg_backend_pid()
            AND usename = 'authenticator'
+           AND (xact_start IS NOT NULL OR state <> 'idle')
       ) t;`,
     );
-    terminated = Number(raw) || 0;
+    return Number(raw) || 0;
   } catch {
-    // ignore if backends exited during termination
+    return 0;
   }
+}
+
+/**
+ * Terminates only active/in-transaction authenticator backends (leaving idle
+ * listeners alive), re-terminating inside the loop whenever the sequence moves
+ * or an authenticator backend is still in a transaction.
+ */
+async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxWaitMs = DRAIN_MAX_WAIT_MS) {
+  const start = Date.now();
+  let rounds = 1;
+  let terminated = terminateActiveAuthenticatorBackends(config);
 
   let lastSeq = readAttemptSeq(config);
   let lastChangeAt = Date.now();
@@ -733,13 +793,21 @@ async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxW
       maxWaitMs,
     });
     if (decision === "reset") {
+      rounds += 1;
+      terminated += terminateActiveAuthenticatorBackends(config);
       lastSeq = currentSeq;
       lastChangeAt = now;
+      continue;
+    }
+    if (decision === "wait" && activeTxCount > 0) {
+      rounds += 1;
+      terminated += terminateActiveAuthenticatorBackends(config);
       continue;
     }
     if (decision === "drained") {
       return {
         drained: true,
+        rounds,
         terminated,
         waitedMs: now - start,
         quietMs: now - lastChangeAt,
@@ -750,6 +818,7 @@ async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxW
     if (decision === "timeout") {
       return {
         drained: false,
+        rounds,
         terminated,
         waitedMs: now - start,
         quietMs: now - lastChangeAt,
@@ -1122,6 +1191,7 @@ async function runProof() {
       if (res.aborted) {
         const drain = await drainAuthenticatorBackends(config);
         emit("drained", { afterRpc: def.label, ...drain });
+        assertDrainSucceeded(drain, def.label);
       }
     }
 
@@ -1468,11 +1538,43 @@ function runSelfTest() {
     assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1, nowMs: 15000 }), "timeout");
   });
 
-  check("derive-expected-from-counts", () => {
-    assert.equal(deriveExpectedFromCounts(3, 0), "conflict");
-    assert.equal(deriveExpectedFromCounts(0, 3), "retry");
-    assert.throws(() => deriveExpectedFromCounts(2, 1), /PT409=2, 40001=1/);
-    assert.throws(() => deriveExpectedFromCounts(0, 0), /PT409=0, 40001=0/);
+  check("derive-expected-from-function-counts", () => {
+    const conflictRows = [
+      { signature: ADMISSION_RESERVATIONS_SIG, exists: true, pt409: 2, sql40001: 0 },
+      { signature: ADMISSION_RETRY_SIG, exists: true, pt409: 1, sql40001: 0 },
+    ];
+    const retryRows = [
+      { signature: ADMISSION_RESERVATIONS_SIG, exists: true, pt409: 0, sql40001: 2 },
+      { signature: ADMISSION_RETRY_SIG, exists: true, pt409: 0, sql40001: 1 },
+    ];
+    assert.equal(deriveExpectedFromFunctionCounts(conflictRows), "conflict");
+    assert.equal(deriveExpectedFromFunctionCounts(retryRows), "retry");
+    // Swapped per-function counts (still summing to 3|0) must fail.
+    assert.throws(
+      () =>
+        deriveExpectedFromFunctionCounts([
+          { signature: ADMISSION_RESERVATIONS_SIG, exists: true, pt409: 1, sql40001: 0 },
+          { signature: ADMISSION_RETRY_SIG, exists: true, pt409: 2, sql40001: 0 },
+        ]),
+      /posts_admit_reservations\(\)=PT409:1\|40001:0.*post_admit_retry_targets\(uuid,uuid,uuid\[\]\)=PT409:2\|40001:0/,
+    );
+    // Missing function must fail naming it.
+    assert.throws(
+      () =>
+        deriveExpectedFromFunctionCounts([
+          { signature: ADMISSION_RESERVATIONS_SIG, exists: false, pt409: 0, sql40001: 0 },
+          { signature: ADMISSION_RETRY_SIG, exists: true, pt409: 1, sql40001: 0 },
+        ]),
+      /posts_admit_reservations\(\)=missing/,
+    );
+  });
+
+  check("assert-drain-succeeded-stops-on-failure", () => {
+    assert.doesNotThrow(() => assertDrainSucceeded({ drained: true, rounds: 1, remainingInTx: 0, waitedMs: 1100 }, "POST /posts"));
+    assert.throws(
+      () => assertDrainSucceeded({ drained: false, rounds: 4, remainingInTx: 1, waitedMs: 15000 }, "request_post_retry"),
+      /Drain failed after request_post_retry.*rounds=4.*remainingInTx=1/,
+    );
   });
 
   check("direct-insert-url-and-body", () => {
@@ -1492,6 +1594,56 @@ function runSelfTest() {
   return 0;
 }
 
+function runDeriveExpect() {
+  let config;
+  try {
+    config = validateTargetEnv(process.env);
+    assertContainerLabel(config.container);
+  } catch (error) {
+    console.error(error.message);
+    return 1;
+  }
+
+  const sql = `
+    WITH expected(signature) AS (
+      VALUES
+        ('${ADMISSION_RESERVATIONS_SIG}'),
+        ('${ADMISSION_RETRY_SIG}')
+    ),
+    stripped AS (
+      SELECT
+        e.signature,
+        p.oid,
+        regexp_replace(COALESCE(p.prosrc, ''), '--[^\\r\\n]*', '', 'g') AS body
+      FROM expected e
+      LEFT JOIN pg_catalog.pg_proc p
+        ON p.oid = to_regprocedure(e.signature)
+    )
+    SELECT json_agg(
+      json_build_object(
+        'signature', s.signature,
+        'exists', s.oid IS NOT NULL,
+        'pt409', CASE WHEN s.oid IS NULL THEN 0 ELSE (SELECT count(*) FROM regexp_matches(s.body, 'USING ERRCODE = ''PT409''', 'g')) END,
+        'sql40001', CASE WHEN s.oid IS NULL THEN 0 ELSE (SELECT count(*) FROM regexp_matches(s.body, 'USING ERRCODE = ''40001''', 'g')) END
+      ) ORDER BY s.signature
+    )::text
+    FROM stripped s;
+  `;
+
+  try {
+    const raw = psql(config, sql, {
+      pgOptions: "-c default_transaction_read_only=on -c statement_timeout=60000",
+    });
+    const rows = JSON.parse(raw);
+    const expect = deriveExpectedFromFunctionCounts(rows);
+    console.log(expect);
+    return 0;
+  } catch (error) {
+    console.error(error.message);
+    return 1;
+  }
+}
+
 if (process.argv.includes("--selftest")) {
   try {
     process.exitCode = runSelfTest();
@@ -1499,6 +1651,8 @@ if (process.argv.includes("--selftest")) {
     console.error(`SELFTEST FAIL: ${err.message}`);
     process.exitCode = 1;
   }
+} else if (process.argv.includes("--derive-expect")) {
+  process.exitCode = runDeriveExpect();
 } else {
   process.exitCode = await runProof();
 }

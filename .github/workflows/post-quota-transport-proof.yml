@@ -163,6 +163,11 @@ jobs:
           # the root path: on the seventh run the root answered neither 200 nor
           # anything the access log records.
           for _ in $(seq 1 60); do
+            running="$(docker inspect -f '{{.State.Running}}' "$PGRST_CONTAINER" 2>/dev/null || echo false)"
+            if [ "$running" != "true" ]; then
+              docker logs "$PGRST_CONTAINER"
+              exit 1
+            fi
             if docker logs "$PGRST_CONTAINER" 2>&1 | grep -q "Schema cache loaded"; then
               exit 0
             fi
@@ -174,19 +179,14 @@ jobs:
       - name: Derive expected proof outcome
         run: |
           set -o pipefail
-          counts="$(docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' "$PG_CONTAINER" \
-            psql -U postgres -d "$PROOF_DB_NAME" -X -v ON_ERROR_STOP=1 -q -At -F '|' -c "SELECT COALESCE(sum((SELECT count(*) FROM regexp_matches(p.prosrc, 'USING ERRCODE = ''PT409''', 'g'))), 0), COALESCE(sum((SELECT count(*) FROM regexp_matches(p.prosrc, 'USING ERRCODE = ''40001''', 'g'))), 0) FROM pg_catalog.pg_proc p WHERE p.oid IN (to_regprocedure('public.post_admit_retry_targets(uuid,uuid,uuid[])'), to_regprocedure('public.posts_admit_reservations()'));")"
-          IFS='|' read -r pt409_count sql40001_count <<< "$counts"
-          if [ "$pt409_count" = "3" ] && [ "$sql40001_count" = "0" ]; then
-            echo "PROOF_EXPECT=conflict" >> "$GITHUB_ENV"
-            echo "Derived PROOF_EXPECT=conflict (PT409=${pt409_count}, 40001=${sql40001_count})"
-          elif [ "$pt409_count" = "0" ] && [ "$sql40001_count" = "3" ]; then
-            echo "PROOF_EXPECT=retry" >> "$GITHUB_ENV"
-            echo "Derived PROOF_EXPECT=retry (PT409=${pt409_count}, 40001=${sql40001_count})"
-          else
-            echo "ERROR: unexpected admission ERRCODE counts (PT409=${pt409_count}, 40001=${sql40001_count}); expected 3|0 or 0|3" >&2
+          expect="$(PROOF_PG_CONTAINER="$PG_CONTAINER" PROOF_DB_NAME="$PROOF_DB_NAME" PROOF_PSQL_USER=postgres \
+            node scripts/test-post-quota-lock-refusal.mjs --derive-expect | tail -n 1)"
+          if [ "$expect" != "conflict" ] && [ "$expect" != "retry" ]; then
+            echo "ERROR: --derive-expect returned unexpected value '$expect'" >&2
             exit 1
           fi
+          echo "PROOF_EXPECT=$expect" >> "$GITHUB_ENV"
+          echo "Derived PROOF_EXPECT=$expect"
 
       - name: Run PostgREST transport proof
         env:
