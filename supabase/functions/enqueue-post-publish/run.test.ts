@@ -466,20 +466,29 @@ const LOCK_CONFLICT = {
   retryable: true,
 };
 const LOCK_ERROR = {
-  code: "40001",
+  code: "PT409",
   message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
+};
+const LOCK_ERROR_TOKEN_ONLY = {
+  code: "PT409",
+  message: "POST_QUOTA_LOCK_UNAVAILABLE",
 };
 
 const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
-  ["mode change with 40001", { code: "40001", message: "POST_QUOTA_MODE_CHANGED: quota mode changed during admission." }],
+  ["mode change with PT409 (S18)", { code: "PT409", message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode." }],
+  ["old code 40001 with exact lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement." }],
+  ["old code 40001 with token-only lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["bare 40001", { code: "40001", message: "could not serialize access due to concurrent update" }],
+  ["another PT409 family", { code: "PT409", message: "IG_COLLECTION_CLAIM_STALE: stale claim" }],
   ["55P03 lock_not_available", { code: "55P03", message: "POST_QUOTA_LOCK_UNAVAILABLE: lock not available" }],
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
-  ["prefixed lookalike token", { code: "40001", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
-  ["extended lookalike token", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
-  ["lock text only in details", { code: "40001", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
+  ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
+  ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["leading whitespace under PT409", { code: "PT409", message: " POST_QUOTA_LOCK_UNAVAILABLE" }],
+  ["non-string message under PT409", { code: "PT409", message: 409 }],
 ];
 
 async function withEnqueueEnv(
@@ -642,26 +651,84 @@ Deno.test("S2/log failure: a failed system_logs insert does not change the retry
 
 Deno.test("S4: lock held across two explicit requests returns conflict each time for both media variants", async () => {
   for (const variant of ["plain", "with_media"] as const) {
-    const f = fixture({
-      requestPostRetry: () => Promise.reject(LOCK_ERROR),
-    });
-    const body = {
-      post_id: POST,
-      mode: "retry" as const,
-      account_ids: [ACCOUNT],
-      ...(variant === "with_media" ? { replacement_media_ids: [MEDIA_ONE, MEDIA_TWO] } : {}),
-    };
-    const first = await run(f.deps, { callerId: OWNER, body });
-    assertEquals(first, { status: 409, body: LOCK_CONFLICT }, variant);
-    assertEquals(f.kicks, [], variant);
-    assertEquals(f.logs.length, 1, variant);
+    const rpcCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const logs: Record<string, unknown>[] = [];
+    const kicks: Record<string, unknown>[] = [];
+    let logAttempts = 0;
+    let failLogWrite = false;
+    const expectedPath = variant === "with_media"
+      ? "/rest/v1/rpc/request_post_retry_with_media"
+      : "/rest/v1/rpc/request_post_retry";
+    const expectedBody = variant === "with_media"
+      ? {
+        p_post_id: POST,
+        p_user_id: OWNER,
+        p_account_ids: [ACCOUNT],
+        p_media_ids: [MEDIA_ONE, MEDIA_TWO],
+      }
+      : {
+        p_post_id: POST,
+        p_user_id: OWNER,
+        p_account_ids: [ACCOUNT],
+      };
+    const otherPath = variant === "with_media"
+      ? "/rest/v1/rpc/request_post_retry"
+      : "/rest/v1/rpc/request_post_retry_with_media";
+    await withEnqueueEnv(async (req, url) => {
+      if (url.pathname.startsWith("/rest/v1/rpc/")) {
+        const payload = await req.json() as Record<string, unknown>;
+        rpcCalls.push({ path: url.pathname, body: payload });
+        const reply = rpcCalls.length === 2 ? LOCK_ERROR_TOKEN_ONLY : LOCK_ERROR;
+        return Response.json(reply, { status: 409 });
+      }
+      if (url.pathname === "/rest/v1/system_logs") {
+        logAttempts++;
+        logs.push(await req.json() as Record<string, unknown>);
+        if (failLogWrite) return Response.json({ message: "log sink down" }, { status: 500 });
+        return new Response(null, { status: 201 });
+      }
+      if (url.pathname === "/functions/v1/process-post") {
+        kicks.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 200 });
+      }
+      throw new Error(`Unexpected call: ${req.method} ${url.pathname}`);
+    }, async (deps) => {
+      const body = {
+        post_id: POST,
+        mode: "retry" as const,
+        account_ids: [ACCOUNT],
+        ...(variant === "with_media" ? { replacement_media_ids: [MEDIA_ONE, MEDIA_TWO] } : {}),
+      };
+      const first = await run(deps, { callerId: OWNER, body });
+      assertEquals(first, { status: 409, body: LOCK_CONFLICT }, variant);
+      assertEquals(rpcCalls, [{ path: expectedPath, body: expectedBody }], variant);
+      assertEquals(rpcCalls.filter((c) => c.path === otherPath), [], variant);
+      assertEquals(kicks, [], variant);
+      assertEquals(logAttempts, 1, variant);
+      assertEquals(logs.length, 1, variant);
+      assertEquals(logs[0].message, "post_quota_lock_unavailable", variant);
 
-    const second = await run(f.deps, { callerId: OWNER, body });
-    assertEquals(second, { status: 409, body: LOCK_CONFLICT }, variant);
-    assertEquals(f.kicks, [], variant);
-    assertEquals(f.logs.length, 2, variant);
-    assertEquals(f.logs[0].message, "post_quota_lock_unavailable", variant);
-    assertEquals(f.logs[1].message, "post_quota_lock_unavailable", variant);
+      const second = await run(deps, { callerId: OWNER, body });
+      assertEquals(second, { status: 409, body: LOCK_CONFLICT }, variant);
+      assertEquals(rpcCalls, [
+        { path: expectedPath, body: expectedBody },
+        { path: expectedPath, body: expectedBody },
+      ], variant);
+      assertEquals(rpcCalls.filter((c) => c.path === otherPath), [], variant);
+      assertEquals(kicks, [], variant);
+      assertEquals(logAttempts, 2, variant);
+      assertEquals(logs.length, 2, variant);
+      assertEquals(logs[1].message, "post_quota_lock_unavailable", variant);
+
+      failLogWrite = true;
+      const third = await run(deps, { callerId: OWNER, body });
+      assertEquals(third, { status: 409, body: LOCK_CONFLICT }, `${variant} log failure`);
+      assertEquals(rpcCalls.length, 3, `${variant} log failure rpc count`);
+      assertEquals(rpcCalls[2], { path: expectedPath, body: expectedBody }, `${variant} log failure rpc args`);
+      assertEquals(rpcCalls.filter((c) => c.path === otherPath), [], `${variant} log failure no fallback`);
+      assertEquals(kicks, [], `${variant} log failure no kick`);
+      assertEquals(logAttempts, 3, `${variant} log failure log count`);
+    });
   }
 });
 
@@ -730,24 +797,39 @@ Deno.test("S8: full TikTok daily cap on retry preserves 409 quota_exceeded witho
 
 Deno.test("S10: non-lock errors remain generic 500 enqueue_failed without transient lock fields", async () => {
   for (const [label, fault] of NON_LOCK_FAULTS) {
-    let rpcCalls = 0;
-    const f = fixture({
-      requestPostRetry: () => {
-        rpcCalls++;
-        return Promise.reject(fault);
-      },
+    const rpcCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const logs: Record<string, unknown>[] = [];
+    const kicks: Record<string, unknown>[] = [];
+    await withEnqueueEnv(async (req, url) => {
+      if (url.pathname.startsWith("/rest/v1/rpc/")) {
+        rpcCalls.push({ path: url.pathname, body: await req.json() as Record<string, unknown> });
+        return Response.json(fault, { status: 409 });
+      }
+      if (url.pathname === "/rest/v1/system_logs") {
+        logs.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 201 });
+      }
+      if (url.pathname === "/functions/v1/process-post") {
+        kicks.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 200 });
+      }
+      throw new Error(`Unexpected call: ${req.method} ${url.pathname}`);
+    }, async (deps) => {
+      const response = await run(deps, {
+        callerId: OWNER,
+        body: { post_id: POST, mode: "retry", account_ids: [ACCOUNT] },
+      });
+      assertEquals(response.status, 500, label);
+      assertEquals(response.body.code, undefined, label);
+      assertEquals(response.body.retryable, undefined, label);
+      assertEquals(rpcCalls, [{
+        path: "/rest/v1/rpc/request_post_retry",
+        body: { p_post_id: POST, p_user_id: OWNER, p_account_ids: [ACCOUNT] },
+      }], label);
+      assertEquals(kicks, [], label);
+      assertEquals(logs.length, 1, label);
+      assertEquals(logs[0].message, "enqueue_failed", label);
     });
-    const response = await run(f.deps, {
-      callerId: OWNER,
-      body: { post_id: POST, mode: "retry", account_ids: [ACCOUNT] },
-    });
-    assertEquals(response.status, 500, label);
-    assertEquals(response.body.code, undefined, label);
-    assertEquals(response.body.retryable, undefined, label);
-    assertEquals(rpcCalls, 1, label);
-    assertEquals(f.kicks, [], label);
-    assertEquals(f.logs.length, 1, label);
-    assertEquals(f.logs[0].message, "enqueue_failed", label);
   }
 });
 

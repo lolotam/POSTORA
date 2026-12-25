@@ -16,19 +16,28 @@ const LOCK_CONFLICT = {
   retryable: true,
 };
 const LOCK_ERROR = {
-  code: "40001",
+  code: "PT409",
   message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
 };
+const LOCK_ERROR_TOKEN_ONLY = {
+  code: "PT409",
+  message: "POST_QUOTA_LOCK_UNAVAILABLE",
+};
 const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
-  ["mode change with 40001", { code: "40001", message: "POST_QUOTA_MODE_CHANGED: quota mode changed during admission." }],
+  ["mode change with PT409 (S18)", { code: "PT409", message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode." }],
+  ["old code 40001 with exact lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement." }],
+  ["old code 40001 with token-only lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["bare 40001", { code: "40001", message: "could not serialize access due to concurrent update" }],
+  ["another PT409 family", { code: "PT409", message: "IG_COLLECTION_CLAIM_STALE: stale claim" }],
   ["55P03 lock_not_available", { code: "55P03", message: "POST_QUOTA_LOCK_UNAVAILABLE: lock not available" }],
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
-  ["prefixed lookalike token", { code: "40001", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
-  ["extended lookalike token", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
-  ["lock text only in details", { code: "40001", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
+  ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
+  ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["leading whitespace under PT409", { code: "PT409", message: " POST_QUOTA_LOCK_UNAVAILABLE" }],
+  ["non-string message under PT409", { code: "PT409", message: 409 }],
 ];
 
 type Handler = (request: Request) => Response | Promise<Response>;
@@ -397,6 +406,8 @@ Deno.test("process-post action claim retryable post quota lock refusal (#760)", 
       reset();
       for (const claimId of [CLAIM_ONE, CLAIM_TWO]) {
         post.action_claim_id = claimId;
+        const reply = claimId === CLAIM_TWO ? LOCK_ERROR_TOKEN_ONLY : LOCK_ERROR;
+        nextActionReply = () => Response.json(reply, { status: 409 });
         const db = makeFakeActionDb(claimId);
         const deps: PostActionDeps = {
           supabase: db.supabase,

@@ -8,6 +8,7 @@ import {
   CLAIM_INVALID_SCHEDULE_MESSAGE,
   CLAIM_UNAVAILABLE_MESSAGE,
   readClaimSnapshot,
+  readPostQuotaLockRefusal,
 } from "./postProcessingClaim.ts";
 
 // The claim is a call to the database, not a PostgREST update. What matters
@@ -451,20 +452,29 @@ const LOCK_CONFLICT = {
   retryable: true,
 };
 const LOCK_ERROR = {
-  code: "40001",
+  code: "PT409",
   message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
+};
+const LOCK_ERROR_TOKEN_ONLY = {
+  code: "PT409",
+  message: "POST_QUOTA_LOCK_UNAVAILABLE",
 };
 
 const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
-  ["mode change with 40001", { code: "40001", message: "POST_QUOTA_MODE_CHANGED: quota mode changed during admission." }],
+  ["mode change with PT409 (S18)", { code: "PT409", message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode." }],
+  ["old code 40001 with exact lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement." }],
+  ["old code 40001 with token-only lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["bare 40001", { code: "40001", message: "could not serialize access due to concurrent update" }],
+  ["another PT409 family", { code: "PT409", message: "IG_COLLECTION_CLAIM_STALE: stale claim" }],
   ["55P03 lock_not_available", { code: "55P03", message: "POST_QUOTA_LOCK_UNAVAILABLE: lock not available" }],
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
-  ["prefixed lookalike token", { code: "40001", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
-  ["extended lookalike token", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
-  ["lock text only in details", { code: "40001", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
+  ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
+  ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["leading whitespace under PT409", { code: "PT409", message: " POST_QUOTA_LOCK_UNAVAILABLE" }],
+  ["non-string message under PT409", { code: "PT409", message: 409 }],
 ];
 
 type ActionStep =
@@ -488,6 +498,30 @@ function actionSequenceStub(steps: ActionStep[]) {
 function lockRefusalOf(outcome: unknown): unknown {
   return (outcome as Record<string, unknown>).lockRefusal;
 }
+
+Deno.test("readPostQuotaLockRefusal matches only PT409 token-only or colon forms and rejects 40001 and S18 mode change", () => {
+  assertEquals(readPostQuotaLockRefusal(LOCK_ERROR), LOCK_CONFLICT);
+  assertEquals(readPostQuotaLockRefusal(LOCK_ERROR_TOKEN_ONLY), LOCK_CONFLICT);
+  assertEquals(
+    readPostQuotaLockRefusal({
+      code: "40001",
+      message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
+    }),
+    null,
+    "old SQLSTATE 40001 must be rejected (no dual-code compatibility)",
+  );
+  assertEquals(
+    readPostQuotaLockRefusal({
+      code: "PT409",
+      message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode.",
+    }),
+    null,
+    "S18 POST_QUOTA_MODE_CHANGED must never map to POST_QUOTA_LOCK_UNAVAILABLE",
+  );
+  for (const [label, fault] of NON_LOCK_FAULTS) {
+    assertEquals(readPostQuotaLockRefusal(fault), null, label);
+  }
+});
 
 Deno.test("S3: action claim lock refusal exposes typed lockRefusal without snapshot, then fresh claim succeeds", async () => {
   const stamp = "2026-12-23T12:00:00.654321+00:00";
@@ -542,7 +576,7 @@ Deno.test("S3: action claim lock refusal exposes typed lockRefusal without snaps
 Deno.test("S5: action claim lock held across two leased attempts returns lockRefusal on both", async () => {
   const { client, calls } = actionSequenceStub([
     { kind: "reply", data: null, error: LOCK_ERROR },
-    { kind: "reply", data: null, error: LOCK_ERROR },
+    { kind: "reply", data: null, error: LOCK_ERROR_TOKEN_ONLY },
   ]);
   const first = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-1" });
   assertEquals(first.claimed, false);
