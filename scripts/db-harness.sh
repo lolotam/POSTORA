@@ -248,6 +248,7 @@ SUITES=(
   post_quota_reservation.sql
   post_quota_reservation_races.sql
   post_quota_lock_refusal.sql
+  post_quota_advisory_consistency.sql
   post_quota_down.sql
   tiktok_publish_attempts.sql
   tiktok_receipt_revalidation.sql
