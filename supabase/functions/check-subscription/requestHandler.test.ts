@@ -726,3 +726,44 @@ Deno.test("hardening: DB read failure returns 500 and never falls back to Free",
     true,
   );
 });
+
+Deno.test("PR #797 Round 3: already-locked Request body falls back to null (200, not 500)", async () => {
+  const lockedReq = new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+    method: "POST",
+    headers: { Authorization: "Bearer test-jwt", "Content-Type": "application/json" },
+    body: JSON.stringify({ include_offer_eligibility: true }),
+  });
+  const externalReader = lockedReq.body?.getReader();
+
+  try {
+    const res = await handleCheckSubscriptionRequest(lockedReq, {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: false,
+      createStripeClient: () => ({
+        customers: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+        subscriptions: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+      }),
+      requestBudgetMs: 5_000,
+      logStep: () => {},
+    });
+
+    assertEquals(res.status, 200);
+    assertEquals(await res.json(), {
+      subscribed: null,
+      stripe_unavailable: true,
+    });
+  } finally {
+    await externalReader?.cancel().catch(() => {});
+    try {
+      externalReader?.releaseLock();
+    } catch {
+      // Ignore if already released.
+    }
+  }
+});

@@ -132,7 +132,8 @@ Deno.test("PR #797 Round 2: trims customer/subscription IDs and fails closed on 
   };
 
   // Whitespace-padded DB customer ID matching checkedCustomerIds suppresses extra subscriptions.list;
-  // whitespace-only stripe_subscription_id does not set hasDbStripeSubscription = true.
+  // whitespace-only stripe_subscription_id temporarily sets hasDbStripeSubscription = true for parity
+  // with checkoutHandler.ts:360 (Boolean check) until #589 Part 3 aligns trimming in both endpoints.
   const trimmedResult = await resolveFirstMonthOfferStatus({
     supabaseClient: makeHistoryClient([
       { stripe_customer_id: " cus_123 ", stripe_subscription_id: "   " },
@@ -144,7 +145,7 @@ Deno.test("PR #797 Round 2: trims customer/subscription IDs and fails closed on 
     nowMs: 1_000,
   });
   assertEquals(queriedCustomers, []);
-  assertEquals(trimmedResult, { first_month_offer_eligible: true, promo_remaining_slots: 98 });
+  assertEquals(trimmedResult, { first_month_offer_eligible: false, promo_remaining_slots: 0 });
 
   // hasUncheckedCustomerPages: true fails closed to false/0 even when stripe would report eligible.
   const uncheckedResult = await resolveFirstMonthOfferStatus({
