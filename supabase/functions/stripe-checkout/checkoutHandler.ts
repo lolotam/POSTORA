@@ -93,7 +93,7 @@ export interface StripeCheckoutClient extends StripePromoClient {
         metadata?: Record<string, string>;
       },
       options?: { idempotencyKey?: string },
-    ): Promise<{ id: string }>;
+    ): Promise<StripeCustomerLike>;
   };
   subscriptions: StripePromoClient["subscriptions"] & {
     retrieve?(id: string): Promise<StripeSubscriptionLike>;
@@ -379,6 +379,7 @@ async function resolveUserStripeCustomers(params: {
   customerIds: string[];
   trustedCustomerIds: string[];
   foreignCustomerIds: Set<string>;
+  missingCustomerIds: Set<string>;
 }> {
   const orderedTagged: string[] = [];
   const orderedUntagged: string[] = [];
@@ -439,7 +440,7 @@ async function resolveUserStripeCustomers(params: {
     ...retainedUntagged,
   ]);
 
-  return { customerIds, trustedCustomerIds, foreignCustomerIds };
+  return { customerIds, trustedCustomerIds, foreignCustomerIds, missingCustomerIds };
 }
 
 type CheckoutListedSubscription = {
@@ -526,6 +527,7 @@ async function assertNoNonTerminalSubscription(params: {
   hasPriorSubscription: boolean;
   activeCustomerIds: string[];
   seenSubIds: Set<string>;
+  missingCustomerIds: Set<string>;
 }> {
   let hasPriorSubscription = false;
   const missingStoredCustomerIds = new Set<string>();
@@ -554,6 +556,7 @@ async function assertNoNonTerminalSubscription(params: {
     hasPriorSubscription,
     activeCustomerIds: params.customerIds.filter((id) => !missingStoredCustomerIds.has(id)),
     seenSubIds,
+    missingCustomerIds: missingStoredCustomerIds,
   };
 }
 
@@ -562,6 +565,7 @@ async function verifyStoredFallbackSubscriptions(params: {
   storedSubscriptionIds: readonly string[];
   seenSubIds: ReadonlySet<string>;
   foreignCustomerIds: Set<string>;
+  excludedCustomerIds: Set<string>;
   knownCustomerIds: Set<string>;
   expectedUserId: string;
   budget: OperationBudget;
@@ -622,6 +626,7 @@ async function verifyStoredFallbackSubscriptions(params: {
             ),
         })
       ) {
+        params.excludedCustomerIds.add(subCustomerId);
         return;
       }
 
@@ -845,7 +850,7 @@ async function validateClientCoupon(params: {
 
   let discount = resolveValidatedCouponDiscount(coupon);
   if (discount.kind === "fixed") {
-    if (effectiveCheckoutPriceUsd === null) {
+    if (effectiveCheckoutPriceUsd === null || effectiveCheckoutPriceUsd < 0.01) {
       throw new Error("Plan price unavailable for fixed coupon");
     }
     const effectivePriceCents = Math.round(effectiveCheckoutPriceUsd * 100);
@@ -903,36 +908,49 @@ async function validateClientCoupon(params: {
 async function resolveOrCreateCustomer(params: {
   stripe: StripeCheckoutClient;
   trustedCustomerIds: readonly string[];
+  excludedCustomerIds: ReadonlySet<string>;
   email: string;
   fullName: string | undefined;
   userId: string;
   attemptScope: string;
   budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
 }): Promise<string> {
   if (params.trustedCustomerIds.length > 0) {
     return params.trustedCustomerIds[0];
   }
+  const customerCreateParams = {
+    email: params.email,
+    name: params.fullName,
+    metadata: {
+      supabase_user_id: params.userId,
+    },
+  };
   const idempotencyKey = await deriveStripeIdempotencyKey("postora_cust", [
     params.userId,
-    params.email,
-    params.fullName ?? "",
     params.attemptScope,
+    JSON.stringify(customerCreateParams),
   ]);
   const customer = await params.budget.run(
-    () =>
-      params.stripe.customers.create(
-        {
-          email: params.email,
-          name: params.fullName,
-          metadata: {
-            supabase_user_id: params.userId,
-          },
-        },
-        { idempotencyKey },
-      ),
+    () => params.stripe.customers.create(customerCreateParams, { idempotencyKey }),
     { countCall: true },
   );
-  return customer.id;
+  const createdCustomerId = asNonEmptyString(customer?.id);
+  const createdOwner = extractMetadataUserId(customer?.metadata);
+  const isExcluded =
+    createdCustomerId !== null && params.excludedCustomerIds.has(createdCustomerId);
+  const isDeleted = customer?.deleted === true;
+  const isForeignOwner = createdOwner !== null && createdOwner !== params.userId;
+  if (!createdCustomerId || isExcluded || isDeleted || isForeignOwner) {
+    params.logStep("Stripe customer create returned excluded or invalid customer", {
+      missingId: createdCustomerId === null,
+      excluded: isExcluded,
+      deleted: isDeleted,
+      foreignOwner: isForeignOwner,
+    });
+    throw new CheckoutHistoryVerificationError(UNABLE_TO_VERIFY_HISTORY_ERROR);
+  }
+  return createdCustomerId;
 }
 
 async function runPostSessionCouponIncrement(params: {
@@ -1127,25 +1145,39 @@ export async function handleCheckoutRequest(
 
   const dbCustomerIds = uniqueStrings(existingSubs.map((sub) => sub.stripe_customer_id));
   const candidateEmails = getStripeEmailLookupVariants(verifiedEmail);
-  const { customerIds, trustedCustomerIds, foreignCustomerIds } =
-    await resolveUserStripeCustomers({
-      stripe: deps.stripe,
-      emails: candidateEmails,
-      dbCustomerIds,
-      expectedUserId: userId,
-      budget,
-      logStep: deps.logStep,
-    });
+  const {
+    customerIds,
+    trustedCustomerIds,
+    foreignCustomerIds,
+    missingCustomerIds,
+  } = await resolveUserStripeCustomers({
+    stripe: deps.stripe,
+    emails: candidateEmails,
+    dbCustomerIds,
+    expectedUserId: userId,
+    budget,
+    logStep: deps.logStep,
+  });
 
-  const { hasPriorSubscription, activeCustomerIds, seenSubIds } =
-    await assertNoNonTerminalSubscription({
-      stripe: deps.stripe,
-      customerIds,
-      storedCustomerIds: new Set(dbCustomerIds),
-      expectedUserId: userId,
-      budget,
-      logStep: deps.logStep,
-    });
+  const {
+    hasPriorSubscription,
+    activeCustomerIds,
+    seenSubIds,
+    missingCustomerIds: missingSubscriptionCustomerIds,
+  } = await assertNoNonTerminalSubscription({
+    stripe: deps.stripe,
+    customerIds,
+    storedCustomerIds: new Set(dbCustomerIds),
+    expectedUserId: userId,
+    budget,
+    logStep: deps.logStep,
+  });
+
+  const excludedCustomerIds = new Set<string>([
+    ...foreignCustomerIds,
+    ...missingCustomerIds,
+    ...missingSubscriptionCustomerIds,
+  ]);
 
   const foreignLinkedSubIds = new Set(
     uniqueStrings(
@@ -1175,6 +1207,7 @@ export async function handleCheckoutRequest(
     storedSubscriptionIds: eligibleStoredSubscriptionIds,
     seenSubIds,
     foreignCustomerIds,
+    excludedCustomerIds,
     knownCustomerIds: new Set(activeCustomerIds),
     expectedUserId: userId,
     budget,
@@ -1230,30 +1263,27 @@ export async function handleCheckoutRequest(
       `Promo: ${couponToCreate.code}`,
       MAX_STRIPE_COUPON_NAME_LENGTH,
     );
+    const couponCreateParams = {
+      ...(discount.kind === "percentage"
+        ? { percent_off: discount.percentOff }
+        : { amount_off: discount.amountOffCents, currency: "usd" }),
+      duration: "once" as const,
+      name: couponName,
+      metadata: {
+        postora_coupon_id: couponToCreate.id,
+        postora_coupon_code: couponToCreate.code,
+      },
+    };
     const couponIdempotencyKey = await deriveStripeIdempotencyKey("postora_cpn", [
       userId,
-      couponToCreate.id,
-      discount.kind,
-      String(discount.kind === "percentage" ? discount.percentOff : discount.amountOffCents),
-      couponName,
       attemptScope,
+      JSON.stringify(couponCreateParams),
     ]);
     const stripeCoupon = await budget.run(
       () =>
-        deps.stripe.coupons.create(
-          {
-            ...(discount.kind === "percentage"
-              ? { percent_off: discount.percentOff }
-              : { amount_off: discount.amountOffCents, currency: "usd" }),
-            duration: "once",
-            name: couponName,
-            metadata: {
-              postora_coupon_id: couponToCreate.id,
-              postora_coupon_code: couponToCreate.code,
-            },
-          },
-          { idempotencyKey: couponIdempotencyKey },
-        ),
+        deps.stripe.coupons.create(couponCreateParams, {
+          idempotencyKey: couponIdempotencyKey,
+        }),
       { countCall: true },
     );
     appliedCouponId = stripeCoupon.id;
@@ -1261,17 +1291,21 @@ export async function handleCheckoutRequest(
   }
 
   const trustedSet = new Set(trustedCustomerIds);
-  const trustedActiveCustomerIds = activeCustomerIds.filter((id) => trustedSet.has(id));
+  const trustedActiveCustomerIds = activeCustomerIds.filter(
+    (id) => trustedSet.has(id) && !excludedCustomerIds.has(id),
+  );
   const normalizedEmail = normalizeStripeCustomerEmail(verifiedEmail);
   const fullName = asNonEmptyString(profile?.full_name) ?? undefined;
   const customerId = await resolveOrCreateCustomer({
     stripe: deps.stripe,
     trustedCustomerIds: trustedActiveCustomerIds,
+    excludedCustomerIds,
     email: normalizedEmail,
     fullName,
     userId,
     attemptScope,
     budget,
+    logStep: deps.logStep,
   });
   deps.logStep("Customer resolved", { reusedTrustedCustomer: trustedActiveCustomerIds.length > 0 });
 
@@ -1309,14 +1343,8 @@ export async function handleCheckoutRequest(
 
   const sessionIdempotencyKey = await deriveStripeIdempotencyKey("postora_sess", [
     userId,
-    customerId,
-    priceId,
-    appliedCouponId ?? "",
-    validCoupon?.id ?? "",
-    referralCode,
-    params.origin,
-    firstMonthOfferApplied ? "1" : "0",
     attemptScope,
+    JSON.stringify(sessionConfig),
   ]);
 
   const session = await budget.run(
