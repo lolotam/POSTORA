@@ -165,36 +165,37 @@ function uniqueStrings(values: ReadonlyArray<string | null | undefined>): string
   return out;
 }
 
-function uniqueEmails(values: ReadonlyArray<string | null | undefined>): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const val of values) {
-    if (typeof val === "string") {
-      const trimmed = val.trim();
-      const lower = trimmed.toLowerCase();
-      if (trimmed.length > 0 && !seen.has(lower)) {
-        seen.add(lower);
-        out.push(trimmed);
-      }
-    }
-  }
-  return out;
-}
-
 export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
 export const CHECKOUT_STRIPE_BUDGET_MS = 10_000;
 export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = 300;
 
-const UNABLE_TO_VERIFY_HISTORY_ERROR =
+export const UNABLE_TO_VERIFY_HISTORY_ERROR =
   "Unable to verify existing subscription history for this account. Please contact support.";
 const ALREADY_SUBSCRIBED_ERROR =
   "You already have an active subscription. Please manage your existing subscription from the billing portal.";
+
+export class CheckoutUserError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "CheckoutUserError";
+    this.status = status;
+  }
+}
+
+export class CheckoutHistoryVerificationError extends Error {
+  constructor(message = UNABLE_TO_VERIFY_HISTORY_ERROR) {
+    super(message);
+    this.name = "CheckoutHistoryVerificationError";
+  }
+}
 
 /**
  * Paginates Stripe list pages using `collectStripePages` (preserving multi-hop
  * cursor cycle detection and safety caps). Rethrows errors originating from
  * `fetchPage` (or its budget wrapper) untouched, while translating pagination
- * integrity/cap failures into `UNABLE_TO_VERIFY_HISTORY_ERROR`.
+ * integrity/cap failures into `CheckoutHistoryVerificationError`.
  */
 async function collectCheckoutPagesWithCap<T extends { id: string }>(
   fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
@@ -218,7 +219,7 @@ async function collectCheckoutPagesWithCap<T extends { id: string }>(
       throw error;
     }
     onPaginationIncomplete?.();
-    throw new Error(UNABLE_TO_VERIFY_HISTORY_ERROR);
+    throw new CheckoutHistoryVerificationError(UNABLE_TO_VERIFY_HISTORY_ERROR);
   }
 }
 
@@ -385,6 +386,7 @@ async function scanCustomerSubscriptionsForCheckout(params: {
         );
       },
       MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+      () => params.logStep("Customer subscription pagination incomplete, rejecting checkout"),
     );
 
     const hasSubs = subs.length > 0;
@@ -399,7 +401,7 @@ async function scanCustomerSubscriptionsForCheckout(params: {
           subscriptionId: sub.id,
           status: sub.status,
         });
-        throw new Error(ALREADY_SUBSCRIBED_ERROR);
+        throw new CheckoutUserError(ALREADY_SUBSCRIBED_ERROR);
       }
     }
 
@@ -540,7 +542,7 @@ async function verifyStoredFallbackSubscriptions(params: {
           subscriptionId: sub.id,
           status: sub.status,
         });
-        throw new Error(ALREADY_SUBSCRIBED_ERROR);
+        throw new CheckoutUserError(ALREADY_SUBSCRIBED_ERROR);
       }
     },
   );
@@ -554,7 +556,7 @@ async function validateClientCoupon(
   logStep("Validating coupon", { couponCode });
   const coupon = await store.findActiveCouponByCode(couponCode.toUpperCase());
   if (!coupon) {
-    throw new Error("Invalid or expired coupon code");
+    throw new CheckoutUserError("Invalid or expired coupon code");
   }
 
   const now = new Date();
@@ -562,13 +564,13 @@ async function validateClientCoupon(
   const validUntil = coupon.valid_until ? new Date(coupon.valid_until) : null;
 
   if (validFrom && now < validFrom) {
-    throw new Error("This coupon is not yet valid");
+    throw new CheckoutUserError("This coupon is not yet valid");
   }
   if (validUntil && now > validUntil) {
-    throw new Error("This coupon has expired");
+    throw new CheckoutUserError("This coupon has expired");
   }
   if (coupon.max_uses && (coupon.current_uses ?? 0) >= coupon.max_uses) {
-    throw new Error("This coupon has reached its usage limit");
+    throw new CheckoutUserError("This coupon has reached its usage limit");
   }
 
   logStep("Valid coupon found", {
@@ -619,7 +621,7 @@ async function resolvePricingAndOffer(params: {
 }> {
   const priceConfig = REGULAR_PRICE_IDS[params.planSlug as keyof typeof REGULAR_PRICE_IDS];
   if (!priceConfig) {
-    throw new Error(`No price configuration found for plan: ${params.planSlug}`);
+    throw new CheckoutUserError(`No price configuration found for plan: ${params.planSlug}`);
   }
 
   let priceId: string = params.priceType === "yearly" ? priceConfig.yearly : priceConfig.monthly;
@@ -684,7 +686,7 @@ export async function handleCheckoutRequest(
 ): Promise<CheckoutResult> {
   const userId = asNonEmptyString(params.user.id);
   if (!userId) {
-    throw new Error("Unauthorized: missing user ID");
+    throw new CheckoutUserError("Unauthorized: missing user ID", 401);
   }
 
   const planId = asNonEmptyString(params.body.plan_id);
@@ -695,10 +697,10 @@ export async function handleCheckoutRequest(
   const referralCode = asNonEmptyString(params.body.referral_code) ?? "";
 
   if (!planId || !params.body.price_type) {
-    throw new Error("Missing plan_id or price_type");
+    throw new CheckoutUserError("Missing plan_id or price_type");
   }
   if (!priceType) {
-    throw new Error(`Invalid price_type: ${String(params.body.price_type)}`);
+    throw new CheckoutUserError(`Invalid price_type: ${String(params.body.price_type)}`);
   }
 
   const getNowMs = deps.getNowMs ?? (() => Date.now());
@@ -720,7 +722,7 @@ export async function handleCheckoutRequest(
 
   const plan = await budget.run(() => deps.store.findPlanById(planId));
   if (!plan) {
-    throw new Error("Plan not found");
+    throw new CheckoutUserError("Plan not found");
   }
   deps.logStep("Plan found", { slug: plan.slug, name: plan.name });
 
@@ -730,7 +732,9 @@ export async function handleCheckoutRequest(
   ]);
 
   const dbCustomerIds = uniqueStrings(existingSubs.map((sub) => sub.stripe_customer_id));
-  const candidateEmails = uniqueEmails([profile?.email, params.user.email]);
+  const authoritativeEmail =
+    asNonEmptyString(params.user.email) ?? asNonEmptyString(profile?.email);
+  const candidateEmails = authoritativeEmail ? [authoritativeEmail] : [];
   const { customerIds, trustedCustomerIds, foreignCustomerIds } =
     await resolveUserStripeCustomers({
       stripe: deps.stripe,
@@ -842,7 +846,7 @@ export async function handleCheckoutRequest(
   const customerId = await resolveOrCreateCustomer({
     stripe: deps.stripe,
     trustedCustomerIds: trustedActiveCustomerIds,
-    email: asNonEmptyString(profile?.email) ?? asNonEmptyString(params.user.email) ?? undefined,
+    email: authoritativeEmail ?? undefined,
     fullName: asNonEmptyString(profile?.full_name) ?? undefined,
     userId,
     budget,
@@ -888,12 +892,17 @@ export async function handleCheckoutRequest(
   deps.logStep("Checkout session created", { hasUrl: Boolean(session.url) });
 
   if (validCoupon) {
-    await budget.run(() =>
-      deps.store.incrementCouponUses(
-        validCoupon!.id,
-        (validCoupon!.current_uses || 0) + 1,
-      )
-    );
+    try {
+      await deps.store.incrementCouponUses(
+        validCoupon.id,
+        (validCoupon.current_uses || 0) + 1,
+      );
+    } catch (err) {
+      deps.logStep(
+        "Failed to increment coupon usage after session creation",
+        buildSafeErrorDiagnostics(err),
+      );
+    }
   }
 
   return {

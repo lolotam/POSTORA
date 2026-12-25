@@ -2,17 +2,22 @@ import {
   buildSafeErrorDiagnostics,
   createEmailScrubbedLogStep,
   extractErrorMessage,
+  isTimeoutError,
   maskEmail,
   scrubBillingText,
 } from "../_shared/billingLogRedaction.ts";
 import {
   createOperationBudget,
   isRequestTimeoutError,
+  RequestBudgetError,
   type OperationBudget,
 } from "../_shared/requestBudget.ts";
 import {
   CHECKOUT_STRIPE_BUDGET_MS,
+  CheckoutHistoryVerificationError,
+  CheckoutUserError,
   handleCheckoutRequest,
+  UNABLE_TO_VERIFY_HISTORY_ERROR,
   type CheckoutCoupon,
   type CheckoutDeps,
   type CheckoutPlan,
@@ -344,16 +349,22 @@ export async function handleStripeCheckoutHttpRequest(
   } catch (error) {
     const diagnostics = buildSafeErrorDiagnostics(error, userEmailForRedaction);
     safeLogStep("ERROR", diagnostics);
-    if (error instanceof RangeError) {
+    if (error instanceof CheckoutUserError) {
       return jsonResponse(
-        { error: "Unable to process checkout request. Please try again later." },
-        500,
+        { error: scrubBillingText(error.message, userEmailForRedaction) },
+        error.status,
       );
     }
-    const safeErrorMessage = scrubBillingText(
-      extractErrorMessage(error),
-      userEmailForRedaction,
+    if (
+      error instanceof RequestBudgetError ||
+      error instanceof CheckoutHistoryVerificationError ||
+      isTimeoutError(error, extractErrorMessage(error))
+    ) {
+      return jsonResponse({ error: UNABLE_TO_VERIFY_HISTORY_ERROR }, 500);
+    }
+    return jsonResponse(
+      { error: "Unable to process checkout request. Please try again later." },
+      500,
     );
-    return jsonResponse({ error: safeErrorMessage }, diagnostics.timedOut ? 500 : 400);
   }
 }

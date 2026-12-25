@@ -18,16 +18,8 @@ const logStep = (step: string, details?: unknown) => {
   console.log(`[STRIPE-CHECKOUT] ${step}${detailsStr}`);
 };
 
-Deno.serve((req) => {
-  const serviceRoleClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
-  }) as unknown as CheckoutSupabaseTableClient;
-
-  return handleStripeCheckoutHttpRequest(req, {
+Deno.serve((req) =>
+  handleStripeCheckoutHttpRequest(req, {
     hasStripeConfigured: Boolean(STRIPE_SECRET_KEY),
     createStripeClient: () =>
       new Stripe(STRIPE_SECRET_KEY!, {
@@ -43,7 +35,16 @@ Deno.serve((req) => {
           detectSessionInUrl: false,
         },
       }) as unknown as CheckoutAuthClient,
-    createStore: (safeLogStep) => createSupabaseCheckoutStore(serviceRoleClient, safeLogStep),
+    createStore: (safeLogStep) => {
+      const serviceRoleClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+      }) as unknown as CheckoutSupabaseTableClient;
+      return createSupabaseCheckoutStore(serviceRoleClient, safeLogStep);
+    },
     logStep,
-  });
-});
+  })
+);
