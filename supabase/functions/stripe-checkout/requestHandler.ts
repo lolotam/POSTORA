@@ -157,7 +157,7 @@ export function createSupabaseCheckoutStore(
     },
 
     async countUserCouponRedemptions(couponId: string, userId: string): Promise<number> {
-      const { data, count, error } = await supabase
+      const { count, error } = await supabase
         .from("coupon_redemptions")
         .select("id", { count: "exact", head: true })
         .eq("coupon_id", couponId)
@@ -166,14 +166,8 @@ export function createSupabaseCheckoutStore(
       if (error) {
         throw createCheckoutStoreQueryError("Failed to check coupon redemptions", error);
       }
-      if (count !== null && count !== undefined) {
-        if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
-          return count;
-        }
-        throw new Error("Coupon redemption count unavailable");
-      }
-      if (Array.isArray(data)) {
-        return data.length;
+      if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+        return count;
       }
       throw new Error("Coupon redemption count unavailable");
     },
