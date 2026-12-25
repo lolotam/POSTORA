@@ -13,6 +13,7 @@ const sources = {
   stripeWebhookRequestHandler: "supabase/functions/stripe-webhook/requestHandler.ts",
   stripeWebhookVerify: "supabase/functions/stripe-webhook/verifyEvent.ts",
   stripeCheckoutIndex: "supabase/functions/stripe-checkout/index.ts",
+  stripeCheckoutRequestHandler: "supabase/functions/stripe-checkout/requestHandler.ts",
   stripeCheckoutHandler: "supabase/functions/stripe-checkout/checkoutHandler.ts",
   stripeCheckoutOffer: "supabase/functions/stripe-checkout/firstMonthOffer.ts",
   tiktokWebhook: "supabase/functions/tiktok-webhook/index.ts",
@@ -132,6 +133,7 @@ it("whatsapp-webhook processing catch does not acknowledge fake success", () => 
 it("stripe-checkout never uses the forever-$5 price for new checkouts", () => {
   for (const pathKey of [
     sources.stripeCheckoutIndex,
+    sources.stripeCheckoutRequestHandler,
     sources.stripeCheckoutHandler,
     sources.stripeCheckoutOffer,
   ]) {

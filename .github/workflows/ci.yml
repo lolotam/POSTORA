@@ -427,7 +427,9 @@ jobs:
             "${fn}/stripe-webhook/index.ts" "${fn}/sync-user-quotas/index.ts" "${fn}/backfill-subscription/index.ts" \
             "${fn}/_shared/billingLogRedaction.ts" "${fn}/_shared/requestBudget.ts" \
             "${fn}/check-subscription/index.ts" "${fn}/check-subscription/offerEligibility.ts" \
-            "${fn}/check-subscription/requestHandler.ts" "${fn}/check-subscription/subscriptionStatusCheck.ts"
+            "${fn}/check-subscription/requestHandler.ts" "${fn}/check-subscription/subscriptionStatusCheck.ts" \
+            "${fn}/stripe-checkout/index.ts" "${fn}/stripe-checkout/requestHandler.ts" \
+            "${fn}/stripe-checkout/checkoutHandler.ts" "${fn}/stripe-checkout/firstMonthOffer.ts"
           deno test --node-modules-dir=none \
             "${fn}/_shared/billingLogRedaction.test.ts" "${fn}/_shared/requestBudget.test.ts" \
             "${fn}/stripe-webhook/verifyEvent.test.ts" "${fn}/stripe-webhook/metadata.test.ts" \
@@ -438,7 +440,9 @@ jobs:
             "${fn}/sync-user-quotas/syncUserQuotas.test.ts" \
             "${fn}/check-subscription/offerEligibility.test.ts" \
             "${fn}/check-subscription/requestHandler.test.ts" \
-            "${fn}/check-subscription/subscriptionStatusCheck.test.ts"
+            "${fn}/check-subscription/subscriptionStatusCheck.test.ts" \
+            "${fn}/stripe-checkout/requestHandler.test.ts" \
+            "${fn}/stripe-checkout/checkoutHandler.test.ts"
 
       - name: Typecheck and test the unpaired WhatsApp QR cleanup
         run: |
