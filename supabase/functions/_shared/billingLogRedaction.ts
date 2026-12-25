@@ -6,7 +6,7 @@ const STRIPE_PORTAL_URL_PATTERN = /\bhttps?:\/\/billing\.stripe\.com\/[^\s"'`]+/
 const STRIPE_SECRET_KEY_PATTERN = /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]+/g;
 const STRIPE_WEBHOOK_SECRET_PATTERN = /(?<![A-Za-z0-9])whsec_[A-Za-z0-9_]+/g;
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
-const JWT_CANDIDATE_PATTERN = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g;
+const JWT_RUN_PATTERN = /[A-Za-z0-9_.-]+/g;
 
 const MAX_DIAGNOSTIC_FIELD_LENGTH = 120;
 
@@ -33,6 +33,55 @@ const REDACTED_LOG_KEYS = new Set([
 
 function normalizeLogKey(key: string): string {
   return key.toLowerCase().replace(/[_-]/g, "");
+}
+
+function findJwtPrefixEnd(segment: string): number | null {
+  if (segment.startsWith("eyJ") && segment.length >= 13) {
+    return 0;
+  }
+  const underscoreIdx = segment.indexOf("_eyJ");
+  const hyphenIdx = segment.indexOf("-eyJ");
+  let candidate = -1;
+  if (underscoreIdx >= 0 && hyphenIdx >= 0) {
+    candidate = Math.min(underscoreIdx, hyphenIdx);
+  } else if (underscoreIdx >= 0) {
+    candidate = underscoreIdx;
+  } else if (hyphenIdx >= 0) {
+    candidate = hyphenIdx;
+  }
+  if (candidate < 0) {
+    return null;
+  }
+  const jwtStart = candidate + 1;
+  return segment.length - jwtStart >= 13 ? jwtStart : null;
+}
+
+function redactJwtsInText(text: string): string {
+  return text.replace(JWT_RUN_PATTERN, (run) => {
+    if (!run.includes("eyJ")) return run;
+    const segments = run.split(".");
+    if (segments.length < 3) return run;
+    const out: string[] = [];
+    let changed = false;
+    for (let i = 0; i < segments.length; ) {
+      if (
+        i + 2 < segments.length &&
+        segments[i + 1].length >= 10 &&
+        segments[i + 2].length >= 10
+      ) {
+        const jwtStart = findJwtPrefixEnd(segments[i]);
+        if (jwtStart !== null) {
+          out.push(`${segments[i].slice(0, jwtStart)}[REDACTED_TOKEN]`);
+          changed = true;
+          i += 3;
+          continue;
+        }
+      }
+      out.push(segments[i]);
+      i += 1;
+    }
+    return changed ? out.join(".") : run;
+  });
 }
 
 /**
@@ -88,26 +137,15 @@ export function scrubBillingText(
   message: string,
   knownEmail?: string,
 ): string {
-  return scrubEmailsFromMessage(message, knownEmail)
+  const scrubbed = scrubEmailsFromMessage(message, knownEmail)
     .replace(STRIPE_CHECKOUT_URL_PATTERN, "[REDACTED_URL]")
     .replace(STRIPE_PORTAL_URL_PATTERN, "[REDACTED_URL]")
     .replace(STRIPE_SESSION_PATTERN, "[REDACTED_SESSION]")
     .replace(STRIPE_CUSTOMER_PATTERN, "[REDACTED_CUSTOMER]")
     .replace(STRIPE_SECRET_KEY_PATTERN, "[REDACTED_KEY]")
     .replace(STRIPE_WEBHOOK_SECRET_PATTERN, "[REDACTED_SECRET]")
-    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]")
-    .replace(JWT_CANDIDATE_PATTERN, (match) => {
-      const firstDot = match.indexOf(".");
-      const firstSeg = match.slice(0, firstDot);
-      if (firstSeg.startsWith("eyJ") && firstSeg.length >= 13) {
-        return "[REDACTED_TOKEN]";
-      }
-      const idx = firstSeg.lastIndexOf("_eyJ");
-      if (idx >= 0 && firstSeg.length - (idx + 1) >= 13) {
-        return `${firstSeg.slice(0, idx + 1)}[REDACTED_TOKEN]`;
-      }
-      return match;
-    });
+    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]");
+  return redactJwtsInText(scrubbed);
 }
 
 /**

@@ -81,17 +81,6 @@ export function createOperationBudget(options: OperationBudgetOptions): Operatio
     }
   };
 
-  const reserveCall = (): void => {
-    checkBudget();
-    if (options.maxCalls !== undefined && callCount >= options.maxCalls) {
-      throw new RequestBudgetError(
-        options.callCapMessage ?? options.timeoutMessage,
-        false,
-      );
-    }
-    callCount += 1;
-  };
-
   /**
    * Note: `Promise.race` stops awaiting `operation()` on timeout without
    * cancelling non-abortable underlying network calls; side-effectful callers
@@ -101,14 +90,18 @@ export function createOperationBudget(options: OperationBudgetOptions): Operatio
     operation: () => Promise<T>,
     runOptions: { countCall?: boolean } = {},
   ): Promise<T> => {
-    if (runOptions.countCall) {
-      reserveCall();
-    } else {
-      checkBudget();
-    }
-    const msLeft = remainingMs();
+    const msLeft = options.budgetMs - (readNowMs() - startMs);
     if (msLeft <= 0) {
       throw new RequestBudgetError(options.timeoutMessage, true);
+    }
+    if (runOptions.countCall) {
+      if (options.maxCalls !== undefined && callCount >= options.maxCalls) {
+        throw new RequestBudgetError(
+          options.callCapMessage ?? options.timeoutMessage,
+          false,
+        );
+      }
+      callCount += 1;
     }
     let timerId: ReturnType<typeof setTimeout> | undefined;
     try {
