@@ -1,3 +1,23 @@
+import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
+import {
+  createOperationBudget,
+  RequestBudgetError,
+  runInBoundedBatches,
+  type OperationBudget,
+} from "../_shared/requestBudget.ts";
+import { extractStripeId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
+import {
+  collectStripePages,
+  confirmStoredCustomerMissing,
+  extractMetadataUserId,
+  isStripeCustomerForeignOrDeleted,
+  isStripeNotFoundError,
+  MAX_STRIPE_CUSTOMERS_PER_EMAIL,
+  MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+  validateStoredStripeCustomers,
+  type StripeCustomerLike,
+  type StripeListPage,
+} from "../stripe-webhook/subscriptionSelection.ts";
 import {
   checkFirstMonthOfferEligibility,
   ensureFirstMonthCoupon,
@@ -56,16 +76,16 @@ export interface CheckoutSessionCreateParams {
 }
 
 export interface StripeCheckoutClient extends StripePromoClient {
-  customers: {
-    list(params: {
-      email: string;
-      limit: number;
-    }): Promise<{ data: Array<{ id: string }>; has_more?: boolean }>;
+  customers: StripePromoClient["customers"] & {
+    retrieve?(id: string): Promise<StripeCustomerLike>;
     create(params: {
       email?: string;
       name?: string;
       metadata?: Record<string, string>;
     }): Promise<{ id: string }>;
+  };
+  subscriptions: StripePromoClient["subscriptions"] & {
+    retrieve?(id: string): Promise<StripeSubscriptionLike>;
   };
   coupons: StripePromoClient["coupons"] & {
     create(params: {
@@ -118,6 +138,10 @@ export interface CheckoutDeps {
   stripe: StripeCheckoutClient;
   store: CheckoutStore;
   logStep: (step: string, details?: unknown) => void;
+  getNowMs?: () => number;
+  requestBudgetMs?: number;
+  requestStartMs?: number;
+  maxStripeCalls?: number;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -126,13 +150,13 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function uniqueStrings(values: Array<string | null | undefined>): string[] {
+function uniqueStrings(values: ReadonlyArray<string | null | undefined>): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const val of values) {
     if (typeof val === "string") {
       const trimmed = val.trim();
-      if (trimmed && !seen.has(trimmed)) {
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
         seen.add(trimmed);
         out.push(trimmed);
       }
@@ -141,60 +165,385 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
   return out;
 }
 
+function uniqueEmails(values: ReadonlyArray<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      const lower = trimmed.toLowerCase();
+      if (trimmed.length > 0 && !seen.has(lower)) {
+        seen.add(lower);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
+export const CHECKOUT_STRIPE_BUDGET_MS = 10_000;
+export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = 300;
+
+const UNABLE_TO_VERIFY_HISTORY_ERROR =
+  "Unable to verify existing subscription history for this account. Please contact support.";
+const ALREADY_SUBSCRIBED_ERROR =
+  "You already have an active subscription. Please manage your existing subscription from the billing portal.";
+
+/**
+ * Paginates Stripe list pages using `collectStripePages` (preserving multi-hop
+ * cursor cycle detection and safety caps). Rethrows errors originating from
+ * `fetchPage` (or its budget wrapper) untouched, while translating pagination
+ * integrity/cap failures into `UNABLE_TO_VERIFY_HISTORY_ERROR`.
+ */
+async function collectCheckoutPagesWithCap<T extends { id: string }>(
+  fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
+  maxItems: number,
+  onPaginationIncomplete?: () => void,
+): Promise<T[]> {
+  let fetchError: unknown;
+  let hasFetchError = false;
+  try {
+    return await collectStripePages(async (startingAfter) => {
+      try {
+        return await fetchPage(startingAfter);
+      } catch (err) {
+        hasFetchError = true;
+        fetchError = err;
+        throw err;
+      }
+    }, maxItems);
+  } catch (error) {
+    if (hasFetchError && error === fetchError) {
+      throw error;
+    }
+    onPaginationIncomplete?.();
+    throw new Error(UNABLE_TO_VERIFY_HISTORY_ERROR);
+  }
+}
+
+async function paginateCustomersForEmail(
+  stripe: StripeCheckoutClient,
+  email: string,
+  expectedUserId: string,
+  budget: OperationBudget,
+  logStep: CheckoutDeps["logStep"],
+): Promise<{
+  taggedCustomerIds: string[];
+  untaggedCustomerIds: string[];
+  foreignCustomerIds: string[];
+  deletedCustomerIds: string[];
+  resolvedCustomerIds: string[];
+}> {
+  const customers = await collectCheckoutPagesWithCap(
+    (startingAfter) =>
+      budget.run(
+        () =>
+          stripe.customers.list({
+            email,
+            limit: 100,
+            ...(startingAfter ? { starting_after: startingAfter } : {}),
+          }),
+        { countCall: true },
+      ),
+    MAX_STRIPE_CUSTOMERS_PER_EMAIL,
+    () => logStep("Customer pagination incomplete, rejecting checkout"),
+  );
+
+  const taggedCustomerIds: string[] = [];
+  const untaggedCustomerIds: string[] = [];
+  const foreignCustomerIds: string[] = [];
+  const deletedCustomerIds: string[] = [];
+  const resolvedCustomerIds: string[] = [];
+
+  for (const customer of customers) {
+    resolvedCustomerIds.push(customer.id);
+    if (customer.deleted === true) {
+      deletedCustomerIds.push(customer.id);
+      continue;
+    }
+    const customerOwner = extractMetadataUserId(customer.metadata);
+    if (customerOwner !== null && customerOwner !== expectedUserId) {
+      foreignCustomerIds.push(customer.id);
+      continue;
+    }
+    if (customerOwner === expectedUserId) {
+      taggedCustomerIds.push(customer.id);
+    } else {
+      untaggedCustomerIds.push(customer.id);
+    }
+  }
+
+  return {
+    taggedCustomerIds,
+    untaggedCustomerIds,
+    foreignCustomerIds,
+    deletedCustomerIds,
+    resolvedCustomerIds,
+  };
+}
+
 async function resolveUserStripeCustomers(params: {
   stripe: StripeCheckoutClient;
   emails: readonly string[];
   dbCustomerIds: readonly string[];
-}): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
-  const customerIds = [...params.dbCustomerIds];
-  const seen = new Set(customerIds);
-  let hasMoreCustomers = false;
+  expectedUserId: string;
+  budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<{
+  customerIds: string[];
+  trustedCustomerIds: string[];
+  foreignCustomerIds: Set<string>;
+}> {
+  const orderedTagged: string[] = [];
+  const orderedUntagged: string[] = [];
+  const foreignCustomerIds = new Set<string>();
+  const missingCustomerIds = new Set<string>();
+  const resolvedByEmailIds = new Set<string>();
 
   for (const email of params.emails) {
-    const customers = await params.stripe.customers.list({ email, limit: 100 });
-    if (customers.has_more) {
-      hasMoreCustomers = true;
-    }
-    for (const customer of customers.data) {
-      if (!seen.has(customer.id)) {
-        seen.add(customer.id);
-        customerIds.push(customer.id);
-      }
-    }
+    const pageResult = await paginateCustomersForEmail(
+      params.stripe,
+      email,
+      params.expectedUserId,
+      params.budget,
+      params.logStep,
+    );
+    for (const id of pageResult.foreignCustomerIds) foreignCustomerIds.add(id);
+    for (const id of pageResult.deletedCustomerIds) missingCustomerIds.add(id);
+    for (const id of pageResult.resolvedCustomerIds) resolvedByEmailIds.add(id);
+    orderedTagged.push(...pageResult.taggedCustomerIds);
+    orderedUntagged.push(...pageResult.untaggedCustomerIds);
   }
 
-  return { customerIds, hasMoreCustomers };
+  const validDbCustomerIds = await validateStoredStripeCustomers({
+    stripe: params.stripe,
+    storedCustomerIds: params.dbCustomerIds,
+    resolvedByEmailIds,
+    foreignCustomerIds,
+    missingCustomerIds,
+    userId: params.expectedUserId,
+    concurrency: CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    runOperation: (op) => params.budget.run(op, { countCall: true }),
+    checkBudget: params.budget.checkBudget,
+    onMissing: () =>
+      params.logStep("Stored Stripe customer not found, skipping"),
+    onForeign: () =>
+      params.logStep("Stored Stripe customer belongs to another user, skipping"),
+  });
+
+  const retainedTagged = orderedTagged.filter(
+    (id) => !missingCustomerIds.has(id) && !foreignCustomerIds.has(id),
+  );
+  const retainedUntagged = orderedUntagged.filter(
+    (id) => !missingCustomerIds.has(id) && !foreignCustomerIds.has(id),
+  );
+
+  // Only DB-linked or metadata-verified customers are trusted for billing reuse.
+  // Untagged email matches are scanned for duplicate/offer history but never reused.
+  const trustedCustomerIds = uniqueStrings([
+    ...validDbCustomerIds,
+    ...retainedTagged,
+  ]);
+  const customerIds = uniqueStrings([
+    ...trustedCustomerIds,
+    ...retainedUntagged,
+  ]);
+
+  return { customerIds, trustedCustomerIds, foreignCustomerIds };
 }
 
-async function assertNoNonTerminalSubscription(
-  stripe: StripeCheckoutClient,
-  customerIds: readonly string[],
-  logStep: CheckoutDeps["logStep"],
-): Promise<void> {
-  for (const customerId of customerIds) {
-    let startingAfter: string | undefined;
-    while (true) {
-      const page = await stripe.subscriptions.list({
-        customer: customerId,
-        status: "all",
-        limit: 100,
-        ...(startingAfter ? { starting_after: startingAfter } : {}),
-      });
-      for (const sub of page.data) {
-        if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
-          logStep("User already has non-terminal subscription", {
-            subscriptionId: sub.id,
-            status: sub.status,
-          });
-          throw new Error(
-            "You already have an active subscription. Please manage your existing subscription from the billing portal.",
-          );
-        }
+type CheckoutListedSubscription = {
+  id: string;
+  status?: string;
+  metadata?: Record<string, string | null | undefined> | null;
+};
+
+async function scanCustomerSubscriptionsForCheckout(params: {
+  stripe: StripeCheckoutClient;
+  customerId: string;
+  isStoredCustomer: boolean;
+  expectedUserId: string;
+  seenSubIds: Set<string>;
+  budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<{ hasSubs: boolean; missing: boolean }> {
+  let currentStartingAfter: string | undefined;
+  try {
+    const subs = await collectCheckoutPagesWithCap<CheckoutListedSubscription>(
+      (startingAfter) => {
+        currentStartingAfter = startingAfter;
+        return params.budget.run(
+          () =>
+            params.stripe.subscriptions.list({
+              customer: params.customerId,
+              status: "all",
+              limit: 100,
+              ...(startingAfter ? { starting_after: startingAfter } : {}),
+            }),
+          { countCall: true },
+        );
+      },
+      MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+    );
+
+    const hasSubs = subs.length > 0;
+    for (const sub of subs) {
+      params.seenSubIds.add(sub.id);
+      const subOwner = extractMetadataUserId(sub.metadata);
+      if (subOwner !== null && subOwner !== params.expectedUserId) {
+        continue;
       }
-      if (!page.has_more || page.data.length === 0) break;
-      startingAfter = page.data[page.data.length - 1].id;
+      if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
+        params.logStep("User already has non-terminal subscription", {
+          subscriptionId: sub.id,
+          status: sub.status,
+        });
+        throw new Error(ALREADY_SUBSCRIBED_ERROR);
+      }
     }
+
+    return { hasSubs, missing: false };
+  } catch (error) {
+    // Only treat page-1 not-found on a stored customer as missing after confirming via retrieve;
+    // later-page cursor errors must fail closed rather than discarding earlier pages.
+    if (
+      params.isStoredCustomer &&
+      !currentStartingAfter &&
+      isStripeNotFoundError(error) &&
+      await confirmStoredCustomerMissing({
+        stripe: params.stripe,
+        customerId: params.customerId,
+        runOperation: (op) => params.budget.run(op, { countCall: true }),
+      })
+    ) {
+      params.budget.checkBudget();
+      params.logStep("Stored Stripe customer not found, skipping");
+      return { hasSubs: false, missing: true };
+    }
+    throw error;
   }
+}
+
+async function assertNoNonTerminalSubscription(params: {
+  stripe: StripeCheckoutClient;
+  customerIds: readonly string[];
+  storedCustomerIds: ReadonlySet<string>;
+  expectedUserId: string;
+  budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<{
+  hasPriorSubscription: boolean;
+  activeCustomerIds: string[];
+  seenSubIds: Set<string>;
+}> {
+  let hasPriorSubscription = false;
+  const missingStoredCustomerIds = new Set<string>();
+  const seenSubIds = new Set<string>();
+
+  await runInBoundedBatches(
+    params.customerIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    params.budget.checkBudget,
+    async (customerId) => {
+      const result = await scanCustomerSubscriptionsForCheckout({
+        stripe: params.stripe,
+        customerId,
+        isStoredCustomer: params.storedCustomerIds.has(customerId),
+        expectedUserId: params.expectedUserId,
+        seenSubIds,
+        budget: params.budget,
+        logStep: params.logStep,
+      });
+      if (result.hasSubs) hasPriorSubscription = true;
+      if (result.missing) missingStoredCustomerIds.add(customerId);
+    },
+  );
+
+  return {
+    hasPriorSubscription,
+    activeCustomerIds: params.customerIds.filter((id) => !missingStoredCustomerIds.has(id)),
+    seenSubIds,
+  };
+}
+
+async function verifyStoredFallbackSubscriptions(params: {
+  stripe: StripeCheckoutClient;
+  storedSubscriptionIds: readonly string[];
+  seenSubIds: ReadonlySet<string>;
+  foreignCustomerIds: Set<string>;
+  knownCustomerIds: Set<string>;
+  expectedUserId: string;
+  budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<void> {
+  if (typeof params.stripe.subscriptions.retrieve !== "function") return;
+
+  const unseenSubIds = params.storedSubscriptionIds.filter((id) => !params.seenSubIds.has(id));
+  if (unseenSubIds.length === 0) return;
+
+  await runInBoundedBatches(
+    unseenSubIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    params.budget.checkBudget,
+    async (subId) => {
+      let sub: StripeSubscriptionLike;
+      try {
+        // Call retrieve directly on params.stripe.subscriptions to preserve the SDK `this` receiver.
+        sub = await params.budget.run(() => {
+          if (typeof params.stripe.subscriptions.retrieve !== "function") {
+            throw new Error("Stripe subscriptions.retrieve is not available");
+          }
+          return params.stripe.subscriptions.retrieve(subId);
+        }, { countCall: true });
+      } catch (error) {
+        if (isStripeNotFoundError(error)) {
+          params.budget.checkBudget();
+          params.logStep("Stored Stripe subscription not found, skipping", {
+            subscriptionId: subId,
+          });
+          return;
+        }
+        throw error;
+      }
+
+      const subOwner = extractMetadataUserId(sub.metadata);
+      if (subOwner !== null && subOwner !== params.expectedUserId) {
+        params.logStep("Stored Stripe subscription belongs to another user, skipping", {
+          subscriptionId: subId,
+        });
+        return;
+      }
+
+      const subCustomerId = extractStripeId(sub.customer);
+      if (
+        subCustomerId &&
+        await isStripeCustomerForeignOrDeleted({
+          stripe: params.stripe,
+          customerId: subCustomerId,
+          expectedUserId: params.expectedUserId,
+          foreignCustomerIds: params.foreignCustomerIds,
+          knownCustomerIds: params.knownCustomerIds,
+          runOperation: (op) => params.budget.run(op, { countCall: true }),
+          checkBudget: params.budget.checkBudget,
+          onForeign: () =>
+            params.logStep(
+              "Stored Stripe subscription customer belongs to another user, skipping",
+            ),
+        })
+      ) {
+        return;
+      }
+
+      if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
+        params.logStep("User already has non-terminal subscription", {
+          subscriptionId: sub.id,
+          status: sub.status,
+        });
+        throw new Error(ALREADY_SUBSCRIBED_ERROR);
+      }
+    },
+  );
 }
 
 async function validateClientCoupon(
@@ -231,21 +580,26 @@ async function validateClientCoupon(
 
 async function resolveOrCreateCustomer(params: {
   stripe: StripeCheckoutClient;
-  candidateCustomerIds: readonly string[];
+  trustedCustomerIds: readonly string[];
   email: string | undefined;
   fullName: string | undefined;
   userId: string;
+  budget: OperationBudget;
 }): Promise<string> {
-  if (params.candidateCustomerIds.length > 0) {
-    return params.candidateCustomerIds[0];
+  if (params.trustedCustomerIds.length > 0) {
+    return params.trustedCustomerIds[0];
   }
-  const customer = await params.stripe.customers.create({
-    email: params.email,
-    name: params.fullName,
-    metadata: {
-      supabase_user_id: params.userId,
-    },
-  });
+  const customer = await params.budget.run(
+    () =>
+      params.stripe.customers.create({
+        email: params.email,
+        name: params.fullName,
+        metadata: {
+          supabase_user_id: params.userId,
+        },
+      }),
+    { countCall: true },
+  );
   return customer.id;
 }
 
@@ -255,7 +609,8 @@ async function resolvePricingAndOffer(params: {
   priceType: "monthly" | "yearly";
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
-  hasUncheckedCustomerPages: boolean;
+  hasPriorStripeSubscription: boolean;
+  budget: OperationBudget;
   logStep: CheckoutDeps["logStep"];
 }): Promise<{
   priceId: string;
@@ -268,18 +623,21 @@ async function resolvePricingAndOffer(params: {
   }
 
   let priceId: string = params.priceType === "yearly" ? priceConfig.yearly : priceConfig.monthly;
+  const runStripeOp = <T>(op: () => Promise<T>) => params.budget.run(op, { countCall: true });
 
   if (params.planSlug === "pro" && params.priceType === "monthly") {
     const eligibility = await checkFirstMonthOfferEligibility({
       stripe: params.stripe,
       customerIds: params.customerIds,
       hasDbStripeSubscription: params.hasDbStripeSubscription,
-      hasUncheckedCustomerPages: params.hasUncheckedCustomerPages,
+      hasPriorStripeSubscription: params.hasPriorStripeSubscription,
+      hasUncheckedCustomerPages: false,
+      runStripeOp,
     });
     params.logStep("First-month offer eligibility checked", eligibility);
 
     if (eligibility.eligible) {
-      const offerCouponId = await ensureFirstMonthCoupon(params.stripe);
+      const offerCouponId = await ensureFirstMonthCoupon(params.stripe, runStripeOp);
       params.logStep("First-month discount applied", {
         priceId,
         couponId: offerCouponId,
@@ -292,21 +650,30 @@ async function resolvePricingAndOffer(params: {
 
   if (params.planSlug === "pro" && params.priceType === "yearly") {
     try {
-      const remainingSlots = await getRemainingEarlyBirdSlots(params.stripe);
+      const remainingSlots = await getRemainingEarlyBirdSlots(params.stripe, runStripeOp);
       if (remainingSlots > 0) {
         priceId = PRO_YEARLY_PROMO_PRICE_ID;
         params.logStep("Yearly promotional price applied", { priceId, remainingSlots });
       }
     } catch (promoErr) {
-      params.logStep("Error checking yearly promo eligibility, using regular price", {
-        error: promoErr instanceof Error ? promoErr.message : String(promoErr),
-      });
+      if (promoErr instanceof RequestBudgetError) {
+        throw promoErr;
+      }
+      params.logStep(
+        "Error checking yearly promo eligibility, using regular price",
+        buildSafeErrorDiagnostics(promoErr),
+      );
     }
   }
 
   return { priceId, firstMonthOfferApplied: false };
 }
 
+/**
+ * Orchestrates authenticated Stripe Checkout session creation under a shared
+ * request-wide wall-clock deadline (`CHECKOUT_STRIPE_BUDGET_MS`) and a bounded
+ * Stripe API call budget (`DEFAULT_CHECKOUT_MAX_STRIPE_CALLS`).
+ */
 export async function handleCheckoutRequest(
   deps: CheckoutDeps,
   params: {
@@ -315,6 +682,11 @@ export async function handleCheckoutRequest(
     origin: string;
   },
 ): Promise<CheckoutResult> {
+  const userId = asNonEmptyString(params.user.id);
+  if (!userId) {
+    throw new Error("Unauthorized: missing user ID");
+  }
+
   const planId = asNonEmptyString(params.body.plan_id);
   const priceType = params.body.price_type === "monthly" || params.body.price_type === "yearly"
     ? params.body.price_type
@@ -329,6 +701,16 @@ export async function handleCheckoutRequest(
     throw new Error(`Invalid price_type: ${String(params.body.price_type)}`);
   }
 
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const budget = createOperationBudget({
+    budgetMs: deps.requestBudgetMs ?? CHECKOUT_STRIPE_BUDGET_MS,
+    startMs: deps.requestStartMs ?? getNowMs(),
+    getNowMs,
+    maxCalls: deps.maxStripeCalls ?? DEFAULT_CHECKOUT_MAX_STRIPE_CALLS,
+    timeoutMessage: UNABLE_TO_VERIFY_HISTORY_ERROR,
+    callCapMessage: UNABLE_TO_VERIFY_HISTORY_ERROR,
+  });
+
   deps.logStep("Checkout request", {
     plan_id: planId,
     price_type: priceType,
@@ -336,35 +718,87 @@ export async function handleCheckoutRequest(
     hasReferralCode: Boolean(referralCode),
   });
 
-  const plan = await deps.store.findPlanById(planId);
+  const plan = await budget.run(() => deps.store.findPlanById(planId));
   if (!plan) {
     throw new Error("Plan not found");
   }
   deps.logStep("Plan found", { slug: plan.slug, name: plan.name });
 
   const [profile, existingSubs] = await Promise.all([
-    deps.store.findProfileByUserId(params.user.id),
-    deps.store.findUserSubscriptions(params.user.id),
+    budget.run(() => deps.store.findProfileByUserId(userId)),
+    budget.run(() => deps.store.findUserSubscriptions(userId)),
   ]);
 
   const dbCustomerIds = uniqueStrings(existingSubs.map((sub) => sub.stripe_customer_id));
-  const candidateEmails = uniqueStrings([profile?.email, params.user.email]);
-  const { customerIds, hasMoreCustomers } = await resolveUserStripeCustomers({
+  const candidateEmails = uniqueEmails([profile?.email, params.user.email]);
+  const { customerIds, trustedCustomerIds, foreignCustomerIds } =
+    await resolveUserStripeCustomers({
+      stripe: deps.stripe,
+      emails: candidateEmails,
+      dbCustomerIds,
+      expectedUserId: userId,
+      budget,
+      logStep: deps.logStep,
+    });
+
+  const { hasPriorSubscription, activeCustomerIds, seenSubIds } =
+    await assertNoNonTerminalSubscription({
+      stripe: deps.stripe,
+      customerIds,
+      storedCustomerIds: new Set(dbCustomerIds),
+      expectedUserId: userId,
+      budget,
+      logStep: deps.logStep,
+    });
+
+  const foreignLinkedSubIds = new Set(
+    uniqueStrings(
+      existingSubs
+        .filter((row) => {
+          const rowCustomerId = typeof row.stripe_customer_id === "string"
+            ? row.stripe_customer_id.trim()
+            : "";
+          return rowCustomerId.length > 0 && foreignCustomerIds.has(rowCustomerId);
+        })
+        .map((row) => row.stripe_subscription_id),
+    ),
+  );
+  const eligibleStoredSubscriptionIds = uniqueStrings(
+    existingSubs
+      .filter((row) => {
+        const rowCustomerId = typeof row.stripe_customer_id === "string"
+          ? row.stripe_customer_id.trim()
+          : "";
+        return !rowCustomerId || !foreignCustomerIds.has(rowCustomerId);
+      })
+      .map((row) => row.stripe_subscription_id),
+  ).filter((subId) => !foreignLinkedSubIds.has(subId));
+
+  await verifyStoredFallbackSubscriptions({
     stripe: deps.stripe,
-    emails: candidateEmails,
-    dbCustomerIds,
+    storedSubscriptionIds: eligibleStoredSubscriptionIds,
+    seenSubIds,
+    foreignCustomerIds,
+    knownCustomerIds: new Set(activeCustomerIds),
+    expectedUserId: userId,
+    budget,
+    logStep: deps.logStep,
   });
 
-  await assertNoNonTerminalSubscription(deps.stripe, customerIds, deps.logStep);
-
-  const hasDbStripeSubscription = existingSubs.some((sub) => Boolean(sub.stripe_subscription_id));
+  budget.checkBudget();
+  const hasDbStripeSubscription = existingSubs.some(
+    (sub) =>
+      typeof sub.stripe_subscription_id === "string" &&
+      sub.stripe_subscription_id.trim().length > 0,
+  );
   const { priceId, firstMonthOfferApplied, offerCouponId } = await resolvePricingAndOffer({
     stripe: deps.stripe,
     planSlug: plan.slug,
     priceType,
-    customerIds,
+    customerIds: activeCustomerIds,
     hasDbStripeSubscription,
-    hasUncheckedCustomerPages: hasMoreCustomers,
+    hasPriorStripeSubscription: hasPriorSubscription,
+    budget,
     logStep: deps.logStep,
   });
 
@@ -378,33 +812,42 @@ export async function handleCheckoutRequest(
   if (firstMonthOfferApplied && couponCode) {
     deps.logStep("Ignoring client coupon because first-month offer applies");
   } else if (couponCode) {
-    validCoupon = await validateClientCoupon(deps.store, couponCode, deps.logStep);
+    validCoupon = await budget.run(() =>
+      validateClientCoupon(deps.store, couponCode, deps.logStep)
+    );
     discountAmount = validCoupon.discount_amount || 0;
     discountPercent = validCoupon.discount_percent || 0;
 
-    const stripeCoupon = await deps.stripe.coupons.create({
-      ...(discountPercent > 0
-        ? { percent_off: discountPercent }
-        : { amount_off: Math.round(discountAmount * 100), currency: "usd" }),
-      duration: "once",
-      name: `Promo: ${validCoupon.code}`,
-      metadata: {
-        postora_coupon_id: validCoupon.id,
-        postora_coupon_code: validCoupon.code,
-      },
-    });
+    const stripeCoupon = await budget.run(
+      () =>
+        deps.stripe.coupons.create({
+          ...(discountPercent > 0
+            ? { percent_off: discountPercent }
+            : { amount_off: Math.round(discountAmount * 100), currency: "usd" }),
+          duration: "once",
+          name: `Promo: ${validCoupon!.code}`,
+          metadata: {
+            postora_coupon_id: validCoupon!.id,
+            postora_coupon_code: validCoupon!.code,
+          },
+        }),
+      { countCall: true },
+    );
     appliedCouponId = stripeCoupon.id;
     deps.logStep("Created Stripe coupon", { stripeCouponId: appliedCouponId });
   }
 
+  const trustedSet = new Set(trustedCustomerIds);
+  const trustedActiveCustomerIds = activeCustomerIds.filter((id) => trustedSet.has(id));
   const customerId = await resolveOrCreateCustomer({
     stripe: deps.stripe,
-    candidateCustomerIds: customerIds,
-    email: profile?.email || params.user.email || undefined,
-    fullName: profile?.full_name || undefined,
-    userId: params.user.id,
+    trustedCustomerIds: trustedActiveCustomerIds,
+    email: asNonEmptyString(profile?.email) ?? asNonEmptyString(params.user.email) ?? undefined,
+    fullName: asNonEmptyString(profile?.full_name) ?? undefined,
+    userId,
+    budget,
   });
-  deps.logStep("Customer resolved", { customerId });
+  deps.logStep("Customer resolved", { reusedTrustedCustomer: trustedActiveCustomerIds.length > 0 });
 
   // Stripe Checkout rejects combining `discounts` with `allow_promotion_codes`.
   const discountParams = appliedCouponId
@@ -419,7 +862,7 @@ export async function handleCheckoutRequest(
     cancel_url: `${params.origin}/subscription/cancel`,
     ...discountParams,
     metadata: {
-      user_id: params.user.id,
+      user_id: userId,
       plan_id: plan.id,
       plan_slug: plan.slug,
       plan_name: plan.name,
@@ -431,20 +874,25 @@ export async function handleCheckoutRequest(
     },
     subscription_data: {
       metadata: {
-        user_id: params.user.id,
+        user_id: userId,
         plan_id: plan.id,
         plan_slug: plan.slug,
       },
     },
   };
 
-  const session = await deps.stripe.checkout.sessions.create(sessionConfig);
-  deps.logStep("Checkout session created", { sessionId: session.id, url: session.url });
+  const session = await budget.run(
+    () => deps.stripe.checkout.sessions.create(sessionConfig),
+    { countCall: true },
+  );
+  deps.logStep("Checkout session created", { hasUrl: Boolean(session.url) });
 
   if (validCoupon) {
-    await deps.store.incrementCouponUses(
-      validCoupon.id,
-      (validCoupon.current_uses || 0) + 1,
+    await budget.run(() =>
+      deps.store.incrementCouponUses(
+        validCoupon!.id,
+        (validCoupon!.current_uses || 0) + 1,
+      )
     );
   }
 

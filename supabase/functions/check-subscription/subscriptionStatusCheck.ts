@@ -339,27 +339,18 @@ async function listEmailCustomersCapped(
   stripe: CheckSubscriptionStripeClient,
   email: string,
   runWithBudget?: RunWithBudget,
-): Promise<{ customers: StripeCustomerLike[]; emailPage1HasMore: boolean }> {
-  let isFirstPage = true;
-  let emailPage1HasMore = false;
-  const customers = await paginateWithHardCap(
-    async (startingAfter) => {
-      const page = await stripe.customers.list({
+): Promise<StripeCustomerLike[]> {
+  return await paginateWithHardCap(
+    (startingAfter) =>
+      stripe.customers.list({
         email,
         limit: 100,
         ...(startingAfter ? { starting_after: startingAfter } : {}),
-      });
-      if (isFirstPage) {
-        isFirstPage = false;
-        emailPage1HasMore = Boolean(page.has_more);
-      }
-      return page;
-    },
+      }),
     MAX_STRIPE_CUSTOMERS_PER_EMAIL,
     "Stripe customer list",
     runWithBudget,
   );
-  return { customers, emailPage1HasMore };
 }
 
 async function fetchStoredUserSubscriptions(
@@ -503,10 +494,10 @@ async function retrieveStoredFallbackSubscriptions(params: {
  *    `stripe_subscription_id` rows not tied to foreign customers via `subscriptions.retrieve`)
  *    under a request-wide time budget, and always select the global best via `pickBestActiveSubscription`.
  * 4. When no entitling subscription exists and `includeOfferEligibility` is true, evaluate
- *    offer eligibility across retained customers (counting raw prior subscriptions for checkout
- *    parity, and failing closed without cross-tenant or deleted-customer reads when foreign-owned
- *    customers, deleted email customers, `page1.has_more`, or >100 email-matched customers exist
- *    until Part 3 aligns `stripe-checkout`).
+ *    offer eligibility across retained customers with full parity against `stripe-checkout`
+ *    (counting raw prior subscriptions on retained customers and non-empty DB
+ *    `stripe_subscription_id` rows, while excluding deleted or foreign-owned customers
+ *    without reading their subscriptions).
  */
 export async function checkUserSubscriptionStatus(
   input: CheckSubscriptionInput,
@@ -529,13 +520,11 @@ export async function checkUserSubscriptionStatus(
   const storedCustomerIds = uniqueNonEmptyStrings(dbRows.map((row) => row.stripe_customer_id));
   const storedCustomerIdSet = new Set(storedCustomerIds);
 
-  const { customers: emailCustomers, emailPage1HasMore } = await listEmailCustomersCapped(
+  const emailCustomers = await listEmailCustomersCapped(
     input.stripe,
     input.userEmail,
     runWithBudget,
   );
-  const emailCustomerCount = emailCustomers.length;
-  const hasDeletedEmailCustomer = emailCustomers.some((customer) => customer.deleted === true);
   const resolvedByEmailIds = new Set<string>();
   const foreignCustomerIds = new Set<string>();
   const missingStoredCustomerIds = new Set<string>();
@@ -545,9 +534,7 @@ export async function checkUserSubscriptionStatus(
   for (const customer of emailCustomers) {
     resolvedByEmailIds.add(customer.id);
     if (customer.deleted === true) {
-      if (storedCustomerIdSet.has(customer.id)) {
-        missingStoredCustomerIds.add(customer.id);
-      }
+      missingStoredCustomerIds.add(customer.id);
       continue;
     }
     const ownerId = extractMetadataUserId(customer.metadata);
@@ -629,6 +616,18 @@ export async function checkUserSubscriptionStatus(
   }
 
   const storedCustomerSubs = Array.from(checkedSubsByCustomer.values()).flat();
+  const foreignLinkedSubIds = new Set(
+    uniqueNonEmptyStrings(
+      dbRows
+        .filter((row) => {
+          const rowCustomerId = typeof row.stripe_customer_id === "string"
+            ? row.stripe_customer_id.trim()
+            : "";
+          return rowCustomerId.length > 0 && foreignCustomerIds.has(rowCustomerId);
+        })
+        .map((row) => row.stripe_subscription_id),
+    ),
+  );
   const eligibleStoredSubscriptionIds = uniqueNonEmptyStrings(
     dbRows
       .filter((row) => {
@@ -638,7 +637,7 @@ export async function checkUserSubscriptionStatus(
         return !rowCustomerId || !foreignCustomerIds.has(rowCustomerId);
       })
       .map((row) => row.stripe_subscription_id),
-  );
+  ).filter((subId) => !foreignLinkedSubIds.has(subId));
   const retrievedStoredSubs = await retrieveStoredFallbackSubscriptions({
     stripe: input.stripe,
     storedSubscriptionIds: eligibleStoredSubscriptionIds,
@@ -677,12 +676,7 @@ export async function checkUserSubscriptionStatus(
         stripe: input.stripe as unknown as Pick<StripePromoClient, "subscriptions">,
         userId: input.userId,
         customerIds: allCustomerIds,
-        // Temporary fail-closed bridge until Part 3 aligns stripe-checkout with foreign/deleted customer exclusion and page1.has_more (>100) pagination, avoiding $5 offer UI vs $19.99 checkout mismatch. Never inspect foreign or deleted customers' subscriptions.
-        hasUncheckedCustomerPages:
-          foreignCustomerIds.size > 0 ||
-          emailPage1HasMore ||
-          hasDeletedEmailCustomer ||
-          emailCustomerCount > 100,
+        hasUncheckedCustomerPages: false,
         prefetchedUserSubscriptions: dbRows,
         checkedCustomerIds: uniqueNonEmptyStrings([
           ...allCustomerIds,

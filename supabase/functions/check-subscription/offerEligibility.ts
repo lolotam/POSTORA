@@ -86,8 +86,11 @@ export async function resolveFirstMonthOfferStatus(params: {
       rows = dbSubs ?? [];
     }
 
-    // Temporary parity with current stripe-checkout (Boolean check); align trimming in #589 Part 3.
-    const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
+    const hasDbStripeSubscription = rows.some(
+      (row) =>
+        typeof row.stripe_subscription_id === "string" &&
+        row.stripe_subscription_id.trim().length > 0,
+    );
     const alreadyChecked = new Set(
       (params.checkedCustomerIds ?? [])
         .map((id) => (typeof id === "string" ? id.trim() : ""))
