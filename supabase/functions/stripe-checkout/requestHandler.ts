@@ -35,6 +35,9 @@ export const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+export const CHECKOUT_REQUEST_TIMEOUT_ERROR =
+  "Stripe checkout timed out. Please try again.";
+
 export interface DbErrorLike {
   message?: string;
   code?: string;
@@ -118,7 +121,7 @@ export function createSupabaseCheckoutStore(
     async findProfileByUserId(userId: string): Promise<CheckoutProfile | null> {
       const { data, error } = await supabase
         .from("profiles")
-        .select("email, full_name")
+        .select("full_name")
         .eq("id", userId)
         .maybeSingle();
 
@@ -240,6 +243,7 @@ export async function handleStripeCheckoutHttpRequest(
     () => userEmailForRedaction,
   );
 
+  let checkoutStarted = false;
   try {
     const getNowMs = deps.getNowMs ?? (() => Date.now());
     const requestBudgetMs = deps.requestBudgetMs ?? CHECKOUT_STRIPE_BUDGET_MS;
@@ -249,7 +253,7 @@ export async function handleStripeCheckoutHttpRequest(
       startMs: requestStartMs,
       getNowMs,
       ...(deps.maxStripeCalls !== undefined ? { maxCalls: deps.maxStripeCalls } : {}),
-      timeoutMessage: "Stripe checkout timed out. Please try again.",
+      timeoutMessage: CHECKOUT_REQUEST_TIMEOUT_ERROR,
     });
 
     safeLogStep("Function started");
@@ -328,6 +332,7 @@ export async function handleStripeCheckoutHttpRequest(
     const origin = req.headers.get("origin")?.trim() || "https://postora.cloud";
     const runCheckout = deps.runCheckout ?? handleCheckoutRequest;
 
+    checkoutStarted = true;
     const result = await runCheckout(
       {
         stripe: deps.createStripeClient(),
@@ -355,12 +360,21 @@ export async function handleStripeCheckoutHttpRequest(
         error.status,
       );
     }
+    if (error instanceof CheckoutHistoryVerificationError) {
+      return jsonResponse({ error: UNABLE_TO_VERIFY_HISTORY_ERROR }, 500);
+    }
     if (
       error instanceof RequestBudgetError ||
-      error instanceof CheckoutHistoryVerificationError ||
       isTimeoutError(error, extractErrorMessage(error))
     ) {
-      return jsonResponse({ error: UNABLE_TO_VERIFY_HISTORY_ERROR }, 500);
+      return jsonResponse(
+        {
+          error: checkoutStarted
+            ? UNABLE_TO_VERIFY_HISTORY_ERROR
+            : CHECKOUT_REQUEST_TIMEOUT_ERROR,
+        },
+        500,
+      );
     }
     return jsonResponse(
       { error: "Unable to process checkout request. Please try again later." },

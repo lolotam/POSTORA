@@ -14,6 +14,7 @@ import {
   collectStripePages,
   confirmStoredCustomerMissing,
   extractMetadataUserId,
+  getStripeEmailLookupVariants,
   isStripeCustomerForeignOrDeleted,
   isStripeNotFoundError,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
@@ -340,17 +341,36 @@ async function listEmailCustomersCapped(
   email: string,
   runWithBudget?: RunWithBudget,
 ): Promise<StripeCustomerLike[]> {
-  return await paginateWithHardCap(
-    (startingAfter) =>
-      stripe.customers.list({
-        email,
-        limit: 100,
-        ...(startingAfter ? { starting_after: startingAfter } : {}),
-      }),
-    MAX_STRIPE_CUSTOMERS_PER_EMAIL,
-    "Stripe customer list",
-    runWithBudget,
-  );
+  const variants = getStripeEmailLookupVariants(email);
+  const seenIds = new Set<string>();
+  const merged: StripeCustomerLike[] = [];
+
+  for (const candidateEmail of variants) {
+    const customers = await paginateWithHardCap(
+      (startingAfter) =>
+        stripe.customers.list({
+          email: candidateEmail,
+          limit: 100,
+          ...(startingAfter ? { starting_after: startingAfter } : {}),
+        }),
+      MAX_STRIPE_CUSTOMERS_PER_EMAIL,
+      "Stripe customer list",
+      runWithBudget,
+    );
+    for (const customer of customers) {
+      if (!seenIds.has(customer.id)) {
+        seenIds.add(customer.id);
+        merged.push(customer);
+      }
+    }
+    if (merged.length > MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
+      throw new Error(
+        `Stripe customer list exceeded safety cap of ${MAX_STRIPE_CUSTOMERS_PER_EMAIL} items`,
+      );
+    }
+  }
+
+  return merged;
 }
 
 async function fetchStoredUserSubscriptions(
@@ -486,8 +506,9 @@ async function retrieveStoredFallbackSubscriptions(params: {
  *
  * Customer resolution order:
  * 1. Load stored `user_subscriptions` rows (`stripe_customer_id`, `stripe_subscription_id`)
- *    and paginate ALL Stripe customers matching `userEmail` up to `MAX_STRIPE_CUSTOMERS_PER_EMAIL`,
- *    excluding any customer explicitly owned by another `user_id` or marked deleted.
+ *    and paginate ALL Stripe customers matching `getStripeEmailLookupVariants(userEmail)` up to
+ *    a combined `MAX_STRIPE_CUSTOMERS_PER_EMAIL`, excluding any customer explicitly owned by
+ *    another `user_id` or marked deleted.
  * 2. Validate any stored `stripe_customer_id` not seen in email pagination via `customers.retrieve`
  *    (when available), skipping 404/deleted or foreign-owned customers.
  * 3. Fetch subscriptions for all retained customers in bounded batches of 5 (plus unseen stored

@@ -49,6 +49,32 @@ export function extractMetadataUserId(
   return emptyToNull(metadata.supabase_user_id) ?? emptyToNull(metadata.user_id);
 }
 
+/**
+ * Normalizes an email address to canonical trimmed lowercase before creating
+ * new Stripe customer records.
+ */
+export function normalizeStripeCustomerEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+/**
+ * Returns ordered email variants to query against Stripe's case-sensitive
+ * `customers.list({ email })` filter:
+ * - `[]` when non-string or blank
+ * - `[trimmed]` when already lowercase (1 API call)
+ * - `[trimmed, lowered]` when mixed-case so both exact-case legacy customers
+ *   and canonical lowercase customers are queried.
+ */
+export function getStripeEmailLookupVariants(
+  email: string | null | undefined,
+): string[] {
+  if (typeof email !== "string") return [];
+  const trimmed = email.trim();
+  if (!trimmed) return [];
+  const lowered = trimmed.toLowerCase();
+  return trimmed === lowered ? [trimmed] : [trimmed, lowered];
+}
+
 export function isStripeNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const err = error as { statusCode?: number; code?: string };

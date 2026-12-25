@@ -10,10 +10,12 @@ import {
   collectStripePages,
   confirmStoredCustomerMissing,
   extractMetadataUserId,
+  getStripeEmailLookupVariants,
   isStripeCustomerForeignOrDeleted,
   isStripeNotFoundError,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+  normalizeStripeCustomerEmail,
   validateStoredStripeCustomers,
   type StripeCustomerLike,
   type StripeListPage,
@@ -41,7 +43,6 @@ export interface CheckoutPlan {
 }
 
 export interface CheckoutProfile {
-  email?: string | null;
   full_name?: string | null;
 }
 
@@ -142,6 +143,7 @@ export interface CheckoutDeps {
   requestBudgetMs?: number;
   requestStartMs?: number;
   maxStripeCalls?: number;
+  couponIncrementTimeoutMs?: number;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -168,6 +170,7 @@ function uniqueStrings(values: ReadonlyArray<string | null | undefined>): string
 export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
 export const CHECKOUT_STRIPE_BUDGET_MS = 10_000;
 export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = 300;
+export const COUPON_INCREMENT_TIMEOUT_MS = 2_000;
 
 export const UNABLE_TO_VERIFY_HISTORY_ERROR =
   "Unable to verify existing subscription history for this account. Please contact support.";
@@ -313,6 +316,10 @@ async function resolveUserStripeCustomers(params: {
     for (const id of pageResult.foreignCustomerIds) foreignCustomerIds.add(id);
     for (const id of pageResult.deletedCustomerIds) missingCustomerIds.add(id);
     for (const id of pageResult.resolvedCustomerIds) resolvedByEmailIds.add(id);
+    if (resolvedByEmailIds.size > MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
+      params.logStep("Customer pagination incomplete, rejecting checkout");
+      throw new CheckoutHistoryVerificationError(UNABLE_TO_VERIFY_HISTORY_ERROR);
+    }
     orderedTagged.push(...pageResult.taggedCustomerIds);
     orderedUntagged.push(...pageResult.untaggedCustomerIds);
   }
@@ -583,7 +590,7 @@ async function validateClientCoupon(
 async function resolveOrCreateCustomer(params: {
   stripe: StripeCheckoutClient;
   trustedCustomerIds: readonly string[];
-  email: string | undefined;
+  email: string;
   fullName: string | undefined;
   userId: string;
   budget: OperationBudget;
@@ -605,6 +612,50 @@ async function resolveOrCreateCustomer(params: {
   return customer.id;
 }
 
+async function runPostSessionCouponIncrement(params: {
+  store: CheckoutStore;
+  couponId: string;
+  nextUses: number;
+  verifiedEmail: string;
+  couponIncrementTimeoutMs?: number;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<void> {
+  const { store, couponId, nextUses, verifiedEmail, logStep } = params;
+  const timeoutMs =
+    typeof params.couponIncrementTimeoutMs === "number" &&
+      Number.isFinite(params.couponIncrementTimeoutMs) &&
+      params.couponIncrementTimeoutMs > 0
+      ? params.couponIncrementTimeoutMs
+      : COUPON_INCREMENT_TIMEOUT_MS;
+
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const incrementPromise = Promise.resolve().then(() =>
+      store.incrementCouponUses(couponId, nextUses)
+    );
+    incrementPromise.catch(() => {});
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = setTimeout(() => {
+        const err = new Error("Coupon usage increment timed out");
+        err.name = "TimeoutError";
+        reject(err);
+      }, timeoutMs);
+    });
+
+    await Promise.race([incrementPromise, timeoutPromise]);
+  } catch (err) {
+    logStep("Failed to increment coupon usage after session creation", {
+      couponId,
+      ...buildSafeErrorDiagnostics(err, verifiedEmail),
+    });
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 async function resolvePricingAndOffer(params: {
   stripe: StripeCheckoutClient;
   planSlug: string;
@@ -612,6 +663,7 @@ async function resolvePricingAndOffer(params: {
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
   hasPriorStripeSubscription: boolean;
+  verifiedEmail: string;
   budget: OperationBudget;
   logStep: CheckoutDeps["logStep"];
 }): Promise<{
@@ -663,7 +715,7 @@ async function resolvePricingAndOffer(params: {
       }
       params.logStep(
         "Error checking yearly promo eligibility, using regular price",
-        buildSafeErrorDiagnostics(promoErr),
+        buildSafeErrorDiagnostics(promoErr, params.verifiedEmail),
       );
     }
   }
@@ -687,6 +739,11 @@ export async function handleCheckoutRequest(
   const userId = asNonEmptyString(params.user.id);
   if (!userId) {
     throw new CheckoutUserError("Unauthorized: missing user ID", 401);
+  }
+
+  const verifiedEmail = asNonEmptyString(params.user.email);
+  if (!verifiedEmail) {
+    throw new CheckoutUserError("Unauthorized: user email not available", 401);
   }
 
   const planId = asNonEmptyString(params.body.plan_id);
@@ -732,9 +789,7 @@ export async function handleCheckoutRequest(
   ]);
 
   const dbCustomerIds = uniqueStrings(existingSubs.map((sub) => sub.stripe_customer_id));
-  const authoritativeEmail =
-    asNonEmptyString(params.user.email) ?? asNonEmptyString(profile?.email);
-  const candidateEmails = authoritativeEmail ? [authoritativeEmail] : [];
+  const candidateEmails = getStripeEmailLookupVariants(verifiedEmail);
   const { customerIds, trustedCustomerIds, foreignCustomerIds } =
     await resolveUserStripeCustomers({
       stripe: deps.stripe,
@@ -802,6 +857,7 @@ export async function handleCheckoutRequest(
     customerIds: activeCustomerIds,
     hasDbStripeSubscription,
     hasPriorStripeSubscription: hasPriorSubscription,
+    verifiedEmail,
     budget,
     logStep: deps.logStep,
   });
@@ -846,7 +902,7 @@ export async function handleCheckoutRequest(
   const customerId = await resolveOrCreateCustomer({
     stripe: deps.stripe,
     trustedCustomerIds: trustedActiveCustomerIds,
-    email: authoritativeEmail ?? undefined,
+    email: normalizeStripeCustomerEmail(verifiedEmail),
     fullName: asNonEmptyString(profile?.full_name) ?? undefined,
     userId,
     budget,
@@ -892,17 +948,14 @@ export async function handleCheckoutRequest(
   deps.logStep("Checkout session created", { hasUrl: Boolean(session.url) });
 
   if (validCoupon) {
-    try {
-      await deps.store.incrementCouponUses(
-        validCoupon.id,
-        (validCoupon.current_uses || 0) + 1,
-      );
-    } catch (err) {
-      deps.logStep(
-        "Failed to increment coupon usage after session creation",
-        buildSafeErrorDiagnostics(err),
-      );
-    }
+    await runPostSessionCouponIncrement({
+      store: deps.store,
+      couponId: validCoupon.id,
+      nextUses: (validCoupon.current_uses || 0) + 1,
+      verifiedEmail,
+      couponIncrementTimeoutMs: deps.couponIncrementTimeoutMs,
+      logStep: deps.logStep,
+    });
   }
 
   return {
