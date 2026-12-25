@@ -32,7 +32,8 @@ import {
 
 export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, idempotency-key",
 };
 
 export const CHECKOUT_REQUEST_TIMEOUT_ERROR =
@@ -83,7 +84,12 @@ export interface StripeCheckoutHttpDeps {
   maxStripeCalls?: number;
   runCheckout?: (
     deps: CheckoutDeps,
-    params: { user: CheckoutUser; body: CheckoutRequestBody; origin: string },
+    params: {
+      user: CheckoutUser;
+      body: CheckoutRequestBody;
+      origin: string;
+      idempotencyKey?: string | null;
+    },
   ) => Promise<CheckoutResult>;
 }
 
@@ -351,6 +357,7 @@ export async function handleStripeCheckoutHttpRequest(
     budget.checkBudget();
 
     const origin = req.headers.get("origin")?.trim() || "https://postora.cloud";
+    const idempotencyKey = req.headers.get("Idempotency-Key");
     const runCheckout = deps.runCheckout ?? handleCheckoutRequest;
 
     checkoutStarted = true;
@@ -368,6 +375,7 @@ export async function handleStripeCheckoutHttpRequest(
         user: { id: userId, email: userEmail },
         body: parsedBody.body,
         origin,
+        idempotencyKey,
       },
     );
 

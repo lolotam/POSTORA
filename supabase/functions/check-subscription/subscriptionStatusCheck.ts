@@ -13,6 +13,7 @@ import {
 import {
   collectStripePages,
   confirmStoredCustomerMissing,
+  DEFAULT_STRIPE_MAX_CALLS,
   extractMetadataUserId,
   getStripeEmailLookupVariants,
   isStripeCustomerForeignOrDeleted,
@@ -44,6 +45,12 @@ export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
  * Default request-wide time budget (in ms) for Stripe API pagination and batches.
  */
 export const DEFAULT_STRIPE_REQUEST_BUDGET_MS = 10_000;
+
+/**
+ * Default request-wide Stripe API call cap for `check-subscription`, symmetric
+ * with `stripe-checkout`.
+ */
+export const DEFAULT_CHECK_SUBSCRIPTION_MAX_STRIPE_CALLS = DEFAULT_STRIPE_MAX_CALLS;
 
 /**
  * Known Stripe price ID -> Postora plan slug mapping.
@@ -112,6 +119,7 @@ export interface CheckSubscriptionInput {
   priceToPlanSlug?: Readonly<Record<string, string>>;
   requestBudgetMs?: number;
   requestStartMs?: number;
+  maxStripeCalls?: number;
   getNowMs?: () => number;
   nowMs?: number;
   logStep?: (step: string, details?: unknown) => void;
@@ -342,8 +350,8 @@ async function listEmailCustomersCapped(
   runWithBudget?: RunWithBudget,
 ): Promise<StripeCustomerLike[]> {
   const variants = getStripeEmailLookupVariants(email);
-  const seenIds = new Set<string>();
-  const merged: StripeCustomerLike[] = [];
+  const resolvedByEmailIds = new Set<string>();
+  const allCustomers: StripeCustomerLike[] = [];
 
   for (const candidateEmail of variants) {
     const customers = await paginateWithHardCap(
@@ -358,19 +366,17 @@ async function listEmailCustomersCapped(
       runWithBudget,
     );
     for (const customer of customers) {
-      if (!seenIds.has(customer.id)) {
-        seenIds.add(customer.id);
-        merged.push(customer);
-      }
+      resolvedByEmailIds.add(customer.id);
+      allCustomers.push(customer);
     }
-    if (merged.length > MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
+    if (resolvedByEmailIds.size > MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
       throw new Error(
         `Stripe customer list exceeded safety cap of ${MAX_STRIPE_CUSTOMERS_PER_EMAIL} items`,
       );
     }
   }
 
-  return merged;
+  return allCustomers;
 }
 
 async function fetchStoredUserSubscriptions(
@@ -526,14 +532,19 @@ export async function checkUserSubscriptionStatus(
   const getNowMs = input.getNowMs ?? (() => Date.now());
   const budgetMs = input.requestBudgetMs ?? DEFAULT_STRIPE_REQUEST_BUDGET_MS;
   const startMs = input.requestStartMs ?? getNowMs();
+  const maxStripeCalls = input.maxStripeCalls ?? DEFAULT_CHECK_SUBSCRIPTION_MAX_STRIPE_CALLS;
   const budget = createOperationBudget({
     budgetMs,
     startMs,
     getNowMs,
+    maxCalls: maxStripeCalls,
     timeoutMessage: `Stripe subscription check timeout: exceeded ${budgetMs}ms request budget`,
+    callCapMessage: `Stripe subscription check exceeded safety cap (${maxStripeCalls} Stripe API calls)`,
   });
   const checkBudget = budget.checkBudget;
   const runWithBudget: RunWithBudget = (operation) => budget.run(operation);
+  const runStripeWithBudget: RunWithBudget = (operation) =>
+    budget.run(operation, { countCall: true });
 
   const dbRows = await runWithBudget(() =>
     fetchStoredUserSubscriptions(input.supabaseClient, input.userId)
@@ -544,13 +555,13 @@ export async function checkUserSubscriptionStatus(
   const emailCustomers = await listEmailCustomersCapped(
     input.stripe,
     input.userEmail,
-    runWithBudget,
+    runStripeWithBudget,
   );
   const resolvedByEmailIds = new Set<string>();
   const foreignCustomerIds = new Set<string>();
   const missingStoredCustomerIds = new Set<string>();
-  const taggedEmailCustomerIds: string[] = [];
-  const untaggedEmailCustomerIds: string[] = [];
+  const rawTaggedEmailCustomerIds: string[] = [];
+  const rawUntaggedEmailCustomerIds: string[] = [];
 
   for (const customer of emailCustomers) {
     resolvedByEmailIds.add(customer.id);
@@ -564,9 +575,9 @@ export async function checkUserSubscriptionStatus(
       continue;
     }
     if (ownerId === input.userId) {
-      taggedEmailCustomerIds.push(customer.id);
+      rawTaggedEmailCustomerIds.push(customer.id);
     } else {
-      untaggedEmailCustomerIds.push(customer.id);
+      rawUntaggedEmailCustomerIds.push(customer.id);
     }
   }
 
@@ -578,13 +589,24 @@ export async function checkUserSubscriptionStatus(
     missingCustomerIds: missingStoredCustomerIds,
     userId: input.userId,
     concurrency: CUSTOMER_SUBSCRIPTION_CONCURRENCY,
-    runOperation: runWithBudget,
+    runOperation: runStripeWithBudget,
     checkBudget,
     onMissing: () =>
       input.logStep?.("Stored Stripe customer not found, skipping"),
     onForeign: () =>
       input.logStep?.("Stored Stripe customer belongs to another user, skipping"),
   });
+
+  const taggedEmailCustomerIds = uniqueNonEmptyStrings(
+    rawTaggedEmailCustomerIds.filter(
+      (id) => !missingStoredCustomerIds.has(id) && !foreignCustomerIds.has(id),
+    ),
+  );
+  const untaggedEmailCustomerIds = uniqueNonEmptyStrings(
+    rawUntaggedEmailCustomerIds.filter(
+      (id) => !missingStoredCustomerIds.has(id) && !foreignCustomerIds.has(id),
+    ),
+  );
 
   const trustedCustomerIds = new Set<string>([
     ...validStoredCustomerIds,
@@ -607,7 +629,7 @@ export async function checkUserSubscriptionStatus(
         stripe: input.stripe,
         customerId,
         isStoredCustomer: storedCustomerIdSet.has(customerId),
-        runWithBudget,
+        runWithBudget: runStripeWithBudget,
         checkBudget,
       });
       if (result.missing) {
@@ -667,7 +689,7 @@ export async function checkUserSubscriptionStatus(
     knownCustomerIds: new Set(allCustomerIds),
     userId: input.userId,
     checkBudget,
-    runWithBudget,
+    runWithBudget: runStripeWithBudget,
     logStep: input.logStep,
   });
 
@@ -706,6 +728,7 @@ export async function checkUserSubscriptionStatus(
         ]),
         hasPriorStripeSubscription,
         nowMs: input.nowMs ?? getNowMs(),
+        runStripeOp: runStripeWithBudget,
         logStep: input.logStep,
       })
     )

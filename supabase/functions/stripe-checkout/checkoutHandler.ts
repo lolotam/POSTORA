@@ -9,6 +9,7 @@ import { extractStripeId, type StripeSubscriptionLike } from "../stripe-webhook/
 import {
   collectStripePages,
   confirmStoredCustomerMissing,
+  DEFAULT_STRIPE_MAX_CALLS,
   extractMetadataUserId,
   getStripeEmailLookupVariants,
   isStripeCustomerForeignOrDeleted,
@@ -85,31 +86,40 @@ export interface CheckoutSessionCreateParams {
 export interface StripeCheckoutClient extends StripePromoClient {
   customers: StripePromoClient["customers"] & {
     retrieve?(id: string): Promise<StripeCustomerLike>;
-    create(params: {
-      email?: string;
-      name?: string;
-      metadata?: Record<string, string>;
-    }): Promise<{ id: string }>;
+    create(
+      params: {
+        email?: string;
+        name?: string;
+        metadata?: Record<string, string>;
+      },
+      options?: { idempotencyKey?: string },
+    ): Promise<{ id: string }>;
   };
   subscriptions: StripePromoClient["subscriptions"] & {
     retrieve?(id: string): Promise<StripeSubscriptionLike>;
   };
   coupons: StripePromoClient["coupons"] & {
-    create(params: {
-      id?: string;
-      amount_off?: number;
-      percent_off?: number;
-      currency?: string;
-      duration: "once";
-      name?: string;
-      applies_to?: { products: string[] };
-      metadata?: Record<string, string>;
-      expand?: string[];
-    }): Promise<StripeCouponLike>;
+    create(
+      params: {
+        id?: string;
+        amount_off?: number;
+        percent_off?: number;
+        currency?: string;
+        duration: "once";
+        name?: string;
+        applies_to?: { products: string[] };
+        metadata?: Record<string, string>;
+        expand?: string[];
+      },
+      options?: { idempotencyKey?: string },
+    ): Promise<StripeCouponLike>;
   };
   checkout: {
     sessions: {
-      create(params: CheckoutSessionCreateParams): Promise<{
+      create(
+        params: CheckoutSessionCreateParams,
+        options?: { idempotencyKey?: string },
+      ): Promise<{
         id: string;
         url: string | null;
       }>;
@@ -131,6 +141,7 @@ export interface CheckoutRequestBody {
   price_type?: unknown;
   coupon_code?: unknown;
   referral_code?: unknown;
+  idempotency_key?: unknown;
 }
 
 export interface CheckoutResult {
@@ -151,6 +162,7 @@ export interface CheckoutDeps {
   requestStartMs?: number;
   maxStripeCalls?: number;
   couponIncrementTimeoutMs?: number;
+  idempotencyKey?: string | null;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -176,11 +188,70 @@ function uniqueStrings(values: ReadonlyArray<string | null | undefined>): string
 
 export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
 export const CHECKOUT_STRIPE_BUDGET_MS = 10_000;
-export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = 300;
+export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = DEFAULT_STRIPE_MAX_CALLS;
+export const CHECKOUT_IDEMPOTENCY_BUCKET_MS = 60_000;
 export const COUPON_INCREMENT_TIMEOUT_MS = 2_000;
 export const MAX_STRIPE_COUPON_AMOUNT_OFF_CENTS = 99_999_999;
 export const MAX_STRIPE_COUPON_NAME_LENGTH = 40;
 export const PRO_YEARLY_PROMO_PRICE_USD = 99.99;
+
+const CLIENT_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/**
+ * Truncates `text` to at most `maxCodePoints` Unicode code points so surrogate
+ * pairs (e.g. astral emoji) are never split mid-character.
+ */
+export function truncateCodePoints(text: string, maxCodePoints: number): string {
+  if (Number.isNaN(maxCodePoints) || maxCodePoints <= 0) {
+    return "";
+  }
+  return Array.from(text).slice(0, maxCodePoints).join("");
+}
+
+/**
+ * Derives a deterministic, fixed-length (`<= 80` ASCII chars) Stripe idempotency
+ * key from a domain prefix and ordered request-shaping input parts.
+ */
+export async function deriveStripeIdempotencyKey(
+  prefix: string,
+  parts: readonly string[],
+): Promise<string> {
+  const encoded = new TextEncoder().encode(JSON.stringify(parts));
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return `${prefix}_${hex}`;
+}
+
+function validateProvidedIdempotencyKey(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new CheckoutUserError("Invalid idempotency key");
+  }
+  const trimmed = raw.trim();
+  if (!CLIENT_IDEMPOTENCY_KEY_PATTERN.test(trimmed)) {
+    throw new CheckoutUserError("Invalid idempotency key");
+  }
+  return trimmed;
+}
+
+function resolveClientIdempotencyKey(
+  rawBodyKey: unknown,
+  rawHeaderKey: string | null | undefined,
+): string | null {
+  const bodyKey = rawBodyKey !== undefined
+    ? validateProvidedIdempotencyKey(rawBodyKey)
+    : null;
+  const headerKey = rawHeaderKey !== undefined && rawHeaderKey !== null
+    ? validateProvidedIdempotencyKey(rawHeaderKey)
+    : null;
+
+  if (bodyKey !== null && headerKey !== null && bodyKey !== headerKey) {
+    throw new CheckoutUserError("Conflicting idempotency key");
+  }
+
+  return headerKey ?? bodyKey;
+}
 
 export const UNABLE_TO_VERIFY_HISTORY_ERROR =
   "Unable to verify existing subscription history for this account. Please contact support.";
@@ -773,9 +844,15 @@ async function validateClientCoupon(params: {
   }
 
   let discount = resolveValidatedCouponDiscount(coupon);
-  if (discount.kind === "fixed" && effectiveCheckoutPriceUsd !== null) {
+  if (discount.kind === "fixed") {
+    if (effectiveCheckoutPriceUsd === null) {
+      throw new Error("Plan price unavailable for fixed coupon");
+    }
     const effectivePriceCents = Math.round(effectiveCheckoutPriceUsd * 100);
-    if (effectivePriceCents >= 1 && discount.amountOffCents > effectivePriceCents) {
+    if (!Number.isSafeInteger(effectivePriceCents) || effectivePriceCents < 1) {
+      throw new Error("Plan price unavailable for fixed coupon");
+    }
+    if (discount.amountOffCents > effectivePriceCents) {
       discount = {
         kind: "fixed",
         amountOffCents: effectivePriceCents,
@@ -829,20 +906,30 @@ async function resolveOrCreateCustomer(params: {
   email: string;
   fullName: string | undefined;
   userId: string;
+  attemptScope: string;
   budget: OperationBudget;
 }): Promise<string> {
   if (params.trustedCustomerIds.length > 0) {
     return params.trustedCustomerIds[0];
   }
+  const idempotencyKey = await deriveStripeIdempotencyKey("postora_cust", [
+    params.userId,
+    params.email,
+    params.fullName ?? "",
+    params.attemptScope,
+  ]);
   const customer = await params.budget.run(
     () =>
-      params.stripe.customers.create({
-        email: params.email,
-        name: params.fullName,
-        metadata: {
-          supabase_user_id: params.userId,
+      params.stripe.customers.create(
+        {
+          email: params.email,
+          name: params.fullName,
+          metadata: {
+            supabase_user_id: params.userId,
+          },
         },
-      }),
+        { idempotencyKey },
+      ),
     { countCall: true },
   );
   return customer.id;
@@ -970,6 +1057,7 @@ export async function handleCheckoutRequest(
     user: CheckoutUser;
     body: CheckoutRequestBody;
     origin: string;
+    idempotencyKey?: string | null;
   },
 ): Promise<CheckoutResult> {
   const userId = asNonEmptyString(params.user.id);
@@ -996,15 +1084,28 @@ export async function handleCheckoutRequest(
     throw new CheckoutUserError(`Invalid price_type: ${String(params.body.price_type)}`);
   }
 
+  const rawHeaderIdempotencyKey = params.idempotencyKey !== undefined
+    ? params.idempotencyKey
+    : deps.idempotencyKey;
+  const clientIdempotencyKey = resolveClientIdempotencyKey(
+    params.body.idempotency_key,
+    rawHeaderIdempotencyKey,
+  );
+
   const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const requestStartMs = deps.requestStartMs ?? getNowMs();
   const budget = createOperationBudget({
     budgetMs: deps.requestBudgetMs ?? CHECKOUT_STRIPE_BUDGET_MS,
-    startMs: deps.requestStartMs ?? getNowMs(),
+    startMs: requestStartMs,
     getNowMs,
     maxCalls: deps.maxStripeCalls ?? DEFAULT_CHECKOUT_MAX_STRIPE_CALLS,
     timeoutMessage: UNABLE_TO_VERIFY_HISTORY_ERROR,
     callCapMessage: UNABLE_TO_VERIFY_HISTORY_ERROR,
   });
+
+  const attemptScope = clientIdempotencyKey !== null
+    ? `client:${clientIdempotencyKey}`
+    : `bucket:${Math.floor(requestStartMs / CHECKOUT_IDEMPOTENCY_BUCKET_MS)}`;
 
   deps.logStep("Checkout request", {
     plan_id: planId,
@@ -1125,19 +1226,34 @@ export async function handleCheckoutRequest(
 
     const couponToCreate = validCoupon;
     const discount = validatedDiscount;
+    const couponName = truncateCodePoints(
+      `Promo: ${couponToCreate.code}`,
+      MAX_STRIPE_COUPON_NAME_LENGTH,
+    );
+    const couponIdempotencyKey = await deriveStripeIdempotencyKey("postora_cpn", [
+      userId,
+      couponToCreate.id,
+      discount.kind,
+      String(discount.kind === "percentage" ? discount.percentOff : discount.amountOffCents),
+      couponName,
+      attemptScope,
+    ]);
     const stripeCoupon = await budget.run(
       () =>
-        deps.stripe.coupons.create({
-          ...(discount.kind === "percentage"
-            ? { percent_off: discount.percentOff }
-            : { amount_off: discount.amountOffCents, currency: "usd" }),
-          duration: "once",
-          name: `Promo: ${couponToCreate.code}`.slice(0, MAX_STRIPE_COUPON_NAME_LENGTH),
-          metadata: {
-            postora_coupon_id: couponToCreate.id,
-            postora_coupon_code: couponToCreate.code,
+        deps.stripe.coupons.create(
+          {
+            ...(discount.kind === "percentage"
+              ? { percent_off: discount.percentOff }
+              : { amount_off: discount.amountOffCents, currency: "usd" }),
+            duration: "once",
+            name: couponName,
+            metadata: {
+              postora_coupon_id: couponToCreate.id,
+              postora_coupon_code: couponToCreate.code,
+            },
           },
-        }),
+          { idempotencyKey: couponIdempotencyKey },
+        ),
       { countCall: true },
     );
     appliedCouponId = stripeCoupon.id;
@@ -1146,12 +1262,15 @@ export async function handleCheckoutRequest(
 
   const trustedSet = new Set(trustedCustomerIds);
   const trustedActiveCustomerIds = activeCustomerIds.filter((id) => trustedSet.has(id));
+  const normalizedEmail = normalizeStripeCustomerEmail(verifiedEmail);
+  const fullName = asNonEmptyString(profile?.full_name) ?? undefined;
   const customerId = await resolveOrCreateCustomer({
     stripe: deps.stripe,
     trustedCustomerIds: trustedActiveCustomerIds,
-    email: normalizeStripeCustomerEmail(verifiedEmail),
-    fullName: asNonEmptyString(profile?.full_name) ?? undefined,
+    email: normalizedEmail,
+    fullName,
     userId,
+    attemptScope,
     budget,
   });
   deps.logStep("Customer resolved", { reusedTrustedCustomer: trustedActiveCustomerIds.length > 0 });
@@ -1188,8 +1307,23 @@ export async function handleCheckoutRequest(
     },
   };
 
+  const sessionIdempotencyKey = await deriveStripeIdempotencyKey("postora_sess", [
+    userId,
+    customerId,
+    priceId,
+    appliedCouponId ?? "",
+    validCoupon?.id ?? "",
+    referralCode,
+    params.origin,
+    firstMonthOfferApplied ? "1" : "0",
+    attemptScope,
+  ]);
+
   const session = await budget.run(
-    () => deps.stripe.checkout.sessions.create(sessionConfig),
+    () =>
+      deps.stripe.checkout.sessions.create(sessionConfig, {
+        idempotencyKey: sessionIdempotencyKey,
+      }),
     { countCall: true },
   );
   deps.logStep("Checkout session created", { hasUrl: Boolean(session.url) });
