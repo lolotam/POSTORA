@@ -2619,3 +2619,64 @@ Deno.test("#800 GR-001: duplicate non-conflicting customer.id across email varia
   assertEquals(scannedCustomers.length, 120);
   assertEquals(new Set(scannedCustomers).size, 120);
 });
+
+Deno.test("#803 P2-1: reverse duplicate customer.id conflict precedence keeps foreign and deleted excluded", async () => {
+  resetOfferEligibilityCache();
+  const customersByEmail: Record<
+    string,
+    Array<{ id: string; deleted?: boolean; metadata?: Record<string, string> }>
+  > = {
+    "Buyer@example.com": [
+      { id: "cus_dup_foreign", metadata: { supabase_user_id: "other-user" } },
+      { id: "cus_dup_deleted", deleted: true },
+    ],
+    "buyer@example.com": [
+      { id: "cus_dup_foreign", metadata: { supabase_user_id: "user-1" } },
+      { id: "cus_dup_deleted" },
+    ],
+  };
+
+  const scannedCustomers: string[] = [];
+  const stripe = makeFakeStripe({
+    globalActiveCount: 2,
+    subscriptionsByCustomer: {
+      cus_dup_foreign: [
+        makeSubscription({
+          id: "sub_foreign_active",
+          status: "active",
+          customer: "cus_dup_foreign",
+          priceId: PRICE_PRO_MONTHLY,
+        }),
+      ],
+      cus_dup_deleted: [
+        makeSubscription({
+          id: "sub_deleted_active",
+          status: "active",
+          customer: "cus_dup_deleted",
+          priceId: PRICE_PRO_MONTHLY,
+        }),
+      ],
+    },
+    onSubscriptionsList: (customer) => {
+      if (customer) scannedCustomers.push(customer);
+    },
+  });
+  stripe.customers.list = async ({ email }) => ({
+    data: customersByEmail[email] ?? [],
+    has_more: false,
+  });
+
+  const res = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe,
+    userId: "user-1",
+    userEmail: "Buyer@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+
+  assertEquals(res.subscribed, false);
+  assertEquals(scannedCustomers.includes("cus_dup_foreign"), false);
+  assertEquals(scannedCustomers.includes("cus_dup_deleted"), false);
+  assertEquals(scannedCustomers.length, 0);
+});

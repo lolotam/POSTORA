@@ -3000,7 +3000,7 @@ Deno.test("#800 P2-4: client idempotency_key is bucket-free, request-shaping, an
   );
 
   // Invalid client keys reject with CheckoutUserError 400 and 0 Stripe calls
-  for (const invalidKey of ["", "   ", 12345, "bad key with space", "a".repeat(129)]) {
+  for (const invalidKey of ["", "   ", null, 12345, "bad key with space", "a".repeat(129)]) {
     let stripeCalls = 0;
     const invalidDeps = makeFakeDeps({
       plan: BUSINESS_PLAN,
@@ -3080,7 +3080,7 @@ Deno.test("#800 GR-005: fixed coupon fails closed when plan price is null or 0 w
     max_per_user: 5,
   };
 
-  for (const badPrice of [null, 0] as const) {
+  for (const badPrice of [null, 0, 0.004, 0.005, 0.009] as const) {
     const harness = makeFakeDeps({
       plan: {
         id: "plan-biz",
@@ -3105,6 +3105,29 @@ Deno.test("#800 GR-005: fixed coupon fails closed when plan price is null or 0 w
     assertEquals(harness.createdCoupons.length, 0);
     assertEquals(harness.createdSessions.length, 0);
   }
+
+  // Exact 1-cent plan price succeeds and caps fixed coupon amount_off to 1 cent ($0.01)
+  const oneCentHarness = makeFakeDeps({
+    plan: {
+      id: "plan-biz",
+      slug: "business",
+      name: "Business",
+      price_monthly: 0.01,
+      price_yearly: 499.99,
+    },
+    activeCoupon: fixedCoupon,
+  });
+  const oneCentRes = await handleCheckoutRequest(oneCentHarness.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: "plan-biz", price_type: "monthly", coupon_code: "FLAT10" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(oneCentRes.discount_applied, true);
+  assertEquals(oneCentRes.discount_amount, 0.01);
+  assertEquals(oneCentHarness.createdCoupons.length, 1);
+  assertEquals(oneCentHarness.createdCoupons[0].amount_off, 1);
+  assertEquals(oneCentHarness.createdCoupons[0].currency, "usd");
+  assertEquals(oneCentHarness.createdSessions.length, 1);
 
   // Percentage coupon on null price_monthly (and no min_plan_value) still succeeds
   const pctHarness = makeFakeDeps({
@@ -3172,4 +3195,422 @@ Deno.test("#800 GR-006: truncateCodePoints and coupon name truncation preserve a
   assertEquals(createdName.endsWith("🎁"), true);
   assertEquals(createdName.length, 41); // 7 ("Promo: ") + 32 ("A") + 2 (surrogate pair for 🎁)
   assertEquals(typeof encodeURIComponent(createdName), "string");
+});
+
+Deno.test("#803 GR-001: two-attempt stateful customers.create replay rejects foreign and deleted exclusions without leaking PII", async () => {
+  const transitions: Array<{
+    name: string;
+    mutatedRecord: {
+      id: string;
+      deleted?: boolean;
+      metadata?: Record<string, string | null | undefined>;
+    };
+  }> = [
+    {
+      name: "foreign",
+      mutatedRecord: {
+        id: "cus_replayed",
+        metadata: { supabase_user_id: "other-user" },
+      },
+    },
+    {
+      name: "deleted",
+      mutatedRecord: {
+        id: "cus_replayed",
+        deleted: true,
+      },
+    },
+  ];
+
+  for (const transition of transitions) {
+    const email = "gr001@example.com";
+    const userId = "user-gr001";
+    const cachedCustomers = new Map<
+      string,
+      { id: string; metadata?: Record<string, string> }
+    >();
+    const uniqueCustomerKeys = new Set<string>();
+    const logs: Array<{ step: string; details?: unknown }> = [];
+    let listRecords: Array<{
+      id: string;
+      deleted?: boolean;
+      metadata?: Record<string, string | null | undefined>;
+    }> = [];
+    let sessionCreateAttempt = 0;
+    let attempt2SessionsCreated = 0;
+
+    const harness = makeFakeDeps({
+      plan: BUSINESS_PLAN,
+      logStep: (step, details) => logs.push({ step, details }),
+    });
+    harness.deps.stripe.customers.list = async () => ({
+      data: listRecords,
+      has_more: false,
+    });
+    harness.deps.stripe.customers.create = async (_params, options) => {
+      const key = options?.idempotencyKey;
+      assertEquals(typeof key, "string", `${transition.name}: customer idempotencyKey required`);
+      uniqueCustomerKeys.add(key!);
+      const cached = cachedCustomers.get(key!);
+      if (cached) {
+        return cached;
+      }
+      const created = {
+        id: "cus_replayed",
+        metadata: { supabase_user_id: userId },
+      };
+      cachedCustomers.set(key!, created);
+      return created;
+    };
+    harness.deps.stripe.checkout.sessions.create = async () => {
+      sessionCreateAttempt += 1;
+      if (sessionCreateAttempt === 1) {
+        throw new Error("transient stripe timeout");
+      }
+      attempt2SessionsCreated += 1;
+      return { id: "cs_should_not_exist", url: "https://checkout.stripe.com/c/pay/cs_nope" };
+    };
+
+    // Attempt 1 creates cus_replayed and caches it under idempotencyKey, then fails transiently
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(harness.deps, {
+          user: { id: userId, email },
+          body: {
+            plan_id: BUSINESS_PLAN.id,
+            price_type: "monthly",
+            idempotency_key: "gr001-retry",
+          },
+          origin: "https://postora.cloud",
+        }),
+      Error,
+      "transient stripe timeout",
+    );
+    assertEquals(uniqueCustomerKeys.size, 1, transition.name);
+
+    // Mutate shared customers.list state before attempt 2
+    listRecords = [transition.mutatedRecord];
+    logs.length = 0;
+
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(harness.deps, {
+          user: { id: userId, email },
+          body: {
+            plan_id: BUSINESS_PLAN.id,
+            price_type: "monthly",
+            idempotency_key: "gr001-retry",
+          },
+          origin: "https://postora.cloud",
+        }),
+      CheckoutHistoryVerificationError,
+      UNABLE_TO_VERIFY_HISTORY_ERROR,
+    );
+
+    assertEquals(uniqueCustomerKeys.size, 1, transition.name);
+    assertEquals(attempt2SessionsCreated, 0, transition.name);
+
+    const excludedLog = logs.find(
+      (entry) => entry.step === "Stripe customer create returned excluded or invalid customer",
+    );
+    assertEquals(Boolean(excludedLog), true, `${transition.name}: expected refusal log`);
+    const serializedLog = JSON.stringify(excludedLog);
+    assertEquals(serializedLog.includes(email), false, `${transition.name}: log leaked email`);
+    assertEquals(
+      serializedLog.includes("cus_replayed"),
+      false,
+      `${transition.name}: log leaked customer id`,
+    );
+  }
+});
+
+Deno.test("#803 GR-001: stored customer confirmed missing during subscriptions.list then replayed by customers.create fails closed", async () => {
+  const userId = "user-gr001-stored";
+  const email = "stored-missing@example.com";
+  let retrieveCount = 0;
+
+  const harness = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    userSubscriptions: [{ stripe_customer_id: "cus_stored_gone", stripe_subscription_id: null }],
+    stripeCustomers: [],
+    priorStripeSubListErrorsByCustomer: {
+      cus_stored_gone: {
+        statusCode: 404,
+        code: "resource_missing",
+        message: "No such customer: cus_stored_gone",
+      },
+    },
+  });
+  harness.deps.stripe.customers.retrieve = async (id: string) => {
+    retrieveCount += 1;
+    if (retrieveCount === 1) {
+      return { id, metadata: { supabase_user_id: userId } };
+    }
+    throw {
+      statusCode: 404,
+      code: "resource_missing",
+      message: `No such customer: ${id}`,
+    };
+  };
+  harness.deps.stripe.customers.create = async () => ({
+    id: "cus_stored_gone",
+    metadata: { supabase_user_id: userId },
+  });
+
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(harness.deps, {
+        user: { id: userId, email },
+        body: {
+          plan_id: BUSINESS_PLAN.id,
+          price_type: "monthly",
+          idempotency_key: "gr001-stored-replay",
+        },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutHistoryVerificationError,
+    UNABLE_TO_VERIFY_HISTORY_ERROR,
+  );
+  assertEquals(retrieveCount, 2);
+  assertEquals(harness.createdSessions.length, 0);
+});
+
+Deno.test("#803 GR-001: direct invalid customers.create responses reject with CheckoutHistoryVerificationError and 0 sessions", async () => {
+  const invalidResponses: Array<{
+    name: string;
+    response: {
+      id: string;
+      deleted?: boolean;
+      metadata?: Record<string, string | null | undefined>;
+    };
+  }> = [
+    { name: "deleted", response: { id: "cus_del_direct", deleted: true } },
+    {
+      name: "foreign",
+      response: { id: "cus_foreign_direct", metadata: { supabase_user_id: "other-user" } },
+    },
+    { name: "blank id", response: { id: "   " } },
+  ];
+
+  for (const testCase of invalidResponses) {
+    const harness = makeFakeDeps({ plan: BUSINESS_PLAN });
+    harness.deps.stripe.customers.create = async () => testCase.response;
+
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(harness.deps, {
+          user: { id: "user-gr001-direct", email: "direct@example.com" },
+          body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly" },
+          origin: "https://postora.cloud",
+        }),
+      CheckoutHistoryVerificationError,
+      UNABLE_TO_VERIFY_HISTORY_ERROR,
+    );
+    assertEquals(harness.createdSessions.length, 0, testCase.name);
+  }
+});
+
+Deno.test("#803 P1-1/GR-002: single-field mutations produce distinct coupon and session idempotency keys", async () => {
+  const fixedClientKey = "client_payload_fields_01";
+  const fixedCustomer = [{ id: "cus_trusted_fixed", metadata: { supabase_user_id: "user-payload" } }];
+  const baseBucketStart = 1_700_000_040_000;
+
+  const baseCoupon: CheckoutCoupon = {
+    id: "coupon-payload-base",
+    code: "CODE_ONE",
+    discount_type: "percentage",
+    discount_amount: 10,
+    valid_from: null,
+    expires_at: null,
+    max_redemptions: 100,
+    total_redemptions: 0,
+    max_per_user: 5,
+  };
+
+  async function runCheckout(params: {
+    plan: CheckoutPlan;
+    priceType: "monthly" | "yearly";
+    coupon?: CheckoutCoupon | null;
+    referralCode?: string;
+    globalActiveSubCount?: number;
+  }) {
+    const harness = makeFakeDeps({
+      plan: params.plan,
+      activeCoupon: params.coupon ?? null,
+      stripeCustomers: fixedCustomer,
+      globalActiveSubCount: params.globalActiveSubCount ?? 100,
+      requestStartMs: baseBucketStart,
+      getNowMs: () => baseBucketStart,
+    });
+    await handleCheckoutRequest(harness.deps, {
+      user: { id: "user-payload", email: "payload@example.com" },
+      body: {
+        plan_id: params.plan.id,
+        price_type: params.priceType,
+        coupon_code: params.coupon ? params.coupon.code : undefined,
+        referral_code: params.referralCode,
+        idempotency_key: fixedClientKey,
+      },
+      origin: "https://postora.cloud",
+    });
+    return {
+      couponKey: harness.couponCreateOptions[0]?.idempotencyKey,
+      sessionKey: harness.sessionCreateOptions[0]?.idempotencyKey,
+    };
+  }
+
+  const base = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "monthly",
+    coupon: baseCoupon,
+    referralCode: "REF1",
+  });
+  assertEquals(typeof base.couponKey, "string");
+  assertEquals(typeof base.sessionKey, "string");
+
+  // plan.id changed alone (same slug/name/priceId)
+  const diffPlanId = await runCheckout({
+    plan: { ...BUSINESS_PLAN, id: "plan-biz-alt" },
+    priceType: "monthly",
+    coupon: baseCoupon,
+    referralCode: "REF1",
+  });
+  assertEquals(diffPlanId.sessionKey !== base.sessionKey, true);
+
+  // plan.name changed alone (same id/slug/priceId)
+  const diffPlanName = await runCheckout({
+    plan: { ...BUSINESS_PLAN, name: "Business Plus" },
+    priceType: "monthly",
+    coupon: baseCoupon,
+    referralCode: "REF1",
+  });
+  assertEquals(diffPlanName.sessionKey !== base.sessionKey, true);
+
+  // plan.slug changed (business vs pro with globalActiveSubCount: 100)
+  const diffPlanSlug = await runCheckout({
+    plan: { ...PRO_PLAN, id: BUSINESS_PLAN.id, name: BUSINESS_PLAN.name },
+    priceType: "monthly",
+    coupon: baseCoupon,
+    referralCode: "REF1",
+    globalActiveSubCount: 100,
+  });
+  assertEquals(diffPlanSlug.sessionKey !== base.sessionKey, true);
+
+  // priceType changed (monthly vs yearly)
+  const diffPriceType = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "yearly",
+    coupon: baseCoupon,
+    referralCode: "REF1",
+  });
+  assertEquals(diffPriceType.sessionKey !== base.sessionKey, true);
+
+  // referral_code changed (REF1 vs REF2)
+  const diffReferral = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "monthly",
+    coupon: baseCoupon,
+    referralCode: "REF2",
+  });
+  assertEquals(diffReferral.sessionKey !== base.sessionKey, true);
+
+  // validCoupon.code changed alone (same validCoupon.id & discount)
+  const diffCouponCode = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "monthly",
+    coupon: { ...baseCoupon, code: "CODE_TWO" },
+    referralCode: "REF1",
+  });
+  assertEquals(diffCouponCode.couponKey !== base.couponKey, true);
+  assertEquals(diffCouponCode.sessionKey !== base.sessionKey, true);
+
+  // Suffix beyond 33 code points of a long coupon code changed (identical truncated couponName)
+  const longCode1 = "A".repeat(33) + "1";
+  const longCode2 = "A".repeat(33) + "2";
+  assertEquals(
+    truncateCodePoints(`Promo: ${longCode1}`, MAX_STRIPE_COUPON_NAME_LENGTH),
+    truncateCodePoints(`Promo: ${longCode2}`, MAX_STRIPE_COUPON_NAME_LENGTH),
+  );
+  const longRun1 = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "monthly",
+    coupon: { ...baseCoupon, code: longCode1 },
+    referralCode: "REF1",
+  });
+  const longRun2 = await runCheckout({
+    plan: BUSINESS_PLAN,
+    priceType: "monthly",
+    coupon: { ...baseCoupon, code: longCode2 },
+    referralCode: "REF1",
+  });
+  assertEquals(longRun1.couponKey !== longRun2.couponKey, true);
+  assertEquals(longRun1.sessionKey !== longRun2.sessionKey, true);
+});
+
+Deno.test("#803 P2-1: multi-tenant checkout requests with identical client idempotency_key derive distinct Stripe keys", async () => {
+  const sharedCoupon: CheckoutCoupon = {
+    id: "coupon-shared-tenant",
+    code: "TENANT10",
+    discount_type: "percentage",
+    discount_amount: 10,
+    valid_from: null,
+    expires_at: null,
+    max_redemptions: 100,
+    total_redemptions: 0,
+    max_per_user: 5,
+  };
+  const sharedKey = "shared-client-key-01";
+  const fixedNow = 1_700_000_040_000;
+
+  const tenant1 = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: sharedCoupon,
+    requestStartMs: fixedNow,
+    getNowMs: () => fixedNow,
+  });
+  await handleCheckoutRequest(tenant1.deps, {
+    user: { id: "user-tenant-1", email: "tenant1@example.com" },
+    body: {
+      plan_id: BUSINESS_PLAN.id,
+      price_type: "monthly",
+      coupon_code: "TENANT10",
+      idempotency_key: sharedKey,
+    },
+    origin: "https://postora.cloud",
+  });
+
+  const tenant2 = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: sharedCoupon,
+    requestStartMs: fixedNow,
+    getNowMs: () => fixedNow,
+  });
+  await handleCheckoutRequest(tenant2.deps, {
+    user: { id: "user-tenant-2", email: "tenant2@example.com" },
+    body: {
+      plan_id: BUSINESS_PLAN.id,
+      price_type: "monthly",
+      coupon_code: "TENANT10",
+      idempotency_key: sharedKey,
+    },
+    origin: "https://postora.cloud",
+  });
+
+  const cust1 = tenant1.customerCreateOptions[0]?.idempotencyKey;
+  const cust2 = tenant2.customerCreateOptions[0]?.idempotencyKey;
+  const cpn1 = tenant1.couponCreateOptions[0]?.idempotencyKey;
+  const cpn2 = tenant2.couponCreateOptions[0]?.idempotencyKey;
+  const sess1 = tenant1.sessionCreateOptions[0]?.idempotencyKey;
+  const sess2 = tenant2.sessionCreateOptions[0]?.idempotencyKey;
+
+  assertEquals(/^postora_cust_[0-9a-f]{64}$/.test(cust1 ?? ""), true);
+  assertEquals(/^postora_cust_[0-9a-f]{64}$/.test(cust2 ?? ""), true);
+  assertEquals(/^postora_cpn_[0-9a-f]{64}$/.test(cpn1 ?? ""), true);
+  assertEquals(/^postora_cpn_[0-9a-f]{64}$/.test(cpn2 ?? ""), true);
+  assertEquals(/^postora_sess_[0-9a-f]{64}$/.test(sess1 ?? ""), true);
+  assertEquals(/^postora_sess_[0-9a-f]{64}$/.test(sess2 ?? ""), true);
+
+  assertEquals(cust1 !== cust2, true);
+  assertEquals(cpn1 !== cpn2, true);
+  assertEquals(sess1 !== sess2, true);
 });
