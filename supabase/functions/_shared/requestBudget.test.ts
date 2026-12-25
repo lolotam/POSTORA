@@ -246,3 +246,99 @@ Deno.test("runInBoundedBatches rejects invalid concurrency with RangeError", asy
     );
   }
 });
+
+Deno.test("createOperationBudget rejects non-finite startMs with RangeError", () => {
+  for (const startMs of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    assertThrows(
+      () => createOperationBudget({ budgetMs: 100, startMs, timeoutMessage: "invalid" }),
+      RangeError,
+      "startMs must be a finite number",
+    );
+  }
+});
+
+Deno.test("createOperationBudget rejects non-finite getNowMs at init and on later reads", () => {
+  assertThrows(
+    () =>
+      createOperationBudget({
+        budgetMs: 100,
+        getNowMs: () => Number.NaN,
+        timeoutMessage: "invalid",
+      }),
+    RangeError,
+    "getNowMs must return a finite number",
+  );
+
+  let now = 1000;
+  const budget = createOperationBudget({
+    budgetMs: 100,
+    startMs: 1000,
+    getNowMs: () => now,
+    timeoutMessage: "timeout",
+  });
+
+  now = Number.NaN;
+  assertThrows(
+    () => budget.remainingMs(),
+    RangeError,
+    "getNowMs must return a finite number",
+  );
+  assertThrows(
+    () => budget.checkBudget(),
+    RangeError,
+    "getNowMs must return a finite number",
+  );
+});
+
+Deno.test("createOperationBudget rejects without invoking operation when clock jumps past deadline between checkBudget and remainingMs", async () => {
+  // Default (countCall omitted)
+  {
+    const clockReads = [0, 50, 150];
+    let readIndex = 0;
+    let operationCalled = false;
+    const budget = createOperationBudget({
+      budgetMs: 100,
+      getNowMs: () => clockReads[readIndex++] ?? 150,
+      timeoutMessage: "clock jump expired",
+    });
+
+    const err = await assertRejects(
+      () =>
+        budget.run(async () => {
+          operationCalled = true;
+          return "should not run";
+        }),
+      RequestBudgetError,
+      "clock jump expired",
+    );
+    assertEquals(err.timedOut, true);
+    assertEquals(operationCalled, false);
+    assertEquals(readIndex, 3);
+  }
+
+  // countCall: true
+  {
+    const clockReads = [0, 50, 150];
+    let readIndex = 0;
+    let operationCalled = false;
+    const budget = createOperationBudget({
+      budgetMs: 100,
+      maxCalls: 2,
+      getNowMs: () => clockReads[readIndex++] ?? 150,
+      timeoutMessage: "clock jump expired",
+    });
+
+    const err = await assertRejects(
+      () =>
+        budget.run(async () => {
+          operationCalled = true;
+          return "should not run";
+        }, { countCall: true }),
+      RequestBudgetError,
+      "clock jump expired",
+    );
+    assertEquals(err.timedOut, true);
+    assertEquals(operationCalled, false);
+    assertEquals(readIndex, 3);
+  }
+});

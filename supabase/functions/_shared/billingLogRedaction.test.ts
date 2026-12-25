@@ -195,11 +195,71 @@ Deno.test("scrubBillingLogDetails redacts sensitive keys, normalized variants, D
   for (let i = 0; i < 10; i++) {
     nested = { level: nested };
   }
-  let cursor = scrubBillingLogDetails(nested) as Record<string, unknown>;
+  let cursor: unknown = scrubBillingLogDetails(nested);
   for (let i = 0; i < 9; i++) {
-    cursor = cursor.level as Record<string, unknown>;
+    if (cursor === null || typeof cursor !== "object" || !("level" in cursor)) {
+      throw new Error(`expected object with 'level' at depth ${i}`);
+    }
+    cursor = (cursor as Record<string, unknown>).level;
   }
   assertEquals(cursor, "[REDACTED]");
+});
+
+Deno.test("scrubBillingText redacts underscore-delimited Stripe IDs, keys, secrets, and JWTs without touching negative controls", () => {
+  assertEquals(scrubBillingText("cus_A_B"), "[REDACTED_CUSTOMER]");
+  assertEquals(scrubBillingText("user_cus_Abc123XYZ"), "user_[REDACTED_CUSTOMER]");
+  assertEquals(scrubBillingText("cus_Abc123XYZ_suffix"), "[REDACTED_CUSTOMER]");
+  assertEquals(scrubBillingText("cs_test_ABC_secret_DEF"), "[REDACTED_SESSION]");
+  assertEquals(scrubBillingText("sk_test_A_B"), "[REDACTED_KEY]");
+  assertEquals(scrubBillingText("whsec_A_B"), "[REDACTED_SECRET]");
+  assertEquals(
+    scrubBillingText("token_eyJ0123456789.payload0123.sig01234567"),
+    "token_[REDACTED_TOKEN]",
+  );
+  assertEquals(
+    scrubBillingText("eyJ0123456789.payload0123.sig01234567"),
+    "[REDACTED_TOKEN]",
+  );
+
+  // Negative controls must remain unchanged
+  assertEquals(scrubBillingText("focus_123"), "focus_123");
+  assertEquals(scrubBillingText("docs_123"), "docs_123");
+  assertEquals(
+    scrubBillingText("not_a_jwt.payload0123.sig01234567"),
+    "not_a_jwt.payload0123.sig01234567",
+  );
+});
+
+Deno.test("scrubEmailsFromMessage treats literal $ in knownEmail domain as literal text", () => {
+  assertEquals(
+    scrubEmailsFromMessage("err user@a$&b.com", "user@a$&b.com"),
+    "err u***@a$&b.com",
+  );
+  assertEquals(
+    scrubEmailsFromMessage("err user@a$$b.com", "user@a$$b.com"),
+    "err u***@a$$b.com",
+  );
+});
+
+Deno.test("scrubBillingText handles adversarial 32k-char JWT-like inputs in linear time", () => {
+  const inputs = [
+    "eyJ" + "a".repeat(32000),
+    "a".repeat(32000),
+    "eyJ" + "a".repeat(16000) + "." + "b".repeat(16000),
+    "_" + "eyJ0123456789_".repeat(2500),
+  ];
+
+  for (const input of inputs) {
+    const start = performance.now();
+    const result = scrubBillingText(input);
+    const elapsedMs = performance.now() - start;
+    assertEquals(result, input);
+    assertEquals(
+      elapsedMs < 100,
+      true,
+      `expected <100ms for input length ${input.length}, got ${elapsedMs.toFixed(2)}ms`,
+    );
+  }
 });
 
 Deno.test("extractErrorMessage and buildSafeErrorDiagnostics handle null-prototype objects safely", () => {

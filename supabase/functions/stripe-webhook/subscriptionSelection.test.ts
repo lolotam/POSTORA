@@ -484,3 +484,40 @@ Deno.test("collectStripePages throws when page pushes total above cap or repeats
     "repeated cursor",
   );
 });
+
+Deno.test("collectStripePages rejects non-adjacent cursor cycle and stops on page 3", async () => {
+  const pages = [
+    { data: [{ id: "A" }], has_more: true },
+    { data: [{ id: "B" }], has_more: true },
+    { data: [{ id: "A" }], has_more: true },
+    { data: [{ id: "C" }], has_more: true },
+  ];
+  let pageCalls = 0;
+
+  await assertRejects(
+    () =>
+      collectStripePages<{ id: string }>(async () => {
+        const page = pages[pageCalls];
+        pageCalls += 1;
+        return page;
+      }, 10),
+    Error,
+    "empty or repeated cursor",
+  );
+
+  assertEquals(pageCalls, 3);
+});
+
+Deno.test("collectStripePages rejects invalid maxItems with RangeError", async () => {
+  for (const maxItems of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assertRejects(
+      () =>
+        collectStripePages<{ id: string }>(
+          async () => ({ data: [], has_more: false }),
+          maxItems,
+        ),
+      RangeError,
+      "maxItems must be a positive integer",
+    );
+  }
+});
