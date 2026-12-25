@@ -86,6 +86,7 @@ interface FakeHarnessOptions {
   getNowMs?: () => number;
   requestBudgetMs?: number;
   maxStripeCalls?: number;
+  couponIncrementTimeoutMs?: number;
 }
 
 function makeFakeDeps(opts: FakeHarnessOptions = {}) {
@@ -129,13 +130,15 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
         customerListEmails.push(email);
         customerListCursors.push(starting_after);
         if (opts.stripeCustomersByEmail) {
-          const normalized = email.toLowerCase();
-          const matchedKey = Object.keys(opts.stripeCustomersByEmail).find(
-            (key) => key.toLowerCase() === normalized,
-          );
+          const allMatching = opts.stripeCustomersByEmail[email] ?? [];
+          const startIdx = starting_after
+            ? allMatching.findIndex((customer) => customer.id === starting_after) + 1
+            : 0;
+          const sliceStart = startIdx > 0 ? startIdx : 0;
+          const page = allMatching.slice(sliceStart, sliceStart + 100);
           return {
-            data: matchedKey ? opts.stripeCustomersByEmail[matchedKey] : [],
-            has_more: false,
+            data: page,
+            has_more: sliceStart + 100 < allMatching.length,
           };
         }
         if (opts.stripeCustomerPages) {
@@ -290,7 +293,7 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     // deno-lint-ignore require-await
     findProfileByUserId: async () =>
       opts.profile === undefined
-        ? { email: "user@example.com", full_name: "Test User" }
+        ? { full_name: "Test User" }
         : opts.profile,
     // deno-lint-ignore require-await
     findUserSubscriptions: async () => opts.userSubscriptions ?? [],
@@ -312,6 +315,7 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     getNowMs: opts.getNowMs,
     requestBudgetMs: opts.requestBudgetMs,
     maxStripeCalls: opts.maxStripeCalls,
+    couponIncrementTimeoutMs: opts.couponIncrementTimeoutMs,
   };
   return {
     deps,
@@ -1444,7 +1448,7 @@ Deno.test("geyI regression: enforces checkout-wide time deadline and Stripe call
 
 Deno.test("PR #799 Round 2: queries only authoritative claims email when profiles.email differs", async () => {
   const { deps, createdSessions, createdCustomers, customerListEmails } = makeFakeDeps({
-    profile: { email: "old@example.com", full_name: "Updated User" },
+    profile: { full_name: "Updated User" },
     stripeCustomersByEmail: {
       "old@example.com": [{ id: "cus_old_profile", metadata: { user_id: "user-1" } }],
       "new@example.com": [],
@@ -1469,9 +1473,9 @@ Deno.test("PR #799 Round 2: queries only authoritative claims email when profile
   assertEquals(createdSessions.length, 1);
 });
 
-Deno.test("PR #799 Round 2: blocks active subscription matched case-insensitively with a single customers.list call", async () => {
+Deno.test("PR #799 Round 3: blocks active subscription on exact-case + lowercase Stripe lookup", async () => {
   const { deps, createdSessions, customerListEmails } = makeFakeDeps({
-    profile: { email: "buyer@example.com", full_name: "Case Buyer" },
+    profile: { full_name: "Case Buyer" },
     stripeCustomersByEmail: {
       "buyer@example.com": [{ id: "cus_lower", metadata: { user_id: "user-1" } }],
     },
@@ -1493,8 +1497,108 @@ Deno.test("PR #799 Round 2: blocks active subscription matched case-insensitivel
   );
 
   assertEquals(err.status, 400);
-  assertEquals(customerListEmails, ["Buyer@example.com"]);
+  assertEquals(customerListEmails, ["Buyer@example.com", "buyer@example.com"]);
   assertEquals(createdSessions.length, 0);
+});
+
+Deno.test("PR #799 Round 3: email lookup variants, canonical lowercase customer create, combined cap, and missing email guard", async () => {
+  // 1) Lowercase email makes only 1 customers.list call
+  const lowerCase = makeFakeDeps({
+    globalActiveSubCount: 5,
+  });
+  await handleCheckoutRequest(lowerCase.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(lowerCase.customerListEmails, ["buyer@example.com"]);
+
+  // 2) Mixed-case email with no existing customer creates new Stripe customer with canonical lowercase email
+  const mixedCreate = makeFakeDeps({
+    stripeCustomersByEmail: {},
+    globalActiveSubCount: 5,
+  });
+  await handleCheckoutRequest(mixedCreate.deps, {
+    user: { id: "user-1", email: "Buyer@Example.COM" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(mixedCreate.customerListEmails, ["Buyer@Example.COM", "buyer@example.com"]);
+  assertEquals(mixedCreate.createdCustomers.length, 1);
+  assertEquals(mixedCreate.createdCustomers[0].email, "buyer@example.com");
+
+  // 3) Legacy exact-case Stripe customer under "Buyer@example.com" is found when JWT is "Buyer@example.com"
+  const legacyExact = makeFakeDeps({
+    stripeCustomersByEmail: {
+      "Buyer@example.com": [{ id: "cus_legacy_exact", metadata: { user_id: "user-1" } }],
+    },
+    priorStripeSubsByCustomer: {
+      cus_legacy_exact: [{ id: "sub_legacy_active", status: "active" }],
+    },
+    globalActiveSubCount: 5,
+  });
+  const legacyErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(legacyExact.deps, {
+        user: { id: "user-1", email: "Buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "already have an active subscription",
+  );
+  assertEquals(legacyErr.status, 400);
+  assertEquals(legacyExact.customerListEmails, ["Buyer@example.com", "buyer@example.com"]);
+  assertEquals(legacyExact.createdSessions.length, 0);
+
+  // 4) Combined > 200 distinct customers across exact-case + lowercase fails closed and logs incomplete pagination
+  const capLogs: Array<{ step: string; details: unknown }> = [];
+  const combinedCap = makeFakeDeps({
+    stripeCustomersByEmail: {
+      "Buyer@example.com": Array.from({ length: 120 }, (_, i) => ({
+        id: `cus_upper_${i}`,
+        metadata: { user_id: "user-1" },
+      })),
+      "buyer@example.com": Array.from({ length: 90 }, (_, i) => ({
+        id: `cus_lower_${i}`,
+        metadata: { user_id: "user-1" },
+      })),
+    },
+    logStep: (step, details) => {
+      capLogs.push({ step, details });
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(combinedCap.deps, {
+        user: { id: "user-1", email: "Buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutHistoryVerificationError,
+    UNABLE_TO_VERIFY_HISTORY_ERROR,
+  );
+  assertEquals(
+    capLogs.some((entry) => entry.step === "Customer pagination incomplete, rejecting checkout"),
+    true,
+  );
+  assertEquals(combinedCap.createdSessions.length, 0);
+
+  // 5) Missing or blank user.email throws CheckoutUserError(401, "Unauthorized: user email not available")
+  for (const invalidEmail of [undefined, "   "]) {
+    const missingEmail = makeFakeDeps();
+    const err = await assertRejects(
+      () =>
+        handleCheckoutRequest(missingEmail.deps, {
+          user: { id: "user-1", email: invalidEmail },
+          body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+          origin: "https://postora.cloud",
+        }),
+      CheckoutUserError,
+      "Unauthorized: user email not available",
+    );
+    assertEquals(err.status, 401);
+  }
 });
 
 Deno.test("PR #799 Round 2: increments coupon usage outside budget and survives DB errors after session creation", async () => {
@@ -1584,10 +1688,103 @@ Deno.test("PR #799 Round 2: increments coupon usage outside budget and survives 
   assertEquals(serializedWarn.includes("buyer@example.com"), false);
   assertEquals(serializedWarn.includes("sk_live_"), false);
   assertEquals(warnEntry?.details, {
+    couponId: "coupon-db-fail",
     code: "08006",
     name: "Error",
     timedOut: false,
   });
+
+  // (c) Hanging incrementCouponUses times out cleanly under couponIncrementTimeoutMs
+  const timeoutLogs: Array<{ step: string; details: unknown }> = [];
+  const hangingIncrement = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: {
+      id: "coupon-hang",
+      code: "HANG",
+      discount_amount: 0,
+      discount_percent: 10,
+      valid_from: null,
+      valid_until: null,
+      max_uses: 100,
+      current_uses: 1,
+    },
+    couponIncrementTimeoutMs: 20,
+    onIncrementCouponUses: () => new Promise<void>(() => {}),
+    logStep: (step, details) => {
+      timeoutLogs.push({ step, details });
+    },
+  });
+
+  const hangRes = await handleCheckoutRequest(hangingIncrement.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "HANG" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(hangRes.session_id, "cs_test_1");
+  const hangWarn = timeoutLogs.find(
+    (entry) => entry.step === "Failed to increment coupon usage after session creation",
+  );
+  assertEquals(hangWarn?.details, {
+    couponId: "coupon-hang",
+    name: "TimeoutError",
+    timedOut: true,
+  });
+
+  // (d) Late rejection after timeout fires produces zero timer leaks and zero unhandled rejections
+  const lateRejectLogs: Array<{ step: string; details: unknown }> = [];
+  let lateTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveLateSettled!: () => void;
+  const lateSettled = new Promise<void>((resolve) => {
+    resolveLateSettled = resolve;
+  });
+
+  const lateRejectIncrement = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: {
+      id: "coupon-late-reject",
+      code: "LATEREJ",
+      discount_amount: 0,
+      discount_percent: 10,
+      valid_from: null,
+      valid_until: null,
+      max_uses: 100,
+      current_uses: 1,
+    },
+    couponIncrementTimeoutMs: 15,
+    onIncrementCouponUses: () =>
+      new Promise<void>((_, reject) => {
+        lateTimer = setTimeout(() => {
+          reject(new Error("late failure after timeout"));
+          resolveLateSettled();
+        }, 40);
+      }),
+    logStep: (step, details) => {
+      lateRejectLogs.push({ step, details });
+    },
+  });
+
+  try {
+    const lateRes = await handleCheckoutRequest(lateRejectIncrement.deps, {
+      user: { id: "user-1", email: "buyer@example.com" },
+      body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LATEREJ" },
+      origin: "https://postora.cloud",
+    });
+    assertEquals(lateRes.session_id, "cs_test_1");
+    const lateWarn = lateRejectLogs.find(
+      (entry) => entry.step === "Failed to increment coupon usage after session creation",
+    );
+    assertEquals(lateWarn?.details, {
+      couponId: "coupon-late-reject",
+      name: "TimeoutError",
+      timedOut: true,
+    });
+    await lateSettled;
+  } finally {
+    if (lateTimer !== undefined) {
+      clearTimeout(lateTimer);
+    }
+  }
 });
 
 Deno.test("PR #799 Round 2: classifies user rejections as CheckoutUserError and pagination failures as CheckoutHistoryVerificationError", async () => {

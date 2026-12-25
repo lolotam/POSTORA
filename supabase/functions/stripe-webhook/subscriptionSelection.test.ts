@@ -3,10 +3,12 @@ import {
   collectStripePages,
   confirmStoredCustomerMissing,
   extractMetadataUserId,
+  getStripeEmailLookupVariants,
   isStripeCustomerForeignOrDeleted,
   isStripeNotFoundError,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+  normalizeStripeCustomerEmail,
   type StripeCustomerLike,
   validateStoredStripeCustomers,
 } from "./subscriptionSelection.ts";
@@ -29,6 +31,24 @@ Deno.test("extractMetadataUserId prefers supabase_user_id and trims whitespace",
     "u-2",
   );
   assertEquals(extractMetadataUserId({ supabase_user_id: "", user_id: null }), null);
+});
+
+Deno.test("normalizeStripeCustomerEmail trims whitespace and lowercases", () => {
+  assertEquals(normalizeStripeCustomerEmail("buyer@example.com"), "buyer@example.com");
+  assertEquals(normalizeStripeCustomerEmail("  Buyer@Example.COM  "), "buyer@example.com");
+  assertEquals(normalizeStripeCustomerEmail("   "), "");
+});
+
+Deno.test("getStripeEmailLookupVariants handles blank, lowercase, and mixed-case emails", () => {
+  assertEquals(getStripeEmailLookupVariants(null), []);
+  assertEquals(getStripeEmailLookupVariants(undefined), []);
+  assertEquals(getStripeEmailLookupVariants(""), []);
+  assertEquals(getStripeEmailLookupVariants("   "), []);
+  assertEquals(getStripeEmailLookupVariants("buyer@example.com"), ["buyer@example.com"]);
+  assertEquals(
+    getStripeEmailLookupVariants("  Buyer@Example.com  "),
+    ["Buyer@Example.com", "buyer@example.com"],
+  );
 });
 
 Deno.test("isStripeNotFoundError matches statusCode 404 or code resource_missing only", () => {

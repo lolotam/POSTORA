@@ -1,5 +1,6 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
+  CHECKOUT_REQUEST_TIMEOUT_ERROR,
   createSupabaseCheckoutStore,
   handleStripeCheckoutHttpRequest,
   type CheckoutSupabaseTableClient,
@@ -18,7 +19,7 @@ function makeMinimalStore(): CheckoutStore {
     // deno-lint-ignore require-await
     findPlanById: async () => ({ id: "plan-pro", slug: "pro", name: "Pro" }),
     // deno-lint-ignore require-await
-    findProfileByUserId: async () => ({ email: "Alice.Caller@Example.COM", full_name: "Alice" }),
+    findProfileByUserId: async () => ({ full_name: "Alice" }),
     // deno-lint-ignore require-await
     findUserSubscriptions: async () => [],
     // deno-lint-ignore require-await
@@ -197,7 +198,7 @@ Deno.test("gex8 regression: request deadline bounds authenticateUser and real st
   );
   assertEquals(authTimeoutRes.status, 500);
   assertEquals(await authTimeoutRes.json(), {
-    error: UNABLE_TO_VERIFY_HISTORY_ERROR,
+    error: CHECKOUT_REQUEST_TIMEOUT_ERROR,
   });
 
   // 2) Real Request with hanging ReadableStream cancels pending body and times out within requestBudgetMs
@@ -233,7 +234,7 @@ Deno.test("gex8 regression: request deadline bounds authenticateUser and real st
   assertEquals(bodyTimeoutRes.status, 500);
   assertEquals(bodyCanceled, true);
   assertEquals(await bodyTimeoutRes.json(), {
-    error: UNABLE_TO_VERIFY_HISTORY_ERROR,
+    error: CHECKOUT_REQUEST_TIMEOUT_ERROR,
   });
 
   // 3) Shared requestStartMs propagates into runCheckout
@@ -395,7 +396,7 @@ Deno.test("preserves Postgres 57014 error.code from checkout store and returns H
             maybeSingle: () =>
               table === "subscription_plans"
                 ? Promise.resolve({ data: { id: "plan-pro", slug: "pro", name: "Pro" }, error: null })
-                : Promise.resolve({ data: { email: "buyer@example.com", full_name: "Buyer" }, error: null }),
+                : Promise.resolve({ data: { full_name: "Buyer" }, error: null }),
             eq: () => ({
               maybeSingle: () => Promise.resolve({ data: null, error: null }),
             }),
@@ -530,4 +531,34 @@ Deno.test("PR #799 Round 2: sanitized HTTP error boundary hides internal errors 
   assertEquals(userRes.status, 400);
   assertEquals(String(userRes.body.error).includes("user@example.com"), false);
   assertEquals(String(userRes.body.error).includes("Invalid or expired coupon code"), true);
+});
+
+Deno.test("PR #799 Round 3: createSupabaseCheckoutStore.findProfileByUserId selects full_name only", async () => {
+  const selectedColumns: Array<{ table: string; columns: string }> = [];
+  const fakeTableClient: CheckoutSupabaseTableClient = {
+    from: (table: string) => ({
+      select: (columns: string) => {
+        selectedColumns.push({ table, columns });
+        return {
+          eq: () =>
+            Object.assign(Promise.resolve({ data: [], error: null }), {
+              maybeSingle: () => Promise.resolve({ data: { full_name: "Buyer" }, error: null }),
+              eq: () => ({
+                maybeSingle: () => Promise.resolve({ data: null, error: null }),
+              }),
+            }),
+        };
+      },
+      update: () => ({
+        eq: () => Promise.resolve({ error: null }),
+      }),
+    }),
+  };
+
+  const store = createSupabaseCheckoutStore(fakeTableClient, () => {});
+  const profile = await store.findProfileByUserId("user-1");
+
+  assertEquals(profile, { full_name: "Buyer" });
+  assertEquals(selectedColumns, [{ table: "profiles", columns: "full_name" }]);
+  assertEquals(selectedColumns[0].columns.includes("email"), false);
 });
