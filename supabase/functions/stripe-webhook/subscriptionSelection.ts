@@ -238,7 +238,12 @@ export async function collectStripePages<T extends { id: string }>(
   fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
   maxItems = MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
 ): Promise<T[]> {
+  if (!Number.isInteger(maxItems) || maxItems < 1) {
+    throw new RangeError("maxItems must be a positive integer");
+  }
+
   const items: T[] = [];
+  const seenCursors = new Set<string>();
   let startingAfter: string | undefined;
 
   while (true) {
@@ -259,9 +264,10 @@ export async function collectStripePages<T extends { id: string }>(
       );
     }
     const nextCursor = page.data[page.data.length - 1].id;
-    if (!nextCursor || nextCursor === startingAfter) {
+    if (!nextCursor || seenCursors.has(nextCursor)) {
       throw new Error("Stripe list pagination returned an empty or repeated cursor while has_more remained true");
     }
+    seenCursors.add(nextCursor);
     startingAfter = nextCursor;
   }
 

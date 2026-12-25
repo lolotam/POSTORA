@@ -1,12 +1,12 @@
 const EMAIL_PATTERN = /(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@(?:[A-Z0-9-]+\.)+[A-Z]{2,}/gi;
-const STRIPE_CUSTOMER_PATTERN = /\bcus_[A-Za-z0-9]+\b/g;
-const STRIPE_SESSION_PATTERN = /\bcs_(?:test_|live_)?[A-Za-z0-9]+\b/g;
+const STRIPE_CUSTOMER_PATTERN = /(?<![A-Za-z0-9])cus_[A-Za-z0-9_]+/g;
+const STRIPE_SESSION_PATTERN = /(?<![A-Za-z0-9])cs_(?:test_|live_)?[A-Za-z0-9_]+/g;
 const STRIPE_CHECKOUT_URL_PATTERN = /\bhttps?:\/\/checkout\.stripe\.com\/[^\s"'`]+/gi;
 const STRIPE_PORTAL_URL_PATTERN = /\bhttps?:\/\/billing\.stripe\.com\/[^\s"'`]+/gi;
-const STRIPE_SECRET_KEY_PATTERN = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]+\b/g;
-const STRIPE_WEBHOOK_SECRET_PATTERN = /\bwhsec_[A-Za-z0-9]+\b/g;
+const STRIPE_SECRET_KEY_PATTERN = /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]+/g;
+const STRIPE_WEBHOOK_SECRET_PATTERN = /(?<![A-Za-z0-9])whsec_[A-Za-z0-9_]+/g;
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const JWT_CANDIDATE_PATTERN = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g;
 
 const MAX_DIAGNOSTIC_FIELD_LENGTH = 120;
 
@@ -74,7 +74,7 @@ export function scrubEmailsFromMessage(
   const trimmedKnown = knownEmail?.trim();
   if (trimmedKnown) {
     const escaped = trimmedKnown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    scrubbed = scrubbed.replace(new RegExp(escaped, "gi"), maskEmail(trimmedKnown));
+    scrubbed = scrubbed.replace(new RegExp(escaped, "gi"), () => maskEmail(trimmedKnown));
   }
   return scrubbed.replace(EMAIL_PATTERN, (match) => maskEmail(match));
 }
@@ -96,7 +96,18 @@ export function scrubBillingText(
     .replace(STRIPE_SECRET_KEY_PATTERN, "[REDACTED_KEY]")
     .replace(STRIPE_WEBHOOK_SECRET_PATTERN, "[REDACTED_SECRET]")
     .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]")
-    .replace(JWT_PATTERN, "[REDACTED_TOKEN]");
+    .replace(JWT_CANDIDATE_PATTERN, (match) => {
+      const firstDot = match.indexOf(".");
+      const firstSeg = match.slice(0, firstDot);
+      if (firstSeg.startsWith("eyJ") && firstSeg.length >= 13) {
+        return "[REDACTED_TOKEN]";
+      }
+      const idx = firstSeg.lastIndexOf("_eyJ");
+      if (idx >= 0 && firstSeg.length - (idx + 1) >= 13) {
+        return `${firstSeg.slice(0, idx + 1)}[REDACTED_TOKEN]`;
+      }
+      return match;
+    });
 }
 
 /**

@@ -60,13 +60,23 @@ export function createOperationBudget(options: OperationBudgetOptions): Operatio
   }
 
   const getNowMs = options.getNowMs ?? (() => Date.now());
-  const startMs = options.startMs ?? getNowMs();
+  const readNowMs = (): number => {
+    const now = getNowMs();
+    if (!Number.isFinite(now)) {
+      throw new RangeError("getNowMs must return a finite number");
+    }
+    return now;
+  };
+  const startMs = options.startMs ?? readNowMs();
+  if (!Number.isFinite(startMs)) {
+    throw new RangeError("startMs must be a finite number");
+  }
   let callCount = 0;
 
-  const remainingMs = (): number => Math.max(0, options.budgetMs - (getNowMs() - startMs));
+  const remainingMs = (): number => Math.max(0, options.budgetMs - (readNowMs() - startMs));
 
   const checkBudget = (): void => {
-    if (getNowMs() - startMs >= options.budgetMs) {
+    if (readNowMs() - startMs >= options.budgetMs) {
       throw new RequestBudgetError(options.timeoutMessage, true);
     }
   };
@@ -97,6 +107,9 @@ export function createOperationBudget(options: OperationBudgetOptions): Operatio
       checkBudget();
     }
     const msLeft = remainingMs();
+    if (msLeft <= 0) {
+      throw new RequestBudgetError(options.timeoutMessage, true);
+    }
     let timerId: ReturnType<typeof setTimeout> | undefined;
     try {
       const timeoutPromise = new Promise<never>((_, reject) => {
