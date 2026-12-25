@@ -690,9 +690,18 @@ Deno.test("#801: createSupabaseCheckoutStore uses live public.coupons and subscr
     ],
   );
 
-  // 4) countUserCouponRedemptions falls back to data.length when count is null/undefined
-  redemptionResponse = { data: [{ id: "r1" }, { id: "r2" }], count: null, error: null };
-  assertEquals(await store.countUserCouponRedemptions("coupon-live-1", "user-1"), 2);
+  // 4) Missing exact count fails closed even when data array is present (no data.length fallback)
+  for (const fallbackPayload of [
+    { data: [], count: null, error: null },
+    { data: [{ id: "r1" }], count: null, error: null },
+  ]) {
+    redemptionResponse = fallbackPayload;
+    await assertRejects(
+      () => store.countUserCouponRedemptions("coupon-live-1", "user-1"),
+      Error,
+      "Coupon redemption count unavailable",
+    );
+  }
 
   // 5) DB error preserves error.code
   redemptionResponse = { data: null, count: null, error: { code: "57014", message: "statement timeout" } };
@@ -726,53 +735,86 @@ Deno.test("#801: createSupabaseCheckoutStore uses live public.coupons and subscr
 Deno.test("#801: coupon_redemptions unavailable count and 57014 timeout map to safe HTTP 500 responses", async () => {
   const genericMessage = "Unable to process checkout request. Please try again later.";
 
-  // Unavailable count -> HTTP 500 generic
-  const unavailableRes = await handleStripeCheckoutHttpRequest(
-    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer test-jwt",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ plan_id: "plan-biz", price_type: "monthly", coupon_code: "LIVE20" }),
-    }),
-    {
-      hasStripeConfigured: true,
-      // deno-lint-ignore require-await
-      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
-      createStore: () => ({
-        ...makeMinimalStore(),
-        // deno-lint-ignore require-await
-        findPlanById: async () => ({
-          id: "plan-biz",
-          slug: "business",
-          name: "Business",
-          price_monthly: 49.99,
-          price_yearly: 499.99,
+  // Unavailable count (including null count with data rows) -> HTTP 500 generic
+  for (const countPayload of [
+    { data: [], count: null, error: null },
+    { data: [{ id: "r1" }], count: null, error: null },
+  ]) {
+    const fakeStoreTableClient = {
+      from: (table: string) => ({
+        select: () => ({
+          eq: () =>
+            Object.assign(Promise.resolve(countPayload), {
+              maybeSingle: () =>
+                table === "subscription_plans"
+                  ? Promise.resolve({
+                    data: {
+                      id: "plan-biz",
+                      slug: "business",
+                      name: "Business",
+                      price_monthly: 49.99,
+                      price_yearly: 499.99,
+                    },
+                    error: null,
+                  })
+                  : Promise.resolve({ data: null, error: null }),
+              eq: () =>
+                Object.assign(Promise.resolve(countPayload), {
+                  maybeSingle: () => Promise.resolve({ data: null, error: null }),
+                }),
+            }),
         }),
-        // deno-lint-ignore require-await
-        findActiveCouponByCode: async () => ({
-          id: "coupon-live-1",
-          code: "LIVE20",
-          discount_type: "percentage",
-          discount_amount: 20,
-          max_redemptions: 100,
-          total_redemptions: 0,
-          max_per_user: 1,
-          valid_from: null,
-          expires_at: null,
+        update: () => ({
+          eq: () => Promise.resolve({ error: null }),
         }),
-        // deno-lint-ignore require-await
-        countUserCouponRedemptions: async () => {
-          throw new Error("Coupon redemption count unavailable");
-        },
       }),
-      createStripeClient: () => makeMinimalStripe(),
-      logStep: () => {},
-    },
-  );
-  assertEquals(unavailableRes.status, 500);
-  assertEquals(await unavailableRes.json(), { error: genericMessage });
+    };
+    const storeForNullCount = createSupabaseCheckoutStore(fakeStoreTableClient, () => {});
+    const unavailableRes = await handleStripeCheckoutHttpRequest(
+      new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ plan_id: "plan-biz", price_type: "monthly", coupon_code: "LIVE20" }),
+      }),
+      {
+        hasStripeConfigured: true,
+        // deno-lint-ignore require-await
+        authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+        createStore: () => ({
+          ...makeMinimalStore(),
+          // deno-lint-ignore require-await
+          findPlanById: async () => ({
+            id: "plan-biz",
+            slug: "business",
+            name: "Business",
+            price_monthly: 49.99,
+            price_yearly: 499.99,
+          }),
+          // deno-lint-ignore require-await
+          findActiveCouponByCode: async () => ({
+            id: "coupon-live-1",
+            code: "LIVE20",
+            discount_type: "percentage",
+            discount_amount: 20,
+            max_redemptions: 100,
+            total_redemptions: 0,
+            max_per_user: 1,
+            valid_from: null,
+            expires_at: null,
+          }),
+          countUserCouponRedemptions: (couponId, userId) =>
+            storeForNullCount.countUserCouponRedemptions(couponId, userId),
+        }),
+        createStripeClient: () => makeMinimalStripe(),
+        logStep: () => {},
+      },
+    );
+    assertEquals(unavailableRes.status, 500);
+    assertEquals(await unavailableRes.json(), { error: genericMessage });
+  }
 
   // Postgres 57014 timeout -> HTTP 500 UNABLE_TO_VERIFY_HISTORY_ERROR
   const timeoutRes = await handleStripeCheckoutHttpRequest(

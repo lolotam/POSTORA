@@ -7,6 +7,8 @@ import {
   CheckoutHistoryVerificationError,
   CheckoutUserError,
   handleCheckoutRequest,
+  MAX_STRIPE_COUPON_AMOUNT_OFF_CENTS,
+  MAX_STRIPE_COUPON_NAME_LENGTH,
   resolveValidatedCouponDiscount,
   UNABLE_TO_VERIFY_HISTORY_ERROR,
   type CheckoutCoupon,
@@ -1932,6 +1934,14 @@ function makeLiveCoupon(overrides: Partial<CheckoutCoupon> = {}): CheckoutCoupon
 Deno.test("#801: resolveValidatedCouponDiscount validates percentage, fixed, free_trial, and unknown discount types", () => {
   // Percentage valid cases
   assertEquals(
+    resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "percentage", discount_amount: 0.01 })),
+    { kind: "percentage", percentOff: 0.01 },
+  );
+  assertEquals(
+    resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "percentage", discount_amount: 12.34 })),
+    { kind: "percentage", percentOff: 12.34 },
+  );
+  assertEquals(
     resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "percentage", discount_amount: 25 })),
     { kind: "percentage", percentOff: 25 },
   );
@@ -1944,8 +1954,23 @@ Deno.test("#801: resolveValidatedCouponDiscount validates percentage, fixed, fre
     { kind: "percentage", percentOff: 100 },
   );
 
-  // Percentage invalid cases
-  for (const badAmount of [0, -5, 101, "", Number.NaN]) {
+  // Percentage invalid cases (including >2 decimals and non-decimal numeric strings)
+  for (
+    const badAmount of [
+      0,
+      -5,
+      101,
+      "",
+      Number.NaN,
+      0.005,
+      12.345,
+      99.999,
+      "0x10",
+      "0b10",
+      "1e2",
+      "12.",
+    ]
+  ) {
     let threw = false;
     try {
       resolveValidatedCouponDiscount(
@@ -1957,7 +1982,7 @@ Deno.test("#801: resolveValidatedCouponDiscount validates percentage, fixed, fre
     assertEquals(threw, true, `expected percentage ${String(badAmount)} to throw CheckoutUserError`);
   }
 
-  // Fixed valid cases
+  // Fixed valid cases (including max Stripe amount_off boundary)
   assertEquals(
     resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "fixed", discount_amount: 5 })),
     { kind: "fixed", amountOffUsd: 5, amountOffCents: 500 },
@@ -1966,9 +1991,29 @@ Deno.test("#801: resolveValidatedCouponDiscount validates percentage, fixed, fre
     resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "fixed", discount_amount: "10.50" })),
     { kind: "fixed", amountOffUsd: 10.5, amountOffCents: 1050 },
   );
+  assertEquals(
+    resolveValidatedCouponDiscount(makeLiveCoupon({ discount_type: "fixed", discount_amount: 999_999.99 })),
+    {
+      kind: "fixed",
+      amountOffUsd: 999_999.99,
+      amountOffCents: MAX_STRIPE_COUPON_AMOUNT_OFF_CENTS,
+    },
+  );
 
-  // Fixed invalid cases (including sub-half-cent rounding to 0 cents)
-  for (const badAmount of [0, 0.001, -1, ""]) {
+  // Fixed invalid cases (including sub-half-cent, >2 decimals, non-decimal strings, and > Stripe max)
+  for (
+    const badAmount of [
+      0,
+      0.001,
+      0.005,
+      10.555,
+      -1,
+      "",
+      "0x10",
+      "1e2",
+      1_000_000,
+    ]
+  ) {
     let threw = false;
     try {
       resolveValidatedCouponDiscount(
@@ -2142,23 +2187,26 @@ Deno.test("#801: coupon date bounds validate valid_from, expires_at, and malform
     "This coupon has expired",
   );
 
-  // Malformed valid_from / expires_at fail closed
+  // Malformed or empty-string valid_from / expires_at fail closed with 0 sessions
   for (const field of ["valid_from", "expires_at"] as const) {
-    const malformed = makeFakeDeps({
-      plan: BUSINESS_PLAN,
-      getNowMs: () => Date.parse("2026-06-15T00:00:00.000Z"),
-      activeCoupon: makeLiveCoupon({ [field]: "not-a-date" }),
-    });
-    await assertRejects(
-      () =>
-        handleCheckoutRequest(malformed.deps, {
-          user: { id: "user-1", email: "buyer@example.com" },
-          body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
-          origin: "https://postora.cloud",
-        }),
-      CheckoutUserError,
-      "Invalid or expired coupon code",
-    );
+    for (const badDate of ["not-a-date", ""]) {
+      const malformed = makeFakeDeps({
+        plan: BUSINESS_PLAN,
+        getNowMs: () => Date.parse("2026-06-15T00:00:00.000Z"),
+        activeCoupon: makeLiveCoupon({ [field]: badDate }),
+      });
+      await assertRejects(
+        () =>
+          handleCheckoutRequest(malformed.deps, {
+            user: { id: "user-1", email: "buyer@example.com" },
+            body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
+            origin: "https://postora.cloud",
+          }),
+        CheckoutUserError,
+        "Invalid or expired coupon code",
+      );
+      assertEquals(malformed.createdSessions.length, 0);
+    }
   }
 });
 
@@ -2470,4 +2518,226 @@ Deno.test("#801: first-month Pro monthly offer ignores client coupon without que
   assertEquals(countUserCouponRedemptionsCalls.length, 0);
   assertEquals(createdCoupons.length, 0);
   assertEquals(createdSessions.length, 1);
+});
+
+Deno.test("#802 R2: min_plan_value uses effective checkout price for Pro yearly promo vs regular", async () => {
+  // Pro yearly promo ($99.99) rejects min_plan_value: 150
+  const promoTooHigh = makeFakeDeps({
+    plan: PRO_PLAN,
+    globalActiveSubCount: 10,
+    activeCoupon: makeLiveCoupon({ min_plan_value: 150 }),
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(promoTooHigh.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "yearly", coupon_code: "LIVE20" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "This coupon requires a higher plan value",
+  );
+  assertEquals(promoTooHigh.createdSessions.length, 0);
+
+  // Pro yearly promo ($99.99) accepts min_plan_value: 99.99
+  const promoExact = makeFakeDeps({
+    plan: PRO_PLAN,
+    globalActiveSubCount: 10,
+    activeCoupon: makeLiveCoupon({ min_plan_value: 99.99 }),
+  });
+  const promoExactRes = await handleCheckoutRequest(promoExact.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "yearly", coupon_code: "LIVE20" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(promoExactRes.discount_applied, true);
+  assertEquals(
+    promoExact.createdSessions[0].line_items,
+    [{ price: PRO_YEARLY_PROMO_PRICE_ID, quantity: 1 }],
+  );
+
+  // Regular Pro yearly ($199.99, >= 100 active subs) accepts min_plan_value: 150
+  const regularAllowed = makeFakeDeps({
+    plan: PRO_PLAN,
+    globalActiveSubCount: 100,
+    activeCoupon: makeLiveCoupon({ min_plan_value: 150 }),
+  });
+  const regularRes = await handleCheckoutRequest(regularAllowed.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "yearly", coupon_code: "LIVE20" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(regularRes.discount_applied, true);
+  assertEquals(
+    regularAllowed.createdSessions[0].line_items,
+    [{ price: REGULAR_PRICE_IDS.pro.yearly, quantity: 1 }],
+  );
+});
+
+Deno.test("#802 R2: fixed coupons cap Stripe amount_off and CheckoutResult.discount_amount to effective plan price", async () => {
+  // (a) $80 fixed coupon on Business monthly ($49.99) caps to 4999 cents / $49.99
+  const bizOver = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({
+      id: "coupon-biz-over",
+      code: "BIZ80",
+      discount_type: "fixed",
+      discount_amount: 80,
+    }),
+  });
+  const bizOverRes = await handleCheckoutRequest(bizOver.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "BIZ80" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(bizOver.createdCoupons[0].amount_off, 4999);
+  assertEquals(bizOver.createdCoupons[0].currency, "usd");
+  assertEquals(bizOverRes.discount_amount, 49.99);
+
+  // (b) $49.99 fixed coupon on Business monthly ($49.99) matches exact 4999 cents / $49.99
+  const bizExact = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({
+      id: "coupon-biz-exact",
+      code: "BIZEXACT",
+      discount_type: "fixed",
+      discount_amount: 49.99,
+    }),
+  });
+  const bizExactRes = await handleCheckoutRequest(bizExact.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "BIZEXACT" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(bizExact.createdCoupons[0].amount_off, 4999);
+  assertEquals(bizExactRes.discount_amount, 49.99);
+
+  // (c) $120 fixed coupon on Pro yearly promo ($99.99) caps to 9999 cents / $99.99
+  const promoOver = makeFakeDeps({
+    plan: PRO_PLAN,
+    globalActiveSubCount: 10,
+    activeCoupon: makeLiveCoupon({
+      id: "coupon-promo-over",
+      code: "PRO120",
+      discount_type: "fixed",
+      discount_amount: 120,
+    }),
+  });
+  const promoOverRes = await handleCheckoutRequest(promoOver.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "yearly", coupon_code: "PRO120" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(promoOver.createdCoupons[0].amount_off, 9999);
+  assertEquals(promoOverRes.discount_amount, 99.99);
+});
+
+Deno.test("#802 R2: pre-DB discount validation, malformed vs exhausted limits copy, and Stripe coupon name truncation", async () => {
+  // free_trial with max_per_user: 1 rejects before querying coupon_redemptions
+  const freeTrial = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({
+      id: "coupon-trial-pre-db",
+      code: "TRIAL1",
+      discount_type: "free_trial",
+      discount_amount: 0,
+      trial_days: 7,
+      max_per_user: 1,
+    }),
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(freeTrial.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "TRIAL1" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "This coupon type is not supported for online checkout",
+  );
+  assertEquals(freeTrial.countUserCouponRedemptionsCalls.length, 0);
+
+  // Malformed max_redemptions (-1, 1.5, "0x2") reject as invalid coupon, while 0 uses limit copy
+  for (const badMax of [-1, 1.5, "0x2"]) {
+    const malformed = makeFakeDeps({
+      plan: BUSINESS_PLAN,
+      activeCoupon: makeLiveCoupon({ max_redemptions: badMax as number, total_redemptions: 0 }),
+    });
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(malformed.deps, {
+          user: { id: "user-1", email: "buyer@example.com" },
+          body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
+          origin: "https://postora.cloud",
+        }),
+      CheckoutUserError,
+      "Invalid or expired coupon code",
+    );
+  }
+  const zeroMaxRedemptions = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({ max_redemptions: 0, total_redemptions: 0 }),
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(zeroMaxRedemptions.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "This coupon has reached its usage limit",
+  );
+
+  // Malformed max_per_user (-1, 1.5) reject as invalid coupon, while 0 uses limit copy
+  for (const badPerUser of [-1, 1.5]) {
+    const malformed = makeFakeDeps({
+      plan: BUSINESS_PLAN,
+      activeCoupon: makeLiveCoupon({ max_per_user: badPerUser }),
+    });
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(malformed.deps, {
+          user: { id: "user-1", email: "buyer@example.com" },
+          body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
+          origin: "https://postora.cloud",
+        }),
+      CheckoutUserError,
+      "Invalid or expired coupon code",
+    );
+  }
+  const zeroMaxPerUser = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({ max_per_user: 0 }),
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(zeroMaxPerUser.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "LIVE20" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "You have already reached the usage limit for this coupon",
+  );
+
+  // Coupon code > 33 chars truncates Stripe coupon name to <= 40 chars
+  const longCode = "VERY_LONG_PROMOTIONAL_COUPON_CODE_2026_WINTER";
+  const longName = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: makeLiveCoupon({
+      id: "coupon-long-code",
+      code: longCode,
+      discount_type: "percentage",
+      discount_amount: 15,
+    }),
+  });
+  await handleCheckoutRequest(longName.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: longCode },
+    origin: "https://postora.cloud",
+  });
+  const createdName = longName.createdCoupons[0].name as string;
+  assertEquals(createdName.length <= MAX_STRIPE_COUPON_NAME_LENGTH, true);
+  assertEquals(createdName.length, MAX_STRIPE_COUPON_NAME_LENGTH);
 });
