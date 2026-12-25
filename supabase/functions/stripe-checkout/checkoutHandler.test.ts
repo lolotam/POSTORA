@@ -4,10 +4,14 @@ import {
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   CHECKOUT_STRIPE_BUDGET_MS,
+  CheckoutHistoryVerificationError,
+  CheckoutUserError,
   handleCheckoutRequest,
+  UNABLE_TO_VERIFY_HISTORY_ERROR,
   type CheckoutCoupon,
   type CheckoutDeps,
   type CheckoutPlan,
+  type CheckoutProfile,
   type CheckoutSessionCreateParams,
   type CheckoutStore,
   type CheckoutUserSubscription,
@@ -26,6 +30,7 @@ const BUSINESS_PLAN: CheckoutPlan = { id: "plan-biz", slug: "business", name: "B
 
 interface FakeHarnessOptions {
   plan?: CheckoutPlan | null;
+  profile?: CheckoutProfile | null;
   userSubscriptions?: CheckoutUserSubscription[];
   activeCoupon?: CheckoutCoupon | null;
   stripeCustomers?: Array<{
@@ -33,6 +38,14 @@ interface FakeHarnessOptions {
     deleted?: boolean;
     metadata?: Record<string, string | null | undefined> | null;
   }>;
+  stripeCustomersByEmail?: Record<
+    string,
+    Array<{
+      id: string;
+      deleted?: boolean;
+      metadata?: Record<string, string | null | undefined> | null;
+    }>
+  >;
   stripeCustomerPages?: Array<{
     data: Array<{
       id: string;
@@ -59,6 +72,8 @@ interface FakeHarnessOptions {
   priorStripeSubListErrorsByCustomer?: Record<string, unknown>;
   priorStripeSubListErrorsByCustomerAndCursor?: Record<string, unknown>;
   onSubscriptionsList?: (customer?: string, startingAfter?: string) => Promise<void> | void;
+  onIncrementCouponUses?: (id: string, nextUses: number) => Promise<void>;
+  logStep?: (step: string, details?: unknown) => void;
   stripeSubscriptionsById?: Record<string, StripeSubscriptionLike>;
   stripeSubscriptionRetrieveErrorsById?: Record<string, unknown>;
   globalActiveSubCount?: number;
@@ -75,10 +90,12 @@ interface FakeHarnessOptions {
 
 function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   const createdSessions: CheckoutSessionCreateParams[] = [];
+  const createdCustomers: Array<{ email?: string; name?: string; metadata?: Record<string, string> }> = [];
   const createdCoupons: Array<Record<string, unknown>> = [];
   const retrieveCalls: Array<{ id: string; params?: { expand?: string[] } }> = [];
   const retrievedSubIds: string[] = [];
   const incrementedCoupons: Array<{ id: string; nextUses: number }> = [];
+  const customerListEmails: string[] = [];
   const customerListCursors: Array<string | undefined> = [];
   const subListCursorsByCustomer = new Map<string, Array<string | undefined>>();
   const subPageCallCountByCustomer = new Map<string, number>();
@@ -108,8 +125,19 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   const stripe: StripeCheckoutClient = {
     customers: {
       // deno-lint-ignore require-await
-      list: async ({ starting_after }) => {
+      list: async ({ email, starting_after }) => {
+        customerListEmails.push(email);
         customerListCursors.push(starting_after);
+        if (opts.stripeCustomersByEmail) {
+          const normalized = email.toLowerCase();
+          const matchedKey = Object.keys(opts.stripeCustomersByEmail).find(
+            (key) => key.toLowerCase() === normalized,
+          );
+          return {
+            data: matchedKey ? opts.stripeCustomersByEmail[matchedKey] : [],
+            has_more: false,
+          };
+        }
         if (opts.stripeCustomerPages) {
           if (!starting_after) {
             return opts.stripeCustomerPages[0] ?? { data: [], has_more: false };
@@ -147,8 +175,9 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
         }
         : {}),
       // deno-lint-ignore require-await
-      create: async () => {
+      create: async (params) => {
         createdCustomerCount += 1;
+        createdCustomers.push(params);
         return { id: `cus_new_${createdCustomerCount}` };
       },
     },
@@ -259,7 +288,10 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     // deno-lint-ignore require-await
     findPlanById: async () => (opts.plan === undefined ? PRO_PLAN : opts.plan),
     // deno-lint-ignore require-await
-    findProfileByUserId: async () => ({ email: "user@example.com", full_name: "Test User" }),
+    findProfileByUserId: async () =>
+      opts.profile === undefined
+        ? { email: "user@example.com", full_name: "Test User" }
+        : opts.profile,
     // deno-lint-ignore require-await
     findUserSubscriptions: async () => opts.userSubscriptions ?? [],
     // deno-lint-ignore require-await
@@ -267,13 +299,16 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     // deno-lint-ignore require-await
     incrementCouponUses: async (id, nextUses) => {
       incrementedCoupons.push({ id, nextUses });
+      if (opts.onIncrementCouponUses) {
+        await opts.onIncrementCouponUses(id, nextUses);
+      }
     },
   };
 
   const deps: CheckoutDeps = {
     stripe,
     store,
-    logStep: () => {},
+    logStep: opts.logStep ?? (() => {}),
     getNowMs: opts.getNowMs,
     requestBudgetMs: opts.requestBudgetMs,
     maxStripeCalls: opts.maxStripeCalls,
@@ -281,10 +316,12 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   return {
     deps,
     createdSessions,
+    createdCustomers,
     createdCoupons,
     retrieveCalls,
     retrievedSubIds,
     incrementedCoupons,
+    customerListEmails,
     customerListCursors,
     subListCursorsByCustomer,
   };
@@ -1403,4 +1440,248 @@ Deno.test("geyI regression: enforces checkout-wide time deadline and Stripe call
     "Unable to verify existing subscription history",
   );
   assertEquals(sessionBudgetExhausted.createdSessions.length, 0);
+});
+
+Deno.test("PR #799 Round 2: queries only authoritative claims email when profiles.email differs", async () => {
+  const { deps, createdSessions, createdCustomers, customerListEmails } = makeFakeDeps({
+    profile: { email: "old@example.com", full_name: "Updated User" },
+    stripeCustomersByEmail: {
+      "old@example.com": [{ id: "cus_old_profile", metadata: { user_id: "user-1" } }],
+      "new@example.com": [],
+    },
+    priorStripeSubsByCustomer: {
+      cus_old_profile: [{ id: "sub_old_canceled", status: "canceled" }],
+    },
+    globalActiveSubCount: 5,
+  });
+
+  const result = await handleCheckoutRequest(deps, {
+    user: { id: "user-1", email: "new@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(customerListEmails, ["new@example.com"]);
+  assertEquals(customerListEmails.includes("old@example.com"), false);
+  assertEquals(createdCustomers.length, 1);
+  assertEquals(createdCustomers[0].email, "new@example.com");
+  assertEquals(result.first_month_offer_applied, true);
+  assertEquals(createdSessions.length, 1);
+});
+
+Deno.test("PR #799 Round 2: blocks active subscription matched case-insensitively with a single customers.list call", async () => {
+  const { deps, createdSessions, customerListEmails } = makeFakeDeps({
+    profile: { email: "buyer@example.com", full_name: "Case Buyer" },
+    stripeCustomersByEmail: {
+      "buyer@example.com": [{ id: "cus_lower", metadata: { user_id: "user-1" } }],
+    },
+    priorStripeSubsByCustomer: {
+      cus_lower: [{ id: "sub_active_lower", status: "active" }],
+    },
+    globalActiveSubCount: 5,
+  });
+
+  const err = await assertRejects(
+    () =>
+      handleCheckoutRequest(deps, {
+        user: { id: "user-1", email: "Buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "already have an active subscription",
+  );
+
+  assertEquals(err.status, 400);
+  assertEquals(customerListEmails, ["Buyer@example.com"]);
+  assertEquals(createdSessions.length, 0);
+});
+
+Deno.test("PR #799 Round 2: increments coupon usage outside budget and survives DB errors after session creation", async () => {
+  // (a) Budget expires right after sessions.create; incrementCouponUses still runs outside budget.run
+  let clockMs = 1_000;
+  const expiredBudget = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: {
+      id: "coupon-post-budget",
+      code: "POSTBUDGET",
+      discount_amount: 5,
+      discount_percent: 0,
+      valid_from: null,
+      valid_until: null,
+      max_uses: 100,
+      current_uses: 2,
+    },
+    getNowMs: () => clockMs,
+    logStep: (step) => {
+      if (step === "Checkout session created") {
+        clockMs += CHECKOUT_STRIPE_BUDGET_MS + 5;
+      }
+    },
+  });
+
+  const expiredRes = await handleCheckoutRequest(expiredBudget.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "POSTBUDGET" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(expiredRes, {
+    url: "https://checkout.stripe.com/c/pay/cs_test_1",
+    session_id: "cs_test_1",
+    discount_applied: true,
+    discount_percent: 0,
+    discount_amount: 5,
+    first_month_offer_applied: false,
+  });
+  assertEquals(expiredBudget.incrementedCoupons, [{ id: "coupon-post-budget", nextUses: 3 }]);
+
+  // (b) incrementCouponUses throws DB error -> session result still returned and scrubbed log emitted
+  const logEntries: Array<{ step: string; details: unknown }> = [];
+  const failingIncrement = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: {
+      id: "coupon-db-fail",
+      code: "DBFAIL",
+      discount_amount: 0,
+      discount_percent: 15,
+      valid_from: null,
+      valid_until: null,
+      max_uses: 100,
+      current_uses: 4,
+    },
+    onIncrementCouponUses: async () => {
+      const dbErr = new Error(
+        "connection failure for buyer@example.com secret=sk_live_1234567890",
+      ) as Error & { code?: string };
+      dbErr.code = "08006";
+      throw dbErr;
+    },
+    logStep: (step, details) => {
+      logEntries.push({ step, details });
+    },
+  });
+
+  const failRes = await handleCheckoutRequest(failingIncrement.deps, {
+    user: { id: "user-1", email: "buyer@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "DBFAIL" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(failRes, {
+    url: "https://checkout.stripe.com/c/pay/cs_test_1",
+    session_id: "cs_test_1",
+    discount_applied: true,
+    discount_percent: 15,
+    discount_amount: 0,
+    first_month_offer_applied: false,
+  });
+  const warnEntry = logEntries.find(
+    (entry) => entry.step === "Failed to increment coupon usage after session creation",
+  );
+  assertEquals(Boolean(warnEntry), true);
+  const serializedWarn = JSON.stringify(warnEntry?.details);
+  assertEquals(serializedWarn.includes("buyer@example.com"), false);
+  assertEquals(serializedWarn.includes("sk_live_"), false);
+  assertEquals(warnEntry?.details, {
+    code: "08006",
+    name: "Error",
+    timedOut: false,
+  });
+});
+
+Deno.test("PR #799 Round 2: classifies user rejections as CheckoutUserError and pagination failures as CheckoutHistoryVerificationError", async () => {
+  // Missing user ID -> CheckoutUserError(401)
+  const missingUser = makeFakeDeps();
+  const missingUserErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(missingUser.deps, {
+        user: { id: "   ", email: "buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "Unauthorized: missing user ID",
+  );
+  assertEquals(missingUserErr.status, 401);
+
+  // Invalid price_type -> CheckoutUserError(400)
+  const badPriceType = makeFakeDeps();
+  const badPriceTypeErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(badPriceType.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "weekly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "Invalid price_type: weekly",
+  );
+  assertEquals(badPriceTypeErr.status, 400);
+
+  // Missing plan -> CheckoutUserError(400)
+  const missingPlan = makeFakeDeps({ plan: null });
+  const missingPlanErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(missingPlan.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: "plan-missing", price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "Plan not found",
+  );
+  assertEquals(missingPlanErr.status, 400);
+
+  // Invalid/expired coupon -> CheckoutUserError(400)
+  const badCoupon = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    activeCoupon: null,
+  });
+  const badCouponErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(badCoupon.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "NOPE" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "Invalid or expired coupon code",
+  );
+  assertEquals(badCouponErr.status, 400);
+
+  // Already subscribed -> CheckoutUserError(400)
+  const alreadySubbed = makeFakeDeps({
+    stripeCustomers: [{ id: "cus_active", metadata: { user_id: "user-1" } }],
+    priorStripeSubsByCustomer: {
+      cus_active: [{ id: "sub_active_1", status: "active" }],
+    },
+  });
+  const alreadySubbedErr = await assertRejects(
+    () =>
+      handleCheckoutRequest(alreadySubbed.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutUserError,
+    "already have an active subscription",
+  );
+  assertEquals(alreadySubbedErr.status, 400);
+
+  // Pagination cap/integrity failure -> CheckoutHistoryVerificationError
+  const incompleteHistory = makeFakeDeps({
+    stripeCustomers: [{ id: "cus_incomplete" }],
+    stripeCustomersHasMore: true,
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(incompleteHistory.deps, {
+        user: { id: "user-1", email: "buyer@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    CheckoutHistoryVerificationError,
+    UNABLE_TO_VERIFY_HISTORY_ERROR,
+  );
 });

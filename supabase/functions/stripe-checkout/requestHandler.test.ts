@@ -4,7 +4,14 @@ import {
   handleStripeCheckoutHttpRequest,
   type CheckoutSupabaseTableClient,
 } from "./requestHandler.ts";
-import type { CheckoutStore, StripeCheckoutClient } from "./checkoutHandler.ts";
+import { RequestBudgetError } from "../_shared/requestBudget.ts";
+import {
+  CheckoutHistoryVerificationError,
+  CheckoutUserError,
+  UNABLE_TO_VERIFY_HISTORY_ERROR,
+  type CheckoutStore,
+  type StripeCheckoutClient,
+} from "./checkoutHandler.ts";
 
 function makeMinimalStore(): CheckoutStore {
   return {
@@ -82,9 +89,9 @@ Deno.test("gex5 regression: scrubs email PII and logs only safe error diagnostic
       createStore: () => makeMinimalStore(),
       createStripeClient: () =>
         makeMinimalStripe(() => {
-          const err = new Error(
+          const err = new CheckoutUserError(
             `Stripe lookup failed for ${callerEmail} and ${leakedEmail}`,
-          ) as Error & { code?: string };
+          ) as CheckoutUserError & { code?: string };
           err.code = "api_connection_error";
           throw err;
         }),
@@ -108,7 +115,7 @@ Deno.test("gex5 regression: scrubs email PII and logs only safe error diagnostic
   const errorEntry = logEntries.find((entry) => entry.step === "ERROR");
   assertEquals(errorEntry?.details, {
     code: "api_connection_error",
-    name: "Error",
+    name: "CheckoutUserError",
     timedOut: false,
   });
 
@@ -190,7 +197,7 @@ Deno.test("gex8 regression: request deadline bounds authenticateUser and real st
   );
   assertEquals(authTimeoutRes.status, 500);
   assertEquals(await authTimeoutRes.json(), {
-    error: "Stripe checkout timed out. Please try again.",
+    error: UNABLE_TO_VERIFY_HISTORY_ERROR,
   });
 
   // 2) Real Request with hanging ReadableStream cancels pending body and times out within requestBudgetMs
@@ -226,7 +233,7 @@ Deno.test("gex8 regression: request deadline bounds authenticateUser and real st
   assertEquals(bodyTimeoutRes.status, 500);
   assertEquals(bodyCanceled, true);
   assertEquals(await bodyTimeoutRes.json(), {
-    error: "Stripe checkout timed out. Please try again.",
+    error: UNABLE_TO_VERIFY_HISTORY_ERROR,
   });
 
   // 3) Shared requestStartMs propagates into runCheckout
@@ -424,7 +431,7 @@ Deno.test("preserves Postgres 57014 error.code from checkout store and returns H
 
   assertEquals(res.status, 500);
   const body = await res.json();
-  assertEquals(body, { error: "Failed to load user subscriptions" });
+  assertEquals(body, { error: UNABLE_TO_VERIFY_HISTORY_ERROR });
   assertEquals(JSON.stringify(body).includes("SELECT"), false);
   assertEquals(JSON.stringify(logEntries).includes("SELECT"), false);
 
@@ -434,4 +441,93 @@ Deno.test("preserves Postgres 57014 error.code from checkout store and returns H
     name: "Error",
     timedOut: true,
   });
+});
+
+Deno.test("PR #799 Round 2: sanitized HTTP error boundary hides internal errors and preserves typed responses", async () => {
+  const genericMessage = "Unable to process checkout request. Please try again later.";
+
+  const runWithError = async (thrown: unknown, userEmail = "user@example.com") => {
+    const logEntries: Array<{ step: string; details: unknown }> = [];
+    const res = await handleStripeCheckoutHttpRequest(
+      new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+      }),
+      {
+        hasStripeConfigured: true,
+        // deno-lint-ignore require-await
+        authenticateUser: async () => ({ id: "user-1", email: userEmail }),
+        createStore: () => makeMinimalStore(),
+        createStripeClient: () => makeMinimalStripe(),
+        // deno-lint-ignore require-await
+        runCheckout: async () => {
+          throw thrown;
+        },
+        logStep: (step, details) => {
+          logEntries.push({ step, details });
+        },
+      },
+    );
+    const body = await res.json();
+    return { status: res.status, body, logEntries };
+  };
+
+  // 1) Network/internal host leak -> HTTP 500 generic message
+  const connRefused = await runWithError(
+    new Error("connect ECONNREFUSED 10.0.1.42:443 (internal-stripe-proxy.local)"),
+  );
+  assertEquals(connRefused.status, 500);
+  assertEquals(connRefused.body, { error: genericMessage });
+  assertEquals(JSON.stringify(connRefused.body).includes("10.0.1.42"), false);
+  assertEquals(JSON.stringify(connRefused.body).includes("443"), false);
+  assertEquals(JSON.stringify(connRefused.body).includes("internal-stripe-proxy.local"), false);
+
+  // 2) Internal ensureFirstMonthCoupon mismatch mentioning product ID -> HTTP 500 generic message
+  const couponMismatch = await runWithError(
+    new Error("First-month coupon applies_to mismatch: expected [prod_pro], got [prod_secret_internal_99]"),
+  );
+  assertEquals(couponMismatch.status, 500);
+  assertEquals(couponMismatch.body, { error: genericMessage });
+  assertEquals(JSON.stringify(couponMismatch.body).includes("prod_secret_internal_99"), false);
+
+  // 3) Non-timeout DB error (08006) -> HTTP 500 generic message
+  const dbConnErr = Object.assign(
+    new Error("connection failure internal-db.local"),
+    { code: "08006" },
+  );
+  const dbRes = await runWithError(dbConnErr);
+  assertEquals(dbRes.status, 500);
+  assertEquals(dbRes.body, { error: genericMessage });
+  assertEquals(JSON.stringify(dbRes.body).includes("internal-db.local"), false);
+
+  // 4) RequestBudgetError (timedOut: false, e.g. call-cap exhausted) -> HTTP 500 UNABLE_TO_VERIFY_HISTORY_ERROR
+  const budgetRes = await runWithError(
+    new RequestBudgetError("Call cap exhausted", false),
+  );
+  assertEquals(budgetRes.status, 500);
+  assertEquals(budgetRes.body, { error: UNABLE_TO_VERIFY_HISTORY_ERROR });
+  assertEquals(budgetRes.logEntries.find((entry) => entry.step === "ERROR")?.details, {
+    name: "RequestBudgetError",
+    timedOut: false,
+  });
+
+  // 5) CheckoutHistoryVerificationError -> HTTP 500 UNABLE_TO_VERIFY_HISTORY_ERROR
+  const historyRes = await runWithError(
+    new CheckoutHistoryVerificationError(UNABLE_TO_VERIFY_HISTORY_ERROR),
+  );
+  assertEquals(historyRes.status, 500);
+  assertEquals(historyRes.body, { error: UNABLE_TO_VERIFY_HISTORY_ERROR });
+
+  // 6) CheckoutUserError -> preserves HTTP 400 and scrubs email PII
+  const userRes = await runWithError(
+    new CheckoutUserError("Invalid or expired coupon code for user@example.com"),
+    "user@example.com",
+  );
+  assertEquals(userRes.status, 400);
+  assertEquals(String(userRes.body.error).includes("user@example.com"), false);
+  assertEquals(String(userRes.body.error).includes("Invalid or expired coupon code"), true);
 });

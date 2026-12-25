@@ -1620,7 +1620,7 @@ Deno.test("gexz & gex1 regression: requires trusted ownership link for email mat
   assertEquals(foreignSubCusRes.subscribed, false);
 });
 
-Deno.test("PR #797 Round 2: temporary Part 2/Part 3 parity bridge fails closed on foreign customer and 101 customers", async () => {
+Deno.test("PR #797 Round 2: unified Part 3 parity fails closed on foreign customer and 101 customers", async () => {
   resetOfferEligibilityCache();
   const queriedCustomers: string[] = [];
 
@@ -1878,17 +1878,24 @@ Deno.test("PR #797 Round 3 / #589 Part 3: paginates short page1 has_more, fails 
 Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches handleCheckoutRequest across all eligibility and isolation cases", async () => {
   const parityCases: Array<{
     name: string;
+    userEmail?: string;
+    profileEmail?: string;
     dbRows: UserSubscriptionHistoryRow[];
-    customerPages: Array<{
+    customerPages?: Array<{
       data: Array<{ id: string; deleted?: boolean; metadata?: Record<string, string> | null }>;
       has_more: boolean;
     }>;
+    customersByEmail?: Record<
+      string,
+      Array<{ id: string; deleted?: boolean; metadata?: Record<string, string> | null }>
+    >;
     subscriptionsByCustomer: Record<string, CheckSubscriptionStripeSub[]>;
     subscriptionsById?: Record<string, CheckSubscriptionStripeSub>;
     expectedEligible: boolean;
     expectedCheckoutThrows?: string;
     forbiddenListedCustomers?: string[];
     forbiddenRetrievedSubs?: string[];
+    expectedCustomerListEmails?: string[];
   }> = [
     {
       name: "truly new user",
@@ -2016,23 +2023,87 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
       subscriptionsByCustomer: {},
       expectedEligible: true,
     },
+    {
+      name: "profiles.email !== claims.email (old profile prior sub ignored, only verified new email queried)",
+      userEmail: "new@example.com",
+      profileEmail: "old@example.com",
+      dbRows: [],
+      customersByEmail: {
+        "old@example.com": [{ id: "cus_old_profile", metadata: { user_id: "a" } }],
+        "new@example.com": [],
+      },
+      subscriptionsByCustomer: {
+        cus_old_profile: [
+          makeSubscription({
+            id: "sub_old_profile",
+            status: "canceled",
+            customer: "cus_old_profile",
+            metadata: { user_id: "a" },
+          }),
+        ],
+      },
+      expectedEligible: true,
+      forbiddenListedCustomers: ["cus_old_profile"],
+      expectedCustomerListEmails: ["new@example.com"],
+    },
+    {
+      name: "case difference (Buyer@example.com matches buyer@example.com active subscription)",
+      userEmail: "Buyer@example.com",
+      profileEmail: "buyer@example.com",
+      dbRows: [],
+      customersByEmail: {
+        "buyer@example.com": [{ id: "cus_lower_case", metadata: { user_id: "a" } }],
+      },
+      subscriptionsByCustomer: {
+        cus_lower_case: [
+          makeSubscription({
+            id: "sub_lower_active",
+            status: "active",
+            customer: "cus_lower_case",
+            metadata: { user_id: "a" },
+          }),
+        ],
+      },
+      expectedEligible: false,
+      expectedCheckoutThrows: "already have an active subscription",
+      expectedCustomerListEmails: ["Buyer@example.com"],
+    },
   ];
 
   for (const testCase of parityCases) {
     resetOfferEligibilityCache();
+    const effectiveUserEmail = testCase.userEmail ?? "parity@example.com";
+    const effectiveProfileEmail = testCase.profileEmail ?? effectiveUserEmail;
+    const checkCustomerListEmails: string[] = [];
+    const checkoutCustomerListEmails: string[] = [];
     const checkListedCustomers: string[] = [];
     const checkRetrievedSubs: string[] = [];
     const checkoutListedCustomers: string[] = [];
     const checkoutRetrievedSubs: string[] = [];
 
     const checkStripe = makeFakeStripe({
-      customerPages: testCase.customerPages,
+      customerPages: testCase.customerPages ?? [{ data: [], has_more: false }],
       subscriptionsByCustomer: testCase.subscriptionsByCustomer,
       globalActiveCount: 2,
       onSubscriptionsList: (customer) => {
         if (customer) checkListedCustomers.push(customer);
       },
     });
+    const baseCheckCustomerList = checkStripe.customers.list;
+    checkStripe.customers.list = async (params) => {
+      checkCustomerListEmails.push(params.email);
+      if (testCase.customersByEmail) {
+        const normalized = params.email.toLowerCase();
+        const matchedKey = Object.keys(testCase.customersByEmail).find(
+          (key) => key.toLowerCase() === normalized,
+        );
+        return {
+          data: matchedKey ? testCase.customersByEmail[matchedKey] : [],
+          has_more: false,
+        };
+      }
+      return await baseCheckCustomerList(params);
+    };
     if (testCase.subscriptionsById) {
       checkStripe.subscriptions.retrieve = async (id: string) => {
         checkRetrievedSubs.push(id);
@@ -2048,7 +2119,7 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
       supabaseClient: makeHistoryClient(testCase.dbRows),
       stripe: checkStripe,
       userId: "a",
-      userEmail: "parity@example.com",
+      userEmail: effectiveUserEmail,
       includeOfferEligibility: true,
       nowMs: 1_000,
     });
@@ -2056,15 +2127,27 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
     const checkoutStripe: StripeCheckoutClient = {
       customers: {
         // deno-lint-ignore require-await
-        list: async ({ starting_after }) => {
-          if (!starting_after) {
-            return testCase.customerPages[0] ?? { data: [], has_more: false };
+        list: async ({ email, starting_after }) => {
+          checkoutCustomerListEmails.push(email);
+          if (testCase.customersByEmail) {
+            const normalized = email.toLowerCase();
+            const matchedKey = Object.keys(testCase.customersByEmail).find(
+              (key) => key.toLowerCase() === normalized,
+            );
+            return {
+              data: matchedKey ? testCase.customersByEmail[matchedKey] : [],
+              has_more: false,
+            };
           }
-          const prevIdx = testCase.customerPages.findIndex((page) =>
+          const pages = testCase.customerPages ?? [{ data: [], has_more: false }];
+          if (!starting_after) {
+            return pages[0] ?? { data: [], has_more: false };
+          }
+          const prevIdx = pages.findIndex((page) =>
             page.data.some((customer) => customer.id === starting_after)
           );
-          if (prevIdx >= 0 && prevIdx + 1 < testCase.customerPages.length) {
-            return testCase.customerPages[prevIdx + 1];
+          if (prevIdx >= 0 && prevIdx + 1 < pages.length) {
+            return pages[prevIdx + 1];
           }
           return { data: [], has_more: false };
         },
@@ -2132,7 +2215,7 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
         // deno-lint-ignore require-await
         findPlanById: async () => ({ id: "plan_pro", slug: "pro", name: "Pro" }),
         // deno-lint-ignore require-await
-        findProfileByUserId: async () => ({ email: "parity@example.com", full_name: "Parity User" }),
+        findProfileByUserId: async () => ({ email: effectiveProfileEmail, full_name: "Parity User" }),
         // deno-lint-ignore require-await
         findUserSubscriptions: async () => testCase.dbRows,
         // deno-lint-ignore require-await
@@ -2144,7 +2227,7 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
     };
 
     const checkoutParams = {
-      user: { id: "a", email: "parity@example.com" },
+      user: { id: "a", email: effectiveUserEmail },
       body: { plan_id: "plan_pro", price_type: "monthly" },
       origin: "https://postora.cloud",
     };
@@ -2199,6 +2282,18 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
         checkoutRetrievedSubs.includes(forbiddenSub),
         false,
         `${testCase.name}: checkout must not retrieve ${forbiddenSub}`,
+      );
+    }
+    if (testCase.expectedCustomerListEmails) {
+      assertEquals(
+        checkCustomerListEmails,
+        testCase.expectedCustomerListEmails,
+        `${testCase.name}: check-subscription customers.list emails`,
+      );
+      assertEquals(
+        checkoutCustomerListEmails,
+        testCase.expectedCustomerListEmails,
+        `${testCase.name}: checkout customers.list emails`,
       );
     }
   }
