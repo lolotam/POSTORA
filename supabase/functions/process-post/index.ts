@@ -1,6 +1,7 @@
 import { checkpointThreadsImage, publishThreadsContainer, threadsParentContainer, ThreadsCheckpointUnavailable, ThreadsCheckpointCanceled, type ThreadsImageCheckpoint } from "./threadsPublish.ts";
 import { buildYoutubeUploadRequest, buildYoutubeUploadUrl } from "./youtubePublisher.ts";
 import { hashRequest } from "../_shared/partnerApiIdempotency.ts";
+import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
 /**
  * ============================================================================
  * PROCESS-POST EDGE FUNCTION
@@ -4065,6 +4066,26 @@ export async function handleProcessPostRequest(
         actionClaimId,
         accountIds: overrideAccountIds ?? [],
       });
+      if (actionClaim.lockRefusal) {
+        // The admission of this retry could not lock its quota row: the
+        // claim's transaction aborted whole, so nothing of this attempt
+        // committed. That is a temporary conflict, not a fault and not a
+        // full quota: one refusal log at this boundary, then the typed
+        // conflict, and the run stops here -- no claim restoration, no
+        // dispatch, no provider call.
+        const logError = await writeLogRow(supabase, {
+          level: "warn", category: "post", source: "process-post", user_id: post.user_id,
+          message: "Agent publish declined: the quota row of the retry was locked by another admission; no provider call was made",
+          metadata: {
+            event: "action_processing_claim_refused",
+            post_id,
+            reason: "post_quota_lock_unavailable",
+            code: actionClaim.lockRefusal.code,
+          },
+        });
+        if (logError) console.error("Agent publish lock refusal log failed:", sanitizeErrorMessage(logError));
+        return createJsonResponse(actionClaim.lockRefusal, 409);
+      }
       if (actionClaim.error) {
         const logError = await writeLogRow(supabase, {
           level: "error", category: "post", source: "process-post", user_id: post.user_id,

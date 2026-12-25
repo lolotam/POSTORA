@@ -8,6 +8,7 @@ import {
   CLAIM_INVALID_SCHEDULE_MESSAGE,
   CLAIM_UNAVAILABLE_MESSAGE,
   readClaimSnapshot,
+  readPostQuotaLockRefusal,
 } from "./postProcessingClaim.ts";
 
 // The claim is a call to the database, not a PostgREST update. What matters
@@ -441,4 +442,266 @@ Deno.test("a database error is an error, never a refusal", async () => {
   assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE);
   assertEquals(outcome.reason, null);
   assertEquals(outcome.blocked, []);
+});
+
+// ── Retryable post quota lock refusal (#760) ────────────────────────────────
+
+const LOCK_CONFLICT = {
+  error: "This retry was not accepted. Please try again shortly.",
+  code: "POST_QUOTA_LOCK_UNAVAILABLE",
+  retryable: true,
+};
+const LOCK_ERROR = {
+  code: "PT409",
+  message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
+};
+const LOCK_ERROR_TOKEN_ONLY = {
+  code: "PT409",
+  message: "POST_QUOTA_LOCK_UNAVAILABLE",
+};
+
+const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
+  ["mode change with PT409 (S18)", { code: "PT409", message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode." }],
+  ["old code 40001 with exact lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement." }],
+  ["old code 40001 with token-only lock message", { code: "40001", message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
+  ["bare 40001", { code: "40001", message: "could not serialize access due to concurrent update" }],
+  ["another PT409 family", { code: "PT409", message: "IG_COLLECTION_CLAIM_STALE: stale claim" }],
+  ["55P03 lock_not_available", { code: "55P03", message: "POST_QUOTA_LOCK_UNAVAILABLE: lock not available" }],
+  ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
+  ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
+  ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
+  ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
+  ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
+  ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
+  ["leading whitespace under PT409", { code: "PT409", message: " POST_QUOTA_LOCK_UNAVAILABLE" }],
+  ["non-string message under PT409", { code: "PT409", message: 409 }],
+];
+
+type ActionStep =
+  | { kind: "reply"; data: unknown; error: { message: string; code?: string; details?: string } | null }
+  | { kind: "reject"; error: unknown };
+
+function actionSequenceStub(steps: ActionStep[]) {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const client = {
+    rpc: (name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      const step = steps.shift();
+      if (!step) throw new Error(`Unexpected extra rpc call: ${name}`);
+      if (step.kind === "reject") return Promise.reject(step.error);
+      return Promise.resolve({ data: step.data, error: step.error });
+    },
+  };
+  return { client, calls };
+}
+
+function lockRefusalOf(outcome: unknown): unknown {
+  return (outcome as Record<string, unknown>).lockRefusal;
+}
+
+Deno.test("readPostQuotaLockRefusal matches only PT409 token-only or colon forms and rejects 40001 and S18 mode change", () => {
+  assertEquals(readPostQuotaLockRefusal(LOCK_ERROR), LOCK_CONFLICT);
+  assertEquals(readPostQuotaLockRefusal(LOCK_ERROR_TOKEN_ONLY), LOCK_CONFLICT);
+  assertEquals(
+    readPostQuotaLockRefusal({
+      code: "40001",
+      message: "POST_QUOTA_LOCK_UNAVAILABLE: the quota row of the user could not be locked; retry the statement.",
+    }),
+    null,
+    "old SQLSTATE 40001 must be rejected (no dual-code compatibility)",
+  );
+  assertEquals(
+    readPostQuotaLockRefusal({
+      code: "PT409",
+      message: "POST_QUOTA_MODE_CHANGED: the rollout mode changed while the admission waited for the quota row; retry the statement under the new mode.",
+    }),
+    null,
+    "S18 POST_QUOTA_MODE_CHANGED must never map to POST_QUOTA_LOCK_UNAVAILABLE",
+  );
+  for (const [label, fault] of NON_LOCK_FAULTS) {
+    assertEquals(readPostQuotaLockRefusal(fault), null, label);
+  }
+});
+
+Deno.test("S3: action claim lock refusal exposes typed lockRefusal without snapshot, then fresh claim succeeds", async () => {
+  const stamp = "2026-12-23T12:00:00.654321+00:00";
+  const { client, calls } = actionSequenceStub([
+    { kind: "reply", data: null, error: LOCK_ERROR },
+    {
+      kind: "reply",
+      data: {
+        status: "claimed",
+        processing_started_at: stamp,
+        user_id: "user-1",
+        platforms: ["tiktok"],
+        metadata: {},
+        tiktok_reserved_account_ids: ["account-1"],
+        tiktok_allowlist_enforced: true,
+      },
+      error: null,
+    },
+  ]);
+
+  const first = await claimPostForActionProcessing(client, AGENT_CLAIM);
+  assertEquals(first.claimed, false);
+  assertEquals(first.error, null);
+  assertEquals(first.reason, null);
+  assertEquals(first.blocked, []);
+  assertEquals(first.processingStartedAt, null);
+  assertEquals(first.snapshot, null);
+  assertEquals(first.quotaRefusal, null);
+  assertEquals(lockRefusalOf(first), LOCK_CONFLICT);
+  assertEquals(calls, [{
+    name: "claim_post_action_processing",
+    args: {
+      p_post_id: "post-1",
+      p_user_id: "user-1",
+      p_action_claim_id: "claim-1",
+      p_target_account_ids: ["account-1"],
+    },
+  }]);
+
+  const second = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-2" });
+  assertEquals(second.claimed, true);
+  assertEquals(second.error, null);
+  assertEquals(second.reason, null);
+  assertEquals(second.processingStartedAt, stamp);
+  assertEquals(second.snapshot?.tiktokReservedAccountIds, ["account-1"]);
+  assertEquals(second.snapshot?.tiktokAllowlistEnforced, true);
+  assertEquals(lockRefusalOf(second), null);
+  assertEquals(calls.length, 2);
+  assertEquals(calls[1].args.p_action_claim_id, "claim-2");
+});
+
+Deno.test("S5: action claim lock held across two leased attempts returns lockRefusal on both", async () => {
+  const { client, calls } = actionSequenceStub([
+    { kind: "reply", data: null, error: LOCK_ERROR },
+    { kind: "reply", data: null, error: LOCK_ERROR_TOKEN_ONLY },
+  ]);
+  const first = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-1" });
+  assertEquals(first.claimed, false);
+  assertEquals(first.error, null);
+  assertEquals(first.quotaRefusal, null);
+  assertEquals(lockRefusalOf(first), LOCK_CONFLICT);
+
+  const second = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-2" });
+  assertEquals(second.claimed, false);
+  assertEquals(second.error, null);
+  assertEquals(second.quotaRefusal, null);
+  assertEquals(lockRefusalOf(second), LOCK_CONFLICT);
+  assertEquals(calls.map((c) => c.args.p_action_claim_id), ["claim-1", "claim-2"]);
+});
+
+Deno.test("S7: action claim connection error and rejected promise both resolve as generic unavailable", async () => {
+  const { client, calls } = actionSequenceStub([
+    { kind: "reply", data: null, error: { message: "connection reset" } },
+    { kind: "reject", error: new Error("connection reset") },
+  ]);
+  const returned = await claimPostForActionProcessing(client, AGENT_CLAIM);
+  assertEquals(returned.claimed, false);
+  assertEquals(returned.error, CLAIM_UNAVAILABLE_MESSAGE);
+  assertEquals(returned.reason, null);
+  assertEquals(returned.blocked, []);
+  assertEquals(returned.processingStartedAt, null);
+  assertEquals(returned.snapshot, null);
+  assertEquals(returned.quotaRefusal, null);
+  assertEquals(lockRefusalOf(returned), null);
+
+  const rejected = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-2" });
+  assertEquals(rejected.claimed, false);
+  assertEquals(rejected.error, CLAIM_UNAVAILABLE_MESSAGE);
+  assertEquals(rejected.reason, null);
+  assertEquals(rejected.blocked, []);
+  assertEquals(rejected.processingStartedAt, null);
+  assertEquals(rejected.snapshot, null);
+  assertEquals(rejected.quotaRefusal, null);
+  assertEquals(lockRefusalOf(rejected), null);
+  assertEquals(calls.length, 2);
+});
+
+Deno.test("S9: action claim full TikTok cap keeps quotaRefusal and sets lockRefusal to null", async () => {
+  const quota = {
+    allowed: false,
+    scope: "tiktok_daily",
+    account_handle: "mybrand",
+    limit: 10,
+    used: 10,
+    day: "2026-12-04",
+    tiktok: [],
+  };
+  const { client } = actionStub({
+    status: "refused",
+    reason: "tiktok_daily_cap",
+    quota,
+  });
+  const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, null);
+  assertEquals(outcome.reason, "tiktok_daily_cap");
+  assertEquals(outcome.quotaRefusal, { reason: "tiktok_daily_cap", quota });
+  assertEquals(lockRefusalOf(outcome), null);
+});
+
+Deno.test("S10: non-lock errors in action claim return generic unavailable and lockRefusal null", async () => {
+  for (const [label, fault] of NON_LOCK_FAULTS) {
+    const { client, calls } = actionSequenceStub([
+      { kind: "reply", data: null, error: fault as { message: string; code?: string; details?: string } },
+    ]);
+    const outcome = await claimPostForActionProcessing(client, AGENT_CLAIM);
+    assertEquals(outcome.claimed, false, label);
+    assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE, label);
+    assertEquals(outcome.reason, null, label);
+    assertEquals(outcome.blocked, [], label);
+    assertEquals(outcome.processingStartedAt, null, label);
+    assertEquals(outcome.snapshot, null, label);
+    assertEquals(outcome.quotaRefusal, null, label);
+    assertEquals(lockRefusalOf(outcome), null, label);
+    assertEquals(calls.length, 1, label);
+  }
+});
+
+Deno.test("S11: after lock refusal, claim_not_live and targets_not_admissible remain ordinary refusals", async () => {
+  const { client, calls } = actionSequenceStub([
+    { kind: "reply", data: null, error: LOCK_ERROR },
+    { kind: "reply", data: { status: "refused", reason: "claim_not_live" }, error: null },
+    {
+      kind: "reply",
+      data: {
+        status: "refused",
+        reason: "targets_not_admissible",
+        blocked: [{ account_id: "account-1", reason: "publish_outcome_protected" }],
+      },
+      error: null,
+    },
+  ]);
+
+  const first = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-1" });
+  assertEquals(lockRefusalOf(first), LOCK_CONFLICT);
+  assertEquals(first.reason, null);
+
+  const expired = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-2" });
+  assertEquals(expired.claimed, false);
+  assertEquals(expired.error, null);
+  assertEquals(expired.reason, "claim_not_live");
+  assertEquals(lockRefusalOf(expired), null);
+
+  const blocked = await claimPostForActionProcessing(client, { ...AGENT_CLAIM, actionClaimId: "claim-3" });
+  assertEquals(blocked.claimed, false);
+  assertEquals(blocked.error, null);
+  assertEquals(blocked.reason, "targets_not_admissible");
+  assertEquals(blocked.blocked, [{ account_id: "account-1", reason: "publish_outcome_protected" }]);
+  assertEquals(lockRefusalOf(blocked), null);
+  assertEquals(calls.length, 3);
+});
+
+Deno.test("control: ordinary claim ignores lock-shaped errors and returns generic unavailable", async () => {
+  const client = {
+    rpc: () => Promise.resolve({ data: null, error: LOCK_ERROR }),
+  };
+  const outcome = await claimPostForProcessing(client, "post-1", "2026-11-06T10:00:00+00:00");
+  assertEquals(outcome.claimed, false);
+  assertEquals(outcome.error, CLAIM_UNAVAILABLE_MESSAGE);
+  assertEquals(outcome.reason, null);
+  assertEquals(outcome.snapshot, null);
+  assertEquals("lockRefusal" in outcome, false);
 });
