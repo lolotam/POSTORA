@@ -723,25 +723,29 @@ returns_type_is_plain() {
 }
 
 # True when the line is a function attribute line of PostgreSQL, spelled as
-# the catalog prints it: RETURNS <type>, LANGUAGE <name>, the volatility, the
-# null handling, LEAKPROOF and NOT LEAKPROOF, [EXTERNAL] SECURITY DEFINER or
-# INVOKER, PARALLEL UNSAFE, RESTRICTED or SAFE, COST <number>, ROWS <number>
-# and SET search_path. The letters may be of either case. Every other line is
-# refused, a SET of another setting included: the manifest pins the search
-# path and no other setting of a function is part of the contract.
+# the catalog prints it: RETURNS <type>, LANGUAGE <name>, SET search_path, or
+# one or more of the flag/cost/rows clauses that pg_get_functiondef() may
+# emit together on a single line (such as STABLE SECURITY DEFINER): the
+# volatility, the null handling, LEAKPROOF and NOT LEAKPROOF, [EXTERNAL]
+# SECURITY DEFINER or INVOKER, PARALLEL UNSAFE, RESTRICTED or SAFE,
+# COST <number> and ROWS <number>. The letters may be of either case. Every
+# other line is refused, a SET of another setting included: the manifest pins
+# the search path and no other setting of a function is part of the contract.
 #
-# Three of them hold one thing and nothing else, because a line that reads as
-# an attribute to a check of its characters can read as more to PostgreSQL,
-# up to the opening of a body: the type of RETURNS is one type, the name of
-# LANGUAGE is one identifier, and the value of SET search_path is a list of
-# identifiers and quoted names.
+# RETURNS <type>, LANGUAGE <name> and SET search_path remain strictly isolated
+# single-clause lines that hold one thing and nothing else, because a line
+# that reads as an attribute to a check of its characters can read as more to
+# PostgreSQL, up to the opening of a body: the type of RETURNS is one type,
+# the name of LANGUAGE is one identifier, and the value of SET search_path is
+# a list of identifiers and quoted names.
 function_attribute_is_allowed() {
     local lower="${1,,}" rest
     local re_type='^[][a-z0-9_".,()[:space:]]+$'
     local re_name='^([a-z_][a-z0-9_]*|"[a-z_][a-z0-9_]*")$'
     local re_sp_item='([a-z_][a-z0-9_]*|"[a-z0-9_$]+"|'"'"'[a-z0-9_$]+'"'"')'
     local re_search_path="^set[[:space:]]+search_path([[:space:]]*=[[:space:]]*|[[:space:]]+to[[:space:]]+)${re_sp_item}([[:space:]]*,[[:space:]]*${re_sp_item})*$"
-    if [[ "$lower" =~ ^(volatile|stable|immutable|leakproof|not[[:space:]]+leakproof|strict|called[[:space:]]+on[[:space:]]+null[[:space:]]+input|returns[[:space:]]+null[[:space:]]+on[[:space:]]+null[[:space:]]+input|(external[[:space:]]+)?security[[:space:]]+(definer|invoker)|parallel[[:space:]]+(unsafe|restricted|safe))$ ]]; then
+    local re_flag='(volatile|stable|immutable|leakproof|not[[:space:]]+leakproof|strict|called[[:space:]]+on[[:space:]]+null[[:space:]]+input|returns[[:space:]]+null[[:space:]]+on[[:space:]]+null[[:space:]]+input|(external[[:space:]]+)?security[[:space:]]+(definer|invoker)|parallel[[:space:]]+(unsafe|restricted|safe)|(cost|rows)[[:space:]]+[0-9]+([.][0-9]+)?)'
+    if [[ "$lower" =~ ^${re_flag}([[:space:]]+${re_flag})*$ ]]; then
         return 0
     fi
     case "$lower" in
@@ -755,9 +759,6 @@ function_attribute_is_allowed() {
             rest="${lower#language}"
             rest="${rest#"${rest%%[![:space:]]*}"}"
             [[ "$rest" =~ $re_name ]]
-            ;;
-        cost[[:space:]]*|rows[[:space:]]*)
-            [[ "$lower" =~ ^(cost|rows)[[:space:]]+[0-9]+([.][0-9]+)?$ ]]
             ;;
         set[[:space:]]*)
             [[ "$lower" =~ $re_search_path ]]
