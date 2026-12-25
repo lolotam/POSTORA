@@ -94,13 +94,15 @@ async function parseOptionalJsonBodyWithBudget(
     return null;
   }
 
-  const reader = req.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    const activeReader = req.body.getReader();
+    reader = activeReader;
     return await budget.run(async () => {
       const decoder = new TextDecoder();
       let text = "";
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await activeReader.read();
         if (done) break;
         if (value) {
           text += decoder.decode(value, { stream: true });
@@ -116,14 +118,14 @@ async function parseOptionalJsonBodyWithBudget(
   } catch (error) {
     // Only treat genuine empty/malformed JSON as null; deadline exhaustion must fail closed.
     if (isRequestTimeoutError(error)) {
-      void reader.cancel().catch(() => {});
+      void reader?.cancel().catch(() => {});
       throw error;
     }
     budget.checkBudget();
     return null;
   } finally {
     try {
-      reader.releaseLock();
+      reader?.releaseLock();
     } catch {
       // Ignore if the reader lock was already released or is still settling.
     }
