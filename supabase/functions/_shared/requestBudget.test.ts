@@ -290,15 +290,15 @@ Deno.test("createOperationBudget rejects non-finite getNowMs at init and on late
   );
 });
 
-Deno.test("createOperationBudget rejects without invoking operation when clock jumps past deadline between checkBudget and remainingMs", async () => {
-  // Default (countCall omitted)
+Deno.test("createOperationBudget enforces single-read pre-flight deadline and post-operation checkBudget", async () => {
+  // Default (countCall omitted): clock already at deadline on single pre-flight read
   {
-    const clockReads = [0, 50, 150];
+    const clockReads = [0, 100];
     let readIndex = 0;
     let operationCalled = false;
     const budget = createOperationBudget({
       budgetMs: 100,
-      getNowMs: () => clockReads[readIndex++] ?? 150,
+      getNowMs: () => clockReads[readIndex++] ?? 100,
       timeoutMessage: "clock jump expired",
     });
 
@@ -313,18 +313,20 @@ Deno.test("createOperationBudget rejects without invoking operation when clock j
     );
     assertEquals(err.timedOut, true);
     assertEquals(operationCalled, false);
-    assertEquals(readIndex, 3);
+    assertEquals(budget.getCallCount(), 0);
+    // 1 read at init + 1 single read inside run()
+    assertEquals(readIndex, 2);
   }
 
-  // countCall: true
+  // countCall: true: clock already at deadline on single pre-flight read
   {
-    const clockReads = [0, 50, 150];
+    const clockReads = [0, 100];
     let readIndex = 0;
     let operationCalled = false;
     const budget = createOperationBudget({
       budgetMs: 100,
       maxCalls: 2,
-      getNowMs: () => clockReads[readIndex++] ?? 150,
+      getNowMs: () => clockReads[readIndex++] ?? 100,
       timeoutMessage: "clock jump expired",
     });
 
@@ -339,6 +341,37 @@ Deno.test("createOperationBudget rejects without invoking operation when clock j
     );
     assertEquals(err.timedOut, true);
     assertEquals(operationCalled, false);
-    assertEquals(readIndex, 3);
+    assertEquals(budget.getCallCount(), 0);
+    // 1 read at init + 1 single read inside run()
+    assertEquals(readIndex, 2);
+  }
+
+  // countCall: true: clock within budget before operation, crosses deadline during/after operation
+  {
+    const clockReads = [0, 50, 120];
+    let readIndex = 0;
+    let operationCalls = 0;
+    const budget = createOperationBudget({
+      budgetMs: 100,
+      maxCalls: 2,
+      getNowMs: () => clockReads[readIndex++] ?? 120,
+      timeoutMessage: "post-op expired",
+    });
+
+    const err = await assertRejects(
+      () =>
+        budget.run(async () => {
+          operationCalls += 1;
+          return "finished late";
+        }, { countCall: true }),
+      RequestBudgetError,
+      "post-op expired",
+    );
+    assertEquals(err.name, "TimeoutError");
+    assertEquals(err.timedOut, true);
+    assertEquals(operationCalls, 1);
+    assertEquals(budget.getCallCount(), 1);
+    // 1 init + 1 pre-flight + 1 post-op checkBudget() + 1 catch-block checkBudget()
+    assertEquals(readIndex, 4);
   }
 });

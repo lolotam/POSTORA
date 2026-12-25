@@ -241,12 +241,13 @@ Deno.test("scrubEmailsFromMessage treats literal $ in knownEmail domain as liter
   );
 });
 
-Deno.test("scrubBillingText handles adversarial 32k-char JWT-like inputs in linear time", () => {
+Deno.test("scrubBillingText handles adversarial JWT-like inputs including 256k-char dot-run in linear time", () => {
   const inputs = [
     "eyJ" + "a".repeat(32000),
     "a".repeat(32000),
     "eyJ" + "a".repeat(16000) + "." + "b".repeat(16000),
     "_" + "eyJ0123456789_".repeat(2500),
+    "eyJ" + "a.".repeat(128000),
   ];
 
   for (const input of inputs) {
@@ -260,6 +261,72 @@ Deno.test("scrubBillingText handles adversarial 32k-char JWT-like inputs in line
       `expected <100ms for input length ${input.length}, got ${elapsedMs.toFixed(2)}ms`,
     );
   }
+});
+
+Deno.test("scrubBillingText redacts Round 3 JWT prefix variants and preserves negative control", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
+  const cases: Array<{ input: string; expected: string; forbidden: string }> = [
+    {
+      input: jwt,
+      expected: "[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `token_${jwt}`,
+      expected: "token_[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `token-${jwt}`,
+      expected: "token-[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `auth.${jwt}`,
+      expected: "auth.[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `api.v1.${jwt}`,
+      expected: "api.v1.[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `ctx.token_${jwt}`,
+      expected: "ctx.token_[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: `ctx.token-${jwt}`,
+      expected: "ctx.token-[REDACTED_TOKEN]",
+      forbidden: jwt,
+    },
+    {
+      input: "token_eyJhbGciOiJIUzI1NiJ9_eyJabc.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+      expected: "token_[REDACTED_TOKEN]",
+      forbidden: "eyJhbGciOiJIUzI1NiJ9_eyJabc.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+    },
+    {
+      input: "token_eyJshort_eyJ0123456789.payload0123.sig01234567",
+      expected: "token_[REDACTED_TOKEN]",
+      forbidden: "eyJ0123456789.payload0123.sig01234567",
+    },
+    {
+      input: "eyJ0123456789.payload0123.sig01234567.extra",
+      expected: "[REDACTED_TOKEN].extra",
+      forbidden: "eyJ0123456789.payload0123.sig01234567",
+    },
+  ];
+
+  for (const { input, expected, forbidden } of cases) {
+    const scrubbed = scrubBillingText(input);
+    assertEquals(scrubbed.includes(forbidden), false, `expected raw JWT absent for: ${input}`);
+    assertEquals(scrubbed, expected, `unexpected redaction for: ${input}`);
+  }
+
+  // Negative control: segment after underscore is shorter than 13 chars
+  const negativeControl = "a_eyJshort.payload0123.sig01234567";
+  assertEquals(scrubBillingText(negativeControl), negativeControl);
 });
 
 Deno.test("extractErrorMessage and buildSafeErrorDiagnostics handle null-prototype objects safely", () => {
@@ -370,4 +437,24 @@ Deno.test("createEmailScrubbedLogStep scrubs step and details using getKnownEmai
   assertEquals(noEmailRecorded, [
     { step: "step for j***@example.com", details: { email: "j***@example.com" } },
   ]);
+
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
+  const jwtRecorded: Array<{ step: string; details?: unknown }> = [];
+  const jwtLogStep = createEmailScrubbedLogStep((step, details) => {
+    jwtRecorded.push({ step, details });
+  });
+  jwtLogStep(`header ctx.token_${jwt} and token-${jwt}`, {
+    primary: `ctx.token_${jwt}`,
+    secondary: `token-${jwt}`,
+  });
+  assertEquals(jwtRecorded, [
+    {
+      step: "header ctx.token_[REDACTED_TOKEN] and token-[REDACTED_TOKEN]",
+      details: {
+        primary: "ctx.token_[REDACTED_TOKEN]",
+        secondary: "token-[REDACTED_TOKEN]",
+      },
+    },
+  ]);
+  assertEquals(JSON.stringify(jwtRecorded).includes(jwt), false);
 });
