@@ -48,6 +48,21 @@ export function mapStripeSubscriptionStatus(
 // produces an Invalid Date whose .toISOString() throws RangeError. Read
 // from the first subscription item, with a safe fallback to the top-level
 // field (older SDK typings) and to null if neither is present.
+function toIsoTimestamp(seconds: unknown): string | null {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds)) {
+    return null;
+  }
+  const ms = seconds * 1000;
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  return date.toISOString();
+}
+
 // deno-lint-ignore no-explicit-any
 export function resolveSubscriptionPeriod(subscription: any): {
   start: string | null;
@@ -57,7 +72,7 @@ export function resolveSubscriptionPeriod(subscription: any): {
   const rawStart = item?.current_period_start ?? subscription?.current_period_start ?? null;
   const rawEnd = item?.current_period_end ?? subscription?.current_period_end ?? null;
   return {
-    start: typeof rawStart === "number" ? new Date(rawStart * 1000).toISOString() : null,
-    end: typeof rawEnd === "number" ? new Date(rawEnd * 1000).toISOString() : null,
+    start: toIsoTimestamp(rawStart),
+    end: toIsoTimestamp(rawEnd),
   };
 }

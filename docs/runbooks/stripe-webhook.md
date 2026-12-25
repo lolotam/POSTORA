@@ -87,3 +87,15 @@ ON CONFLICT (stripe_price_id) DO NOTHING;
 4. **No coupon stacking**:
    - When the first-month offer applies, `stripe-checkout` ignores any client-sent `coupon_code`, sets `discounts: [{ coupon: "postora_pro_first_month_5" }]`, and omits `allow_promotion_codes` (Stripe Checkout rejects combining `discounts` and `allow_promotion_codes`). On the pricing UI, `CouponInput` stays hidden on Pro monthly while remaining available for Business monthly and yearly plans.
 5. **Out of scope**: Pro yearly (`price_1TMF1W07RNvknHFce9mxczSu` / `price_1TMF1b07RNvknHFckI9I49oD`, including its fallback to regular yearly price on slot-check failure) and Business plans (`price_1TMF1X07RNvknHFcCXqavjD7` / `price_1TMF1Y07RNvknHFcnV3Lan1K`) are unchanged.
+
+---
+
+# Shared Billing Primitives & Webhook Hardening (Issue #589, Part 1 of 3)
+
+1. **Active in `stripe-webhook`, `sync-user-quotas`, and `backfill-subscription` in Part 1**:
+   - **Timestamp range safety (`toIsoTimestamp`)**: `stripe-webhook/subscriptionStatus.ts` validates epoch seconds before constructing `Date` instances, returning `null` for non-finite or out-of-range values instead of throwing `RangeError` from `toISOString()`.
+   - **Fail-closed Stripe list pagination (`collectStripePages`)**: `stripe-webhook/subscriptionSelection.ts` validates `maxItems` as a positive integer, enforces safety caps (`MAX_STRIPE_CUSTOMERS_PER_EMAIL = 200`, `MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER = 1000`), and throws when Stripe returns `has_more: true` with an empty `data` page, an empty cursor, or any repeated `starting_after` cursor via `Set`-based full cursor cycle rejection (catching multi-hop cycles such as `A -> B -> A`, not just adjacent cursor repeats).
+2. **Shared primitives staged for `#589` Parts 2 and 3** (exception basis: owner-approved 3-part `#589` split (`A2`, 2026-12-25); queued for production wiring in Parts 2 (`check-subscription`) and 3 (`stripe-checkout`)):
+   - `_shared/billingLogRedaction.ts`: linear-time email masking, Stripe customer/session/secret-key/webhook-secret/checkout-and-portal-URL/Bearer/JWT scrubbing, recursive key and value redaction, and bounded non-PII error diagnostics.
+   - `_shared/requestBudget.ts`: validated wall-clock deadline and call-count budgets (`createOperationBudget`) and bounded batch concurrency (`runInBoundedBatches`).
+   - `stripe-webhook/subscriptionSelection.ts`: deduplicated stored-customer validation and fail-closed deletion/ownership checks (`validateStoredStripeCustomers`, `confirmStoredCustomerMissing`, `isStripeCustomerForeignOrDeleted`). These helpers are fail-closed when `customers.retrieve` is supplied — production callers must pass `customers.retrieve`; omission is for legacy test-stub compatibility only.
