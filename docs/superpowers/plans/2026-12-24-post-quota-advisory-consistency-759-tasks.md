@@ -36,7 +36,7 @@
 - [x] Depends on PR `#780` (`R4-1` fix) merging to `main` (merged at `38a28ff2812fc4e4d6d1f99377475aea57a9e688`).
 - [x] Rebase `#759` onto updated `origin/main` (including merged `#780`).
 - [x] Populate `scripts/deploy/manifests/20261224135000_post_quota_advisory_consistency_759.manifest` (`7 keep` + `2 change`, including `#760`'s final `after` hashes and `admin_post_quota_usage`'s real ACL).
-- [ ] Verify migration + manifest pass `forward-migration-release.sh` class check, manifest parser, and Suite-T-equivalent validation.
+- [x] Verify migration + manifest pass `forward-migration-release.sh` class check, manifest parser, and Suite-T-equivalent validation (`521/521 pass`, `0 fail`; manifest SHA-256 `9648cf9d57e9f12fc38efe9601bc9e8cf4f18447c5bc6ae630699f10dc0f25f4`; Suite T tests `87581a7e`; helper fix `284f748a` SHA-256 `6c91f6439ab189ba8a6105fd21c7eb019b563eafc4ff0e4a4a96b6749f571245` allowing combined `pg_get_functiondef()` flag lines such as `STABLE SECURITY DEFINER`).
 - [ ] Complete shared `Neon High` + `Astra 6.3 High` (A2 Codex-limit exception) review round(s) (max 3), resolve P0/P1, file linked issues for deferred P2/P3.
 - [ ] Present ready-to-merge report; **do NOT merge without owner's explicit approval** under active `/goal`.
 
