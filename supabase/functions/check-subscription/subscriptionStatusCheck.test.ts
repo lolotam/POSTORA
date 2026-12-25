@@ -831,8 +831,8 @@ Deno.test("offer eligibility checks prior subscriptions across ALL paginated and
     nowMs: 1_000,
   });
   assertEquals(paginatedBridgeResult.subscribed, false);
-  assertEquals(paginatedBridgeResult.first_month_offer_eligible, false);
-  assertEquals(paginatedBridgeResult.promo_remaining_slots, 0);
+  assertEquals(paginatedBridgeResult.first_month_offer_eligible, true);
+  assertEquals(paginatedBridgeResult.promo_remaining_slots, 98);
 });
 
 Deno.test("masks emails and never passes full email PII into logs", async () => {
@@ -915,8 +915,8 @@ Deno.test("excludes foreign-owned email customers and enforces offer-history par
 
   assertEquals(queriedCustomers.includes("cus_foreign_supa"), false);
   assertEquals(queriedCustomers.includes("cus_foreign_uid"), false);
-  // Temporary Part 2 parity bridge until Part 3 aligns stripe-checkout with foreign-customer exclusion:
-  // fail closed on offer eligibility without inspecting foreign customers' subscriptions.
+  // #589 Part 3: unified foreign-customer exclusion matches stripe-checkout, so clean retained
+  // customers remain offer-eligible without inspecting foreign customers' subscriptions.
   assertEquals(cleanResult, {
     subscribed: false,
     product_id: null,
@@ -924,8 +924,8 @@ Deno.test("excludes foreign-owned email customers and enforces offer-history par
     plan_slug: null,
     subscription_end: null,
     cancel_at_period_end: false,
-    first_month_offer_eligible: false,
-    promo_remaining_slots: 0,
+    first_month_offer_eligible: true,
+    promo_remaining_slots: 97,
   });
 
   // Part B: A retained customer with a foreign-tagged or canceled raw subscription never entitles user-1,
@@ -1368,8 +1368,8 @@ Deno.test("rejects stored DB customer with foreign metadata.user_id and skips de
   });
 
   assertEquals(queriedCustomers, ["cus_own_clean"]);
-  // Temporary Part 2 parity bridge until Part 3 aligns stripe-checkout with foreign-customer exclusion:
-  // fail closed on offer eligibility when foreign customers share the email.
+  // #589 Part 3: unified foreign-customer exclusion matches stripe-checkout, so clean retained
+  // customers remain offer-eligible without inspecting foreign or deleted customers.
   assertEquals(result, {
     subscribed: false,
     product_id: null,
@@ -1377,8 +1377,8 @@ Deno.test("rejects stored DB customer with foreign metadata.user_id and skips de
     plan_slug: null,
     subscription_end: null,
     cancel_at_period_end: false,
-    first_month_offer_eligible: false,
-    promo_remaining_slots: 0,
+    first_month_offer_eligible: true,
+    promo_remaining_slots: 96,
   });
 });
 
@@ -1657,10 +1657,10 @@ Deno.test("PR #797 Round 2: temporary Part 2/Part 3 parity bridge fails closed o
   });
   assertEquals(queriedCustomers, ["cus_user_empty"]);
   assertEquals(foreignBridgeResult.subscribed, false);
-  assertEquals(foreignBridgeResult.first_month_offer_eligible, false);
-  assertEquals(foreignBridgeResult.promo_remaining_slots, 0);
+  assertEquals(foreignBridgeResult.first_month_offer_eligible, true);
+  assertEquals(foreignBridgeResult.promo_remaining_slots, 98);
 
-  // 2) 101 unsubscribed email-matched Stripe customers -> false/0
+  // 2) 101 unsubscribed email-matched Stripe customers -> eligible with unified Part 3 parity
   const page1Customers = Array.from({ length: 100 }, (_, i) => ({
     id: `cus_101_${i}`,
     metadata: { supabase_user_id: "user-1" },
@@ -1686,8 +1686,8 @@ Deno.test("PR #797 Round 2: temporary Part 2/Part 3 parity bridge fails closed o
     nowMs: 1_000,
   });
   assertEquals(hundredOneResult.subscribed, false);
-  assertEquals(hundredOneResult.first_month_offer_eligible, false);
-  assertEquals(hundredOneResult.promo_remaining_slots, 0);
+  assertEquals(hundredOneResult.first_month_offer_eligible, true);
+  assertEquals(hundredOneResult.promo_remaining_slots, 98);
 });
 
 Deno.test("PR #797 Round 2: preserves user_subscriptions error.code for safe timeout diagnostics", async () => {
@@ -1766,10 +1766,10 @@ Deno.test("PR #797 Round 3 (Astra P1-2): skips foreign DB row sub_b retrieve whi
   assertEquals(result.promo_remaining_slots, 0);
 });
 
-Deno.test("PR #797 Round 3 (Astra/Neon P2): fails closed on short page1 has_more, 100+0 page2, and deleted email customer", async () => {
+Deno.test("PR #797 Round 3 / #589 Part 3: paginates short page1 has_more, fails closed on 100+0 page2, and skips deleted email customer", async () => {
   resetOfferEligibilityCache();
 
-  // 1) Short page-1 has_more: true (total <= 100)
+  // 1) Short page-1 has_more: true (total <= 100) paginates completely and stays eligible
   const shortPage1Stripe = makeFakeStripe({
     customerPages: [
       { data: [{ id: "cus_short_1", metadata: { user_id: "user-1" } }], has_more: true },
@@ -1789,15 +1789,16 @@ Deno.test("PR #797 Round 3 (Astra/Neon P2): fails closed on short page1 has_more
     includeOfferEligibility: true,
     nowMs: 1_000,
   });
-  assertEquals(shortPage1Res.first_month_offer_eligible, false);
-  assertEquals(shortPage1Res.promo_remaining_slots, 0);
+  assertEquals(shortPage1Res.first_month_offer_eligible, true);
+  assertEquals(shortPage1Res.promo_remaining_slots, 98);
 
-  // 2) Page-1 = 100 with has_more: true, page-2 = 0
+  // 2) Page-1 = 100 with has_more: true, page-2 = [] with has_more: false is complete and eligible;
+  //    page-2 = [] with has_more: true fails closed by rejecting.
   const hundredCustomers = Array.from({ length: 100 }, (_, i) => ({
     id: `cus_100_${i}`,
     metadata: { user_id: "user-2" },
   }));
-  const hundredThenEmptyStripe = makeFakeStripe({
+  const hundredThenEmptyTerminalStripe = makeFakeStripe({
     customerPages: [
       { data: hundredCustomers, has_more: true },
       { data: [], has_more: false },
@@ -1807,16 +1808,38 @@ Deno.test("PR #797 Round 3 (Astra/Neon P2): fails closed on short page1 has_more
   });
   const hundredThenEmptyRes = await checkUserSubscriptionStatus({
     supabaseClient: makeHistoryClient([]),
-    stripe: hundredThenEmptyStripe,
+    stripe: hundredThenEmptyTerminalStripe,
     userId: "user-2",
     userEmail: "hundred@example.com",
     includeOfferEligibility: true,
     nowMs: 1_000,
   });
-  assertEquals(hundredThenEmptyRes.first_month_offer_eligible, false);
-  assertEquals(hundredThenEmptyRes.promo_remaining_slots, 0);
+  assertEquals(hundredThenEmptyRes.first_month_offer_eligible, true);
+  assertEquals(hundredThenEmptyRes.promo_remaining_slots, 98);
 
-  // 3) deleted: true email customer -> false/0 with zero subscriptions.list calls for deleted customer
+  const hundredThenEmptyHasMoreStripe = makeFakeStripe({
+    customerPages: [
+      { data: hundredCustomers, has_more: true },
+      { data: [], has_more: true },
+    ],
+    subscriptionsByCustomer: {},
+    globalActiveCount: 2,
+  });
+  await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([]),
+        stripe: hundredThenEmptyHasMoreStripe,
+        userId: "user-2",
+        userEmail: "hundred-incomplete@example.com",
+        includeOfferEligibility: true,
+        nowMs: 1_000,
+      }),
+    Error,
+    "has_more=true with an empty page",
+  );
+
+  // 3) deleted: true email customer is skipped (0 subscriptions.list calls) and clean live customer stays eligible
   const listedForDeleted: string[] = [];
   const deletedEmailStripe = makeFakeStripe({
     customerPages: [
@@ -1848,11 +1871,11 @@ Deno.test("PR #797 Round 3 (Astra/Neon P2): fails closed on short page1 has_more
     nowMs: 1_000,
   });
   assertEquals(listedForDeleted.includes("cus_deleted_email"), false);
-  assertEquals(deletedEmailRes.first_month_offer_eligible, false);
-  assertEquals(deletedEmailRes.promo_remaining_slots, 0);
+  assertEquals(deletedEmailRes.first_month_offer_eligible, true);
+  assertEquals(deletedEmailRes.promo_remaining_slots, 98);
 });
 
-Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertises offer when handleCheckoutRequest declines it", async () => {
+Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches handleCheckoutRequest across all eligibility and isolation cases", async () => {
   const parityCases: Array<{
     name: string;
     dbRows: UserSubscriptionHistoryRow[];
@@ -1861,15 +1884,37 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
       has_more: boolean;
     }>;
     subscriptionsByCustomer: Record<string, CheckSubscriptionStripeSub[]>;
+    subscriptionsById?: Record<string, CheckSubscriptionStripeSub>;
+    expectedEligible: boolean;
+    expectedCheckoutThrows?: string;
+    forbiddenListedCustomers?: string[];
+    forbiddenRetrievedSubs?: string[];
   }> = [
     {
-      name: "whitespace-only stripe_subscription_id",
-      dbRows: [{ stripe_customer_id: "cus_own", stripe_subscription_id: "   " }],
-      customerPages: [{ data: [{ id: "cus_own", metadata: { user_id: "a" } }], has_more: false }],
-      subscriptionsByCustomer: { cus_own: [] },
+      name: "truly new user",
+      dbRows: [],
+      customerPages: [{ data: [], has_more: false }],
+      subscriptionsByCustomer: {},
+      expectedEligible: true,
     },
     {
-      name: "foreign customer with prior sub_b",
+      name: "duplicate active sub on older customer",
+      dbRows: [],
+      customerPages: [
+        { data: [{ id: "cus_new_empty", metadata: { user_id: "a" } }], has_more: true },
+        { data: [{ id: "cus_old_active", metadata: { user_id: "a" } }], has_more: false },
+      ],
+      subscriptionsByCustomer: {
+        cus_new_empty: [],
+        cus_old_active: [
+          makeSubscription({ id: "sub_old_active", status: "active", customer: "cus_old_active", metadata: { user_id: "a" } }),
+        ],
+      },
+      expectedEligible: false,
+      expectedCheckoutThrows: "already have an active subscription",
+    },
+    {
+      name: "foreign cus_b + DB row sub_b (0 foreign list/retrieve in both)",
       dbRows: [{ stripe_customer_id: "cus_b", stripe_subscription_id: "sub_b" }],
       customerPages: [
         {
@@ -1886,9 +1931,43 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
         ],
         cus_own: [],
       },
+      subscriptionsById: {
+        sub_b: makeSubscription({ id: "sub_b", status: "canceled", customer: "cus_b", metadata: { user_id: "b" } }),
+      },
+      expectedEligible: false,
+      forbiddenListedCustomers: ["cus_b"],
+      forbiddenRetrievedSubs: ["sub_b"],
     },
     {
-      name: "deleted email customer with prior canceled sub",
+      name: "foreign cus_b without DB row sub_b (0 foreign list in both)",
+      dbRows: [],
+      customerPages: [
+        {
+          data: [
+            { id: "cus_b", metadata: { user_id: "b" } },
+            { id: "cus_own", metadata: { user_id: "a" } },
+          ],
+          has_more: false,
+        },
+      ],
+      subscriptionsByCustomer: {
+        cus_b: [
+          makeSubscription({ id: "sub_b", status: "active", customer: "cus_b", metadata: { user_id: "b" } }),
+        ],
+        cus_own: [],
+      },
+      expectedEligible: true,
+      forbiddenListedCustomers: ["cus_b"],
+    },
+    {
+      name: "whitespace-only stripe_subscription_id",
+      dbRows: [{ stripe_customer_id: "cus_own", stripe_subscription_id: "   " }],
+      customerPages: [{ data: [{ id: "cus_own", metadata: { user_id: "a" } }], has_more: false }],
+      subscriptionsByCustomer: { cus_own: [] },
+      expectedEligible: true,
+    },
+    {
+      name: "deleted email customer (0 deleted list in both)",
       dbRows: [],
       customerPages: [
         {
@@ -1905,6 +1984,8 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
         ],
         cus_own: [],
       },
+      expectedEligible: true,
+      forbiddenListedCustomers: ["cus_deleted"],
     },
     {
       name: "short page-1 has_more=true",
@@ -1914,16 +1995,55 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
         { data: [{ id: "cus_page2", metadata: { user_id: "a" } }], has_more: false },
       ],
       subscriptionsByCustomer: { cus_own: [], cus_page2: [] },
+      expectedEligible: true,
+    },
+    {
+      name: "101 unsubscribed email-matched customers",
+      dbRows: [],
+      customerPages: [
+        {
+          data: Array.from({ length: 100 }, (_, i) => ({
+            id: `cus_parity_101_${i}`,
+            metadata: { user_id: "a" },
+          })),
+          has_more: true,
+        },
+        {
+          data: [{ id: "cus_parity_101_100", metadata: { user_id: "a" } }],
+          has_more: false,
+        },
+      ],
+      subscriptionsByCustomer: {},
+      expectedEligible: true,
     },
   ];
 
   for (const testCase of parityCases) {
     resetOfferEligibilityCache();
+    const checkListedCustomers: string[] = [];
+    const checkRetrievedSubs: string[] = [];
+    const checkoutListedCustomers: string[] = [];
+    const checkoutRetrievedSubs: string[] = [];
+
     const checkStripe = makeFakeStripe({
       customerPages: testCase.customerPages,
       subscriptionsByCustomer: testCase.subscriptionsByCustomer,
       globalActiveCount: 2,
+      onSubscriptionsList: (customer) => {
+        if (customer) checkListedCustomers.push(customer);
+      },
     });
+    if (testCase.subscriptionsById) {
+      checkStripe.subscriptions.retrieve = async (id: string) => {
+        checkRetrievedSubs.push(id);
+        const sub = testCase.subscriptionsById?.[id];
+        if (!sub) {
+          throw { statusCode: 404, code: "resource_missing", message: `No such subscription: ${id}` };
+        }
+        return sub;
+      };
+    }
+
     const statusResult = await checkUserSubscriptionStatus({
       supabaseClient: makeHistoryClient(testCase.dbRows),
       stripe: checkStripe,
@@ -1936,22 +2056,50 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
     const checkoutStripe: StripeCheckoutClient = {
       customers: {
         // deno-lint-ignore require-await
-        list: async () => testCase.customerPages[0] ?? { data: [], has_more: false },
+        list: async ({ starting_after }) => {
+          if (!starting_after) {
+            return testCase.customerPages[0] ?? { data: [], has_more: false };
+          }
+          const prevIdx = testCase.customerPages.findIndex((page) =>
+            page.data.some((customer) => customer.id === starting_after)
+          );
+          if (prevIdx >= 0 && prevIdx + 1 < testCase.customerPages.length) {
+            return testCase.customerPages[prevIdx + 1];
+          }
+          return { data: [], has_more: false };
+        },
         // deno-lint-ignore require-await
         create: async () => ({ id: "cus_created" }),
       },
       subscriptions: {
         // deno-lint-ignore require-await
         list: async ({ customer, status }) => {
+          if (customer) checkoutListedCustomers.push(customer);
           if (!customer && status === "active") {
             return {
-              data: [makeSubscription({ id: "sub_g1", status: "active" }), makeSubscription({ id: "sub_g2", status: "active" })],
+              data: [
+                makeSubscription({ id: "sub_g1", status: "active" }),
+                makeSubscription({ id: "sub_g2", status: "active" }),
+              ],
               has_more: false,
             };
           }
           const subs = customer ? (testCase.subscriptionsByCustomer[customer] ?? []) : [];
           return { data: subs, has_more: false };
         },
+        ...(testCase.subscriptionsById
+          ? {
+            // deno-lint-ignore require-await
+            retrieve: async (id: string) => {
+              checkoutRetrievedSubs.push(id);
+              const sub = testCase.subscriptionsById?.[id];
+              if (!sub) {
+                throw { statusCode: 404, code: "resource_missing", message: `No such subscription: ${id}` };
+              }
+              return sub;
+            },
+          }
+          : {}),
       },
       coupons: {
         // deno-lint-ignore require-await
@@ -1978,32 +2126,80 @@ Deno.test("PR #797 Round 3 (Parity): checkUserSubscriptionStatus never advertise
       },
     };
 
-    const checkoutResult = await handleCheckoutRequest(
-      {
-        stripe: checkoutStripe,
-        store: {
-          // deno-lint-ignore require-await
-          findPlanById: async () => ({ id: "plan_pro", slug: "pro", name: "Pro" }),
-          // deno-lint-ignore require-await
-          findProfileByUserId: async () => ({ email: "parity@example.com", full_name: "Parity User" }),
-          // deno-lint-ignore require-await
-          findUserSubscriptions: async () => testCase.dbRows,
-          // deno-lint-ignore require-await
-          findActiveCouponByCode: async () => null,
-          // deno-lint-ignore require-await
-          incrementCouponUses: async () => {},
-        },
-        logStep: () => {},
+    const checkoutDeps = {
+      stripe: checkoutStripe,
+      store: {
+        // deno-lint-ignore require-await
+        findPlanById: async () => ({ id: "plan_pro", slug: "pro", name: "Pro" }),
+        // deno-lint-ignore require-await
+        findProfileByUserId: async () => ({ email: "parity@example.com", full_name: "Parity User" }),
+        // deno-lint-ignore require-await
+        findUserSubscriptions: async () => testCase.dbRows,
+        // deno-lint-ignore require-await
+        findActiveCouponByCode: async () => null,
+        // deno-lint-ignore require-await
+        incrementCouponUses: async () => {},
       },
-      {
-        user: { id: "a", email: "parity@example.com" },
-        body: { plan_id: "plan_pro", price_type: "monthly" },
-        origin: "https://postora.cloud",
-      },
-    );
+      logStep: () => {},
+    };
 
-    assertEquals(checkoutResult.first_month_offer_applied, false, `${testCase.name}: checkout declined`);
-    assertEquals(statusResult.first_month_offer_eligible, false, `${testCase.name}: check-subscription parity`);
-    assertEquals(statusResult.promo_remaining_slots, 0, `${testCase.name}: remaining slots 0`);
+    const checkoutParams = {
+      user: { id: "a", email: "parity@example.com" },
+      body: { plan_id: "plan_pro", price_type: "monthly" },
+      origin: "https://postora.cloud",
+    };
+
+    if (testCase.expectedCheckoutThrows) {
+      await assertRejects(
+        () => handleCheckoutRequest(checkoutDeps, checkoutParams),
+        Error,
+        testCase.expectedCheckoutThrows,
+      );
+      assertEquals(statusResult.subscribed, true, `${testCase.name}: check-subscription sees active`);
+      assertEquals(statusResult.first_month_offer_eligible, false, `${testCase.name}: check-subscription denies offer`);
+      assertEquals(statusResult.promo_remaining_slots, 0, `${testCase.name}: remaining slots 0`);
+    } else {
+      const checkoutResult = await handleCheckoutRequest(checkoutDeps, checkoutParams);
+      assertEquals(
+        checkoutResult.first_month_offer_applied,
+        testCase.expectedEligible,
+        `${testCase.name}: checkout eligibility`,
+      );
+      assertEquals(
+        statusResult.first_month_offer_eligible,
+        checkoutResult.first_month_offer_applied,
+        `${testCase.name}: exact parity between check-subscription and checkout`,
+      );
+      assertEquals(
+        statusResult.promo_remaining_slots,
+        testCase.expectedEligible ? 98 : 0,
+        `${testCase.name}: remaining slots parity`,
+      );
+    }
+
+    for (const forbiddenCustomer of testCase.forbiddenListedCustomers ?? []) {
+      assertEquals(
+        checkListedCustomers.includes(forbiddenCustomer),
+        false,
+        `${testCase.name}: check-subscription must not list ${forbiddenCustomer}`,
+      );
+      assertEquals(
+        checkoutListedCustomers.includes(forbiddenCustomer),
+        false,
+        `${testCase.name}: checkout must not list ${forbiddenCustomer}`,
+      );
+    }
+    for (const forbiddenSub of testCase.forbiddenRetrievedSubs ?? []) {
+      assertEquals(
+        checkRetrievedSubs.includes(forbiddenSub),
+        false,
+        `${testCase.name}: check-subscription must not retrieve ${forbiddenSub}`,
+      );
+      assertEquals(
+        checkoutRetrievedSubs.includes(forbiddenSub),
+        false,
+        `${testCase.name}: checkout must not retrieve ${forbiddenSub}`,
+      );
+    }
   }
 });
