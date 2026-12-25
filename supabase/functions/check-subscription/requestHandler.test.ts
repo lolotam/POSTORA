@@ -1,6 +1,7 @@
 import {
   assertEquals,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { RequestBudgetError } from "../_shared/requestBudget.ts";
 import {
   handleCheckSubscriptionRequest,
   loadPriceToPlanSlugCatalog,
@@ -766,4 +767,82 @@ Deno.test("PR #797 Round 3: already-locked Request body falls back to null (200,
       // Ignore if already released.
     }
   }
+});
+
+Deno.test("#800 P2-2: forwards maxStripeCalls to checkStatus and maps RequestBudgetError(timedOut: false) to generic 500", async () => {
+  let observedMaxStripeCalls: number | undefined;
+  const forwardRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt" },
+    }),
+    {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: true,
+      maxStripeCalls: 42,
+      createStripeClient: () => ({
+        customers: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+        subscriptions: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+      }),
+      // deno-lint-ignore require-await
+      checkStatus: async (input) => {
+        observedMaxStripeCalls = input.maxStripeCalls;
+        return {
+          subscribed: false,
+          product_id: null,
+          price_id: null,
+          plan_slug: null,
+          subscription_end: null,
+          cancel_at_period_end: false,
+        };
+      },
+      logStep: () => {},
+    },
+  );
+  assertEquals(forwardRes.status, 200);
+  assertEquals(observedMaxStripeCalls, 42);
+
+  const logs: Array<{ step: string; details: unknown }> = [];
+  const capRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt" },
+    }),
+    {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: true,
+      createStripeClient: () => ({
+        customers: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+        subscriptions: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+      }),
+      // deno-lint-ignore require-await
+      checkStatus: async () => {
+        throw new RequestBudgetError("Call cap exhausted", false);
+      },
+      logStep: (step, details) => {
+        logs.push({ step, details });
+      },
+    },
+  );
+  assertEquals(capRes.status, 500);
+  assertEquals(await capRes.json(), {
+    error: "Unable to verify subscription status. Please try again later.",
+  });
+  const errorEntry = logs.find((entry) => entry.step === "ERROR");
+  assertEquals(errorEntry?.details, {
+    name: "RequestBudgetError",
+    timedOut: false,
+  });
 });

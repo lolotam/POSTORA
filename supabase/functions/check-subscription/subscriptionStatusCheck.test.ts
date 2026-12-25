@@ -4,6 +4,8 @@ import {
   assertStringIncludes,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
+import { RequestBudgetError } from "../_shared/requestBudget.ts";
+import { DEFAULT_STRIPE_MAX_CALLS } from "../stripe-webhook/subscriptionSelection.ts";
 import {
   handleCheckoutRequest,
   type StripeCheckoutClient,
@@ -16,6 +18,7 @@ import {
 import {
   checkUserSubscriptionStatus,
   CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+  DEFAULT_CHECK_SUBSCRIPTION_MAX_STRIPE_CALLS,
   maskEmail,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
@@ -2347,4 +2350,272 @@ Deno.test("PR #799 Round 3: checkUserSubscriptionStatus fails closed on combined
 
   assertEquals(listedEmails.includes("Buyer@example.com"), true);
   assertEquals(listedEmails.includes("buyer@example.com"), true);
+});
+
+Deno.test("#800 P2-2: DEFAULT_CHECK_SUBSCRIPTION_MAX_STRIPE_CALLS equals DEFAULT_STRIPE_MAX_CALLS (300) and bounds Stripe calls only", async () => {
+  resetOfferEligibilityCache();
+  assertEquals(DEFAULT_STRIPE_MAX_CALLS, 300);
+  assertEquals(DEFAULT_CHECK_SUBSCRIPTION_MAX_STRIPE_CALLS, DEFAULT_STRIPE_MAX_CALLS);
+
+  // maxStripeCalls: 2 allows:
+  //   1) customers.list (counted)
+  //   2) subscriptions.list for cus_1 (counted)
+  //   Postgres user_subscriptions query is NOT counted.
+  //   3) offer slot check subscriptions.list({ status: "active" }) exceeds cap -> RequestBudgetError(timedOut: false)
+  let dbCalls = 0;
+  let stripeCalls = 0;
+  const supabaseClient: UserSubscriptionHistoryClient = {
+    from: () => ({
+      select: () => ({
+        eq: () => {
+          dbCalls += 1;
+          return Promise.resolve({ data: [], error: null });
+        },
+      }),
+    }),
+  };
+
+  const stripe: CheckSubscriptionStripeClient = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => {
+        stripeCalls += 1;
+        return { data: [{ id: "cus_1", metadata: { user_id: "user-cap" } }], has_more: false };
+      },
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => {
+        stripeCalls += 1;
+        return { data: [], has_more: false };
+      },
+    },
+  };
+
+  const err = await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient,
+        stripe,
+        userId: "user-cap",
+        userEmail: "cap@example.com",
+        includeOfferEligibility: true,
+        maxStripeCalls: 2,
+        nowMs: 1_000,
+      }),
+    RequestBudgetError,
+    "exceeded safety cap (2 Stripe API calls)",
+  ) as RequestBudgetError;
+  assertEquals(err.timedOut, false);
+  assertEquals(dbCalls, 1);
+  assertEquals(stripeCalls, 2);
+
+  // Raising maxStripeCalls to 3 allows all 3 Stripe calls + 1 DB query to succeed
+  resetOfferEligibilityCache();
+  dbCalls = 0;
+  stripeCalls = 0;
+  const ok = await checkUserSubscriptionStatus({
+    supabaseClient,
+    stripe,
+    userId: "user-cap",
+    userEmail: "cap@example.com",
+    includeOfferEligibility: true,
+    maxStripeCalls: 3,
+    nowMs: 1_000,
+  });
+  assertEquals(ok.subscribed, false);
+  assertEquals(ok.first_month_offer_eligible, true);
+  assertEquals(dbCalls, 1);
+  assertEquals(stripeCalls, 3);
+});
+
+Deno.test("#800 GR-001: duplicate customer.id foreign/deleted conflict excludes identically across check-subscription and stripe-checkout", async () => {
+  const cases: Array<{
+    name: string;
+    variant2Customer: { id: string; deleted?: boolean; metadata?: Record<string, string> };
+  }> = [
+    {
+      name: "foreign conflict in lowercase variant overrides owned customer in mixed-case variant",
+      variant2Customer: { id: "cus_conflict", metadata: { user_id: "other-user" } },
+    },
+    {
+      name: "deleted conflict in lowercase variant overrides owned customer in mixed-case variant",
+      variant2Customer: { id: "cus_conflict", deleted: true },
+    },
+  ];
+
+  for (const testCase of cases) {
+    resetOfferEligibilityCache();
+    const customersByEmail: Record<
+      string,
+      Array<{ id: string; deleted?: boolean; metadata?: Record<string, string> }>
+    > = {
+      "Buyer@example.com": [{ id: "cus_conflict", metadata: { user_id: "a" } }],
+      "buyer@example.com": [testCase.variant2Customer],
+    };
+
+    const checkSubListCustomers: string[] = [];
+    const checkStripe = makeFakeStripe({
+      globalActiveCount: 2,
+      subscriptionsByCustomer: {
+        cus_conflict: [
+          makeSubscription({
+            id: "sub_conflict_active",
+            status: "active",
+            customer: "cus_conflict",
+            priceId: PRICE_PRO_MONTHLY,
+          }),
+        ],
+      },
+      onSubscriptionsList: (customer) => {
+        if (customer) checkSubListCustomers.push(customer);
+      },
+    });
+    checkStripe.customers.list = async ({ email }) => ({
+      data: customersByEmail[email] ?? [],
+      has_more: false,
+    });
+
+    const checkRes = await checkUserSubscriptionStatus({
+      supabaseClient: makeHistoryClient([]),
+      stripe: checkStripe,
+      userId: "a",
+      userEmail: "Buyer@example.com",
+      includeOfferEligibility: true,
+      nowMs: 1_000,
+    });
+    assertEquals(checkRes.subscribed, false, testCase.name);
+    assertEquals(checkRes.first_month_offer_eligible, true, testCase.name);
+    assertEquals(checkSubListCustomers.includes("cus_conflict"), false, testCase.name);
+
+    const checkoutSubListCustomers: string[] = [];
+    const checkoutStripe: StripeCheckoutClient = {
+      customers: {
+        // deno-lint-ignore require-await
+        list: async ({ email }) => ({
+          data: customersByEmail[email] ?? [],
+          has_more: false,
+        }),
+        // deno-lint-ignore require-await
+        create: async () => ({ id: "cus_new_safe" }),
+      },
+      subscriptions: {
+        // deno-lint-ignore require-await
+        list: async ({ customer, status }) => {
+          if (customer) checkoutSubListCustomers.push(customer);
+          if (!customer && status === "active") {
+            return { data: [{ id: "sub_global_1" }, { id: "sub_global_2" }], has_more: false };
+          }
+          if (customer === "cus_conflict") {
+            return { data: [{ id: "sub_conflict_active", status: "active" }], has_more: false };
+          }
+          return { data: [], has_more: false };
+        },
+      },
+      prices: {
+        // deno-lint-ignore require-await
+        retrieve: async (id) => ({ id, product: "prod_pro_live" }),
+      },
+      coupons: {
+        // deno-lint-ignore require-await
+        retrieve: async (id) => ({
+          id,
+          valid: true,
+          amount_off: 1499,
+          currency: "usd",
+          duration: "once",
+          applies_to: { products: ["prod_pro_live"] },
+        }),
+        // deno-lint-ignore require-await
+        create: async (params) => ({ id: params.id ?? "cpn_1", duration: "once" }),
+      },
+      checkout: {
+        sessions: {
+          // deno-lint-ignore require-await
+          create: async () => ({ id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1" }),
+        },
+      },
+    };
+
+    const checkoutRes = await handleCheckoutRequest(
+      {
+        stripe: checkoutStripe,
+        store: {
+          // deno-lint-ignore require-await
+          findPlanById: async () => ({
+            id: "plan-pro",
+            slug: "pro",
+            name: "Pro",
+            price_monthly: 19.99,
+            price_yearly: 199.99,
+          }),
+          // deno-lint-ignore require-await
+          findProfileByUserId: async () => ({ full_name: "Buyer" }),
+          // deno-lint-ignore require-await
+          findUserSubscriptions: async () => [],
+          // deno-lint-ignore require-await
+          findActiveCouponByCode: async () => null,
+          // deno-lint-ignore require-await
+          countUserCouponRedemptions: async () => 0,
+          incrementCouponUses: async () => {},
+        },
+        logStep: () => {},
+      },
+      {
+        user: { id: "a", email: "Buyer@example.com" },
+        body: { plan_id: "plan-pro", price_type: "monthly" },
+        origin: "https://postora.cloud",
+      },
+    );
+    assertEquals(checkoutRes.first_month_offer_applied, true, testCase.name);
+    assertEquals(checkoutSubListCustomers.includes("cus_conflict"), false, testCase.name);
+  }
+});
+
+Deno.test("#800 GR-001: duplicate non-conflicting customer.id across email variants counts once toward 200 cap and is scanned once", async () => {
+  resetOfferEligibilityCache();
+  const variant1 = Array.from({ length: 120 }, (_, i) => ({
+    id: `cus_dup_${i}`,
+    metadata: { user_id: "user-dup" },
+  }));
+  const variant2 = Array.from({ length: 120 }, (_, i) => ({
+    id: `cus_dup_${i}`,
+    metadata: { user_id: "user-dup" },
+  }));
+  const customersByEmail: Record<string, Array<{ id: string; metadata: { user_id: string } }>> = {
+    "Buyer@example.com": variant1,
+    "buyer@example.com": variant2,
+  };
+  const scannedCustomers: string[] = [];
+
+  const stripe = makeFakeStripe({
+    globalActiveCount: 2,
+    onSubscriptionsList: (customer) => {
+      if (customer) scannedCustomers.push(customer);
+    },
+  });
+  stripe.customers.list = async ({ email, starting_after }) => {
+    const all = customersByEmail[email] ?? [];
+    const startIdx = starting_after
+      ? all.findIndex((c) => c.id === starting_after) + 1
+      : 0;
+    return {
+      data: all.slice(startIdx, startIdx + 100),
+      has_more: startIdx + 100 < all.length,
+    };
+  };
+
+  const res = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe,
+    userId: "user-dup",
+    userEmail: "Buyer@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+
+  assertEquals(res.subscribed, false);
+  assertEquals(res.first_month_offer_eligible, true);
+  assertEquals(scannedCustomers.length, 120);
+  assertEquals(new Set(scannedCustomers).size, 120);
 });

@@ -1,6 +1,7 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   CHECKOUT_REQUEST_TIMEOUT_ERROR,
+  corsHeaders,
   createSupabaseCheckoutStore,
   handleStripeCheckoutHttpRequest,
   type CheckoutSupabaseTableClient,
@@ -865,4 +866,143 @@ Deno.test("#801: coupon_redemptions unavailable count and 57014 timeout map to s
   );
   assertEquals(timeoutRes.status, 500);
   assertEquals(await timeoutRes.json(), { error: UNABLE_TO_VERIFY_HISTORY_ERROR });
+});
+
+Deno.test("#800: CORS allows idempotency-key, forwards Idempotency-Key header, validates conflicts, and hides fixed-coupon null-price error", async () => {
+  assertEquals(
+    corsHeaders["Access-Control-Allow-Headers"].toLowerCase().includes("idempotency-key"),
+    true,
+  );
+
+  // 1) Forwards Idempotency-Key header into runCheckout
+  let receivedHeaderKey: string | null | undefined;
+  const forwardRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "req-key-123",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => makeMinimalStripe(),
+      // deno-lint-ignore require-await
+      runCheckout: async (_deps, params) => {
+        receivedHeaderKey = params.idempotencyKey;
+        return {
+          url: "https://checkout.stripe.com/c/pay/cs_1",
+          session_id: "cs_1",
+          discount_applied: false,
+          discount_percent: 0,
+          discount_amount: 0,
+          first_month_offer_applied: false,
+        };
+      },
+      logStep: () => {},
+    },
+  );
+  assertEquals(forwardRes.status, 200);
+  assertEquals(receivedHeaderKey, "req-key-123");
+
+  // 2) Invalid/empty Idempotency-Key header -> HTTP 400
+  const invalidHeaderRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "   ",
+      },
+      body: JSON.stringify({ plan_id: "plan-pro", price_type: "monthly" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => makeMinimalStripe(),
+      logStep: () => {},
+    },
+  );
+  assertEquals(invalidHeaderRes.status, 400);
+  assertEquals(await invalidHeaderRes.json(), { error: "Invalid idempotency key" });
+
+  // 3) Conflicting Idempotency-Key header vs body.idempotency_key -> HTTP 400
+  const conflictRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "header-key-1",
+      },
+      body: JSON.stringify({
+        plan_id: "plan-pro",
+        price_type: "monthly",
+        idempotency_key: "body-key-2",
+      }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => makeMinimalStore(),
+      createStripeClient: () => makeMinimalStripe(),
+      logStep: () => {},
+    },
+  );
+  assertEquals(conflictRes.status, 400);
+  assertEquals(await conflictRes.json(), { error: "Conflicting idempotency key" });
+
+  // 4) Fixed coupon on plan with price_monthly: null -> HTTP 500 generic message
+  const fixedNullPriceRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-biz", price_type: "monthly", coupon_code: "FLAT10" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => ({
+        ...makeMinimalStore(),
+        // deno-lint-ignore require-await
+        findPlanById: async () => ({
+          id: "plan-biz",
+          slug: "business",
+          name: "Business",
+          price_monthly: null,
+          price_yearly: 499.99,
+        }),
+        // deno-lint-ignore require-await
+        findActiveCouponByCode: async () => ({
+          id: "coupon-fixed",
+          code: "FLAT10",
+          discount_type: "fixed",
+          discount_amount: 10,
+          max_redemptions: 100,
+          total_redemptions: 0,
+          max_per_user: 5,
+          valid_from: null,
+          expires_at: null,
+        }),
+      }),
+      createStripeClient: () => makeMinimalStripe(),
+      logStep: () => {},
+    },
+  );
+  assertEquals(fixedNullPriceRes.status, 500);
+  assertEquals(await fixedNullPriceRes.json(), {
+    error: "Unable to process checkout request. Please try again later.",
+  });
 });
