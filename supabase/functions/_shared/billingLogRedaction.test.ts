@@ -458,3 +458,64 @@ Deno.test("createEmailScrubbedLogStep scrubs step and details using getKnownEmai
   ]);
   assertEquals(JSON.stringify(jwtRecorded).includes(jwt), false);
 });
+
+Deno.test("#796 regression: redacts chained JWTs, signature _eyJ, embedded Stripe tokens, and 256k chains in linear time", () => {
+  const jwt1 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMTExMTExMTExIn0.sigOne1234567890";
+  const jwt2 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyMjIyMjIyMjIyIn0.sigTwo1234567890";
+  const jwt3 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzMzMzMzMzMzMzIn0.sigThree12345678";
+
+  // 1) Underscore-chained JWTs
+  const underscoreChained = `${jwt1}_${jwt2}`;
+  const underscoreScrubbed = scrubBillingText(underscoreChained);
+  assertEquals(underscoreScrubbed.includes(jwt1), false);
+  assertEquals(underscoreScrubbed.includes(jwt2), false);
+  assertEquals(underscoreScrubbed, "[REDACTED_TOKEN]_[REDACTED_TOKEN]");
+
+  // 2) Hyphen-chained JWTs
+  const hyphenChained = `${jwt1}-${jwt2}`;
+  const hyphenScrubbed = scrubBillingText(hyphenChained);
+  assertEquals(hyphenScrubbed.includes(jwt1), false);
+  assertEquals(hyphenScrubbed.includes(jwt2), false);
+  assertEquals(hyphenScrubbed, "[REDACTED_TOKEN]-[REDACTED_TOKEN]");
+
+  // 3) 3-way chained JWTs with prefix and trailing suffix
+  const threeWay = `ctx.token_${jwt1}-${jwt2}_${jwt3}.extra`;
+  const threeWayScrubbed = scrubBillingText(threeWay);
+  assertEquals(threeWayScrubbed.includes(jwt1), false);
+  assertEquals(threeWayScrubbed.includes(jwt2), false);
+  assertEquals(threeWayScrubbed.includes(jwt3), false);
+  assertEquals(
+    threeWayScrubbed,
+    "ctx.token_[REDACTED_TOKEN]-[REDACTED_TOKEN]_[REDACTED_TOKEN].extra",
+  );
+
+  // 4) Single JWT containing _eyJ... inside its signature stays fully redacted
+  const jwtWithEyJInSig = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigStart_eyJinsideSig123456";
+  const sigEyJScrubbed = scrubBillingText(jwtWithEyJInSig);
+  assertEquals(sigEyJScrubbed.includes("sigStart_eyJinsideSig123456"), false);
+  assertEquals(sigEyJScrubbed, "[REDACTED_TOKEN]");
+
+  // 5) JWT containing _cs_, _cus_, and _whsec_ inside payload/signature redacts completely (pattern ordering)
+  const jwtWithEmbeddedStripe =
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx_cs_1234567890_cus_1234567890In0.sig_whsec_abc123_end";
+  const embeddedScrubbed = scrubBillingText(jwtWithEmbeddedStripe);
+  assertEquals(embeddedScrubbed.includes("cs_1234567890"), false);
+  assertEquals(embeddedScrubbed.includes("cus_1234567890"), false);
+  assertEquals(embeddedScrubbed.includes("whsec_abc123"), false);
+  assertEquals(embeddedScrubbed, "[REDACTED_TOKEN]");
+
+  // 6) 256k-char chained JWTs redact completely in linear time (< 100ms)
+  const unit = `${jwt1}_`;
+  const repeatCount = Math.ceil(256_000 / unit.length);
+  const longChain = Array.from({ length: repeatCount }, () => jwt1).join("_");
+  const expectedLongChain = Array.from({ length: repeatCount }, () => "[REDACTED_TOKEN]").join("_");
+  const start = performance.now();
+  const longResult = scrubBillingText(longChain);
+  const elapsedMs = performance.now() - start;
+  assertEquals(longResult, expectedLongChain);
+  assertEquals(
+    elapsedMs < 100,
+    true,
+    `expected <100ms for ${longChain.length}-char chained JWTs, got ${elapsedMs.toFixed(2)}ms`,
+  );
+});
