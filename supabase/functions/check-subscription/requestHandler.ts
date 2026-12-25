@@ -89,18 +89,44 @@ async function parseOptionalJsonBodyWithBudget(
   req: Request,
   budget: OperationBudget,
 ): Promise<{ include_offer_eligibility?: unknown } | null> {
+  if (!req.body) {
+    budget.checkBudget();
+    return null;
+  }
+
+  const reader = req.body.getReader();
   try {
-    return (await budget.run(() => req.json())) as { include_offer_eligibility?: unknown } | null;
+    return await budget.run(async () => {
+      const decoder = new TextDecoder();
+      let text = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return null;
+      }
+      return JSON.parse(trimmed) as { include_offer_eligibility?: unknown } | null;
+    });
   } catch (error) {
     // Only treat genuine empty/malformed JSON as null; deadline exhaustion must fail closed.
     if (isRequestTimeoutError(error)) {
-      if (typeof req.body?.cancel === "function") {
-        void req.body.cancel().catch(() => {});
-      }
+      void reader.cancel().catch(() => {});
       throw error;
     }
     budget.checkBudget();
     return null;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if the reader lock was already released or is still settling.
+    }
   }
 }
 

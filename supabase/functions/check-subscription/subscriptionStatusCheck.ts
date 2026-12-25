@@ -363,7 +363,13 @@ async function fetchStoredUserSubscriptions(
     .eq("user_id", userId);
 
   if (error) {
-    throw new Error(`Failed to load user_subscriptions: ${error.message}`);
+    const wrapped = new Error(`Failed to load user_subscriptions: ${error.message}`) as Error & {
+      code?: string;
+    };
+    if (typeof error.code === "string" && error.code.length > 0) {
+      wrapped.code = error.code;
+    }
+    throw wrapped;
   }
   return data ?? [];
 }
@@ -488,8 +494,9 @@ async function retrieveStoredFallbackSubscriptions(params: {
  *    `stripe_subscription_id` rows via `subscriptions.retrieve`) under a request-wide time budget,
  *    and always select the global best via `pickBestActiveSubscription`.
  * 4. When no entitling subscription exists and `includeOfferEligibility` is true, evaluate
- *    offer eligibility across all retained customers (counting raw prior subscriptions for
- *    checkout parity, while excluding deleted or foreign-owned stored customers).
+ *    offer eligibility across retained customers (counting raw prior subscriptions for checkout
+ *    parity, and failing closed without cross-tenant reads when foreign-owned customers or >100
+ *    email-matched customers exist until Part 3 aligns `stripe-checkout`).
  */
 export async function checkUserSubscriptionStatus(
   input: CheckSubscriptionInput,
@@ -520,6 +527,7 @@ export async function checkUserSubscriptionStatus(
     input.userEmail,
     runWithBudget,
   );
+  const emailCustomerCount = emailCustomers.length;
   const resolvedByEmailIds = new Set<string>();
   const foreignCustomerIds = new Set<string>();
   const missingStoredCustomerIds = new Set<string>();
@@ -651,7 +659,8 @@ export async function checkUserSubscriptionStatus(
         stripe: input.stripe as unknown as Pick<StripePromoClient, "subscriptions">,
         userId: input.userId,
         customerIds: allCustomerIds,
-        hasUncheckedCustomerPages: false,
+        // Temporary fail-closed bridge until Part 3 aligns stripe-checkout with foreign-customer exclusion and >100 customer pagination, avoiding $5 offer UI vs $19.99 checkout mismatch. Never inspect foreign customers' subscriptions.
+        hasUncheckedCustomerPages: foreignCustomerIds.size > 0 || emailCustomerCount > 100,
         prefetchedUserSubscriptions: dbRows,
         checkedCustomerIds: uniqueNonEmptyStrings([
           ...allCustomerIds,

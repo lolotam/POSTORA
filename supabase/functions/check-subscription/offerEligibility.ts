@@ -44,7 +44,7 @@ export interface UserSubscriptionHistoryClient {
     select(columns: string): {
       eq(column: string, value: string): PromiseLike<{
         data: UserSubscriptionHistoryRow[] | null;
-        error: { message: string } | null;
+        error: { message: string; code?: string } | null;
       }>;
     };
   };
@@ -86,14 +86,24 @@ export async function resolveFirstMonthOfferStatus(params: {
       rows = dbSubs ?? [];
     }
 
-    const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
-    const alreadyChecked = new Set(params.checkedCustomerIds ?? []);
+    const hasDbStripeSubscription = rows.some(
+      (row) =>
+        typeof row.stripe_subscription_id === "string" &&
+        row.stripe_subscription_id.trim().length > 0,
+    );
+    const alreadyChecked = new Set(
+      (params.checkedCustomerIds ?? [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter((id) => id.length > 0),
+    );
     const mergedCustomerIds = Array.from(
       new Set([
-        ...params.customerIds,
+        ...params.customerIds
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter((id) => id.length > 0),
         ...rows
-          .map((row) => row.stripe_customer_id)
-          .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+          .map((row) => (typeof row.stripe_customer_id === "string" ? row.stripe_customer_id.trim() : ""))
+          .filter((id) => id.length > 0),
       ]),
     ).filter((id) => !alreadyChecked.has(id));
 
