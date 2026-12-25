@@ -462,7 +462,7 @@ export interface ActionProcessingClaim {
    * The refusal of a retry admission whose quota row was locked.
    *
    * It is set only when the database raised the structured lock exception
-   * (SQLSTATE 40001 with the POST_QUOTA_LOCK_UNAVAILABLE token), which
+   * (SQLSTATE PT409 with the POST_QUOTA_LOCK_UNAVAILABLE token), which
    * aborts the admission's own transaction: nothing of this attempt
    * committed, so a new submission is safe. The answer names the conflict
    * and says it is retryable; every other fault stays a generic
@@ -498,7 +498,7 @@ const POST_QUOTA_LOCK_CONFLICT: PostQuotaLockRefusal = {
 /**
  * Reads the structured lock exception out of an admission error.
  *
- * It matches only the exact pair the database raises: SQLSTATE `40001` and a
+ * It matches only the exact pair the database raises: SQLSTATE `PT409` and a
  * message that is the token alone or the token followed by its detail. A
  * lookalike prefix, another SQLSTATE, a missing code, or the token anywhere
  * else (details, free text) is NOT this proof and returns null — a wrong
@@ -507,7 +507,7 @@ const POST_QUOTA_LOCK_CONFLICT: PostQuotaLockRefusal = {
 export function readPostQuotaLockRefusal(error: unknown): PostQuotaLockRefusal | null {
   const row = record(error);
   if (!row) return null;
-  if (row.code !== "40001") return null;
+  if (row.code !== "PT409") return null;
   const message = row.message;
   if (typeof message !== "string") return null;
   if (message !== POST_QUOTA_LOCK_UNAVAILABLE &&
