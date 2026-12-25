@@ -40,6 +40,8 @@ export interface CheckoutPlan {
   id: string;
   slug: string;
   name: string;
+  price_monthly?: number | string | null;
+  price_yearly?: number | string | null;
 }
 
 export interface CheckoutProfile {
@@ -54,12 +56,16 @@ export interface CheckoutUserSubscription {
 export interface CheckoutCoupon {
   id: string;
   code: string;
-  discount_amount: number | null;
-  discount_percent: number | null;
+  discount_type: string;
+  discount_amount: number | string;
+  trial_days?: number | null;
+  max_redemptions: number | null;
+  total_redemptions: number;
+  max_per_user?: number | null;
+  min_plan_value?: number | string | null;
+  applicable_plans?: string[] | null;
   valid_from: string | null;
-  valid_until: string | null;
-  max_uses: number | null;
-  current_uses: number | null;
+  expires_at: string | null;
 }
 
 export interface CheckoutSessionCreateParams {
@@ -116,6 +122,7 @@ export interface CheckoutStore {
   findProfileByUserId(userId: string): Promise<CheckoutProfile | null>;
   findUserSubscriptions(userId: string): Promise<CheckoutUserSubscription[]>;
   findActiveCouponByCode(code: string): Promise<CheckoutCoupon | null>;
+  countUserCouponRedemptions(couponId: string, userId: string): Promise<number>;
   incrementCouponUses(couponId: string, nextUses: number): Promise<void>;
 }
 
@@ -171,6 +178,9 @@ export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
 export const CHECKOUT_STRIPE_BUDGET_MS = 10_000;
 export const DEFAULT_CHECKOUT_MAX_STRIPE_CALLS = 300;
 export const COUPON_INCREMENT_TIMEOUT_MS = 2_000;
+export const MAX_STRIPE_COUPON_AMOUNT_OFF_CENTS = 99_999_999;
+export const MAX_STRIPE_COUPON_NAME_LENGTH = 40;
+export const PRO_YEARLY_PROMO_PRICE_USD = 99.99;
 
 export const UNABLE_TO_VERIFY_HISTORY_ERROR =
   "Unable to verify existing subscription history for this account. Please contact support.";
@@ -555,36 +565,262 @@ async function verifyStoredFallbackSubscriptions(params: {
   );
 }
 
-async function validateClientCoupon(
-  store: CheckoutStore,
-  couponCode: string,
-  logStep: CheckoutDeps["logStep"],
-): Promise<CheckoutCoupon> {
+export type ValidatedCouponDiscount =
+  | { kind: "percentage"; percentOff: number }
+  | { kind: "fixed"; amountOffUsd: number; amountOffCents: number };
+
+const STRICT_DECIMAL_PATTERN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function parseFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!STRICT_DECIMAL_PATTERN.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function resolveValidatedCouponDiscount(
+  coupon: CheckoutCoupon,
+): ValidatedCouponDiscount {
+  const discountType = typeof coupon.discount_type === "string"
+    ? coupon.discount_type.trim().toLowerCase()
+    : "";
+
+  if (discountType === "percentage") {
+    const v = parseFiniteNumber(coupon.discount_amount);
+    if (
+      v === null ||
+      v <= 0 ||
+      v > 100 ||
+      Math.round(v * 100) / 100 !== v
+    ) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    return { kind: "percentage", percentOff: v };
+  }
+
+  if (discountType === "fixed") {
+    const v = parseFiniteNumber(coupon.discount_amount);
+    if (v === null || v <= 0 || Math.round(v * 100) / 100 !== v) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    const amountOffCents = Math.round(v * 100);
+    if (
+      !Number.isSafeInteger(amountOffCents) ||
+      amountOffCents < 1 ||
+      amountOffCents > MAX_STRIPE_COUPON_AMOUNT_OFF_CENTS
+    ) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    return {
+      kind: "fixed",
+      amountOffUsd: amountOffCents / 100,
+      amountOffCents,
+    };
+  }
+
+  if (discountType === "free_trial") {
+    throw new CheckoutUserError(
+      "This coupon type is not supported for online checkout",
+    );
+  }
+
+  throw new CheckoutUserError("Invalid or expired coupon code");
+}
+
+function resolveEffectiveCheckoutPriceUsd(
+  plan: CheckoutPlan,
+  priceType: "monthly" | "yearly",
+  priceId: string,
+): number | null {
+  if (priceId === PRO_YEARLY_PROMO_PRICE_ID) {
+    return PRO_YEARLY_PROMO_PRICE_USD;
+  }
+  const rawPlanPrice = priceType === "yearly" ? plan.price_yearly : plan.price_monthly;
+  const parsed = parseFiniteNumber(rawPlanPrice);
+  return parsed !== null && parsed > 0 ? parsed : null;
+}
+
+async function validateClientCoupon(params: {
+  store: CheckoutStore;
+  couponCode: string;
+  userId: string;
+  plan: CheckoutPlan;
+  priceType: "monthly" | "yearly";
+  priceId: string;
+  nowMs: number;
+  budget: OperationBudget;
+  logStep: CheckoutDeps["logStep"];
+}): Promise<{
+  coupon: CheckoutCoupon;
+  discount: ValidatedCouponDiscount;
+  totalRedemptions: number;
+}> {
+  const { store, couponCode, userId, plan, priceType, priceId, nowMs, budget, logStep } = params;
+  if (!Number.isFinite(nowMs)) {
+    throw new Error("Invalid checkout timestamp");
+  }
+
   logStep("Validating coupon", { couponCode });
-  const coupon = await store.findActiveCouponByCode(couponCode.toUpperCase());
-  if (!coupon) {
+  const coupon = await budget.run(() =>
+    store.findActiveCouponByCode(couponCode.toUpperCase())
+  );
+  if (!coupon || !asNonEmptyString(coupon.id) || !asNonEmptyString(coupon.code)) {
     throw new CheckoutUserError("Invalid or expired coupon code");
   }
 
-  const now = new Date();
-  const validFrom = coupon.valid_from ? new Date(coupon.valid_from) : null;
-  const validUntil = coupon.valid_until ? new Date(coupon.valid_until) : null;
+  if (coupon.valid_from !== null && coupon.valid_from !== undefined) {
+    if (typeof coupon.valid_from !== "string") {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    const validFromMs = Date.parse(coupon.valid_from);
+    if (!Number.isFinite(validFromMs)) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (nowMs < validFromMs) {
+      throw new CheckoutUserError("This coupon is not yet valid");
+    }
+  }
 
-  if (validFrom && now < validFrom) {
-    throw new CheckoutUserError("This coupon is not yet valid");
+  if (coupon.expires_at !== null && coupon.expires_at !== undefined) {
+    if (typeof coupon.expires_at !== "string") {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    const expiresAtMs = Date.parse(coupon.expires_at);
+    if (!Number.isFinite(expiresAtMs)) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (nowMs >= expiresAtMs) {
+      throw new CheckoutUserError("This coupon has expired");
+    }
   }
-  if (validUntil && now > validUntil) {
-    throw new CheckoutUserError("This coupon has expired");
+
+  const totalRedemptions = parseFiniteNumber(coupon.total_redemptions);
+  if (
+    totalRedemptions === null ||
+    !Number.isSafeInteger(totalRedemptions) ||
+    totalRedemptions < 0
+  ) {
+    throw new CheckoutUserError("Invalid or expired coupon code");
   }
-  if (coupon.max_uses && (coupon.current_uses ?? 0) >= coupon.max_uses) {
-    throw new CheckoutUserError("This coupon has reached its usage limit");
+
+  if (coupon.max_redemptions !== null && coupon.max_redemptions !== undefined) {
+    const maxRedemptions = parseFiniteNumber(coupon.max_redemptions);
+    if (
+      maxRedemptions === null ||
+      !Number.isSafeInteger(maxRedemptions) ||
+      maxRedemptions < 0
+    ) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (maxRedemptions === 0 || totalRedemptions >= maxRedemptions) {
+      throw new CheckoutUserError("This coupon has reached its usage limit");
+    }
+  }
+
+  if (coupon.applicable_plans !== null && coupon.applicable_plans !== undefined) {
+    if (
+      !Array.isArray(coupon.applicable_plans) ||
+      coupon.applicable_plans.some((item) => typeof item !== "string")
+    ) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (coupon.applicable_plans.length > 0) {
+      const planSlugNorm = typeof plan.slug === "string" ? plan.slug.trim().toLowerCase() : "";
+      const planIdNorm = typeof plan.id === "string" ? plan.id.trim().toLowerCase() : "";
+      const matchesPlan = coupon.applicable_plans.some((candidate) => {
+        const normalized = candidate.trim().toLowerCase();
+        if (normalized.length === 0) return false;
+        return (
+          (planSlugNorm.length > 0 && normalized === planSlugNorm) ||
+          (planIdNorm.length > 0 && normalized === planIdNorm)
+        );
+      });
+      if (!matchesPlan) {
+        throw new CheckoutUserError(
+          "This coupon is not applicable to the selected plan",
+        );
+      }
+    }
+  }
+
+  const effectiveCheckoutPriceUsd = resolveEffectiveCheckoutPriceUsd(
+    plan,
+    priceType,
+    priceId,
+  );
+
+  if (coupon.min_plan_value !== null && coupon.min_plan_value !== undefined) {
+    const minPlanValue = parseFiniteNumber(coupon.min_plan_value);
+    if (minPlanValue === null || minPlanValue < 0) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (minPlanValue > 0) {
+      if (
+        effectiveCheckoutPriceUsd === null ||
+        effectiveCheckoutPriceUsd < minPlanValue
+      ) {
+        throw new CheckoutUserError("This coupon requires a higher plan value");
+      }
+    }
+  }
+
+  let discount = resolveValidatedCouponDiscount(coupon);
+  if (discount.kind === "fixed" && effectiveCheckoutPriceUsd !== null) {
+    const effectivePriceCents = Math.round(effectiveCheckoutPriceUsd * 100);
+    if (effectivePriceCents >= 1 && discount.amountOffCents > effectivePriceCents) {
+      discount = {
+        kind: "fixed",
+        amountOffCents: effectivePriceCents,
+        amountOffUsd: effectivePriceCents / 100,
+      };
+    }
+  }
+
+  if (coupon.max_per_user !== null && coupon.max_per_user !== undefined) {
+    const maxPerUser = parseFiniteNumber(coupon.max_per_user);
+    if (
+      maxPerUser === null ||
+      !Number.isSafeInteger(maxPerUser) ||
+      maxPerUser < 0
+    ) {
+      throw new CheckoutUserError("Invalid or expired coupon code");
+    }
+    if (maxPerUser === 0) {
+      throw new CheckoutUserError(
+        "You have already reached the usage limit for this coupon",
+      );
+    }
+    const userRedemptions = await budget.run(() =>
+      store.countUserCouponRedemptions(coupon.id, userId)
+    );
+    if (
+      typeof userRedemptions !== "number" ||
+      !Number.isSafeInteger(userRedemptions) ||
+      userRedemptions < 0
+    ) {
+      throw new Error("Coupon redemption count unavailable");
+    }
+    if (userRedemptions >= maxPerUser) {
+      throw new CheckoutUserError(
+        "You have already reached the usage limit for this coupon",
+      );
+    }
   }
 
   logStep("Valid coupon found", {
-    discountAmount: coupon.discount_amount || 0,
-    discountPercent: coupon.discount_percent || 0,
+    discountType: discount.kind,
+    discountPercent: discount.kind === "percentage" ? discount.percentOff : 0,
+    discountAmount: discount.kind === "fixed" ? discount.amountOffUsd : 0,
   });
-  return coupon;
+  return { coupon, discount, totalRedemptions };
 }
 
 async function resolveOrCreateCustomer(params: {
@@ -866,29 +1102,40 @@ export async function handleCheckoutRequest(
 
   let appliedCouponId = offerCouponId;
   let validCoupon: CheckoutCoupon | null = null;
-  let discountAmount = 0;
-  let discountPercent = 0;
+  let validatedDiscount: ValidatedCouponDiscount | null = null;
+  let totalRedemptions = 0;
 
   if (firstMonthOfferApplied && couponCode) {
     deps.logStep("Ignoring client coupon because first-month offer applies");
   } else if (couponCode) {
-    validCoupon = await budget.run(() =>
-      validateClientCoupon(deps.store, couponCode, deps.logStep)
-    );
-    discountAmount = validCoupon.discount_amount || 0;
-    discountPercent = validCoupon.discount_percent || 0;
+    const validated = await validateClientCoupon({
+      store: deps.store,
+      couponCode,
+      userId,
+      plan,
+      priceType,
+      priceId,
+      nowMs: getNowMs(),
+      budget,
+      logStep: deps.logStep,
+    });
+    validCoupon = validated.coupon;
+    validatedDiscount = validated.discount;
+    totalRedemptions = validated.totalRedemptions;
 
+    const couponToCreate = validCoupon;
+    const discount = validatedDiscount;
     const stripeCoupon = await budget.run(
       () =>
         deps.stripe.coupons.create({
-          ...(discountPercent > 0
-            ? { percent_off: discountPercent }
-            : { amount_off: Math.round(discountAmount * 100), currency: "usd" }),
+          ...(discount.kind === "percentage"
+            ? { percent_off: discount.percentOff }
+            : { amount_off: discount.amountOffCents, currency: "usd" }),
           duration: "once",
-          name: `Promo: ${validCoupon!.code}`,
+          name: `Promo: ${couponToCreate.code}`.slice(0, MAX_STRIPE_COUPON_NAME_LENGTH),
           metadata: {
-            postora_coupon_id: validCoupon!.id,
-            postora_coupon_code: validCoupon!.code,
+            postora_coupon_id: couponToCreate.id,
+            postora_coupon_code: couponToCreate.code,
           },
         }),
       { countCall: true },
@@ -951,7 +1198,7 @@ export async function handleCheckoutRequest(
     await runPostSessionCouponIncrement({
       store: deps.store,
       couponId: validCoupon.id,
-      nextUses: (validCoupon.current_uses || 0) + 1,
+      nextUses: totalRedemptions + 1,
       verifiedEmail,
       couponIncrementTimeoutMs: deps.couponIncrementTimeoutMs,
       logStep: deps.logStep,
@@ -961,9 +1208,9 @@ export async function handleCheckoutRequest(
   return {
     url: session.url,
     session_id: session.id,
-    discount_applied: !!validCoupon,
-    discount_percent: discountPercent,
-    discount_amount: discountAmount,
+    discount_applied: Boolean(validCoupon),
+    discount_percent: validatedDiscount?.kind === "percentage" ? validatedDiscount.percentOff : 0,
+    discount_amount: validatedDiscount?.kind === "fixed" ? validatedDiscount.amountOffUsd : 0,
     first_month_offer_applied: firstMonthOfferApplied,
   };
 }

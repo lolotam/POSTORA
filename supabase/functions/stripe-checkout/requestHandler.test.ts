@@ -1,4 +1,4 @@
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   CHECKOUT_REQUEST_TIMEOUT_ERROR,
   createSupabaseCheckoutStore,
@@ -24,6 +24,8 @@ function makeMinimalStore(): CheckoutStore {
     findUserSubscriptions: async () => [],
     // deno-lint-ignore require-await
     findActiveCouponByCode: async () => null,
+    // deno-lint-ignore require-await
+    countUserCouponRedemptions: async () => 0,
     incrementCouponUses: async () => {},
   };
 }
@@ -397,9 +399,10 @@ Deno.test("preserves Postgres 57014 error.code from checkout store and returns H
               table === "subscription_plans"
                 ? Promise.resolve({ data: { id: "plan-pro", slug: "pro", name: "Pro" }, error: null })
                 : Promise.resolve({ data: { full_name: "Buyer" }, error: null }),
-            eq: () => ({
-              maybeSingle: () => Promise.resolve({ data: null, error: null }),
-            }),
+            eq: () =>
+              Object.assign(Promise.resolve({ data: null, count: null, error: null }), {
+                maybeSingle: () => Promise.resolve({ data: null, error: null }),
+              }),
           });
         },
       }),
@@ -543,9 +546,10 @@ Deno.test("PR #799 Round 3: createSupabaseCheckoutStore.findProfileByUserId sele
           eq: () =>
             Object.assign(Promise.resolve({ data: [], error: null }), {
               maybeSingle: () => Promise.resolve({ data: { full_name: "Buyer" }, error: null }),
-              eq: () => ({
-                maybeSingle: () => Promise.resolve({ data: null, error: null }),
-              }),
+              eq: () =>
+                Object.assign(Promise.resolve({ data: null, count: null, error: null }), {
+                  maybeSingle: () => Promise.resolve({ data: null, error: null }),
+                }),
             }),
         };
       },
@@ -561,4 +565,304 @@ Deno.test("PR #799 Round 3: createSupabaseCheckoutStore.findProfileByUserId sele
   assertEquals(profile, { full_name: "Buyer" });
   assertEquals(selectedColumns, [{ table: "profiles", columns: "full_name" }]);
   assertEquals(selectedColumns[0].columns.includes("email"), false);
+});
+
+Deno.test("#801: createSupabaseCheckoutStore uses live public.coupons and subscription_plans columns and fails closed on redemption counts", async () => {
+  const selectCalls: Array<{
+    table: string;
+    columns: string;
+    options?: { count?: "exact"; head?: boolean };
+  }> = [];
+  const eqCalls: Array<{ table: string; column: string; value: unknown }> = [];
+  const updateCalls: Array<{ table: string; values: Record<string, unknown>; eq?: [string, unknown] }> = [];
+
+  let redemptionResponse: { data: unknown; count?: number | null; error: { code?: string; message?: string } | null } = {
+    data: null,
+    count: 3,
+    error: null,
+  };
+
+  const fakeTableClient: CheckoutSupabaseTableClient = {
+    from: (table: string) => ({
+      select: (columns: string, options?: { count?: "exact"; head?: boolean }) => {
+        selectCalls.push({ table, columns, options });
+        return {
+          eq: (col1: string, val1: unknown) => {
+            eqCalls.push({ table, column: col1, value: val1 });
+            return Object.assign(Promise.resolve({ data: [], error: null }), {
+              maybeSingle: () =>
+                table === "subscription_plans"
+                  ? Promise.resolve({
+                    data: {
+                      id: "plan-biz",
+                      slug: "business",
+                      name: "Business",
+                      price_monthly: 49.99,
+                      price_yearly: 499.99,
+                    },
+                    error: null,
+                  })
+                  : Promise.resolve({ data: null, error: null }),
+              eq: (col2: string, val2: unknown) => {
+                eqCalls.push({ table, column: col2, value: val2 });
+                return Object.assign(Promise.resolve(redemptionResponse), {
+                  maybeSingle: () =>
+                    table === "coupons"
+                      ? Promise.resolve({
+                        data: {
+                          id: "coupon-live-1",
+                          code: "LIVE20",
+                          discount_type: "percentage",
+                          discount_amount: 20,
+                          trial_days: null,
+                          max_redemptions: 100,
+                          total_redemptions: 5,
+                          max_per_user: 2,
+                          min_plan_value: 10,
+                          applicable_plans: ["business"],
+                          valid_from: null,
+                          expires_at: null,
+                        },
+                        error: null,
+                      })
+                      : Promise.resolve({ data: null, error: null }),
+                });
+              },
+            });
+          },
+        };
+      },
+      update: (values: Record<string, unknown>) => {
+        const record: { table: string; values: Record<string, unknown>; eq?: [string, unknown] } = {
+          table,
+          values,
+        };
+        updateCalls.push(record);
+        return {
+          eq: (col: string, val: unknown) => {
+            record.eq = [col, val];
+            return Promise.resolve({ error: null });
+          },
+        };
+      },
+    }),
+  };
+
+  const store = createSupabaseCheckoutStore(fakeTableClient, () => {});
+
+  // 1) findPlanById selects explicit columns including price_monthly, price_yearly
+  const plan = await store.findPlanById("plan-biz");
+  assertEquals(plan?.id, "plan-biz");
+  assertEquals(selectCalls[0], {
+    table: "subscription_plans",
+    columns: "id, slug, name, price_monthly, price_yearly",
+    options: undefined,
+  });
+
+  // 2) findActiveCouponByCode selects exact live public.coupons columns (never "*", never legacy columns)
+  const coupon = await store.findActiveCouponByCode("LIVE20");
+  assertEquals(coupon?.id, "coupon-live-1");
+  const couponSelect = selectCalls[1];
+  assertEquals(couponSelect, {
+    table: "coupons",
+    columns:
+      "id, code, discount_type, discount_amount, trial_days, max_redemptions, total_redemptions, max_per_user, min_plan_value, applicable_plans, valid_from, expires_at",
+    options: undefined,
+  });
+  assertEquals(couponSelect.columns.includes("*"), false);
+  for (const legacyCol of ["discount_percent", "valid_until", "max_uses", "current_uses"]) {
+    assertEquals(couponSelect.columns.includes(legacyCol), false);
+  }
+
+  // 3) countUserCouponRedemptions queries coupon_redemptions with exact head count
+  const exactCount = await store.countUserCouponRedemptions("coupon-live-1", "user-1");
+  assertEquals(exactCount, 3);
+  assertEquals(selectCalls[2], {
+    table: "coupon_redemptions",
+    columns: "id",
+    options: { count: "exact", head: true },
+  });
+  assertEquals(
+    eqCalls.filter((c) => c.table === "coupon_redemptions"),
+    [
+      { table: "coupon_redemptions", column: "coupon_id", value: "coupon-live-1" },
+      { table: "coupon_redemptions", column: "user_id", value: "user-1" },
+    ],
+  );
+
+  // 4) Missing exact count fails closed even when data array is present (no data.length fallback)
+  for (const fallbackPayload of [
+    { data: [], count: null, error: null },
+    { data: [{ id: "r1" }], count: null, error: null },
+  ]) {
+    redemptionResponse = fallbackPayload;
+    await assertRejects(
+      () => store.countUserCouponRedemptions("coupon-live-1", "user-1"),
+      Error,
+      "Coupon redemption count unavailable",
+    );
+  }
+
+  // 5) DB error preserves error.code
+  redemptionResponse = { data: null, count: null, error: { code: "57014", message: "statement timeout" } };
+  const queryErr = await assertRejects(
+    () => store.countUserCouponRedemptions("coupon-live-1", "user-1"),
+    Error,
+    "Failed to check coupon redemptions",
+  ) as Error & { code?: string };
+  assertEquals(queryErr.code, "57014");
+
+  // 6) Both count and data null/malformed throws "Coupon redemption count unavailable"
+  redemptionResponse = { data: null, count: null, error: null };
+  await assertRejects(
+    () => store.countUserCouponRedemptions("coupon-live-1", "user-1"),
+    Error,
+    "Coupon redemption count unavailable",
+  );
+
+  // 7) incrementCouponUses updates total_redemptions (never current_uses)
+  await store.incrementCouponUses("coupon-live-1", 6);
+  assertEquals(updateCalls, [
+    {
+      table: "coupons",
+      values: { total_redemptions: 6 },
+      eq: ["id", "coupon-live-1"],
+    },
+  ]);
+  assertEquals("current_uses" in updateCalls[0].values, false);
+});
+
+Deno.test("#801: coupon_redemptions unavailable count and 57014 timeout map to safe HTTP 500 responses", async () => {
+  const genericMessage = "Unable to process checkout request. Please try again later.";
+
+  // Unavailable count (including null count with data rows) -> HTTP 500 generic
+  for (const countPayload of [
+    { data: [], count: null, error: null },
+    { data: [{ id: "r1" }], count: null, error: null },
+  ]) {
+    const fakeStoreTableClient = {
+      from: (table: string) => ({
+        select: () => ({
+          eq: () =>
+            Object.assign(Promise.resolve(countPayload), {
+              maybeSingle: () =>
+                table === "subscription_plans"
+                  ? Promise.resolve({
+                    data: {
+                      id: "plan-biz",
+                      slug: "business",
+                      name: "Business",
+                      price_monthly: 49.99,
+                      price_yearly: 499.99,
+                    },
+                    error: null,
+                  })
+                  : Promise.resolve({ data: null, error: null }),
+              eq: () =>
+                Object.assign(Promise.resolve(countPayload), {
+                  maybeSingle: () => Promise.resolve({ data: null, error: null }),
+                }),
+            }),
+        }),
+        update: () => ({
+          eq: () => Promise.resolve({ error: null }),
+        }),
+      }),
+    };
+    const storeForNullCount = createSupabaseCheckoutStore(fakeStoreTableClient, () => {});
+    const unavailableRes = await handleStripeCheckoutHttpRequest(
+      new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ plan_id: "plan-biz", price_type: "monthly", coupon_code: "LIVE20" }),
+      }),
+      {
+        hasStripeConfigured: true,
+        // deno-lint-ignore require-await
+        authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+        createStore: () => ({
+          ...makeMinimalStore(),
+          // deno-lint-ignore require-await
+          findPlanById: async () => ({
+            id: "plan-biz",
+            slug: "business",
+            name: "Business",
+            price_monthly: 49.99,
+            price_yearly: 499.99,
+          }),
+          // deno-lint-ignore require-await
+          findActiveCouponByCode: async () => ({
+            id: "coupon-live-1",
+            code: "LIVE20",
+            discount_type: "percentage",
+            discount_amount: 20,
+            max_redemptions: 100,
+            total_redemptions: 0,
+            max_per_user: 1,
+            valid_from: null,
+            expires_at: null,
+          }),
+          countUserCouponRedemptions: (couponId, userId) =>
+            storeForNullCount.countUserCouponRedemptions(couponId, userId),
+        }),
+        createStripeClient: () => makeMinimalStripe(),
+        logStep: () => {},
+      },
+    );
+    assertEquals(unavailableRes.status, 500);
+    assertEquals(await unavailableRes.json(), { error: genericMessage });
+  }
+
+  // Postgres 57014 timeout -> HTTP 500 UNABLE_TO_VERIFY_HISTORY_ERROR
+  const timeoutRes = await handleStripeCheckoutHttpRequest(
+    new Request("https://api.postora.cloud/functions/v1/stripe-checkout", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ plan_id: "plan-biz", price_type: "monthly", coupon_code: "LIVE20" }),
+    }),
+    {
+      hasStripeConfigured: true,
+      // deno-lint-ignore require-await
+      authenticateUser: async () => ({ id: "user-1", email: "buyer@example.com" }),
+      createStore: () => ({
+        ...makeMinimalStore(),
+        // deno-lint-ignore require-await
+        findPlanById: async () => ({
+          id: "plan-biz",
+          slug: "business",
+          name: "Business",
+          price_monthly: 49.99,
+          price_yearly: 499.99,
+        }),
+        // deno-lint-ignore require-await
+        findActiveCouponByCode: async () => ({
+          id: "coupon-live-1",
+          code: "LIVE20",
+          discount_type: "percentage",
+          discount_amount: 20,
+          max_redemptions: 100,
+          total_redemptions: 0,
+          max_per_user: 1,
+          valid_from: null,
+          expires_at: null,
+        }),
+        // deno-lint-ignore require-await
+        countUserCouponRedemptions: async () => {
+          const err = new Error("statement timeout") as Error & { code?: string };
+          err.code = "57014";
+          throw err;
+        },
+      }),
+      createStripeClient: () => makeMinimalStripe(),
+      logStep: () => {},
+    },
+  );
+  assertEquals(timeoutRes.status, 500);
+  assertEquals(await timeoutRes.json(), { error: UNABLE_TO_VERIFY_HISTORY_ERROR });
 });

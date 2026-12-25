@@ -54,12 +54,15 @@ export interface CheckoutAuthClient {
 
 export interface CheckoutSupabaseTableClient {
   from(table: string): {
-    select(columns: string): {
+    select(
+      columns: string,
+      options?: { count?: "exact"; head?: boolean },
+    ): {
       eq(column: string, value: unknown): {
         maybeSingle(): PromiseLike<{ data: unknown; error: DbErrorLike | null }>;
         eq(column2: string, value2: unknown): {
           maybeSingle(): PromiseLike<{ data: unknown; error: DbErrorLike | null }>;
-        };
+        } & PromiseLike<{ data: unknown; count?: number | null; error: DbErrorLike | null }>;
       } & PromiseLike<{ data: unknown; error: DbErrorLike | null }>;
     };
     update(values: Record<string, unknown>): {
@@ -110,7 +113,7 @@ export function createSupabaseCheckoutStore(
     async findPlanById(planId: string): Promise<CheckoutPlan | null> {
       const { data, error } = await supabase
         .from("subscription_plans")
-        .select("id, slug, name")
+        .select("id, slug, name, price_monthly, price_yearly")
         .eq("id", planId)
         .maybeSingle();
 
@@ -142,7 +145,9 @@ export function createSupabaseCheckoutStore(
     async findActiveCouponByCode(code: string): Promise<CheckoutCoupon | null> {
       const { data, error } = await supabase
         .from("coupons")
-        .select("*")
+        .select(
+          "id, code, discount_type, discount_amount, trial_days, max_redemptions, total_redemptions, max_per_user, min_plan_value, applicable_plans, valid_from, expires_at",
+        )
         .eq("code", code)
         .eq("is_active", true)
         .maybeSingle();
@@ -151,10 +156,26 @@ export function createSupabaseCheckoutStore(
       return (data as CheckoutCoupon | null) ?? null;
     },
 
+    async countUserCouponRedemptions(couponId: string, userId: string): Promise<number> {
+      const { count, error } = await supabase
+        .from("coupon_redemptions")
+        .select("id", { count: "exact", head: true })
+        .eq("coupon_id", couponId)
+        .eq("user_id", userId);
+
+      if (error) {
+        throw createCheckoutStoreQueryError("Failed to check coupon redemptions", error);
+      }
+      if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+        return count;
+      }
+      throw new Error("Coupon redemption count unavailable");
+    },
+
     async incrementCouponUses(couponId: string, nextUses: number): Promise<void> {
       const { error } = await supabase
         .from("coupons")
-        .update({ current_uses: nextUses })
+        .update({ total_redemptions: nextUses })
         .eq("id", couponId);
 
       if (error) {
