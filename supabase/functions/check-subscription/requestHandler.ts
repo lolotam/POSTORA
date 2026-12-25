@@ -68,6 +68,7 @@ export interface CheckSubscriptionHandlerDeps {
   ) => Promise<CheckSubscriptionResponse>;
   getNowMs?: () => number;
   requestBudgetMs?: number;
+  maxStripeCalls?: number;
   priceCatalogTimeoutMs?: number;
 }
 
@@ -314,6 +315,7 @@ export async function handleCheckSubscriptionRequest(
       priceToPlanSlug,
       requestBudgetMs,
       requestStartMs,
+      ...(deps.maxStripeCalls !== undefined ? { maxStripeCalls: deps.maxStripeCalls } : {}),
       getNowMs,
       logStep: safeLogStep,
     });

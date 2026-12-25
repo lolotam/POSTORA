@@ -1,7 +1,9 @@
 import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
+import { RequestBudgetError } from "../_shared/requestBudget.ts";
 import {
   checkFirstMonthOfferEligibility,
   getRemainingEarlyBirdSlots,
+  type RunStripeOp,
   type StripePromoClient,
 } from "../stripe-checkout/firstMonthOffer.ts";
 
@@ -21,12 +23,13 @@ export function resetOfferEligibilityCache(): void {
 export async function getCachedRemainingEarlyBirdSlots(
   stripe: Pick<StripePromoClient, "subscriptions">,
   nowMs = Date.now(),
+  runStripeOp?: RunStripeOp,
 ): Promise<number> {
   if (remainingSlotsCache && nowMs < remainingSlotsCache.expiresAtMs) {
     return remainingSlotsCache.remainingSlots;
   }
 
-  const remainingSlots = await getRemainingEarlyBirdSlots(stripe);
+  const remainingSlots = await getRemainingEarlyBirdSlots(stripe, runStripeOp);
   remainingSlotsCache = {
     remainingSlots,
     expiresAtMs: nowMs + REMAINING_SLOTS_CACHE_TTL_MS,
@@ -60,6 +63,7 @@ export async function resolveFirstMonthOfferStatus(params: {
   checkedCustomerIds?: readonly string[];
   hasPriorStripeSubscription?: boolean;
   nowMs?: number;
+  runStripeOp?: <T>(op: () => Promise<T>) => Promise<T>;
   logStep?: (step: string, details?: unknown) => void;
 }): Promise<{ first_month_offer_eligible: boolean; promo_remaining_slots: number }> {
   try {
@@ -111,7 +115,9 @@ export async function resolveFirstMonthOfferStatus(params: {
       stripe: params.stripe,
       customerIds: mergedCustomerIds,
       hasDbStripeSubscription,
-      getRemainingSlots: () => getCachedRemainingEarlyBirdSlots(params.stripe, params.nowMs),
+      getRemainingSlots: () =>
+        getCachedRemainingEarlyBirdSlots(params.stripe, params.nowMs, params.runStripeOp),
+      runStripeOp: params.runStripeOp,
     });
 
     return {
@@ -119,6 +125,9 @@ export async function resolveFirstMonthOfferStatus(params: {
       promo_remaining_slots: eligibility.remainingSlots,
     };
   } catch (err) {
+    if (err instanceof RequestBudgetError) {
+      throw err;
+    }
     params.logStep?.(
       "First-month offer eligibility check failed, failing closed",
       buildSafeErrorDiagnostics(err),

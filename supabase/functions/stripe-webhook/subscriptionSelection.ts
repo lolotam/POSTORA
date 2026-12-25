@@ -11,6 +11,12 @@ export const MAX_STRIPE_CUSTOMERS_PER_EMAIL = 200;
  */
 export const MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER = 1000;
 
+/**
+ * Default request-wide maximum number of Stripe API calls permitted per
+ * billing status or checkout request.
+ */
+export const DEFAULT_STRIPE_MAX_CALLS = 300;
+
 export interface StripeListPage<T extends { id: string }> {
   data: T[];
   has_more?: boolean;
@@ -61,7 +67,7 @@ export function normalizeStripeCustomerEmail(email: string): string {
  * Returns ordered email variants to query against Stripe's case-sensitive
  * `customers.list({ email })` filter:
  * - `[]` when non-string or blank
- * - `[trimmed]` when already lowercase (1 API call)
+ * - `[trimmed]` when already lowercase (1 email lookup query)
  * - `[trimmed, lowered]` when mixed-case so both exact-case legacy customers
  *   and canonical lowercase customers are queried.
  */
