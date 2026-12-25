@@ -3,6 +3,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
 import {
   resetOfferEligibilityCache,
   type UserSubscriptionHistoryClient,
@@ -60,7 +61,7 @@ function makeSubscription(overrides: {
 
 function makeHistoryClient(
   rows: UserSubscriptionHistoryRow[],
-  error: { message: string } | null = null,
+  error: { message: string; code?: string } | null = null,
 ): UserSubscriptionHistoryClient {
   return {
     from: () => ({
@@ -886,6 +887,8 @@ Deno.test("excludes foreign-owned email customers and enforces offer-history par
 
   assertEquals(queriedCustomers.includes("cus_foreign_supa"), false);
   assertEquals(queriedCustomers.includes("cus_foreign_uid"), false);
+  // Temporary Part 2 parity bridge until Part 3 aligns stripe-checkout with foreign-customer exclusion:
+  // fail closed on offer eligibility without inspecting foreign customers' subscriptions.
   assertEquals(cleanResult, {
     subscribed: false,
     product_id: null,
@@ -893,8 +896,8 @@ Deno.test("excludes foreign-owned email customers and enforces offer-history par
     plan_slug: null,
     subscription_end: null,
     cancel_at_period_end: false,
-    first_month_offer_eligible: true,
-    promo_remaining_slots: 97,
+    first_month_offer_eligible: false,
+    promo_remaining_slots: 0,
   });
 
   // Part B: A retained customer with a foreign-tagged or canceled raw subscription never entitles user-1,
@@ -1337,6 +1340,8 @@ Deno.test("rejects stored DB customer with foreign metadata.user_id and skips de
   });
 
   assertEquals(queriedCustomers, ["cus_own_clean"]);
+  // Temporary Part 2 parity bridge until Part 3 aligns stripe-checkout with foreign-customer exclusion:
+  // fail closed on offer eligibility when foreign customers share the email.
   assertEquals(result, {
     subscribed: false,
     product_id: null,
@@ -1344,8 +1349,8 @@ Deno.test("rejects stored DB customer with foreign metadata.user_id and skips de
     plan_slug: null,
     subscription_end: null,
     cancel_at_period_end: false,
-    first_month_offer_eligible: true,
-    promo_remaining_slots: 96,
+    first_month_offer_eligible: false,
+    promo_remaining_slots: 0,
   });
 });
 
@@ -1585,4 +1590,98 @@ Deno.test("gexz & gex1 regression: requires trusted ownership link for email mat
     includeOfferEligibility: false,
   });
   assertEquals(foreignSubCusRes.subscribed, false);
+});
+
+Deno.test("PR #797 Round 2: temporary Part 2/Part 3 parity bridge fails closed on foreign customer and 101 customers", async () => {
+  resetOfferEligibilityCache();
+  const queriedCustomers: string[] = [];
+
+  // 1) Foreign-owned customer alongside user's unsubscribed customer -> false/0 and no read for foreign customer
+  const foreignAlongsideOwnStripe = makeFakeStripe({
+    customerPages: [
+      {
+        data: [
+          { id: "cus_foreign_only", metadata: { supabase_user_id: "other-user" } },
+          { id: "cus_user_empty", metadata: { supabase_user_id: "user-1" } },
+        ],
+        has_more: false,
+      },
+    ],
+    onSubscriptionsList: (customer) => {
+      if (customer) queriedCustomers.push(customer);
+    },
+    subscriptionsByCustomer: {
+      cus_foreign_only: [
+        makeSubscription({ id: "sub_foreign", status: "active", customer: "cus_foreign_only" }),
+      ],
+      cus_user_empty: [],
+    },
+    globalActiveCount: 2,
+  });
+
+  const foreignBridgeResult = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: foreignAlongsideOwnStripe,
+    userId: "user-1",
+    userEmail: "shared@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+  assertEquals(queriedCustomers, ["cus_user_empty"]);
+  assertEquals(foreignBridgeResult.subscribed, false);
+  assertEquals(foreignBridgeResult.first_month_offer_eligible, false);
+  assertEquals(foreignBridgeResult.promo_remaining_slots, 0);
+
+  // 2) 101 unsubscribed email-matched Stripe customers -> false/0
+  const page1Customers = Array.from({ length: 100 }, (_, i) => ({
+    id: `cus_101_${i}`,
+    metadata: { supabase_user_id: "user-1" },
+  }));
+  const page2Customers = [
+    { id: "cus_101_100", metadata: { supabase_user_id: "user-1" } },
+  ];
+  const hundredOneStripe = makeFakeStripe({
+    customerPages: [
+      { data: page1Customers, has_more: true },
+      { data: page2Customers, has_more: false },
+    ],
+    subscriptionsByCustomer: {},
+    globalActiveCount: 2,
+  });
+
+  const hundredOneResult = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: hundredOneStripe,
+    userId: "user-1",
+    userEmail: "many@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+  assertEquals(hundredOneResult.subscribed, false);
+  assertEquals(hundredOneResult.first_month_offer_eligible, false);
+  assertEquals(hundredOneResult.promo_remaining_slots, 0);
+});
+
+Deno.test("PR #797 Round 2: preserves user_subscriptions error.code for safe timeout diagnostics", async () => {
+  resetOfferEligibilityCache();
+
+  const err = await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([], { message: "boom", code: "57014" }),
+        stripe: makeFakeStripe({}),
+        userId: "user-1",
+        userEmail: "user@example.com",
+        includeOfferEligibility: false,
+      }),
+    Error,
+    "Failed to load user_subscriptions: boom",
+  ) as Error & { code?: string };
+
+  assertEquals(err.code, "57014");
+  assertEquals(buildSafeErrorDiagnostics(err), {
+    code: "57014",
+    name: "Error",
+    timedOut: true,
+  });
 });

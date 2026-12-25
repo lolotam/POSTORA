@@ -485,36 +485,59 @@ Deno.test("gex8 regression: request deadline bounds getClaims, req.json(), and n
     error: "Subscription status check timed out. Please try again.",
   });
 
-  // 2) Hanging req.json() is NOT swallowed to null; cancels body and fails closed with timeout 500
-  let bodyCanceled = false;
-  const hangingBodyReq = {
-    method: "POST",
-    headers: new Headers({ Authorization: "Bearer test-jwt", "Content-Type": "application/json" }),
-    body: {
-      // deno-lint-ignore require-await
-      cancel: async () => {
-        bodyCanceled = true;
-      },
+  // 2) Hanging real Request body stream is NOT swallowed to null; cancels stream and fails closed with timeout 500
+  let cancelled = false;
+  const hangingStream = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelled = true;
     },
-    json: () => new Promise<never>(() => {}),
-  } as unknown as Request;
+  });
+  const hangingBodyReq = new Request(
+    "https://api.postora.cloud/functions/v1/check-subscription",
+    {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt", "Content-Type": "application/json" },
+      body: hangingStream,
+      duplex: "half",
+    } as RequestInit,
+  );
   const hangingBodyRes = await handleCheckSubscriptionRequest(
     hangingBodyReq,
     {
       createUserClient: () => makeUserClient({}),
       hasStripeConfigured: true,
       createStripeClient: () => dummyStripe,
-      requestBudgetMs: 20,
+      requestBudgetMs: 30,
       logStep: () => {},
     },
   );
   assertEquals(hangingBodyRes.status, 500);
-  assertEquals(bodyCanceled, true);
+  assertEquals(cancelled, true);
   assertEquals(await hangingBodyRes.json(), {
     error: "Subscription status check timed out. Please try again.",
   });
 
-  // 3) Genuine malformed JSON within budget still falls back to null and returns 200
+  // 3) Genuine empty and malformed JSON bodies within budget still fall back to null and return 200
+  const emptyBodyRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt", "Content-Type": "application/json" },
+      body: "   ",
+    }),
+    {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: false,
+      createStripeClient: () => dummyStripe,
+      requestBudgetMs: 5_000,
+      logStep: () => {},
+    },
+  );
+  assertEquals(emptyBodyRes.status, 200);
+  assertEquals(await emptyBodyRes.json(), {
+    subscribed: null,
+    stripe_unavailable: true,
+  });
+
   const malformedJsonRes = await handleCheckSubscriptionRequest(
     new Request("https://api.postora.cloud/functions/v1/check-subscription", {
       method: "POST",
