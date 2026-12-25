@@ -5170,6 +5170,36 @@ function makePgGetFunctionDefSql(fns) {
           ";",
         ].join("\n");
       }
+      if (f.name === "admin_post_quota_usage") {
+        return [
+          "CREATE OR REPLACE FUNCTION public.admin_post_quota_usage(p_user_ids uuid[])",
+          " RETURNS jsonb",
+          " LANGUAGE plpgsql",
+          " STABLE SECURITY DEFINER",
+          " SET search_path TO 'public', 'pg_temp'",
+          "AS $function$",
+          "BEGIN",
+          "  RETURN '[]'::jsonb;",
+          "END;",
+          "$function$",
+          ";",
+        ].join("\n");
+      }
+      if (f.name === "post_quota_check_service") {
+        return [
+          "CREATE OR REPLACE FUNCTION public.post_quota_check_service(p_user_id uuid, p_at timestamp with time zone, p_exclude_post_id uuid)",
+          " RETURNS jsonb",
+          " LANGUAGE plpgsql",
+          " STABLE SECURITY DEFINER",
+          " SET search_path TO 'public', 'pg_temp'",
+          "AS $function$",
+          "BEGIN",
+          "  RETURN '{}'::jsonb;",
+          "END;",
+          "$function$",
+          ";",
+        ].join("\n");
+      }
       return [
         `CREATE OR REPLACE FUNCTION ${f.identity}`,
         " RETURNS void",
@@ -5190,6 +5220,58 @@ function makePgGetFunctionDefSql(fns) {
 const REAL_FUNCTIONS_BEFORE = makePgGetFunctionDefSql(
   REAL_FUNCTIONS.filter((f) => f.action === "change"),
 );
+
+const REAL_759_MANIFEST_REL = "scripts/deploy/manifests/20261224135000_post_quota_advisory_consistency_759.manifest";
+const REAL_759_MIGRATION_REL = "supabase/migrations/20261224135000_post_quota_advisory_consistency_759.sql";
+const REAL_759_MANIFEST_BYTES = readFileSync(join(HERE, "manifests/20261224135000_post_quota_advisory_consistency_759.manifest"));
+const REAL_759_MIGRATION_BYTES = readFileSync(join(HERE, "../../supabase/migrations/20261224135000_post_quota_advisory_consistency_759.sql"));
+const REAL_759_MANIFEST_TEXT = REAL_759_MANIFEST_BYTES.toString("utf8");
+const REAL_759_FUNCTIONS = parseRealManifestFunctions(REAL_759_MANIFEST_TEXT);
+const REAL_759_BASELINE_ROWS = REAL_759_FUNCTIONS.map(
+  (f) => `${f.name}|${f.oid}|t|supabase_admin|public, pg_temp|${f.acl}|${f.volatility}|${f.beforeMd5}|1`,
+);
+const REAL_759_AFTER_ROWS = REAL_759_FUNCTIONS.map(
+  (f) => `${f.name}|${f.oid}|t|supabase_admin|public, pg_temp|${f.acl}|${f.volatility}|${f.afterMd5}|1`,
+);
+const REAL_759_VOLATILITY_BEFORE = [
+  ...REAL_759_FUNCTIONS.map((f) => `${f.name}|${f.volatility}`),
+  "post_quota_next_local_midnight|s",
+].sort();
+const REAL_759_DUMP_TOC = [
+  "; Archive created at 2026-12-24 13:50:00 UTC",
+  "100; 1255 2000100 FUNCTION public admin_post_quota_usage supabase_admin",
+  "101; 1255 2000104 FUNCTION public post_quota_check_service supabase_admin",
+  "",
+].join("\n");
+const REAL_759_FUNCTIONS_BEFORE = makePgGetFunctionDefSql(
+  REAL_759_FUNCTIONS.filter((f) => f.action === "change"),
+);
+
+function build759ManifestWithMigrationHash(migrationBytes) {
+  return Buffer.from(
+    REAL_759_MANIFEST_TEXT.replace(
+      /^MIGRATION_SHA256=[0-9a-f]{64}$/m,
+      `MIGRATION_SHA256=${sha256(migrationBytes)}`,
+    ),
+    "utf8",
+  );
+}
+
+function build759MigrationWithAttrLine(attrLine) {
+  const original = REAL_759_MIGRATION_BYTES.toString("utf8");
+  const updated = original.replace("STABLE\nSECURITY DEFINER", attrLine);
+  assert.notEqual(updated, original, "expected STABLE\\nSECURITY DEFINER in #759 migration");
+  return Buffer.from(updated, "utf8");
+}
+
+function build759FunctionsBeforeWithAttrLine(attrLine) {
+  const updated = REAL_759_FUNCTIONS_BEFORE.replace(
+    " STABLE SECURITY DEFINER",
+    ` ${attrLine}`,
+  );
+  assert.notEqual(updated, REAL_759_FUNCTIONS_BEFORE, "expected STABLE SECURITY DEFINER in #759 functions-before.sql");
+  return updated;
+}
 
 function buildRealManifestWithMigrationHash(migrationBytes) {
   return Buffer.from(
@@ -5657,6 +5739,324 @@ describe("T. Real shapes", () => {
     );
     assert.deepEqual(actualTable, expectedTable);
   });
+
+  test("T12 (#759): real 9-function manifest and migration pass preflight and catalog read asks for all nine names in manifest order", () => {
+    const sb = createSandbox({
+      manifestRel: REAL_759_MANIFEST_REL,
+      migrationRel: REAL_759_MIGRATION_REL,
+      manifestBytes: REAL_759_MANIFEST_BYTES,
+      migrationBytes: REAL_759_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_759_BASELINE_ROWS,
+        volatilityRows: REAL_759_VOLATILITY_BEFORE,
+        definitionsSql: REAL_759_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_759_DUMP_TOC,
+      },
+    });
+    try {
+      const res = sb.run(["preflight"]);
+      assert.doesNotMatch(res.combined, /^REFUSED\s+manifest/m, res.combined);
+      assertPassCheck(res, "manifest");
+      assertPassCheck(res, "statements");
+      const catalogCall = res.calls.find((c) => c.kind === "psql_read" && c.queryKind === "catalog");
+      assert.ok(catalogCall, `expected catalog read call:\n${res.combined}`);
+      const inMatch = /p\.proname\s+in\s*\(([^)]+)\)/i.exec(catalogCall.sql);
+      assert.ok(inMatch, `expected p.proname in (...) in catalog SQL: ${catalogCall.sql}`);
+      const names = inMatch[1].split(",").map((s) => s.trim().replace(/^'|'$/g, ""));
+      assert.equal(names.length, 9);
+      assert.ok(names.includes("admin_post_quota_usage"), `expected admin_post_quota_usage in ${names}`);
+      assert.deepEqual(names, REAL_759_FUNCTIONS.map((f) => f.name));
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T13 (#759): pg_get_functiondef-shaped functions-before.sql passes backup, apply, and rollback-rehearsal", () => {
+    const sb = createSandbox({
+      manifestRel: REAL_759_MANIFEST_REL,
+      migrationRel: REAL_759_MIGRATION_REL,
+      manifestBytes: REAL_759_MANIFEST_BYTES,
+      migrationBytes: REAL_759_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_759_BASELINE_ROWS,
+        volatilityRows: REAL_759_VOLATILITY_BEFORE,
+        definitionsSql: REAL_759_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_759_DUMP_TOC,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: REAL_759_AFTER_ROWS,
+      },
+    });
+    const rehearsalSb = createSandbox({
+      manifestRel: REAL_759_MANIFEST_REL,
+      migrationRel: REAL_759_MIGRATION_REL,
+      manifestBytes: REAL_759_MANIFEST_BYTES,
+      migrationBytes: REAL_759_MIGRATION_BYTES,
+      state: {
+        inspectOutput: VALID_REHEARSAL_INSPECT,
+        currentCatalogRows: REAL_759_AFTER_ROWS,
+        volatilityRows: REAL_759_VOLATILITY_BEFORE,
+        definitionsSql: REAL_759_FUNCTIONS_BEFORE,
+        pgRestoreToc: REAL_759_DUMP_TOC,
+        writeUpdatesCatalog: true,
+        catalogAfterWrite: REAL_759_BASELINE_ROWS,
+      },
+    });
+    try {
+      const backupRes = sb.run(["backup"]);
+      assert.equal(backupRes.status, 0, backupRes.combined);
+      assertPassCheck(backupRes, "definitions");
+      assertPassCheck(backupRes, "receipt");
+      const entries = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+      assert.equal(entries.length, 1, `expected one backup dir, got ${entries}`);
+      const setDir = join(sb.backupDir, entries[0]);
+      writeFileSync(
+        join(setDir, "catalog-after.expected"),
+        `${REAL_759_AFTER_ROWS.map(shortRow).join("\n")}\n`,
+        { mode: 0o600 },
+      );
+
+      sb.resetCalls();
+      const applyRes = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(applyRes.status, 0, applyRes.combined);
+      assertPassCheck(applyRes, "preconditions");
+      assertPassCheck(applyRes, "apply");
+      assertOutcome(applyRes, "applied");
+      assert.equal(applyRes.calls.filter((c) => c.kind === "psql_write").length, 1);
+
+      const replayRes = rehearsalSb.run(["rollback-rehearsal"], {
+        SET_DIR: setDir,
+        DB_CONTAINER: REHEARSAL_CONTAINER,
+        REHEARSAL: "1",
+      });
+      assert.equal(replayRes.status, 0, replayRes.combined);
+      assertPassCheck(replayRes, "preconditions");
+      assertPassCheck(replayRes, "replay");
+      assertPassCheck(replayRes, "restored");
+    } finally {
+      rehearsalSb.cleanup();
+      sb.cleanup();
+    }
+  });
+
+  test("T14 (#759): functions-before.sql with wrong argument count for admin_post_quota_usage is refused by apply with exit 2 and zero writes", () => {
+    const brokenBefore = REAL_759_FUNCTIONS_BEFORE.replace(
+      "public.admin_post_quota_usage(p_user_ids uuid[])",
+      "public.admin_post_quota_usage(p_user_ids uuid[], p_extra text)",
+    );
+    const sb = createSandbox({
+      manifestRel: REAL_759_MANIFEST_REL,
+      migrationRel: REAL_759_MIGRATION_REL,
+      manifestBytes: REAL_759_MANIFEST_BYTES,
+      migrationBytes: REAL_759_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_759_BASELINE_ROWS,
+        volatilityRows: REAL_759_VOLATILITY_BEFORE,
+        definitionsSql: brokenBefore,
+        pgRestoreToc: REAL_759_DUMP_TOC,
+      },
+    });
+    try {
+      const setDir = writeRealBackupSet(sb, {
+        functionsBefore: brokenBefore,
+        manifestBytes: REAL_759_MANIFEST_BYTES,
+        migrationBytes: REAL_759_MIGRATION_BYTES,
+        baselineRows: REAL_759_BASELINE_ROWS,
+        afterRows: REAL_759_AFTER_ROWS,
+        toc: REAL_759_DUMP_TOC,
+      });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 2, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      assert.match(res.combined, /admin_post_quota_usage/, res.combined);
+      assert.match(res.combined, /\b2\b/, res.combined);
+      assert.match(res.combined, /\b1\b/, res.combined);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("T15 (#759): functions-before.sql with wrong argument count for post_quota_check_service is refused by apply with exit 2 and zero writes", () => {
+    const brokenBefore = REAL_759_FUNCTIONS_BEFORE.replace(
+      "public.post_quota_check_service(p_user_id uuid, p_at timestamp with time zone, p_exclude_post_id uuid)",
+      "public.post_quota_check_service(p_user_id uuid, p_at timestamp with time zone)",
+    );
+    const sb = createSandbox({
+      manifestRel: REAL_759_MANIFEST_REL,
+      migrationRel: REAL_759_MIGRATION_REL,
+      manifestBytes: REAL_759_MANIFEST_BYTES,
+      migrationBytes: REAL_759_MIGRATION_BYTES,
+      state: {
+        currentCatalogRows: REAL_759_BASELINE_ROWS,
+        volatilityRows: REAL_759_VOLATILITY_BEFORE,
+        definitionsSql: brokenBefore,
+        pgRestoreToc: REAL_759_DUMP_TOC,
+      },
+    });
+    try {
+      const setDir = writeRealBackupSet(sb, {
+        functionsBefore: brokenBefore,
+        manifestBytes: REAL_759_MANIFEST_BYTES,
+        migrationBytes: REAL_759_MIGRATION_BYTES,
+        baselineRows: REAL_759_BASELINE_ROWS,
+        afterRows: REAL_759_AFTER_ROWS,
+        toc: REAL_759_DUMP_TOC,
+      });
+      const res = sb.run(["apply"], { SET_DIR: setDir });
+      assert.equal(res.status, 2, res.combined);
+      assert.equal(res.calls.filter((c) => c.kind === "psql_write").length, 0);
+      assert.match(res.combined, /post_quota_check_service/, res.combined);
+      assert.match(res.combined, /\b2\b/, res.combined);
+      assert.match(res.combined, /\b3\b/, res.combined);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  const POSITIVE_COMBINED_ATTR_CASES = [
+    {
+      id: "T16",
+      attrLine: "IMMUTABLE PARALLEL SAFE STRICT SECURITY DEFINER LEAKPROOF",
+    },
+    {
+      id: "T17",
+      attrLine: "STABLE SECURITY DEFINER COST 50",
+    },
+  ];
+
+  for (const { id, attrLine } of POSITIVE_COMBINED_ATTR_CASES) {
+    test(`${id} (#759): combined attribute line "${attrLine}" is accepted in functions-before.sql and migration`, () => {
+      const migrationBytes = build759MigrationWithAttrLine(attrLine);
+      const manifestBytes = build759ManifestWithMigrationHash(migrationBytes);
+      const functionsBefore = build759FunctionsBeforeWithAttrLine(attrLine);
+      const sb = createSandbox({
+        manifestRel: REAL_759_MANIFEST_REL,
+        migrationRel: REAL_759_MIGRATION_REL,
+        manifestBytes,
+        migrationBytes,
+        state: {
+          currentCatalogRows: REAL_759_BASELINE_ROWS,
+          volatilityRows: REAL_759_VOLATILITY_BEFORE,
+          definitionsSql: functionsBefore,
+          pgRestoreToc: REAL_759_DUMP_TOC,
+          writeUpdatesCatalog: true,
+          catalogAfterWrite: REAL_759_AFTER_ROWS,
+        },
+      });
+      try {
+        const preflightRes = sb.run(["preflight"]);
+        assert.equal(preflightRes.status, 0, preflightRes.combined);
+        assertPassCheck(preflightRes, "statements");
+
+        const backupRes = sb.run(["backup"]);
+        assert.equal(backupRes.status, 0, backupRes.combined);
+        assertPassCheck(backupRes, "definitions");
+
+        const entries = readdirSync(sb.backupDir).filter((e) => e.startsWith("fwd-"));
+        assert.equal(entries.length, 1, `expected one backup dir, got ${entries}`);
+        const setDir = join(sb.backupDir, entries[0]);
+        writeFileSync(
+          join(setDir, "catalog-after.expected"),
+          `${REAL_759_AFTER_ROWS.map(shortRow).join("\n")}\n`,
+          { mode: 0o600 },
+        );
+
+        sb.resetCalls();
+        const applyRes = sb.run(["apply"], { SET_DIR: setDir });
+        assert.equal(applyRes.status, 0, applyRes.combined);
+        assertPassCheck(applyRes, "preconditions");
+        assertPassCheck(applyRes, "apply");
+        assert.equal(applyRes.calls.filter((c) => c.kind === "psql_write").length, 1);
+      } finally {
+        sb.cleanup();
+      }
+    });
+  }
+
+  const NEGATIVE_COMBINED_ATTR_CASES = [
+    {
+      id: "T18a",
+      attrLine: "STABLE SECURITY DEFINER AS $a$ SELECT 1; $a$",
+    },
+    {
+      id: "T18b",
+      attrLine: "STABLE SECURITY DEFINER SET role = postgres",
+    },
+    {
+      id: "T18c",
+      attrLine: "STABLE SECURITY DEFINER LANGUAGE sql",
+    },
+    {
+      id: "T18d",
+      attrLine: "STABLE SECURITY DEFINER; DROP TABLE public.posts;",
+    },
+    {
+      id: "T18e",
+      attrLine: "RETURNS void SECURITY DEFINER",
+    },
+    {
+      id: "T18f",
+      attrLine: "RETURNS NULL ON NULL INPUT AS $a$ SELECT 1; $a$",
+    },
+  ];
+
+  for (const { id, attrLine } of NEGATIVE_COMBINED_ATTR_CASES) {
+    test(`${id} (#759): combined attribute negative control "${attrLine}" is refused in migration and rollback`, () => {
+      const badMigrationBytes = build759MigrationWithAttrLine(attrLine);
+      const badManifestBytes = build759ManifestWithMigrationHash(badMigrationBytes);
+      const badFunctionsBefore = build759FunctionsBeforeWithAttrLine(attrLine);
+
+      const migSb = createSandbox({
+        manifestRel: REAL_759_MANIFEST_REL,
+        migrationRel: REAL_759_MIGRATION_REL,
+        manifestBytes: badManifestBytes,
+        migrationBytes: badMigrationBytes,
+        state: {
+          currentCatalogRows: REAL_759_BASELINE_ROWS,
+          volatilityRows: REAL_759_VOLATILITY_BEFORE,
+          definitionsSql: REAL_759_FUNCTIONS_BEFORE,
+          pgRestoreToc: REAL_759_DUMP_TOC,
+        },
+      });
+      const rbSb = createSandbox({
+        manifestRel: REAL_759_MANIFEST_REL,
+        migrationRel: REAL_759_MIGRATION_REL,
+        manifestBytes: REAL_759_MANIFEST_BYTES,
+        migrationBytes: REAL_759_MIGRATION_BYTES,
+        state: {
+          currentCatalogRows: REAL_759_BASELINE_ROWS,
+          volatilityRows: REAL_759_VOLATILITY_BEFORE,
+          definitionsSql: badFunctionsBefore,
+          pgRestoreToc: REAL_759_DUMP_TOC,
+        },
+      });
+      try {
+        const preflightRes = migSb.run(["preflight"]);
+        assert.notEqual(preflightRes.status, 0, preflightRes.combined);
+        assert.match(preflightRes.combined, /^(FAIL|REFUSED)\s+statements\b/m, preflightRes.combined);
+
+        const backupRes = rbSb.run(["backup"]);
+        assert.notEqual(backupRes.status, 0, backupRes.combined);
+        assert.match(backupRes.combined, /^(FAIL|REFUSED)\s+definitions\b/m, backupRes.combined);
+
+        const setDir = writeRealBackupSet(rbSb, {
+          functionsBefore: badFunctionsBefore,
+          manifestBytes: REAL_759_MANIFEST_BYTES,
+          migrationBytes: REAL_759_MIGRATION_BYTES,
+          baselineRows: REAL_759_BASELINE_ROWS,
+          afterRows: REAL_759_AFTER_ROWS,
+          toc: REAL_759_DUMP_TOC,
+        });
+        rbSb.resetCalls();
+        const applyRes = rbSb.run(["apply"], { SET_DIR: setDir });
+        assert.equal(applyRes.status, 2, applyRes.combined);
+        assert.match(applyRes.combined, /^REFUSED\s+preconditions\b/m, applyRes.combined);
+        assert.equal(applyRes.calls.filter((c) => c.kind === "psql_write").length, 0);
+      } finally {
+        rbSb.cleanup();
+        migSb.cleanup();
+      }
+    });
+  }
 });
 
 // ===========================================================================
