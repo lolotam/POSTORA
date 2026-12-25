@@ -141,6 +141,46 @@ Deno.test("validateStoredStripeCustomers filters using existing sets when retrie
   assertEquals(retained, ["cus_ok"]);
 });
 
+Deno.test("validateStoredStripeCustomers rejects invalid concurrency with RangeError", async () => {
+  for (const concurrency of [0, -1, Number.NaN, 1.5]) {
+    await assertRejects(
+      () =>
+        validateStoredStripeCustomers({
+          stripe: { customers: {} },
+          storedCustomerIds: ["cus_1"],
+          resolvedByEmailIds: new Set(),
+          foreignCustomerIds: new Set(),
+          missingCustomerIds: new Set(),
+          userId: "owner-1",
+          concurrency,
+        }),
+      RangeError,
+      "concurrency must be a positive integer",
+    );
+  }
+});
+
+Deno.test("validateStoredStripeCustomers deduplicates duplicate storedCustomerIds", async () => {
+  let retrieveCalls = 0;
+  const retained = await validateStoredStripeCustomers({
+    stripe: {
+      customers: {
+        retrieve: async (id) => {
+          retrieveCalls += 1;
+          return { id, metadata: { supabase_user_id: "owner-1" } };
+        },
+      },
+    },
+    storedCustomerIds: ["cus_dup", "cus_dup", "cus_dup"],
+    resolvedByEmailIds: new Set(),
+    foreignCustomerIds: new Set(),
+    missingCustomerIds: new Set(),
+    userId: "owner-1",
+  });
+  assertEquals(retrieveCalls, 1);
+  assertEquals(retained, ["cus_dup"]);
+});
+
 Deno.test("confirmStoredCustomerMissing handles absent retrieve, deleted, active, 404, and non-404", async () => {
   assertEquals(
     await confirmStoredCustomerMissing({ stripe: { customers: {} }, customerId: "cus_1" }),
@@ -298,9 +338,41 @@ Deno.test("isStripeCustomerForeignOrDeleted handles caches, foreign owner, delet
         },
       },
     }),
-    false,
+    true,
   );
   assertEquals(budgetChecks, 1);
+
+  assertEquals(
+    await isStripeCustomerForeignOrDeleted({
+      ...baseParams,
+      customerId: "cus_resource_missing",
+      stripe: {
+        customers: {
+          retrieve: async () => {
+            throw Object.assign(new Error("missing"), { code: "resource_missing" });
+          },
+        },
+      },
+    }),
+    true,
+  );
+
+  await assertRejects(
+    () =>
+      isStripeCustomerForeignOrDeleted({
+        ...baseParams,
+        customerId: "cus_429",
+        stripe: {
+          customers: {
+            retrieve: async () => {
+              throw Object.assign(new Error("rate limited"), { statusCode: 429 });
+            },
+          },
+        },
+      }),
+    Error,
+    "rate limited",
+  );
 
   await assertRejects(
     () =>
@@ -390,6 +462,16 @@ Deno.test("collectStripePages throws when page pushes total above cap or repeats
       ),
     Error,
     "exceeded safety cap (2 items)",
+  );
+
+  await assertRejects(
+    () =>
+      collectStripePages<{ id: string }>(
+        async () => ({ data: [{ id: "" }], has_more: true }),
+        10,
+      ),
+    Error,
+    "empty or repeated cursor",
   );
 
   await assertRejects(

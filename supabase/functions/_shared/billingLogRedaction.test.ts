@@ -51,15 +51,37 @@ Deno.test("scrubEmailsFromMessage scrubs knownEmail case-insensitively and escap
     scrubEmailsFromMessage(input, known),
     "Lookup failed for u***@localhost during sync",
   );
+  assertEquals(
+    scrubEmailsFromMessage("failed for OWNER@example.com", "owner@example.com"),
+    "failed for o***@example.com",
+  );
+  assertEquals(
+    scrubEmailsFromMessage("failed for OWNER@example.com", "   owner@example.com   "),
+    "failed for o***@example.com",
+  );
+  assertEquals(
+    scrubEmailsFromMessage("failed for alice@example.com", "   "),
+    "failed for a***@example.com",
+  );
+  assertEquals(
+    scrubEmailsFromMessage("failed for alice@example.com", "  \t\n  "),
+    "failed for a***@example.com",
+  );
 });
 
-Deno.test("scrubBillingText scrubs emails, Stripe IDs, checkout URLs, bearer tokens, and JWTs", () => {
+Deno.test("scrubBillingText scrubs emails, Stripe IDs, keys, webhook secrets, checkout/portal URLs, bearer tokens, and JWTs", () => {
   const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
   const input = [
     "email=alice@example.com",
     "url=https://checkout.stripe.com/c/pay/cs_test_abc123?prefilled_email=x",
+    "portal=https://billing.stripe.com/p/session/test_YWNjdF8xMjM",
     "session=cs_live_xyz789",
     "customer=cus_Abc123XYZ",
+    "skl=sk_live_abc123XYZ",
+    "skt=sk_test_def456UVW",
+    "rkl=rk_live_ghi789RST",
+    "rkt=rk_test_jkl012MNO",
+    "wh=whsec_secret987654",
     "auth=Bearer secret_token.value-123",
     `jwt=${jwt}`,
     "note=ok",
@@ -68,36 +90,60 @@ Deno.test("scrubBillingText scrubs emails, Stripe IDs, checkout URLs, bearer tok
   const scrubbed = scrubBillingText(input, "alice@example.com");
   assertEquals(scrubbed.includes("alice@example.com"), false);
   assertEquals(scrubbed.includes("checkout.stripe.com"), false);
+  assertEquals(scrubbed.includes("billing.stripe.com"), false);
   assertEquals(scrubbed.includes("cs_live_xyz789"), false);
   assertEquals(scrubbed.includes("cus_Abc123XYZ"), false);
+  assertEquals(scrubbed.includes("sk_live_abc123XYZ"), false);
+  assertEquals(scrubbed.includes("sk_test_def456UVW"), false);
+  assertEquals(scrubbed.includes("rk_live_ghi789RST"), false);
+  assertEquals(scrubbed.includes("rk_test_jkl012MNO"), false);
+  assertEquals(scrubbed.includes("whsec_secret987654"), false);
   assertEquals(scrubbed.includes("secret_token.value-123"), false);
   assertEquals(scrubbed.includes(jwt), false);
   assertEquals(
     scrubbed,
-    "email=a***@example.com url=[REDACTED_URL] session=[REDACTED_SESSION] customer=[REDACTED_CUSTOMER] auth=Bearer [REDACTED] jwt=[REDACTED_TOKEN] note=ok",
+    "email=a***@example.com url=[REDACTED_URL] portal=[REDACTED_URL] session=[REDACTED_SESSION] customer=[REDACTED_CUSTOMER] skl=[REDACTED_KEY] skt=[REDACTED_KEY] rkl=[REDACTED_KEY] rkt=[REDACTED_KEY] wh=[REDACTED_SECRET] auth=Bearer [REDACTED] jwt=[REDACTED_TOKEN] note=ok",
   );
 });
 
-Deno.test("scrubBillingLogDetails redacts sensitive keys, Errors, arrays, and deep nesting", () => {
+Deno.test("scrubBillingLogDetails redacts sensitive keys, normalized variants, Dates, scrubbed keys, Errors, arrays, and deep nesting", () => {
   const err = Object.assign(new Error("failed for alice@example.com cus_Secret999"), {
     code: "ETIMEDOUT",
   });
+  const validDate = new Date("2026-12-25T12:00:00.000Z");
+  const invalidDate = new Date("not-a-date");
   const payload = {
     customerId: "cus_123",
     customer_id: "cus_456",
+    stripe_customer_id: "cus_789",
     sessionId: "cs_test_123",
     session_id: "cs_live_456",
     checkoutUrl: "https://checkout.stripe.com/c/pay/cs_123",
+    checkout_url: "https://checkout.stripe.com/c/pay/cs_456",
     URL: "https://example.com/private",
     Token: "tok_abc",
     access_token: "atk_abc",
+    accessToken: "atk_def",
     refresh_token: "rtk_abc",
+    refreshToken: "rtk_def",
     Authorization: "Bearer abc",
     apikey: "key_1",
     api_key: "key_2",
+    apiKey: "key_3",
+    "x-api-key": "key_4",
     secret: "shh",
+    webhook_secret: "whsec_1",
+    webhookSecret: "whsec_2",
+    client_secret: "cs_sec_1",
+    clientSecret: "cs_sec_2",
+    private_key: "pk_1",
+    privateKey: "pk_2",
     password: "pw",
     cookie: "sid=1",
+    "set-cookie": "sid=2; HttpOnly",
+    "alice@example.com": 1,
+    validDate,
+    invalidDate,
     safe: "alice@example.com cus_Abc1",
     list: ["bob@example.com", 123, true, null],
     err,
@@ -107,22 +153,39 @@ Deno.test("scrubBillingLogDetails redacts sensitive keys, Errors, arrays, and de
   for (const key of [
     "customerId",
     "customer_id",
+    "stripe_customer_id",
     "sessionId",
     "session_id",
     "checkoutUrl",
+    "checkout_url",
     "URL",
     "Token",
     "access_token",
+    "accessToken",
     "refresh_token",
+    "refreshToken",
     "Authorization",
     "apikey",
     "api_key",
+    "apiKey",
+    "x-api-key",
     "secret",
+    "webhook_secret",
+    "webhookSecret",
+    "client_secret",
+    "clientSecret",
+    "private_key",
+    "privateKey",
     "password",
     "cookie",
+    "set-cookie",
   ]) {
     assertEquals(scrubbed[key], "[REDACTED]", `expected key "${key}" to be redacted`);
   }
+  assertEquals("alice@example.com" in scrubbed, false);
+  assertEquals(scrubbed["a***@example.com"], 1);
+  assertEquals(scrubbed.validDate, "2026-12-25T12:00:00.000Z");
+  assertEquals(scrubbed.invalidDate, "[Invalid Date]");
   assertEquals(scrubbed.safe, "a***@example.com [REDACTED_CUSTOMER]");
   assertEquals(scrubbed.list, ["b***@example.com", 123, true, null]);
   assertEquals(scrubbed.err, { code: "ETIMEDOUT", name: "Error", timedOut: true });
@@ -137,6 +200,30 @@ Deno.test("scrubBillingLogDetails redacts sensitive keys, Errors, arrays, and de
     cursor = cursor.level as Record<string, unknown>;
   }
   assertEquals(cursor, "[REDACTED]");
+});
+
+Deno.test("extractErrorMessage and buildSafeErrorDiagnostics handle null-prototype objects safely", () => {
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  assertEquals(extractErrorMessage(nullProto), "[Unserializable Error]");
+  assertEquals(buildSafeErrorDiagnostics(nullProto), { timedOut: false });
+
+  const nullProtoWithMsg = Object.create(null) as Record<string, unknown>;
+  nullProtoWithMsg.message = "timed out";
+  nullProtoWithMsg.code = "ETIMEDOUT";
+  assertEquals(extractErrorMessage(nullProtoWithMsg), "timed out");
+  assertEquals(buildSafeErrorDiagnostics(nullProtoWithMsg), {
+    code: "ETIMEDOUT",
+    timedOut: true,
+  });
+});
+
+Deno.test("scrubEmailsFromMessage handles long local-part input in linear time", () => {
+  const longInput = "a".repeat(20_000) + "@b";
+  const start = performance.now();
+  const result = scrubEmailsFromMessage(longInput);
+  const elapsedMs = performance.now() - start;
+  assertEquals(result, longInput);
+  assertEquals(elapsedMs < 100, true, `expected <100ms, got ${elapsedMs.toFixed(2)}ms`);
 });
 
 Deno.test("isTimeoutError detects timeout flags, names, codes, and messages", () => {
@@ -168,6 +255,23 @@ Deno.test("buildSafeErrorDiagnostics returns only non-PII structured fields", ()
     buildSafeErrorDiagnostics("deadline exceeded for secret@example.com"),
     { timedOut: true },
   );
+  assertEquals(
+    buildSafeErrorDiagnostics({
+      code: `owner@example.com ${"c".repeat(150)}`,
+      name: `cus_Secret999 ${"n".repeat(150)}`,
+    }, "owner@example.com"),
+    {
+      code: `o***@example.com ${"c".repeat(150)}`.slice(0, 120),
+      name: `[REDACTED_CUSTOMER] ${"n".repeat(150)}`.slice(0, 120),
+      timedOut: false,
+    },
+  );
+  const longDiag = buildSafeErrorDiagnostics({
+    code: "x".repeat(200),
+    name: "y".repeat(200),
+  });
+  assertEquals(longDiag.code?.length, 120);
+  assertEquals(longDiag.name?.length, 120);
   assertEquals(buildSafeErrorDiagnostics({ code: 123, name: null }), { timedOut: false });
   assertEquals(buildSafeErrorDiagnostics(null), { timedOut: false });
 });

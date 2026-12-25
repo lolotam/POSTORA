@@ -219,3 +219,30 @@ Deno.test("runInBoundedBatches stops before starting next batch when checkBudget
   );
   assertEquals(started, [1, 2]);
 });
+
+Deno.test("createOperationBudget rejects invalid budgetMs and maxCalls with RangeError", () => {
+  for (const budgetMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assertThrows(
+      () => createOperationBudget({ budgetMs, timeoutMessage: "invalid" }),
+      RangeError,
+      "budgetMs must be a positive finite number",
+    );
+  }
+  for (const maxCalls of [-1, 1.5, Number.NaN]) {
+    assertThrows(
+      () => createOperationBudget({ budgetMs: 100, maxCalls, timeoutMessage: "invalid" }),
+      RangeError,
+      "maxCalls must be a non-negative integer",
+    );
+  }
+});
+
+Deno.test("runInBoundedBatches rejects invalid concurrency with RangeError", async () => {
+  for (const concurrency of [0, -2, Number.NaN, 0.5]) {
+    await assertRejects(
+      () => runInBoundedBatches([1], concurrency, () => {}, async () => {}),
+      RangeError,
+      "concurrency must be a positive integer",
+    );
+  }
+});
