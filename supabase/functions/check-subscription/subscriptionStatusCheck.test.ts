@@ -2219,6 +2219,8 @@ Deno.test("#589 Part 3 (Unified Parity): checkUserSubscriptionStatus matches han
         // deno-lint-ignore require-await
         findActiveCouponByCode: async () => null,
         // deno-lint-ignore require-await
+        countUserCouponRedemptions: async () => 0,
+        // deno-lint-ignore require-await
         incrementCouponUses: async () => {},
       },
       logStep: () => {},
