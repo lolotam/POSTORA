@@ -1,27 +1,39 @@
-const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const EMAIL_PATTERN = /(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@(?:[A-Z0-9-]+\.)+[A-Z]{2,}/gi;
 const STRIPE_CUSTOMER_PATTERN = /\bcus_[A-Za-z0-9]+\b/g;
 const STRIPE_SESSION_PATTERN = /\bcs_(?:test_|live_)?[A-Za-z0-9]+\b/g;
 const STRIPE_CHECKOUT_URL_PATTERN = /\bhttps?:\/\/checkout\.stripe\.com\/[^\s"'`]+/gi;
+const STRIPE_PORTAL_URL_PATTERN = /\bhttps?:\/\/billing\.stripe\.com\/[^\s"'`]+/gi;
+const STRIPE_SECRET_KEY_PATTERN = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]+\b/g;
+const STRIPE_WEBHOOK_SECRET_PATTERN = /\bwhsec_[A-Za-z0-9]+\b/g;
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
+const MAX_DIAGNOSTIC_FIELD_LENGTH = 120;
+
 const REDACTED_LOG_KEYS = new Set([
   "customerid",
-  "customer_id",
+  "stripecustomerid",
   "sessionid",
-  "session_id",
   "checkouturl",
   "url",
   "token",
-  "access_token",
-  "refresh_token",
+  "accesstoken",
+  "refreshtoken",
   "authorization",
   "apikey",
-  "api_key",
+  "xapikey",
   "secret",
+  "webhooksecret",
+  "clientsecret",
+  "privatekey",
   "password",
   "cookie",
+  "setcookie",
 ]);
+
+function normalizeLogKey(key: string): string {
+  return key.toLowerCase().replace(/[_-]/g, "");
+}
 
 /**
  * Masks an email address before writing to logs so full emails never appear in logs.
@@ -39,11 +51,15 @@ export function maskEmail(email: string): string {
 export function extractErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const msg = (error as { message?: unknown }).message;
-    if (typeof msg === "string") return msg;
+  try {
+    if (typeof error === "object" && error !== null && "message" in error) {
+      const msg = (error as { message?: unknown }).message;
+      if (typeof msg === "string") return msg;
+    }
+    return String(error);
+  } catch {
+    return "[Unserializable Error]";
   }
-  return String(error);
 }
 
 /**
@@ -54,17 +70,19 @@ export function scrubEmailsFromMessage(
   message: string,
   knownEmail?: string,
 ): string {
-  let scrubbed = message.replace(EMAIL_PATTERN, (match) => maskEmail(match));
-  if (knownEmail) {
-    const escaped = knownEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    scrubbed = scrubbed.replace(new RegExp(escaped, "gi"), maskEmail(knownEmail));
+  let scrubbed = message;
+  const trimmedKnown = knownEmail?.trim();
+  if (trimmedKnown) {
+    const escaped = trimmedKnown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    scrubbed = scrubbed.replace(new RegExp(escaped, "gi"), maskEmail(trimmedKnown));
   }
-  return scrubbed;
+  return scrubbed.replace(EMAIL_PATTERN, (match) => maskEmail(match));
 }
 
 /**
- * Scrubs emails as well as Stripe customer/session IDs, checkout URLs, and bearer/JWT tokens
- * from arbitrary strings before logging or returning safe error text.
+ * Scrubs emails as well as Stripe customer/session IDs, secret keys, webhook secrets,
+ * checkout/portal URLs, and bearer/JWT tokens from arbitrary strings before logging
+ * or returning safe error text.
  */
 export function scrubBillingText(
   message: string,
@@ -72,14 +90,17 @@ export function scrubBillingText(
 ): string {
   return scrubEmailsFromMessage(message, knownEmail)
     .replace(STRIPE_CHECKOUT_URL_PATTERN, "[REDACTED_URL]")
+    .replace(STRIPE_PORTAL_URL_PATTERN, "[REDACTED_URL]")
     .replace(STRIPE_SESSION_PATTERN, "[REDACTED_SESSION]")
     .replace(STRIPE_CUSTOMER_PATTERN, "[REDACTED_CUSTOMER]")
+    .replace(STRIPE_SECRET_KEY_PATTERN, "[REDACTED_KEY]")
+    .replace(STRIPE_WEBHOOK_SECRET_PATTERN, "[REDACTED_SECRET]")
     .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]")
     .replace(JWT_PATTERN, "[REDACTED_TOKEN]");
 }
 
 /**
- * Recursively scrubs billing PII (emails, customer/session IDs, URLs, tokens)
+ * Recursively scrubs billing PII (emails, customer/session IDs, URLs, keys, tokens)
  * from structured log payloads.
  */
 export function scrubBillingLogDetails(
@@ -89,7 +110,10 @@ export function scrubBillingLogDetails(
 ): unknown {
   if (depth > 8) return "[REDACTED]";
   if (value instanceof Error) {
-    return buildSafeErrorDiagnostics(value);
+    return buildSafeErrorDiagnostics(value, knownEmail);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "[Invalid Date]" : value.toISOString();
   }
   if (typeof value === "string") {
     return scrubBillingText(value, knownEmail);
@@ -100,10 +124,11 @@ export function scrubBillingLogDetails(
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
-      if (REDACTED_LOG_KEYS.has(key.toLowerCase())) {
-        out[key] = "[REDACTED]";
+      const safeKey = scrubBillingText(key, knownEmail);
+      if (REDACTED_LOG_KEYS.has(normalizeLogKey(key))) {
+        out[safeKey] = "[REDACTED]";
       } else {
-        out[key] = scrubBillingLogDetails(entry, knownEmail, depth + 1);
+        out[safeKey] = scrubBillingLogDetails(entry, knownEmail, depth + 1);
       }
     }
     return out;
@@ -123,22 +148,36 @@ export function isTimeoutError(error: unknown, message: string): boolean {
   return /\b(timeout|timed out|deadline)\b/i.test(message);
 }
 
+function sanitizeDiagnosticField(
+  raw: string | undefined,
+  knownEmail?: string,
+): string | undefined {
+  if (!raw) return undefined;
+  const scrubbed = scrubBillingText(raw, knownEmail);
+  return scrubbed.length > MAX_DIAGNOSTIC_FIELD_LENGTH
+    ? scrubbed.slice(0, MAX_DIAGNOSTIC_FIELD_LENGTH)
+    : scrubbed;
+}
+
 /**
- * Extracts non-PII diagnostic fields from an error for safe structured logging.
+ * Extracts scrubbed, bounded non-PII diagnostic fields from an error for safe structured logging.
  */
-export function buildSafeErrorDiagnostics(error: unknown): {
+export function buildSafeErrorDiagnostics(
+  error: unknown,
+  knownEmail?: string,
+): {
   code?: string;
   name?: string;
   timedOut: boolean;
 } {
-  const code =
+  const rawCode =
     error &&
     typeof error === "object" &&
     "code" in error &&
     typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : undefined;
-  const name = error instanceof Error
+  const rawName = error instanceof Error
     ? error.name
     : error &&
         typeof error === "object" &&
@@ -146,6 +185,8 @@ export function buildSafeErrorDiagnostics(error: unknown): {
         typeof (error as { name?: unknown }).name === "string"
       ? (error as { name: string }).name
       : undefined;
+  const code = sanitizeDiagnosticField(rawCode, knownEmail);
+  const name = sanitizeDiagnosticField(rawName, knownEmail);
   return {
     ...(code ? { code } : {}),
     ...(name ? { name } : {}),

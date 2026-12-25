@@ -28,14 +28,37 @@ export interface OperationBudget {
   checkBudget: () => void;
   remainingMs: () => number;
   getCallCount: () => number;
+  /**
+   * Races `operation()` against the remaining wall-clock budget (and optionally
+   * reserves one call against `maxCalls`).
+   *
+   * Note: `Promise.race` stops awaiting `operation()` on timeout without
+   * cancelling non-abortable underlying network calls; an in-flight request can
+   * still complete in the background. Side-effectful callers must pair `run()`
+   * with idempotency keys and/or `AbortSignal` cancellation.
+   */
   run: <T>(operation: () => Promise<T>, options?: { countCall?: boolean }) => Promise<T>;
 }
 
 /**
  * Enforces a shared request-wide wall-clock deadline (via `Promise.race` with
  * timer cleanup in `finally`) and an optional total operation call budget.
+ *
+ * `run()` stops awaiting timed-out promises via `Promise.race` without aborting
+ * non-abortable underlying network I/O, so side-effectful operations must pass
+ * idempotency keys and/or abort signals separately.
  */
 export function createOperationBudget(options: OperationBudgetOptions): OperationBudget {
+  if (!Number.isFinite(options.budgetMs) || options.budgetMs <= 0) {
+    throw new RangeError("budgetMs must be a positive finite number");
+  }
+  if (
+    options.maxCalls !== undefined &&
+    (!Number.isInteger(options.maxCalls) || options.maxCalls < 0)
+  ) {
+    throw new RangeError("maxCalls must be a non-negative integer");
+  }
+
   const getNowMs = options.getNowMs ?? (() => Date.now());
   const startMs = options.startMs ?? getNowMs();
   let callCount = 0;
@@ -59,6 +82,11 @@ export function createOperationBudget(options: OperationBudgetOptions): Operatio
     callCount += 1;
   };
 
+  /**
+   * Note: `Promise.race` stops awaiting `operation()` on timeout without
+   * cancelling non-abortable underlying network calls; side-effectful callers
+   * must pair `run()` with idempotency keys and/or abort signals.
+   */
   const run = async <T>(
     operation: () => Promise<T>,
     runOptions: { countCall?: boolean } = {},
@@ -108,6 +136,9 @@ export async function runInBoundedBatches<T>(
   checkBudget: () => void,
   worker: (item: T) => Promise<void>,
 ): Promise<void> {
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError("concurrency must be a positive integer");
+  }
   for (let i = 0; i < items.length; i += concurrency) {
     checkBudget();
     const batch = items.slice(i, i + concurrency);

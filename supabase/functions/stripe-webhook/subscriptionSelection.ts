@@ -112,14 +112,20 @@ export async function validateStoredStripeCustomers(params: {
   onMissing?: (customerId: string) => void;
   onForeign?: (customerId: string) => void;
 }): Promise<string[]> {
+  const batchSize = params.concurrency ?? 5;
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new RangeError("concurrency must be a positive integer");
+  }
+
+  const uniqueStoredCustomerIds = Array.from(new Set(params.storedCustomerIds));
+
   if (typeof params.stripe.customers.retrieve === "function") {
-    const unresolvedIds = params.storedCustomerIds.filter(
+    const unresolvedIds = uniqueStoredCustomerIds.filter(
       (id) =>
         !params.resolvedByEmailIds.has(id) &&
         !params.foreignCustomerIds.has(id) &&
         !params.missingCustomerIds.has(id),
     );
-    const batchSize = params.concurrency ?? 5;
     const runOp = params.runOperation ?? (<T>(op: () => Promise<T>) => op());
 
     for (let i = 0; i < unresolvedIds.length; i += batchSize) {
@@ -144,7 +150,7 @@ export async function validateStoredStripeCustomers(params: {
     }
   }
 
-  return params.storedCustomerIds.filter(
+  return uniqueStoredCustomerIds.filter(
     (id) => !params.missingCustomerIds.has(id) && !params.foreignCustomerIds.has(id),
   );
 }
@@ -222,7 +228,7 @@ export async function isStripeCustomerForeignOrDeleted(params: {
   } catch (error) {
     if (isStripeNotFoundError(error)) {
       params.checkBudget?.();
-      return false;
+      return true;
     }
     throw error;
   }
@@ -243,15 +249,18 @@ export async function collectStripePages<T extends { id: string }>(
         `Stripe list pagination exceeded safety cap (${maxItems} items)`,
       );
     }
-    if (!page.has_more || page.data.length === 0) break;
+    if (!page.has_more) break;
+    if (page.data.length === 0) {
+      throw new Error("Stripe list pagination returned an empty page while has_more remained true");
+    }
     if (items.length >= maxItems) {
       throw new Error(
         `Stripe list pagination exceeded safety cap (${maxItems} items) while has_more remained true`,
       );
     }
     const nextCursor = page.data[page.data.length - 1].id;
-    if (nextCursor === startingAfter) {
-      throw new Error("Stripe list pagination returned a repeated cursor while has_more remained true");
+    if (!nextCursor || nextCursor === startingAfter) {
+      throw new Error("Stripe list pagination returned an empty or repeated cursor while has_more remained true");
     }
     startingAfter = nextCursor;
   }
