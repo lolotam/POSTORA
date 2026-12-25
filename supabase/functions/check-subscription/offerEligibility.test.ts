@@ -110,3 +110,51 @@ Deno.test("fails closed to false/0 on Stripe 429 or DB errors without throwing",
     promo_remaining_slots: 0,
   });
 });
+
+Deno.test("PR #797 Round 2: trims customer/subscription IDs and fails closed on hasUncheckedCustomerPages", async () => {
+  resetOfferEligibilityCache();
+  const queriedCustomers: string[] = [];
+
+  const stripe = {
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async ({ customer, status }: { customer?: string; status: "active" | "all" }) => {
+        if (customer) {
+          queriedCustomers.push(customer);
+          return { data: [], has_more: false };
+        }
+        if (status === "active") {
+          return { data: [{ id: "sub_1" }, { id: "sub_2" }], has_more: false };
+        }
+        return { data: [], has_more: false };
+      },
+    },
+  };
+
+  // Whitespace-padded DB customer ID matching checkedCustomerIds suppresses extra subscriptions.list;
+  // whitespace-only stripe_subscription_id temporarily sets hasDbStripeSubscription = true for parity
+  // with checkoutHandler.ts:360 (Boolean check) until #589 Part 3 aligns trimming in both endpoints.
+  const trimmedResult = await resolveFirstMonthOfferStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: " cus_123 ", stripe_subscription_id: "   " },
+    ]),
+    stripe,
+    userId: "user-trim",
+    customerIds: [],
+    checkedCustomerIds: ["cus_123"],
+    nowMs: 1_000,
+  });
+  assertEquals(queriedCustomers, []);
+  assertEquals(trimmedResult, { first_month_offer_eligible: false, promo_remaining_slots: 0 });
+
+  // hasUncheckedCustomerPages: true fails closed to false/0 even when stripe would report eligible.
+  const uncheckedResult = await resolveFirstMonthOfferStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe,
+    userId: "user-unchecked",
+    customerIds: ["cus_456"],
+    hasUncheckedCustomerPages: true,
+    nowMs: 1_000,
+  });
+  assertEquals(uncheckedResult, { first_month_offer_eligible: false, promo_remaining_slots: 0 });
+});

@@ -56,6 +56,26 @@ function findJwtPrefixEnd(segment: string): number | null {
   return segment.length - jwtStart >= 13 ? jwtStart : null;
 }
 
+function findNextJwtDelimiterInSignature(segment: string): number | null {
+  if (segment.length < 24) {
+    return null;
+  }
+  const underscoreIdx = segment.indexOf("_eyJ", 10);
+  const hyphenIdx = segment.indexOf("-eyJ", 10);
+  let candidate = -1;
+  if (underscoreIdx >= 0 && hyphenIdx >= 0) {
+    candidate = Math.min(underscoreIdx, hyphenIdx);
+  } else if (underscoreIdx >= 0) {
+    candidate = underscoreIdx;
+  } else if (hyphenIdx >= 0) {
+    candidate = hyphenIdx;
+  }
+  if (candidate < 0) {
+    return null;
+  }
+  return segment.length - (candidate + 1) >= 13 ? candidate : null;
+}
+
 function redactJwtsInText(text: string): string {
   return text.replace(JWT_RUN_PATTERN, (run) => {
     if (!run.includes("eyJ")) return run;
@@ -71,7 +91,18 @@ function redactJwtsInText(text: string): string {
       ) {
         const jwtStart = findJwtPrefixEnd(segments[i]);
         if (jwtStart !== null) {
-          out.push(`${segments[i].slice(0, jwtStart)}[REDACTED_TOKEN]`);
+          const chainParts = [`${segments[i].slice(0, jwtStart)}[REDACTED_TOKEN]`];
+          while (
+            i + 4 < segments.length &&
+            segments[i + 3].length >= 10 &&
+            segments[i + 4].length >= 10
+          ) {
+            const delimIdx = findNextJwtDelimiterInSignature(segments[i + 2]);
+            if (delimIdx === null) break;
+            chainParts.push(`${segments[i + 2][delimIdx]}[REDACTED_TOKEN]`);
+            i += 2;
+          }
+          out.push(chainParts.length === 1 ? chainParts[0] : chainParts.join(""));
           changed = true;
           i += 3;
           continue;
@@ -137,15 +168,15 @@ export function scrubBillingText(
   message: string,
   knownEmail?: string,
 ): string {
-  const scrubbed = scrubEmailsFromMessage(message, knownEmail)
+  const afterBearerAndUrls = scrubEmailsFromMessage(message, knownEmail)
     .replace(STRIPE_CHECKOUT_URL_PATTERN, "[REDACTED_URL]")
     .replace(STRIPE_PORTAL_URL_PATTERN, "[REDACTED_URL]")
+    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]");
+  return redactJwtsInText(afterBearerAndUrls)
     .replace(STRIPE_SESSION_PATTERN, "[REDACTED_SESSION]")
     .replace(STRIPE_CUSTOMER_PATTERN, "[REDACTED_CUSTOMER]")
     .replace(STRIPE_SECRET_KEY_PATTERN, "[REDACTED_KEY]")
-    .replace(STRIPE_WEBHOOK_SECRET_PATTERN, "[REDACTED_SECRET]")
-    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]");
-  return redactJwtsInText(scrubbed);
+    .replace(STRIPE_WEBHOOK_SECRET_PATTERN, "[REDACTED_SECRET]");
 }
 
 /**

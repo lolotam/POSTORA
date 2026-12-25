@@ -1,3 +1,4 @@
+import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
 import {
   checkFirstMonthOfferEligibility,
   getRemainingEarlyBirdSlots,
@@ -33,15 +34,17 @@ export async function getCachedRemainingEarlyBirdSlots(
   return remainingSlots;
 }
 
+export interface UserSubscriptionHistoryRow {
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+}
+
 export interface UserSubscriptionHistoryClient {
   from(table: "user_subscriptions"): {
     select(columns: string): {
       eq(column: string, value: string): PromiseLike<{
-        data: Array<{
-          stripe_customer_id: string | null;
-          stripe_subscription_id: string | null;
-        }> | null;
-        error: { message: string } | null;
+        data: UserSubscriptionHistoryRow[] | null;
+        error: { message: string; code?: string } | null;
       }>;
     };
   };
@@ -53,36 +56,53 @@ export async function resolveFirstMonthOfferStatus(params: {
   userId: string;
   customerIds: readonly string[];
   hasUncheckedCustomerPages?: boolean;
+  prefetchedUserSubscriptions?: readonly UserSubscriptionHistoryRow[];
+  checkedCustomerIds?: readonly string[];
+  hasPriorStripeSubscription?: boolean;
   nowMs?: number;
   logStep?: (step: string, details?: unknown) => void;
 }): Promise<{ first_month_offer_eligible: boolean; promo_remaining_slots: number }> {
   try {
-    if (params.hasUncheckedCustomerPages) {
+    if (params.hasUncheckedCustomerPages || params.hasPriorStripeSubscription) {
       return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
     }
 
-    const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
-      .from("user_subscriptions")
-      .select("stripe_customer_id, stripe_subscription_id")
-      .eq("user_id", params.userId);
+    let rows: readonly UserSubscriptionHistoryRow[];
+    if (params.prefetchedUserSubscriptions) {
+      rows = params.prefetchedUserSubscriptions;
+    } else {
+      const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
+        .from("user_subscriptions")
+        .select("stripe_customer_id, stripe_subscription_id")
+        .eq("user_id", params.userId);
 
-    if (dbSubsError) {
-      params.logStep?.("DB subscription history lookup failed, failing closed on offer", {
-        error: dbSubsError.message,
-      });
-      return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+      if (dbSubsError) {
+        params.logStep?.(
+          "DB subscription history lookup failed, failing closed on offer",
+          buildSafeErrorDiagnostics(dbSubsError),
+        );
+        return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+      }
+      rows = dbSubs ?? [];
     }
 
-    const rows = dbSubs ?? [];
+    // Temporary parity with current stripe-checkout (Boolean check); align trimming in #589 Part 3.
     const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
+    const alreadyChecked = new Set(
+      (params.checkedCustomerIds ?? [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter((id) => id.length > 0),
+    );
     const mergedCustomerIds = Array.from(
       new Set([
-        ...params.customerIds,
+        ...params.customerIds
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter((id) => id.length > 0),
         ...rows
-          .map((row) => row.stripe_customer_id)
-          .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+          .map((row) => (typeof row.stripe_customer_id === "string" ? row.stripe_customer_id.trim() : ""))
+          .filter((id) => id.length > 0),
       ]),
-    );
+    ).filter((id) => !alreadyChecked.has(id));
 
     const eligibility = await checkFirstMonthOfferEligibility({
       stripe: params.stripe,
@@ -96,9 +116,10 @@ export async function resolveFirstMonthOfferStatus(params: {
       promo_remaining_slots: eligibility.remainingSlots,
     };
   } catch (err) {
-    params.logStep?.("First-month offer eligibility check failed, failing closed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    params.logStep?.(
+      "First-month offer eligibility check failed, failing closed",
+      buildSafeErrorDiagnostics(err),
+    );
     return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
   }
 }
