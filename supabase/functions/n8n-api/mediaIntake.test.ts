@@ -1,6 +1,6 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { handleCreatePost, handleUploadMedia } from "./index.ts";
-import { isUploadedMediaVideo, parseStrictMediaBase64, parseStrictMediaUrls, probeMediaUrlBatch } from "./mediaIntake.ts";
+import { parseStrictMediaBase64, parseStrictMediaUrls, probeMediaUrlBatch } from "./mediaIntake.ts";
 import { MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MEDIA_URL_TOO_LARGE, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
 import { safeFetchExternal } from "../cloudinary-upload/urlIngest.ts";
 import { resolveUpload } from "../cloudinary-upload/uploadPolicy.ts";
@@ -15,6 +15,16 @@ const FOREIGN_VIDEO_ID = "a3000000-0000-4000-8000-000000000003";
 const STALE_ID = "a3000000-0000-4000-8000-000000000099";
 const UPLOADED_VIDEO_ID = "a4000000-0000-4000-8000-000000000001";
 const UPLOADED_IMAGE_ID = "a4000000-0000-4000-8000-000000000002";
+const PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgo=";
+const HEADER_ONLY_MP4 = "\x00\x00\x00\x18ftypisom";
+
+function mp4Box(tag: string, payload: string): string {
+  const size = payload.length + 8;
+  return String.fromCharCode(size >>> 24, (size >>> 16) & 255, (size >>> 8) & 255, size & 255) + tag + payload;
+}
+
+const VIDEO_TRACK_MP4 = mp4Box("ftyp", "isom\0\0\0\0isommp42") +
+  mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4)))));
 
 interface MediaRow {
   id: string;
@@ -22,15 +32,27 @@ interface MediaRow {
   file_type: string | null;
   mime_type: string | null;
   file_path: string;
+  metadata?: Record<string, unknown>;
+  current_object_version?: number;
 }
 
 function createFixtureSupabase(options: {
   mediaRows?: MediaRow[];
   mediaLookupError?: boolean;
+  uploadedLookupError?: boolean;
   onCloudinaryUpload?: (
     body: Record<string, unknown>,
     callIndex: number,
-  ) => { id: string; fileType: string | null; mimeType?: string | null; error?: string; code?: string };
+  ) => {
+    id: string;
+    fileType: string | null;
+    mimeType?: string | null;
+    owner?: string;
+    metadata?: Record<string, unknown>;
+    currentObjectVersion?: number;
+    error?: string;
+    code?: string;
+  };
 } = {}) {
   const refusals: Array<Record<string, unknown>> = [];
   const insertedPosts: Array<Record<string, unknown>> = [];
@@ -58,6 +80,7 @@ function createFixtureSupabase(options: {
       file_path: "https://cdn.example.com/other-user-clip.mp4",
     },
   ];
+  const uploadedLookups: Array<{ userId?: string; id?: string }> = [];
   const uploadedStore = new Map<string, MediaRow>();
 
   const supabase = {
@@ -81,12 +104,14 @@ function createFixtureSupabase(options: {
         }
         uploadedStore.set(uploaded.id, {
           id: uploaded.id,
-          user_id: OWNER,
+          user_id: uploaded.owner ?? String(opts.body.userId),
           file_type: uploaded.fileType,
           mime_type: uploaded.mimeType === undefined
             ? (uploaded.fileType === "video" ? "video/mp4" : uploaded.fileType ? "image/jpeg" : null)
             : uploaded.mimeType,
-          file_path: String(opts.body.externalUrl || "https://cdn.example.com/uploaded"),
+          file_path: "https://cdn.example.com/uploaded",
+          metadata: uploaded.metadata,
+          current_object_version: uploaded.currentObjectVersion,
         });
         return Promise.resolve({
           data: { success: true, mediaFileId: uploaded.id, url: "https://cdn.example.com/stored" },
@@ -130,13 +155,22 @@ function createFixtureSupabase(options: {
             const matched = rows.filter(
               (r) =>
                 (!filters.userId || r.user_id === filters.userId) &&
-                (!filters.ids || filters.ids.includes(r.id)),
+                (!filters.ids || filters.ids.includes(r.id)) &&
+                (!filters.id || r.id === filters.id),
             );
             return Promise.resolve({ data: matched, error: null });
           },
           single: () => {
-            const found = (filters.id ? uploadedStore.get(filters.id) : undefined) ?? rows[0];
-            return Promise.resolve({ data: found, error: null });
+            uploadedLookups.push({ userId: filters.userId, id: filters.id });
+            if (options.uploadedLookupError) {
+              return Promise.resolve({ data: null, error: { message: "statement timeout" } });
+            }
+            const found = [...uploadedStore.values(), ...rows].find((r) =>
+              (!filters.id || r.id === filters.id) && (!filters.userId || r.user_id === filters.userId)
+            );
+            return found
+              ? Promise.resolve({ data: found, error: null })
+              : Promise.resolve({ data: null, error: { code: "PGRST116", message: "No matching record" } });
           },
         };
         return chain;
@@ -157,7 +191,7 @@ function createFixtureSupabase(options: {
     },
   };
 
-  return { supabase, refusals, insertedPosts, cloudinaryPayloads };
+  return { supabase, refusals, insertedPosts, cloudinaryPayloads, uploadedLookups };
 }
 
 function postRequest(body: Record<string, unknown>): Request {
@@ -203,10 +237,8 @@ Deno.test("parseStrictMediaUrls preserves Cloudinary path commas (including sing
     parseStrictMediaUrls(undefined, queryBearingUrl),
     { ok: true, urls: [queryBearingUrl] },
   );
-  assertEquals(
-    parseStrictMediaUrls(undefined, "https://cdn.example.com/a.mp4,https://cdn.example.com/b.mp4"),
-    { ok: true, urls: ["https://cdn.example.com/a.mp4,https://cdn.example.com/b.mp4"] },
-  );
+  const singular = "https://cdn.example.com/a.mp4,https://cdn.example.com/b.mp4";
+  assertEquals(parseStrictMediaUrls(undefined, singular), { ok: true, urls: [singular] });
   assertEquals(
     parseStrictMediaUrls("https://example.com/a.jpg,missing-scheme", undefined),
     {
@@ -636,10 +668,16 @@ Deno.test("handleCreatePost Reel preflight rejects stale/unowned/foreign media_f
       assertEquals(refusals.length, 1);
     }
 
-    // 3c. Persisted video row metadata or verified video/* base64 bytes confirm Reel video (dgnb)
+    // 3c. Current-version track evidence and verified base64 video tracks qualify for Reels.
     {
       const { supabase, insertedPosts } = createFixtureSupabase({
-        onCloudinaryUpload: () => ({ id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: "video/mp4" }),
+        onCloudinaryUpload: () => ({
+          id: UPLOADED_VIDEO_ID,
+          fileType: "video",
+          mimeType: "video/mp4",
+          currentObjectVersion: 2,
+          metadata: { video_track_confirmed: true, video_track_version: 2 },
+        }),
       });
       const res = await handleCreatePost(
         postRequest({}),
@@ -657,13 +695,9 @@ Deno.test("handleCreatePost Reel preflight rejects stale/unowned/foreign media_f
       );
       assertEquals(res.status, 201);
       assertEquals(insertedPosts.length, 1);
-      assertEquals(isUploadedMediaVideo({ file_type: null, mime_type: null }, "video/mp4"), true);
-      assertEquals(isUploadedMediaVideo({ file_type: null, mime_type: null }, "video/ogg"), false);
     }
     {
-      const validMp4DataUrl = `data:video/mp4;base64,${
-        btoa(String.fromCharCode(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d))
-      }`;
+      const validMp4DataUrl = `data:video/mp4;base64,${btoa(VIDEO_TRACK_MP4)}`;
       const { supabase, insertedPosts } = createFixtureSupabase({
         onCloudinaryUpload: () => ({ id: UPLOADED_VIDEO_ID, fileType: null, mimeType: null }),
       });
@@ -1160,7 +1194,13 @@ Deno.test("handleCreatePost uses extension-free fileName when HEAD redirects to 
 
   try {
     const fixture = createFixtureSupabase({
-      onCloudinaryUpload: () => ({ id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: "video/mp4" }),
+      onCloudinaryUpload: () => ({
+          id: UPLOADED_VIDEO_ID,
+        fileType: "video",
+        mimeType: "video/mp4",
+        currentObjectVersion: 2,
+        metadata: { video_track_confirmed: true, video_track_version: 2 },
+      }),
     });
     const res = await handleCreatePost(
       postRequest({}),
@@ -1186,7 +1226,7 @@ Deno.test("handleCreatePost uses extension-free fileName when HEAD redirects to 
   }
 });
 
-Deno.test("mixed quota and non-quota failures exclude MEDIA_QUOTA_DAILY_EXCEEDED from top-level 400 error_code", async () => {
+Deno.test("post stops at the first quota failure while upload-media preserves its mixed-failure envelope", async (t) => {
   const prevFetch = globalThis.fetch;
   const prevDns = Deno.resolveDns;
   Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
@@ -1195,27 +1235,31 @@ Deno.test("mixed quota and non-quota failures exclude MEDIA_QUOTA_DAILY_EXCEEDED
     Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } }))) as typeof fetch;
 
   try {
-    const mixedPost = createFixtureSupabase({
-      onCloudinaryUpload: (_body, idx) =>
-        idx === 0
-          ? { id: "", fileType: null, code: "MEDIA_QUOTA_DAILY_EXCEEDED", error: "Quota reached" }
-          : { id: "", fileType: null, error: "Upstream storage 502" },
+    await t.step("post returns first quota refusal", async () => {
+      const mixedPost = createFixtureSupabase({
+        onCloudinaryUpload: (_body, idx) =>
+          idx === 0
+            ? { id: "", fileType: null, code: "MEDIA_QUOTA_DAILY_EXCEEDED", error: "Quota reached" }
+            : { id: "", fileType: null, error: "Upstream storage 502" },
+      });
+      const postRes = await handleCreatePost(
+        postRequest({}),
+        mixedPost.supabase,
+        OWNER,
+        {
+          platforms: ["facebook"],
+          account_ids: [ACCOUNT],
+          caption: "Mixed quota + upload failure",
+          scheduled_at: "2099-01-01T12:00:00Z",
+          media_urls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+        },
+        "UTC",
+      );
+      assertEquals(postRes.status, 429);
+      assertEquals((await postRes.json()).error_code, "MEDIA_QUOTA_DAILY_EXCEEDED");
+      assertEquals(mixedPost.cloudinaryPayloads.length, 1);
+      assertEquals(mixedPost.refusals.length, 1);
     });
-    const postRes = await handleCreatePost(
-      postRequest({}),
-      mixedPost.supabase,
-      OWNER,
-      {
-        platforms: ["facebook"],
-        account_ids: [ACCOUNT],
-        caption: "Mixed quota + upload failure",
-        scheduled_at: "2099-01-01T12:00:00Z",
-        media_urls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
-      },
-      "UTC",
-    );
-    assertEquals(postRes.status, 400);
-    assertEquals((await postRes.json()).error_code, "MEDIA_UPLOAD_FAILED");
 
     const mixedUpload = createFixtureSupabase({
       onCloudinaryUpload: (_body, idx) =>
@@ -1332,7 +1376,7 @@ Deno.test("probeMediaUrlBatch shares one batch deadline and fails fast on timeou
   }
 });
 
-Deno.test("handleCreatePost preserves single-use signed URLs, honors failure code priority, and uses deterministic extension-free filenames on retries", async () => {
+Deno.test("handleCreatePost preserves single-use signed URLs, stops at the first upload failure, and uses deterministic extension-free filenames on retries", async () => {
   const prevFetch = globalThis.fetch;
   const prevDns = Deno.resolveDns;
   Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
@@ -1404,11 +1448,11 @@ Deno.test("handleCreatePost preserves single-use signed URLs, honors failure cod
     assertEquals(headCalls, 0);
     assertEquals(getCalls, 1);
 
-    // 2. Batch error priority: MEDIA_URL_NOT_ALLOWED > MEDIA_URL_TIMEOUT > MEDIA_URL_TOO_LARGE > MEDIA_UPLOAD_FAILED (ghHY)
+    // 2. The first fatal upload error wins even if a later error would previously take precedence.
     const priorityCases = [
-      { codes: ["MEDIA_UPLOAD_FAILED", MEDIA_URL_TOO_LARGE], expected: MEDIA_URL_TOO_LARGE },
-      { codes: [MEDIA_URL_TOO_LARGE, MEDIA_URL_TIMEOUT], expected: MEDIA_URL_TIMEOUT },
-      { codes: [MEDIA_URL_TIMEOUT, MEDIA_URL_NOT_ALLOWED], expected: MEDIA_URL_NOT_ALLOWED },
+      { codes: ["MEDIA_UPLOAD_FAILED", MEDIA_URL_TOO_LARGE], expected: "MEDIA_UPLOAD_FAILED" },
+      { codes: [MEDIA_URL_TOO_LARGE, MEDIA_URL_TIMEOUT], expected: MEDIA_URL_TOO_LARGE },
+      { codes: [MEDIA_URL_TIMEOUT, MEDIA_URL_NOT_ALLOWED], expected: MEDIA_URL_TIMEOUT },
     ];
     for (const pc of priorityCases) {
       const fixture = createFixtureSupabase({
@@ -1426,7 +1470,7 @@ Deno.test("handleCreatePost preserves single-use signed URLs, honors failure cod
         {
           platforms: ["facebook"],
           account_ids: [ACCOUNT],
-          caption: `Priority ${pc.expected}`,
+          caption: `First failure ${pc.expected}`,
           scheduled_at: "2099-01-01T12:00:00Z",
           media_urls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
         },
@@ -1434,6 +1478,7 @@ Deno.test("handleCreatePost preserves single-use signed URLs, honors failure cod
       );
       assertEquals(res.status, 400);
       assertEquals((await res.json()).error_code, pc.expected);
+      assertEquals(fixture.cloudinaryPayloads.length, 1);
     }
 
     // 3. Two retries of the same extensionless URL produce identical deterministic extension-free fileNames (ghHg)
@@ -1496,4 +1541,242 @@ Deno.test("handleCreatePost preserves single-use signed URLs, honors failure cod
     globalThis.fetch = prevFetch;
     Deno.resolveDns = prevDns;
   }
+});
+
+Deno.test("plural URL strings distinguish delimiters before queries from ambiguous signed query values", async (t) => {
+  const first = "https://cdn.example.com/folder,one/a.jpg";
+  const signed = "https://cdn.example.com/b.jpg?sig=fixture-token";
+  const last = "https://cdn.example.com/c.jpg";
+  await t.step("clear delimiter before the later URL's query", () => {
+    assertEquals(parseStrictMediaUrls(`${first},${signed}`, undefined), {
+      ok: true,
+      urls: [first, signed],
+    });
+  });
+  await t.step("ambiguous query requires an array", () => {
+    const ambiguous = `${signed},${last}`;
+    const parsed = parseStrictMediaUrls(ambiguous, undefined);
+    assertEquals(parsed.ok, false);
+    if (!parsed.ok) assertEquals(parsed.errorCode, "INVALID_MEDIA_URL");
+    assertEquals(parseStrictMediaUrls(undefined, ambiguous), { ok: true, urls: [ambiguous] });
+    assertEquals(parseStrictMediaUrls(JSON.stringify([ambiguous, last]), undefined), {
+      ok: true,
+      urls: [ambiguous, last],
+    });
+  });
+});
+
+function runScheduledPost(
+  fixture: ReturnType<typeof createFixtureSupabase>,
+  fields: Record<string, unknown>,
+  owner = OWNER,
+) {
+  return handleCreatePost(postRequest({}), fixture.supabase, owner, {
+    platforms: ["facebook"],
+    account_ids: [ACCOUNT],
+    caption: "Synthetic media intake",
+    scheduled_at: "2099-01-01T12:00:00Z",
+    ...fields,
+  }, "UTC");
+}
+
+async function withMockUploadDns(run: () => Promise<void>): Promise<void> {
+  const previousDns = Deno.resolveDns;
+  const previousFetch = globalThis.fetch;
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+  globalThis.fetch = () => Promise.reject(new Error("Unexpected fetch outside the upload mock"));
+  try {
+    await run();
+  } finally {
+    Deno.resolveDns = previousDns;
+    globalThis.fetch = previousFetch;
+  }
+}
+
+Deno.test("fresh Reel eligibility requires strict base64 bytes or current positive URL track evidence", async (t) => {
+  await withMockUploadDns(async () => {
+    const noVideoTrack = `data:video/mp4;base64,${btoa(HEADER_ONLY_MP4)}`;
+    for (const fields of [{ media_base64: [noVideoTrack] }, {
+      media_urls: ["https://cdn.example.com/cover.jpg"],
+      media_base64: [noVideoTrack],
+    }]) {
+      await t.step(`truncated base64 MP4 ${fields.media_urls ? "in mixed batch" : "alone"}`, async () => {
+        const fixture = createFixtureSupabase({
+          onCloudinaryUpload: (body) => body.externalUrl
+            ? { id: UPLOADED_IMAGE_ID, fileType: "image" }
+            : { id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: "video/mp4" },
+        });
+        const result = await runScheduledPost(fixture, { facebook_post_type: "reel", ...fields });
+        assertEquals(result.status, 400);
+        assertEquals((await result.json()).error_code, "FACEBOOK_REELS_MEDIA_REQUIRED");
+        assertEquals(fixture.insertedPosts.length, 0);
+      });
+    }
+
+    const cases = [
+      { name: "legacy explicit video ID without MIME", legacy: true, mime: null, status: 201 },
+      { name: "fresh URL without track evidence", status: 400 },
+      { name: "fresh URL with negative evidence", track: false, trackVersion: 2, status: 400 },
+      { name: "fresh URL with stale evidence", track: true, trackVersion: 1, status: 400 },
+      { name: "fresh URL with current evidence", track: true, trackVersion: 2, status: 201 },
+      { name: "fresh URL with conflicting MIME", track: true, trackVersion: 2, mime: "image/jpeg", status: 400 },
+    ];
+    for (const scenario of cases) {
+      await t.step(scenario.name, async () => {
+        const fixture = createFixtureSupabase({
+          mediaRows: [{
+            id: VIDEO_ID, user_id: OWNER, file_type: "video", mime_type: null,
+            file_path: "https://cdn.example.com/extensionless",
+          }],
+          onCloudinaryUpload: () => ({
+            id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: scenario.mime ?? "video/mp4",
+            currentObjectVersion: 2,
+            metadata: scenario.track === undefined ? undefined : {
+              video_track_confirmed: scenario.track,
+              video_track_version: scenario.trackVersion,
+            },
+          }),
+        });
+        const result = await runScheduledPost(fixture, {
+          facebook_post_type: "reel",
+          ...(scenario.legacy ? { media_file_ids: [VIDEO_ID] } : {
+            media_urls: ["https://cdn.example.com/looks-like-video.mp4"],
+          }),
+        });
+        assertEquals(result.status, scenario.status);
+        const body = await result.json();
+        if (scenario.status === 400) {
+          assertEquals(body.error_code, "FACEBOOK_REELS_MEDIA_REQUIRED");
+          assertEquals(body.uploaded_media_file_ids, [UPLOADED_VIDEO_ID]);
+          assertEquals(fixture.insertedPosts.length, 0);
+        } else {
+          assertEquals(fixture.insertedPosts[0].media_file_ids, [scenario.legacy ? VIDEO_ID : UPLOADED_VIDEO_ID]);
+        }
+      });
+    }
+  });
+});
+
+Deno.test("post refusal preserves only committed IDs and never starts a later upload", async (t) => {
+  await withMockUploadDns(async () => {
+    const fields = {
+      media_urls: ["https://cdn.example.com/cover.jpg", "https://cdn.example.com/next.jpg"],
+      media_base64: [PNG_DATA_URL],
+    };
+    for (const source of ["URL", "base64"]) {
+      await t.step(`quota refusal after a committed upload (${source})`, async () => {
+        const fixture = createFixtureSupabase({
+          onCloudinaryUpload: (_body, i) => i === 0
+            ? { id: UPLOADED_IMAGE_ID, fileType: "image" }
+            : i === 1
+            ? { id: "", fileType: null, error: "Quota reached", code: "MEDIA_QUOTA_DAILY_EXCEEDED" }
+            : { id: "", fileType: null, error: "Later failure", code: MEDIA_URL_TIMEOUT },
+        });
+        const response = await runScheduledPost(fixture, source === "URL" ? fields : {
+          media_urls: fields.media_urls.slice(0, 1),
+          media_base64: [PNG_DATA_URL, PNG_DATA_URL],
+        });
+        assertEquals(response.status, 429);
+        const body = await response.json();
+        assertEquals(body.error_code, "MEDIA_QUOTA_DAILY_EXCEEDED");
+        assertEquals(body.uploaded_media_file_ids, [UPLOADED_IMAGE_ID]);
+        assertEquals(fixture.cloudinaryPayloads.length, 2);
+        assertEquals(fixture.insertedPosts.length, 0);
+        assertEquals(fixture.refusals.length, 1);
+        const audit = fixture.refusals[0].metadata as Record<string, unknown>;
+        assertEquals([audit.route, audit.code, audit.status], ["/api/v1/post", body.error_code, 429]);
+      });
+    }
+    await t.step("successful lookup filters by owner and exact ID", async () => {
+      const fixture = createFixtureSupabase();
+      const response = await runScheduledPost(fixture, { media_base64: [PNG_DATA_URL] });
+      assertEquals(response.status, 201);
+      assertEquals(fixture.uploadedLookups, [{ id: UPLOADED_IMAGE_ID, userId: OWNER }]);
+    });
+    for (const foreignRow of [false, true]) {
+      await t.step(foreignRow ? "foreign row excluded" : "DB read error retains trusted uploader ID", async () => {
+        const fixture = createFixtureSupabase({
+          uploadedLookupError: !foreignRow,
+          onCloudinaryUpload: () => ({
+            id: UPLOADED_IMAGE_ID, fileType: "image", owner: foreignRow ? OTHER_OWNER : OWNER,
+          }),
+        });
+        const response = await runScheduledPost(fixture, fields);
+        assertEquals(response.ok, false);
+        const body = await response.json();
+        assertEquals(body.uploaded_media_file_ids, [UPLOADED_IMAGE_ID]);
+        assertEquals((body.media_files ?? []).every((row: Record<string, unknown>) =>
+          row.id === UPLOADED_IMAGE_ID &&
+          (row.user_id === undefined || row.user_id === OWNER)
+        ), true);
+        assertEquals(fixture.uploadedLookups, [{ id: UPLOADED_IMAGE_ID, userId: OWNER }]);
+        assertEquals(fixture.cloudinaryPayloads.length, 1);
+        assertEquals(fixture.insertedPosts.length, 0);
+        assertEquals(fixture.refusals.length, 1);
+      });
+    }
+  });
+});
+
+Deno.test("post relay retry identity is stable and scoped to owner and full source, with stable base64 fallback name", async (t) => {
+  await withMockUploadDns(async () => {
+    const url = "https://cdn.example.com/asset.jpg?sig=one";
+    const fields = { media_urls: [url], media_base64: [PNG_DATA_URL] };
+    const first = createFixtureSupabase();
+    const repeat = createFixtureSupabase();
+    const changed = createFixtureSupabase();
+    const otherOwner = createFixtureSupabase();
+    for (const [fixture, requestFields, owner] of [
+      [first, fields, OWNER], [repeat, fields, OWNER],
+      [changed, {
+        media_urls: [url.replace("sig=one", "sig=two")],
+        media_base64: ["data:image/png;base64,iVBORw0KGgoA"],
+      }, OWNER],
+      [otherOwner, fields, OTHER_OWNER],
+    ] as const) {
+      assertEquals((await runScheduledPost(fixture, requestFields, owner)).status, 201);
+    }
+    await t.step("no random base64 fallback name", () => {
+      assertEquals(first.cloudinaryPayloads[1].fileName, repeat.cloudinaryPayloads[1].fileName);
+    });
+    for (const [i, label] of ["URL", "base64"].entries()) {
+      await t.step(`${label} idempotency key`, () => {
+        const key = first.cloudinaryPayloads[i].idempotencyKey;
+        assertEquals(typeof key, "string");
+        assertEquals(Boolean(key), true);
+        assertEquals(key, repeat.cloudinaryPayloads[i].idempotencyKey);
+        assertEquals(key === changed.cloudinaryPayloads[i].idempotencyKey, false);
+        assertEquals(key === otherOwner.cloudinaryPayloads[i].idempotencyKey, false);
+        assertEquals(String(key).includes(i === 0 ? "sig=one" : "iVBORw0KGgo="), false);
+      });
+    }
+  });
+});
+
+Deno.test("upload-media keeps partial 201 and audits a rejected destination", async () => {
+  await withMockUploadDns(async () => {
+    const rejected = "https://cdn.example.com/redirect.jpg?sig=fixture-value";
+    const fixture = createFixtureSupabase({
+      onCloudinaryUpload: (_body, i) => i === 0
+        ? { id: UPLOADED_IMAGE_ID, fileType: "image" }
+        : { id: "", fileType: null, code: MEDIA_URL_NOT_ALLOWED, error: `Destination rejected: ${rejected}` },
+    });
+    const response = await handleUploadMedia(fixture.supabase, OWNER, new Request(
+      `${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ media_urls: ["https://cdn.example.com/ok.jpg", rejected] }),
+      },
+    ));
+    assertEquals(response.status, 201);
+    const body = await response.json();
+    assertEquals(body.media_file_ids, [UPLOADED_IMAGE_ID]);
+    assertEquals(body.errors[0].error_code, MEDIA_URL_NOT_ALLOWED);
+    assertEquals(fixture.refusals.length, 1);
+    const audit = fixture.refusals[0].metadata as Record<string, unknown>;
+    assertEquals([audit.route, audit.code], ["/api/v1/upload-media", MEDIA_URL_NOT_ALLOWED]);
+    assertEquals(JSON.stringify([body, fixture.refusals]).includes("fixture-value"), false);
+  });
 });

@@ -111,7 +111,7 @@ function createSupabaseFetchHandler(state: {
   };
 }
 
-Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and uploads Blob bytes to Cloudinary, and logs initial SSRF refusals", async () => {
+Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and uploads Blob bytes to Cloudinary, and logs initial SSRF refusals", async (t) => {
   const prevFetch = globalThis.fetch;
   const prevServe = Deno.serve;
   const prevDns = Deno.resolveDns;
@@ -892,6 +892,49 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     );
 
     patchReturnRows = false;
+
+    function box(tag: string, payload: string): string {
+      return String.fromCharCode(0, 0, 0, payload.length + 8) + tag + payload;
+    }
+    const confirmedMp4 = Uint8Array.from(
+      box("ftyp", "isom\0\0\0\0isommp42") +
+        box("moov", box("trak", box("mdia", box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4))))),
+      (byte) => byte.charCodeAt(0),
+    );
+    for (const [label, bytes, confirmed] of [
+      ["complete video track", confirmedMp4, true],
+      ["header-only video MIME", mp4Bytes, false],
+    ] as const) {
+      await t.step(`persists only confirmed track evidence from the original GET: ${label}`, async () => {
+        let originRequests = 0;
+        const insertIndex = state.insertedMedia.length;
+        const externalUrl = "https://cdn.example.com/versioned-track.bin";
+        globalThis.fetch = (input, init) => {
+          const request = new Request(input, init);
+          if (request.url === externalUrl) {
+            originRequests++;
+            assertEquals(request.method, "GET");
+            return Promise.resolve(new Response(bytes, { headers: { "content-type": "video/mp4" } }));
+          }
+          return baseMockFetch(request);
+        };
+        const response = await call(new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ userId: USER_ID, externalUrl, fileName: "versioned-track.bin", fileType: "video" }),
+        }));
+        assertEquals(response.status, 200);
+        assertEquals(originRequests, 1);
+        assertEquals(state.insertedMedia.length, insertIndex + 1);
+        const row = state.insertedMedia[insertIndex];
+        const track = row.metadata as Record<string, unknown> | undefined;
+        assertEquals(track?.video_track_confirmed === true, confirmed);
+        if (confirmed) {
+          assertEquals(track?.video_track_version, row.current_object_version ?? 1);
+        }
+      });
+    }
+
   } finally {
     globalThis.fetch = prevFetch;
     Deno.serve = prevServe;
