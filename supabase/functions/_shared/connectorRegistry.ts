@@ -276,6 +276,14 @@ const CONNECTOR_DEFINITIONS: Record<ConnectorType, ConnectorDefinition> = {
         required: false,
         help: "The function's argument that takes how many matches to return. Defaults to max_results. It must not be named select, order, limit or offset, which PostgREST reads for itself.",
       },
+      {
+        key: "rpc_body_endpoint",
+        label: "Catalog search POST endpoint (optional)",
+        kind: "text",
+        required: false,
+        help:
+          "The full operator-verified HTTPS URL of the read-only POST search wrapper: <project origin>/rest/v1/rpc/postora_catalog_search_v1. When set, product searches send the query and result count as JSON instead of putting them in the URL. It must match the Project URL exactly, the schema must be public, and the Catalog search function must be agent_search_products. Install and verify the reference wrapper first; leave empty for the legacy GET search.",
+      },
     ],
     usageGuide: {
       whenToUse: "Live rows exposed by this Supabase project's PostgREST API. Prefer it when the answer depends on current database state.",

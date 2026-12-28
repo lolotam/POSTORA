@@ -843,6 +843,67 @@ function rpcFunction(settings: Record<string, unknown>): string | null {
   return names[0];
 }
 
+const BODY_RPC_FUNCTION = "agent_search_products";
+const BODY_RPC_PATH = "/rest/v1/rpc/postora_catalog_search_v1";
+
+/**
+ * The operator's opted-in POST endpoint for the catalog search wrapper.
+ *
+ * Missing, blank and the card's cleared marker "-" all mean the legacy GET
+ * path. Any other value is configuration, and is validated in full before the
+ * adapter reads a table or sends a request.
+ */
+function rpcBodyEndpoint(settings: Record<string, unknown>): string | null {
+  const raw = settings.rpc_body_endpoint;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const endpoint = raw.trim();
+  if (!endpoint || endpoint === "-") return null;
+
+  const schema = requiredString(settings, "schema");
+  const projectRaw = requiredString(settings, "project_url");
+  if (!schema || schema !== "public" || !projectRaw) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint needs the public schema and a project URL.",
+    );
+  }
+  let project: URL;
+  let target: URL;
+  try {
+    project = new URL(projectRaw);
+    target = new URL(endpoint);
+  } catch {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const projectPath = project.pathname === "" ? "/" : project.pathname;
+  if (
+    project.protocol !== "https:" ||
+    target.protocol !== "https:" ||
+    project.username || project.password || target.username || target.password ||
+    projectPath !== "/" || project.search || project.hash ||
+    target.search || target.hash
+  ) {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const expected = `${project.origin}${BODY_RPC_PATH}`;
+  if (endpoint !== expected || target.origin !== project.origin || target.pathname !== BODY_RPC_PATH) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint must be the project origin plus /rest/v1/rpc/postora_catalog_search_v1.",
+    );
+  }
+  if (rpcFunction(settings) !== BODY_RPC_FUNCTION) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint requires agent_search_products in rpc_allow_list.",
+    );
+  }
+  return endpoint;
+}
+
 /**
  * The connector names only a function: no table allow-list, and a function to
  * search the catalog with. The search path reaches the function instead of the
@@ -1020,6 +1081,7 @@ interface RpcSearch {
   queryParam: string;
   limitParam: string;
   limit: number;
+  body: boolean;
 }
 
 /**
@@ -1073,11 +1135,22 @@ async function getRpc(
   const hopDependencies = {
     ...dependencies,
     timeoutMs: Math.max(0, Math.min(dependencies.timeoutMs, deadline - Date.now())),
+    // A body call must never follow a redirect: a redirect could move the
+    // customer's words to another route or downgrade the POST to a GET.
+    ...(search.body ? { maxRedirects: 0 } : {}),
   };
+  const request: RequestInit = search.body
+    ? {
+      method: "POST",
+      headers: search.headers,
+      body: JSON.stringify({ q: query, max_results: search.limit }),
+      signal: abort.signal,
+    }
+    : { method: "GET", headers: search.headers, signal: abort.signal };
   const response = await withDeadline(
     safeVendorFetch(
-      rpcCallUrl(search, query),
-      { method: "GET", headers: search.headers, signal: abort.signal },
+      search.body ? search.url : rpcCallUrl(search, query),
+      request,
       hopDependencies,
     ),
     deadline - Date.now(),
@@ -1091,7 +1164,9 @@ async function getRpc(
     if (response.status === 405) {
       throw new SupabaseValidationError(
         "supabase_search_function_writes",
-        "The search function tried to write. PostgREST calls a function with GET in a read-only transaction, so the write was refused and nothing was committed. Use a search function that only reads.",
+        search.body
+          ? "The search endpoint refused the call. Use the verified read-only POST wrapper for catalog search."
+          : "The search function tried to write. PostgREST calls a function with GET in a read-only transaction, so the write was refused and nothing was committed. Use a search function that only reads.",
         response.status,
       );
     }
@@ -1108,6 +1183,31 @@ function rpcSearchFor(invocation: ConnectorInvocation, fn: string, anonKey: stri
   if (!projectUrl || !schema) {
     throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
   }
+  // The operator's row ceiling binds the function too: the search path
+  // reuses max_rows, so a model asking for more rows cannot outrun the
+  // limit the connector card shows.
+  const limit = Math.min(
+    clampInteger(invocation.request.parameters.max_results, DEFAULT_RPC_RESULTS, 1, MAX_RPC_RESULTS),
+    resolveMaxRows(settings),
+  );
+  const bodyEndpoint = rpcBodyEndpoint(settings);
+  if (bodyEndpoint !== null) {
+    return {
+      url: bodyEndpoint,
+      headers: {
+        Accept: "application/json",
+        apikey: anonKey,
+        Authorization: `Bearer ${anonKey}`,
+        "Content-Type": "application/json",
+        "Content-Profile": "public",
+        "Cache-Control": "no-store",
+      },
+      queryParam: "q",
+      limitParam: "max_results",
+      limit,
+      body: true,
+    };
+  }
   const { queryParam, limitParam } = rpcParamNames(settings);
   return {
     url: `${projectUrl.replace(/\/+$/, "")}/rest/v1/rpc/${fn}`,
@@ -1123,13 +1223,8 @@ function rpcSearchFor(invocation: ConnectorInvocation, fn: string, anonKey: stri
     },
     queryParam,
     limitParam,
-    // The operator's row ceiling binds the function too: the search path
-    // reuses max_rows, so a model asking for more rows cannot outrun the
-    // limit the connector card shows.
-    limit: Math.min(
-      clampInteger(invocation.request.parameters.max_results, DEFAULT_RPC_RESULTS, 1, MAX_RPC_RESULTS),
-      resolveMaxRows(settings),
-    ),
+    limit,
+    body: false,
   };
 }
 
@@ -1222,6 +1317,10 @@ async function callSupabase(
   try {
     validateSupabaseAnonKey(anonKey);
     const settings = invocation.tool.settings;
+    // Refuse inconsistent catalog settings before either path can fall back to a table.
+    if (capability === "search_products" || invocation.request.action === "test_connection") {
+      rpcBodyEndpoint(settings);
+    }
     // The execution path is resolved BEFORE the table settings are read. A
     // catalog connector names a function, not a table, and must not be refused
     // for having no table allow-list (curemedkw, 2026-11-12).
