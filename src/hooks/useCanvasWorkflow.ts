@@ -1,3 +1,4 @@
+import { checkLibraryBatch } from "@/features/media-upload";
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { useState, useCallback, useRef, useEffect } from "react";
@@ -1825,6 +1826,10 @@ export function useCanvasWorkflow() {
       // a newer session owns it now, and the write would publish the content
       // a second time.
       assertLiveAttempt(claimedLease);
+      if (mediaFiles.length > 1) {
+        await checkLibraryBatch(mediaFiles.length);
+        assertLiveAttempt(claimedLease);
+      }
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles, authGeneration);
       if (!isLiveLease(claimedLease)) {
         // The attempt was taken over while the media was written, so the rows

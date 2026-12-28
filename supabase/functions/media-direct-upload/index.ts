@@ -1,6 +1,7 @@
 /**
  * Browser-direct media upload, for files too large for the base64 edge path.
  *
+ *   check_batch → checks remaining Library slots without signing or reserving uploads.
  *   start    → validates the file, picks providers from Settings → CDN storage,
  *              and returns one signed upload target per provider plus a session.
  *   (browser uploads the bytes straight to Openinary / Cloudinary)
@@ -33,6 +34,7 @@ import {
   presignOpeninary,
   type UploadTarget,
 } from "./providers.ts";
+import { checkBatchQuota } from "./batch.ts";
 import { readUploadLimits, refuse } from "./refusals.ts";
 import { registerDirectUpload, type CloudinaryStored } from "./register.ts";
 import { SESSION_TTL_SECONDS, signSession, verifySession, type DirectUploadSession } from "./session.ts";
@@ -73,7 +75,11 @@ const CompleteSchema = z.object({
   failures: z.record(z.enum(["openinary", "cloudinary"]), z.string().max(500)).optional(),
 });
 
-const RequestSchema = z.discriminatedUnion("action", [StartSchema, CompleteSchema]);
+const BatchSchema = z.object({
+  action: z.literal("check_batch"),
+  count: z.number().int().positive().safe(),
+}).strict();
+const RequestSchema = z.discriminatedUnion("action", [StartSchema, CompleteSchema, BatchSchema]);
 
 function cloudinaryCredentials() {
   const cloudName = Deno.env.get("CLOUDINARY_CLOUD_NAME");
@@ -280,6 +286,25 @@ export async function handleMediaDirectUpload(req: Request): Promise<Response> {
   }
   const parsed = RequestSchema.safeParse(body.ok ? body.value : null);
   if (!parsed.success) return refuse(req, adminDb, userId, { status: 400, reason: "invalid_request", body: { success: false, error: "Invalid request" } });
+
+  if (parsed.data.action === "check_batch") {
+    const decision = await checkBatchQuota(userId, parsed.data.count, (owner, signal) =>
+      adminDb.rpc("media_upload_quota_remaining", { p_user: owner }).abortSignal(signal)
+    );
+    if (decision === "allowed") return restrictedJsonResponse(req, { success: true, allowed: true });
+    if (decision === "insufficient") {
+      return refuse(req, adminDb, userId, {
+        status: 429,
+        reason: "quota_exceeded",
+        body: { success: false, code: "MEDIA_QUOTA_DAILY_EXCEEDED", error: "Not enough daily uploads remaining for this batch." },
+      });
+    }
+    return refuse(req, adminDb, userId, {
+      status: 503,
+      reason: "quota_unavailable",
+      body: { success: false, error: "Could not check the upload limit. Please try again." },
+    });
+  }
 
   const userDb = createClient(supabaseUrl, Deno.env.get("SUPABASE_ANON_KEY")!, {
     global: { headers: { Authorization: req.headers.get("Authorization")! } },

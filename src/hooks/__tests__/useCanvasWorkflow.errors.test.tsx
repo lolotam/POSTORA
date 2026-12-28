@@ -124,6 +124,7 @@ describe("Canvas publish submission", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    (supabase.functions.invoke as Mock).mockReset();
     __resetPendingCanvasSubmissionsForTests();
     insert.mockReturnValue({ select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) });
     (supabase.from as Mock).mockReturnValue({ insert });
@@ -136,6 +137,87 @@ describe("Canvas publish submission", () => {
       ...renderHook(() => useCanvasWorkflow(), { wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children) }),
     };
   }
+
+  const batchNodes = [
+    ...nodes,
+    { id: "media", type: "media", position: { x: 0, y: 120 }, data: {
+      mediaFiles: [{ id: "file-1", url: "https://cdn.example.com/attachment.jpg", type: "image" }],
+    } },
+    { id: "image-gen", type: "caption", position: { x: 0, y: 240 }, data: {
+      generatedImage: "https://cdn.example.com/generated.jpg",
+    } },
+  ];
+  const batchRequest = { body: { action: "check_batch", count: 2 }, signal: expect.any(AbortSignal) };
+  const batchAllowed = { data: { success: true, allowed: true }, error: null };
+
+  it("counts generated media, refuses unavailable preflight without writes, and releases the attempt", async () => {
+    const invoke = supabase.functions.invoke as Mock;
+    invoke.mockResolvedValueOnce({ data: null, error: new FunctionsHttpError(Response.json({
+      error: "private database details",
+    }, { status: 503 })) });
+    const mediaInsert = vi.fn(() => ({ select: async () => ({ data: [{ id: "media-1" }, { id: "media-2" }], error: null }) }));
+    (supabase.from as Mock).mockImplementation((table: string) => ({ insert: table === "media_files" ? mediaInsert : insert }));
+    const { result } = renderWorkflow();
+
+    let outcome: Awaited<ReturnType<typeof result.current.executeWorkflow>> | undefined;
+    await act(async () => { outcome = await result.current.executeWorkflow(batchNodes, []); });
+    expect(mediaInsert).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    expect(outcome).toEqual({
+      status: "failed",
+      errors: ["Could not check the upload limit. Please try again."],
+    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
+    expect(result.current.isExecuting).toBe(false);
+
+    invoke.mockResolvedValueOnce(batchAllowed).mockResolvedValueOnce({
+      data: { accepted: true, post_id: "post-1", status: "processing" }, error: null,
+    });
+    await act(async () => {
+      expect(await result.current.executeWorkflow(batchNodes, [])).toEqual({ status: "submitted", postId: "post-1" });
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "media-direct-upload", batchRequest);
+    expect(mediaInsert).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ file_path: "https://cdn.example.com/attachment.jpg" }),
+      expect.objectContaining({ file_path: "https://cdn.example.com/generated.jpg" }),
+    ]);
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ media_file_ids: ["media-1", "media-2"] }));
+  });
+
+  it("does not write media when Canvas signs out during an otherwise successful preflight", async () => {
+    const invoke = supabase.functions.invoke as Mock;
+    let allowBatch!: (response: typeof batchAllowed) => void;
+    const pendingResponse = new Promise<typeof batchAllowed>((resolve) => { allowBatch = resolve; });
+    let preflightStarted!: () => void;
+    const started = new Promise<void>((resolve) => { preflightStarted = resolve; });
+    invoke.mockImplementation((name: string) => {
+      if (name !== "media-direct-upload") throw new Error(`Unexpected function: ${name}`);
+      preflightStarted();
+      return pendingResponse;
+    });
+    const { result } = renderWorkflow();
+    let run!: ReturnType<typeof result.current.executeWorkflow>;
+    await act(async () => {
+      run = result.current.executeWorkflow(batchNodes, []);
+      await Promise.race([started, run]);
+    });
+    try {
+      expect(insert).not.toHaveBeenCalled();
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
+    } catch (error) {
+      await act(async () => { allowBatch(batchAllowed); await run; });
+      throw error;
+    }
+
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+      allowBatch(batchAllowed);
+      expect((await run).status).toBe("failed");
+    });
+    expect(insert).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
 
   it("inserts a durable pending request, submits it, and never claims publication", async () => {
     (supabase.functions.invoke as Mock).mockResolvedValue({ data: { accepted: true, post_id: "post-1", status: "processing" }, error: null });
@@ -330,6 +412,8 @@ describe("Canvas publish submission", () => {
         file_type: "image",
       }),
     ]);
+    expect(supabase.functions.invoke).toHaveBeenCalledTimes(1);
+    expect(supabase.functions.invoke).toHaveBeenCalledWith("enqueue-post-publish", expect.anything());
     expect(postInserts[0]).toMatchObject({
       user_id: "user-1",
       caption: "Branch B caption",
@@ -601,10 +685,9 @@ describe("Canvas publish submission", () => {
   });
 
   it("inserts all workflow attachments in a single batch statement and passes all IDs to the post (#667)", async () => {
-    (supabase.functions.invoke as Mock).mockResolvedValue({
-      data: { accepted: true, post_id: "post-1", status: "processing" },
-      error: null,
-    });
+    (supabase.functions.invoke as Mock).mockImplementation(async (name: string) => name === "media-direct-upload"
+      ? batchAllowed
+      : { data: { accepted: true, post_id: "post-1", status: "processing" }, error: null });
     const mediaBatches: Array<Array<Record<string, unknown>>> = [];
     const postInserts: Array<Record<string, unknown>> = [];
 
@@ -705,6 +788,7 @@ describe("Canvas publish submission", () => {
   ])(
     "aborts atomically in one batch insert without creating post or calling delete when attachment batch fails ($label) (#667)",
     async ({ selectImpl, expectedError }) => {
+      (supabase.functions.invoke as Mock).mockResolvedValue(batchAllowed);
       const mediaBatches: Array<Array<Record<string, unknown>>> = [];
       const postInserts: Array<Record<string, unknown>> = [];
       const mediaDeletes: Array<[string, string[]]> = [];
@@ -766,7 +850,7 @@ describe("Canvas publish submission", () => {
       expect(mediaBatches[0]).toHaveLength(2);
       expect(mediaDeletes).toHaveLength(0);
       expect(postInserts).toHaveLength(0);
-      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(supabase.functions.invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Execution failed",
@@ -791,6 +875,7 @@ describe("Canvas publish submission", () => {
   ])(
     "cleans up any returned batch rows and aborts publish when batch insert returns $label (#667)",
     async ({ response, expectedDeletes }) => {
+      (supabase.functions.invoke as Mock).mockResolvedValue(batchAllowed);
       const postInserts: Array<Record<string, unknown>> = [];
       const mediaDeletes: Array<[string, string[]]> = [];
       vi.spyOn(console, "error").mockImplementation(() => {});
@@ -848,7 +933,7 @@ describe("Canvas publish submission", () => {
 
       expect(mediaDeletes).toEqual(expectedDeletes);
       expect(postInserts).toHaveLength(0);
-      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(supabase.functions.invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
     },
   );
 
@@ -955,6 +1040,7 @@ describe("Canvas publish submission", () => {
   ];
 
   function mockPostInsert(singleImpl: () => Promise<unknown>) {
+    (supabase.functions.invoke as Mock).mockResolvedValue(batchAllowed);
     const mediaDeletes: Array<[string, string[]]> = [];
     let postInsertCount = 0;
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1006,7 +1092,7 @@ describe("Canvas publish submission", () => {
 
       expect(getPostInsertCount()).toBe(1);
       expect(mediaDeletes).toHaveLength(0);
-      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(supabase.functions.invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Execution failed",
@@ -1069,7 +1155,7 @@ describe("Canvas publish submission", () => {
 
       expect(getPostInsertCount()).toBe(1);
       expect(mediaDeletes).toHaveLength(0);
-      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(supabase.functions.invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["posts"] });
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1085,6 +1171,9 @@ describe("Canvas publish submission", () => {
     insertSingle: () => Promise<unknown>;
     maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
   }) {
+    (supabase.functions.invoke as Mock).mockImplementation(async (name: string, options?: { body?: { post_id?: string } }) => name === "media-direct-upload"
+      ? batchAllowed
+      : { data: { accepted: true, post_id: options?.body?.post_id, status: "processing" }, error: null });
     const postInserts: Array<Record<string, unknown>> = [];
     const mediaInserts: Array<Record<string, unknown>> = [];
     let reconcileCalls = 0;
@@ -1165,6 +1254,8 @@ describe("Canvas publish submission", () => {
       });
     });
 
+    expect((supabase.functions.invoke as Mock).mock.calls.filter(([name]) => name === "media-direct-upload"))
+      .toEqual([["media-direct-upload", batchRequest]]);
     expect(getReconcileCalls()).toBe(1);
     expect(postInserts).toHaveLength(1);
     expect(mediaInserts).toHaveLength(2);
@@ -1202,7 +1293,7 @@ describe("Canvas publish submission", () => {
 
     expect(getReconcileCalls()).toBe(1);
     expect(postInserts).toHaveLength(1);
-    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(supabase.functions.invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
   });
 
   it("reuses the same post id when the reconciliation read confirms the row is absent (#671 retry)", async () => {
@@ -4294,6 +4385,11 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       const baseFrom = (supabase.from as Mock).getMockImplementation();
       if (!baseFrom) throw new Error("Expected base supabase.from mock");
 
+      const invoke = supabase.functions.invoke as Mock;
+      const enqueue = invoke.getMockImplementation();
+      invoke.mockImplementation((name: string, options: unknown) => name === "media-direct-upload"
+        ? Promise.resolve({ data: { success: true, allowed: true }, error: null })
+        : enqueue?.(name, options));
       const deleteSignals: AbortSignal[] = [];
       let simulatePartialHangingDelete = true;
       (supabase.from as Mock).mockImplementation((table: string) => {
