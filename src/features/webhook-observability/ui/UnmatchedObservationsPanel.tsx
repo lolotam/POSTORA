@@ -1,8 +1,10 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { CheckCircle2, Loader2, MailQuestion } from "lucide-react";
+import { Loader2, MailQuestion } from "lucide-react";
 import { useUnmatchedObservations } from "./hooks/useWebhookObservability";
+
+const GROUP_LIMIT = 50;
 
 /**
  * Admin view of inbound events that arrived for an account Postora could not resolve.
@@ -10,14 +12,13 @@ import { useUnmatchedObservations } from "./hooks/useWebhookObservability";
  * Two reasons show up here and they mean different things:
  *   account_inactive  -- we know this account, it is disconnected. The owner can see this
  *                        row too, and the fix is a reconnect.
- *   unknown_recipient -- nothing in social_accounts matches. Nobody owns this row, which
- *                        is why it is admin-only, and it usually means a user connected a
- *                        different account than the one they are actually messaging.
+ *   unknown_recipient -- the lookup returned no match. This admin-only observation
+ *                        does not establish why the lookup failed.
  */
 export function UnmatchedObservationsPanel() {
-  const { data: observations, isLoading } = useUnmatchedObservations(50);
-
-  const total = (observations ?? []).reduce((sum, row) => sum + row.attempts, 0);
+  const { data: observations = [], isPending, isError } = useUnmatchedObservations(GROUP_LIMIT);
+  const recipients = new Set(observations.map(row => `${row.platform}:${row.recipient_id}`)).size;
+  const attempts = observations.reduce((sum, row) => sum + row.attempts, 0);
 
   return (
     <Card>
@@ -27,27 +28,30 @@ export function UnmatchedObservationsPanel() {
           Undeliverable Inbound Events
         </CardTitle>
         <CardDescription>
-          Events Meta delivered and Postora verified, but could not route to a connected
-          account. Kept for 7 days. Counts are delivery attempts, so a provider redelivery
-          increments them.
+          Verified Meta events that could not be routed to a connected account. Only daily
+          groups last seen in the past 168 hours are shown. Counts include all attempts
+          in those groups, including retries, not unique messages.
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {isLoading ? (
+        {isError ? (
+          <p role="alert" className="text-sm text-destructive">
+            Could not load unmatched events. Refresh the page to try again.
+          </p>
+        ) : isPending ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading…
           </div>
-        ) : !observations || observations.length === 0 ? (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <CheckCircle2 className="h-4 w-4 text-green-500" />
-            Every inbound event in the last 7 days reached a connected account.
-          </div>
+        ) : observations.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No unmatched events recorded for this period.</p>
         ) : (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              {observations.length} recipient{observations.length === 1 ? "" : "s"},{" "}
-              {total} attempt{total === 1 ? "" : "s"} in the last 7 days.
+              {observations.length === GROUP_LIMIT ? "Showing the latest " : "Showing "}
+              {observations.length} daily group{observations.length === 1 ? "" : "s"}:{" "}
+              {recipients} recipient{recipients === 1 ? "" : "s"},{" "}
+              {attempts} attempt{attempts === 1 ? "" : "s"}.
             </p>
             <div className="overflow-x-auto">
               <Table>
