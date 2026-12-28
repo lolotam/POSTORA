@@ -140,6 +140,7 @@ SUITES=(
   ai_text_override_auth.sql
   ai_agent_dashboard.sql
   agent_procedures.sql
+  ai_thread_message_owner.sql
   agent_test_limits.sql
   agent_procedures_b.sql
   whatsapp_scheduled_sender.sql
