@@ -1,6 +1,5 @@
 -- supabase/tests/whatsapp_delete_requires_connector_admin.sql
--- The boundary for deleting a WhatsApp number (migration
--- 20261129120000_whatsapp_delete_requires_connector_admin.sql).
+-- WhatsApp deletion and write authorization, and account/profile ownership.
 --
 -- THE RULE. A signed-in user may delete a WhatsApp social_accounts row only when
 -- row.user_id is that user AND that user's role in row.workspace_id is owner or
@@ -16,10 +15,9 @@
 --             way to observe the trigger refusing a non-connector.
 --
 -- One transaction, synthetic fixtures, labelled ASSERTs, expected refusals in
--- nested BEGIN/EXCEPTION blocks, ROLLBACK, sentinel last. Every expected refusal
--- asserts the message too: a missing grant raises 42501 as well and would pass
--- for the wrong reason. No secrets and no real accounts. Assumes the migration
--- is applied.
+-- nested BEGIN/EXCEPTION blocks, ROLLBACK, sentinel last. Check the source of
+-- each refusal: a missing grant also raises 42501, and an unrelated FK also
+-- raises 23503. No secrets and no real accounts. Assumes migrations are applied.
 BEGIN;
 
 -- ===========================================================================
@@ -118,7 +116,7 @@ BEGIN
     (fb_b,          u_b, 'facebook', '96500000310', '', NULL, NULL,         true,  'cloud_api', '{}'),
     (fb_b_platform, u_b, 'facebook', '96500000341', '', ws_w, NULL,         true,  'cloud_api', '{}'),
     (fb_b_other_ws, u_b, 'facebook', '96500000342', '', NULL, NULL,         true,  'cloud_api', '{}'),
-    (wa_b_on_c,     u_b, 'whatsapp', '96500000343', '', ws_w, prof_c2,      false, 'cloud_api', '{}'),
+    (wa_b_on_c,     u_b, 'whatsapp', '96500000343', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (wa_c,          u_c, 'whatsapp', '96500000311', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (wa_c_profile,  u_c, 'whatsapp', '96500000312', '', ws_w, prof_c,      false, 'cloud_api', '{}'),
     (wa_c_s1,       u_c, 'whatsapp', '96500000313', '', ws_w, NULL,         false, 'cloud_api', '{}'),
@@ -149,7 +147,23 @@ SELECT set_config('request.jwt.claims',
 DO $$
 DECLARE
   v_rows integer;
+  fk text;
 BEGIN
+  -- P1: the profile owner differs from the account owner, even in one workspace.
+  BEGIN
+    UPDATE public.social_accounts
+       SET social_profile_id = 'f4f4f4f4-2004-4111-8111-cccccccccccc'
+     WHERE id = 'f4f4f4f4-3011-4111-8111-bbbbbbbbbbbb';
+    RAISE EXCEPTION 'P1 failed: a cross-owner profile link was not refused' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS fk = CONSTRAINT_NAME;
+    ASSERT SQLSTATE = '23503' AND fk = 'social_accounts_social_profile_id_fkey',
+      'P1 refused by the account/profile foreign key';
+  END;
+  ASSERT EXISTS (SELECT 1 FROM public.social_accounts
+                  WHERE id = 'f4f4f4f4-3011-4111-8111-bbbbbbbbbbbb' AND social_profile_id IS NULL),
+    'P1 the original profile link remains';
+
   -- R1: the connector without the admin role is refused, and the row stays.
   BEGIN
     DELETE FROM public.social_accounts WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb';
@@ -224,6 +238,22 @@ BEGIN
   DELETE FROM public.social_accounts WHERE id = 'f4f4f4f4-3020-4111-8111-bbbbbbbbbbbb';
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   ASSERT v_rows = 0, 'A1 the anonymous caller deleted nothing';
+
+  -- A3: the write guard must refuse the insert before RLS would reject it.
+  BEGIN
+    INSERT INTO public.social_accounts
+      (user_id, platform, platform_user_id, access_token, workspace_id, connection_mode)
+    VALUES ('f4f4f4f4-0002-4111-8111-bbbbbbbbbbbb', 'whatsapp', '96500000350', '',
+            'f4f4f4f4-1001-4111-8111-aaaaaaaaaaaa', 'cloud_api');
+    RAISE EXCEPTION 'A3 failed: anon inserted a WhatsApp account' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501' AND SQLERRM NOT LIKE 'permission denied for %'
+      AND SQLERRM NOT LIKE '%row-level security policy%', 'A3 refused before grants or RLS could mask the guard';
+  END;
+
+  UPDATE public.social_accounts SET is_active = true WHERE id = 'f4f4f4f4-3020-4111-8111-bbbbbbbbbbbb';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 0, 'A4 RLS prevents anon from reaching the row';
 END $$;
 
 RESET ROLE;
@@ -234,6 +264,8 @@ DO $$
 BEGIN
   ASSERT EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3020-4111-8111-bbbbbbbbbbbb'),
     'A1 the account is still there';
+  ASSERT (SELECT is_active FROM public.social_accounts WHERE id = 'f4f4f4f4-3020-4111-8111-bbbbbbbbbbbb') IS FALSE,
+    'A4 the account remains inactive';
 END $$;
 
 -- ===========================================================================
@@ -269,7 +301,43 @@ SELECT set_config('request.jwt.claims',
 DO $$
 DECLARE
   v_rows integer;
+  assignment text;
+  before_write jsonb;
+  target_id constant uuid := 'f4f4f4f4-3106-4111-8111-cccccccccccc';
 BEGIN
+  -- W1: even the workspace admin must use the server path to create a connection.
+  BEGIN
+    INSERT INTO public.social_accounts
+      (user_id, platform, platform_user_id, access_token, workspace_id, connection_mode)
+    VALUES ('f4f4f4f4-0003-4111-8111-cccccccccccc', 'whatsapp', '96500000351', '',
+            'f4f4f4f4-1001-4111-8111-aaaaaaaaaaaa', 'cloud_api');
+    RAISE EXCEPTION 'W1 failed: an admin inserted a WhatsApp account' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501' AND SQLERRM NOT LIKE 'permission denied for %'
+      AND SQLERRM NOT LIKE '%row-level security policy%', 'W1 refused by the write guard';
+  END;
+
+  -- W2: test each protected write separately so one forbidden field cannot mask another.
+  SELECT to_jsonb(a) INTO STRICT before_write FROM public.social_accounts a WHERE a.id = target_id;
+  FOR assignment IN VALUES
+    ('platform_username = ''fixture-number-name'''),
+    ('access_token = ''fixture-access'''),
+    ('refresh_token = ''fixture-refresh'''),
+    ('token_expires_at = ''2030-01-01T00:00:00Z'''),
+    ('account_metadata = ''{"fixture": true}'''),
+    ('is_active = true')
+  LOOP
+    BEGIN
+      EXECUTE 'UPDATE public.social_accounts SET ' || assignment || ' WHERE id = $1' USING target_id;
+      RAISE EXCEPTION 'W2 failed: admin update was not refused: %', assignment USING ERRCODE = 'assert_failure';
+    EXCEPTION WHEN insufficient_privilege THEN
+      ASSERT SQLSTATE = '42501' AND SQLERRM NOT LIKE 'permission denied for %'
+        AND SQLERRM NOT LIKE '%row-level security policy%', 'W2 refused by the write guard: ' || assignment;
+    END;
+    ASSERT (SELECT to_jsonb(a) FROM public.social_accounts a WHERE a.id = target_id) = before_write,
+      'W2 rejected update preserved the account: ' || assignment;
+  END LOOP;
+
   -- R5: the connector with the admin role may delete.
   DELETE FROM public.social_accounts WHERE id = 'f4f4f4f4-3101-4111-8111-cccccccccccc';
   GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -298,27 +366,17 @@ BEGIN
 END $$;
 
 -- ===========================================================================
--- Mode R: C deletes a profile that holds another member's WhatsApp number.
--- social_profile_id is client-writable, so X can attach their own number to
--- Y's profile. Y's profile delete then cascades to X's number, the rule sees
--- a row that is not Y's, and it refuses.
---
--- PINNED, NOT FIXED: this is issue #529. The case stays until that issue
--- lands. It documents what the rule does today, so the behaviour changing is
--- noticed here rather than discovered in production.
+-- Mode R: C can delete the profile after P1 rejected the other member's link.
 -- ===========================================================================
 DO $$
+DECLARE
+  v_rows integer;
 BEGIN
-  -- P1: the profile delete is refused.
-  BEGIN
-    DELETE FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc';
-    RAISE EXCEPTION 'P1 failed: a profile delete took another member''s WhatsApp account with it' USING ERRCODE = 'assert_failure';
-  EXCEPTION WHEN insufficient_privilege THEN
-    ASSERT SQLSTATE = '42501', 'P1 refused with 42501';
-    ASSERT SQLERRM LIKE '%only by the user who connected it%', 'P1 refused by the delete trigger';
-  END;
-  ASSERT EXISTS (SELECT 1 FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc'),
-    'P1 the profile is still there';
+  DELETE FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 1, 'P1 the profile owner can delete the profile';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc'),
+    'P1 the profile is gone';
 END $$;
 
 RESET ROLE;
@@ -445,15 +503,38 @@ BEGIN
   ASSERT (SELECT social_profile_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3003-4111-8111-bbbbbbbbbbbb') IS NULL,
     'U3 the account is out of its profile';
 
-  -- U4: the guard is not a scope lock either. platform_user_id stays writable
-  -- by the connector.
+  -- U4: the connector cannot change the WhatsApp number by updating its identity.
+  BEGIN
+    UPDATE public.social_accounts
+       SET platform_user_id = '96500009999'
+     WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb';
+    RAISE EXCEPTION 'U4 failed: the WhatsApp identity was changed' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501' AND SQLERRM NOT LIKE 'permission denied for %'
+      AND SQLERRM NOT LIKE '%row-level security policy%', 'U4 refused by the write guard';
+  END;
+  ASSERT (SELECT platform_user_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb') = '96500000301',
+    'U4 the platform_user_id is unchanged';
+
+  -- U8: the connector can relink an owned profile and update all health controls.
   UPDATE public.social_accounts
-     SET platform_user_id = '96500009999'
-   WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb';
+     SET social_profile_id = 'f4f4f4f4-2002-4111-8111-bbbbbbbbbbbb', alerts_snoozed = true,
+         needs_reauth = true, failure_count = 2, last_refresh_error = 'fixture health error'
+   WHERE id = 'f4f4f4f4-3003-4111-8111-bbbbbbbbbbbb';
   GET DIAGNOSTICS v_rows = ROW_COUNT;
-  ASSERT v_rows = 1, 'U4 the platform_user_id was written';
-  ASSERT (SELECT platform_user_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb') = '96500009999',
-    'U4 the platform_user_id changed';
+  ASSERT v_rows = 1 AND EXISTS (
+    SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3003-4111-8111-bbbbbbbbbbbb'
+      AND social_profile_id = 'f4f4f4f4-2002-4111-8111-bbbbbbbbbbbb'
+      AND alerts_snoozed AND needs_reauth AND failure_count = 2 AND last_refresh_error = 'fixture health error'
+  ), 'U8 the owned link and health controls were persisted';
+
+  UPDATE public.social_accounts
+     SET social_profile_id = 'f4f4f4f4-2001-4111-8111-bbbbbbbbbbbb'
+   WHERE id = 'f4f4f4f4-3003-4111-8111-bbbbbbbbbbbb';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 1 AND (SELECT social_profile_id FROM public.social_accounts
+    WHERE id = 'f4f4f4f4-3003-4111-8111-bbbbbbbbbbbb') = 'f4f4f4f4-2001-4111-8111-bbbbbbbbbbbb'::uuid,
+    'U8 the connector moved the account from one owned profile to another';
 
   -- U6: laundering into WhatsApp is refused. The guard reads the new platform
   -- as well as the old one, so a facebook row cannot be turned into a
@@ -481,6 +562,11 @@ BEGIN
   ASSERT (SELECT workspace_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb')
          = 'f4f4f4f4-1002-4111-8111-bbbbbbbbbbbb'::uuid,
     'U7 the facebook account is in the workspace the caller chose';
+
+  UPDATE public.social_accounts SET is_active = false WHERE id = 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 1 AND (SELECT is_active FROM public.social_accounts
+    WHERE id = 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb') IS FALSE, 'U9 other-platform disconnect still works';
 END $$;
 
 -- ===========================================================================
@@ -494,7 +580,60 @@ SELECT set_config('request.jwt.claims',
 DO $$
 DECLARE
   v_rows integer;
+  fk text;
+  b constant uuid := 'f4f4f4f4-0002-4111-8111-bbbbbbbbbbbb';
+  c constant uuid := 'f4f4f4f4-0003-4111-8111-cccccccccccc';
+  profile_b constant uuid := 'f4f4f4f4-2001-4111-8111-bbbbbbbbbbbb';
+  workspace_w constant uuid := 'f4f4f4f4-1001-4111-8111-aaaaaaaaaaaa';
+  new_account uuid;
 BEGIN
+  -- P2: the service role cannot insert a non-WhatsApp account on a foreign profile.
+  BEGIN
+    INSERT INTO public.social_accounts
+      (user_id, platform, platform_user_id, access_token, social_profile_id)
+    VALUES (c, 'facebook', '96500000352', '', profile_b);
+    RAISE EXCEPTION 'P2 failed: the trusted cross-owner insert was not refused' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS fk = CONSTRAINT_NAME;
+    ASSERT SQLSTATE = '23503' AND fk = 'social_accounts_social_profile_id_fkey',
+      'P2 refused by the account/profile foreign key';
+  END;
+
+  -- A valid owned link remains insertable by the service role.
+  INSERT INTO public.social_accounts
+    (user_id, platform, platform_user_id, access_token, social_profile_id)
+  VALUES (b, 'facebook', '96500000352', '', profile_b)
+  RETURNING id INTO STRICT new_account;
+  ASSERT (SELECT social_profile_id FROM public.social_accounts WHERE id = new_account) = profile_b,
+    'P2 the trusted owned insert retained the profile link';
+
+  -- P3: a trusted attempt to change the account owner must also preserve the FK.
+  BEGIN
+    UPDATE public.social_accounts SET user_id = c WHERE id = new_account;
+    RAISE EXCEPTION 'P3 failed: the trusted cross-owner update was not refused' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS fk = CONSTRAINT_NAME;
+    ASSERT SQLSTATE = '23503' AND fk = 'social_accounts_social_profile_id_fkey',
+      'P3 refused by the account/profile foreign key';
+  END;
+  ASSERT (SELECT user_id FROM public.social_accounts WHERE id = new_account) = b,
+    'P3 the account owner is unchanged';
+
+  -- W3: service code can still create an owned connection and update protected fields.
+  INSERT INTO public.social_accounts
+    (user_id, platform, platform_user_id, access_token, workspace_id, social_profile_id, is_active, connection_mode)
+  VALUES (b, 'whatsapp', '96500000353', 'fixture-initial', workspace_w, profile_b, false, 'cloud_api')
+  RETURNING id INTO STRICT new_account;
+
+  UPDATE public.social_accounts
+     SET access_token = 'fixture-reconnected', is_active = true, account_metadata = '{"fixture": true}'
+   WHERE id = new_account;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 1 AND EXISTS (
+    SELECT 1 FROM public.social_accounts WHERE id = new_account AND social_profile_id = profile_b
+      AND access_token = 'fixture-reconnected' AND is_active AND account_metadata = '{"fixture": true}'::jsonb
+  ), 'W3 the trusted WhatsApp update was persisted';
+
   -- U5: the service role writes workspace_id on reconnect, so the guard lets it
   -- through and puts it back afterwards.
   UPDATE public.social_accounts
