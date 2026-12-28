@@ -1,3 +1,4 @@
+import { checkLibraryBatch } from "@/features/media-upload";
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { usePostQuotaMessages } from "@/features/post-quota";
@@ -202,6 +203,7 @@ export function usePostRetry() {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error("Not authenticated");
 
+    await checkLibraryBatch(files.length);
     const settled = await Promise.allSettled(files.map(async (retryMediaFile) => {
       const fileExt = retryMediaFile.name.split(".").pop() || "bin";
       const fileName = `${user.id}/${await buildPostoraFileName(user.id, fileExt)}`;

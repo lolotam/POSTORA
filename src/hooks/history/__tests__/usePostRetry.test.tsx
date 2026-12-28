@@ -50,6 +50,8 @@ const post = { id: "post-1", platformResults: [
 
 const goodFile = () => new File(["x".repeat(10)], "good.jpg", { type: "image/jpeg" });
 const badFile = () => new File(["y".repeat(20)], "bad.jpg", { type: "image/jpeg" });
+const batchRequest = { body: { action: "check_batch", count: 2 }, signal: expect.any(AbortSignal) };
+const batchAllowed = { data: { success: true, allowed: true }, error: null };
 
 function renderRetry() {
   const client = new QueryClient();
@@ -73,7 +75,7 @@ beforeEach(() => {
   mock.failInsertSize = -1;
   mock.insertedPaths = [];
   mock.log = [];
-  invoke.mockResolvedValue({ data: { accepted: true, post_id: "post-1", status: "processing" }, error: null });
+  invoke.mockReset().mockResolvedValue({ data: { accepted: true, post_id: "post-1", status: "processing" }, error: null });
   from.mockImplementation((table: string) => {
     if (table !== "media_files") throw new Error(`Unexpected table: ${table}`);
     const reconcileQuery = {
@@ -115,6 +117,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   warnSpy.mockRestore();
   errorSpy.mockRestore();
 });
@@ -246,6 +249,73 @@ describe("post retry submission", () => {
 });
 
 describe("retry with new media", () => {
+  it("refuses an oversized batch before uploading or inserting any media", async () => {
+    invoke.mockResolvedValueOnce({ data: null, error: new FunctionsHttpError(Response.json({
+      success: false,
+      code: "MEDIA_QUOTA_DAILY_EXCEEDED",
+      error: "Not enough daily uploads remaining for this batch.",
+    }, { status: 429 })) });
+    const { result } = renderRetry();
+    openMediaRetry(result, [goodFile(), badFile()]);
+
+    await act(async () => { await result.current.handleRetryWithNewMedia(); });
+
+    expect(upload).not.toHaveBeenCalled();
+    expect(insertRow).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Retry failed",
+      description: "Not enough daily uploads remaining for this batch.",
+    }));
+  });
+
+  it("bounds a hung preflight, then retries and reuses committed media without another quota check", async () => {
+    vi.useFakeTimers();
+    const enqueue = invoke.getMockImplementation();
+    invoke.mockImplementationOnce((name: string, options: unknown) => name === "media-direct-upload"
+      ? new Promise(() => {})
+      : enqueue?.(name, options));
+    const { result } = renderRetry();
+    openMediaRetry(result, [goodFile(), badFile()]);
+
+    const settled = vi.fn();
+    await act(async () => { void result.current.handleRetryWithNewMedia().then(settled); });
+    expect(upload).not.toHaveBeenCalled();
+    expect(insertRow).not.toHaveBeenCalled();
+    expect(result.current.retryMediaUploading).toBe(true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
+    const signal = invoke.mock.calls[0][1].signal as AbortSignal;
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(signal.aborted).toBe(true);
+    expect(result.current.retryMediaUploading).toBe(false);
+    expect(upload).not.toHaveBeenCalled();
+    expect(insertRow).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: "Could not check the upload limit. Please try again.",
+    }));
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    invoke.mockResolvedValueOnce(batchAllowed).mockResolvedValueOnce({
+      data: null,
+      error: new FunctionsHttpError(Response.json({ error: "no_targets" }, { status: 409 })),
+    });
+    await act(async () => { await result.current.handleRetryWithNewMedia(); });
+    await act(async () => { await result.current.handleRetryWithNewMedia(); });
+
+    const enqueueRequest = { body: { post_id: post.id, mode: "retry", replacement_media_ids: ["media-1", "media-2"] } };
+    expect(invoke.mock.calls).toEqual([
+      ["media-direct-upload", batchRequest],
+      ["media-direct-upload", batchRequest],
+      ["enqueue-post-publish", enqueueRequest],
+      ["enqueue-post-publish", enqueueRequest],
+    ]);
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(insertRow).toHaveBeenCalledTimes(2);
+    expect(result.current.retryMediaDialogPost).toBeNull();
+  });
+
   it("removes the uploaded object when the media row cannot be written", async () => {
     mock.failInsertSize = 10;
     const { result } = renderRetry();
@@ -300,6 +370,7 @@ describe("retry with new media", () => {
   });
 
   it("removes the sibling objects and deletes only the rows it confirmed", async () => {
+    invoke.mockResolvedValueOnce(batchAllowed);
     mock.failInsertSize = 20;
     const { result } = renderRetry();
     openMediaRetry(result, [goodFile(), badFile()]);
@@ -310,10 +381,11 @@ describe("retry with new media", () => {
     expect(deleteRows).toHaveBeenCalledWith(["media-1"]);
     // The library row is deleted only after the object it names is gone.
     expect(mock.log.indexOf("delete")).toBeGreaterThan(mock.log.lastIndexOf("remove"));
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("media-direct-upload", batchRequest);
   });
 
   it("keeps the row and reports the leftover when the storage removal fails", async () => {
+    invoke.mockResolvedValueOnce(batchAllowed);
     mock.failInsertSize = 20;
     remove.mockImplementation(async () => {
       mock.log.push("remove");

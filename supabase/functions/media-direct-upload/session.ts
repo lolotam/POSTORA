@@ -36,7 +36,7 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function fromBase64Url(input: string): Uint8Array {
+function fromBase64Url(input: string): Uint8Array<ArrayBuffer> {
   const base64 = input.replace(/-/g, "+").replace(/_/g, "/");
   const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
   return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
@@ -66,7 +66,7 @@ export async function verifySession(
 ): Promise<SessionCheck> {
   const [body, mac, extra] = token.split(".");
   if (!body || !mac || extra !== undefined) return { ok: false, reason: "malformed" };
-  let signature: Uint8Array;
+  let signature: Uint8Array<ArrayBuffer>;
   try {
     signature = fromBase64Url(mac);
   } catch {
