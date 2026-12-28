@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { deleteFromOpeninary, getOpeninaryConfig, openinaryTarget, uploadToOpeninary } from "../_shared/openinary.ts";
+import { renameVideoTrackMetadata } from "../_shared/reelVideo.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -242,8 +243,30 @@ Deno.serve(async (req) => {
         { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
-    const { error: versionUpdateError } = await supabase.from("media_files").update({ current_object_version: nextVersion }).eq("id", fileId);
-    if (versionUpdateError) throw new Error(`Media version update failed: ${versionUpdateError.message}`);
+    const metadata = renameVideoTrackMetadata(file.metadata, file.current_object_version, nextVersion);
+    let update = supabase.from("media_files").update({
+      current_object_version: nextVersion,
+      file_path: result.secure_url,
+      cloudinary_public_id: result.public_id,
+      ...(metadata === undefined ? {} : { metadata }),
+    }).eq("id", fileId).eq("user_id", user.id);
+    update = file.current_object_version == null
+      ? update.is("current_object_version", null)
+      : update.eq("current_object_version", file.current_object_version);
+    const { data: updated, error: updateError } = await update.select("id").maybeSingle();
+    if (updateError) {
+      console.error("[cloudinary-rename] Media swap failed");
+      return new Response(
+        JSON.stringify({ success: false, error: "Could not save the rename" }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+    if (!updated) {
+      return new Response(
+        JSON.stringify({ success: false, error: "The file changed while renaming; try again" }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
 
     // The swap has committed, so the old objects are no longer reachable through the
     // resolver. Retire the old Openinary object now — leaving it would cost storage
@@ -268,23 +291,6 @@ Deno.serve(async (req) => {
           }).eq("id", oldOpeninary.id);
         }
       }
-    }
-
-    // Update database with new URL and public_id
-    const { error: updateError } = await supabase
-      .from("media_files")
-      .update({
-        file_path: result.secure_url,
-        cloudinary_public_id: result.public_id,
-      })
-      .eq("id", fileId);
-
-    if (updateError) {
-      console.error("Database update error:", updateError);
-      return new Response(
-        JSON.stringify({ success: false, error: `Database update failed: ${updateError.message}` }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
     }
 
     const response: RenameResponse = {

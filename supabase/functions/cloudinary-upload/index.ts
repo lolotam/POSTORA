@@ -102,7 +102,7 @@ async function findIdempotentMediaRow(
   userId: string,
   idempotencyKey: string,
   windowStart: string,
-): Promise<IdempotentMediaRow | null> {
+): Promise<{ ok: true; row: IdempotentMediaRow | null } | { ok: false }> {
   const dbClient = rawClient as IdempotencyLookupClient;
   const { data, error } = await dbClient
     .from("media_files")
@@ -112,9 +112,26 @@ async function findIdempotentMediaRow(
     .gt("created_at", windowStart)
     .order("created_at", { ascending: false })
     .limit(5);
-  if (error || !Array.isArray(data)) return null;
-  const usable = (data as IdempotentMediaRow[]).filter((row) => row?.retention_state !== "deleting");
-  return usable[0] ?? null;
+  if (error || !Array.isArray(data)) return { ok: false };
+  let candidate: IdempotentMediaRow | null = null;
+  for (const row of data as IdempotentMediaRow[]) {
+    if (!row || typeof row.id !== "string" || !row.id ||
+      typeof row.file_path !== "string" || !row.file_path ||
+      (row.cloudinary_public_id !== null && typeof row.cloudinary_public_id !== "string") ||
+      typeof row.file_type !== "string" ||
+      (row.platforms !== null && (!Array.isArray(row.platforms) || !row.platforms.every((item) => typeof item === "string"))) ||
+      (row.social_account_ids !== null && (!Array.isArray(row.social_account_ids) || !row.social_account_ids.every((item) => typeof item === "string"))) ||
+      (row.current_object_version !== null && !Number.isInteger(row.current_object_version)) ||
+      (row.retention_state !== null && typeof row.retention_state !== "string") ||
+      !row.metadata || typeof row.metadata !== "object" || Array.isArray(row.metadata) ||
+      row.metadata.idempotency_key !== idempotencyKey ||
+      ("idempotency_fingerprint" in row.metadata &&
+        (typeof row.metadata.idempotency_fingerprint !== "string" || !row.metadata.idempotency_fingerprint))) {
+      return { ok: false };
+    }
+    if (!candidate && row.retention_state !== "deleting") candidate = row;
+  }
+  return { ok: true, row: candidate };
 }
 
 /**
@@ -518,7 +535,16 @@ export async function handleCloudinaryUpload(
             : null;
         if (fingerprintSource) {
           idempotencyFingerprint = await sha256Hex(new TextEncoder().encode(fingerprintSource));
-          const candidate = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart);
+          const lookup = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart)
+            .catch(() => ({ ok: false } as const));
+          if (!lookup.ok) {
+            await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_lookup_unavailable" });
+            return new Response(
+              JSON.stringify({ success: false, code: "idempotency_lookup_unavailable", error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
+              { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          }
+          const candidate = lookup.row;
           if (candidate) {
             const matches = idempotencyRowMatches(candidate, idempotencyFingerprint, {
               originalFilename: originalBasename(fileName),
@@ -974,13 +1000,19 @@ export async function handleCloudinaryUpload(
     // Store reference in database with platform/account tracking.
     // A replace swaps the loaded row instead of inserting, and ignores skipMediaFiles.
     let mediaFileId: string | null = null;
+    const inspected = payloadBytes ?? externalStream?.prefix;
+    const providerCodec = cloudinaryResult?.video?.codec;
+    const videoTrackConfirmed = resolved.upload.entry.kind === "video" && (
+      (typeof providerCodec === "string" && providerCodec.trim().length > 0) ||
+      (!!inspected && inspectVideoContainerTrack(inspected, { isPrefix: !!externalStream }) === "video")
+    );
     if (replaceRow) {
       const facts: ReplaceUploadFacts = {
         userId, primaryUrl: primaryUrl ?? null, bytes: bytesOut ?? null, mimeType: uploadMime,
         storedFileType: resolved.upload.entry.storedFileType, kind: resolved.upload.entry.kind,
         width: cloudinaryResult?.width ?? null, height: cloudinaryResult?.height ?? null,
         format: cloudinaryResult?.format || objectExt, duration: cloudinaryResult?.duration ?? null,
-        contentSha256,
+        contentSha256, videoTrackConfirmed,
         storageBucket: cloudinaryResult ? "cloudinary" : "openinary", storedIn, errors,
         providersAttempted: effectiveProviders, cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
         cloudinaryDeliveryUrl: cloudinaryResult?.secure_url ?? null, cloudinaryFallbackKey: `${folder}/${uniquePublicId}`,
@@ -990,11 +1022,9 @@ export async function handleCloudinaryUpload(
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (!skipMediaFiles) {
-      const inspected = payloadBytes ?? externalStream?.prefix;
       const videoEvidence = resolved.upload.entry.kind === "video" ? {
         video_track_version: 1,
-        video_track_confirmed: Boolean(cloudinaryResult?.video?.codec) ||
-          (!!inspected && inspectVideoContainerTrack(inspected, { isPrefix: !!externalStream }) === "video"),
+        video_track_confirmed: videoTrackConfirmed,
       } : {};
       const { data: mediaRecord, error: dbError } = await dbClient
         .from("media_files")

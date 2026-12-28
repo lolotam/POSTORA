@@ -480,7 +480,7 @@ async function uploadFileFromUrl(
 }
 
 // Helper function to upload a single file from base64 data
-async function uploadFileFromBase64(supabase: any, userId: string, fileData: string, fileName?: string, idempotencyKey?: string): Promise<any> {
+async function uploadFileFromBase64(supabase: Parameters<typeof uploadToCloudinary>[0], userId: string, fileData: string, fileName?: string, idempotencyKey?: string) {
   console.log('Uploading file from base64 data via Cloudinary');
 
   // Parse data URL to get type
