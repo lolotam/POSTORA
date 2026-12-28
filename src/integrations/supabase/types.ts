@@ -3548,9 +3548,9 @@ export type Database = {
         Relationships: [
           {
             foreignKeyName: "ai_thread_messages_thread_id_fkey"
-            columns: ["thread_id"]
+            columns: ["thread_id", "user_id"]
             referencedRelation: "ai_threads"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "user_id"]
           },
         ]
       }
