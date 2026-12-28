@@ -14,7 +14,11 @@
 -- and all other keys are left unchanged.
 --
 -- Apply as supabase_admin with ON_ERROR_STOP=1.
--- Rollback (no data is changed by this migration; this reopens the prior gap):
+-- Rollback only from a captured single-column FK baseline. If the FK was already
+-- composite, do not reverse it. Stop if the pre-apply catalog is unavailable.
+-- In psql set created_parent_key to true only if the captured catalog proves
+-- ai_threads_id_user_id_key was absent, otherwise set it to false. Restoring
+-- the old FK reopens the prior ownership gap.
 --   BEGIN;
 --   SET LOCAL lock_timeout = '5s';
 --   SET LOCAL statement_timeout = '30s';
@@ -25,8 +29,9 @@
 --     FOREIGN KEY (thread_id)
 --     REFERENCES public.ai_threads (id)
 --     ON DELETE CASCADE;
---   ALTER TABLE public.ai_threads
---     DROP CONSTRAINT ai_threads_id_user_id_key;
+--   \if :created_parent_key
+--     ALTER TABLE public.ai_threads DROP CONSTRAINT ai_threads_id_user_id_key;
+--   \endif
 --   NOTIFY pgrst, 'reload schema';
 --   COMMIT;
 
