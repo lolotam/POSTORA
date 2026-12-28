@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { redactSensitive } from "../_shared/logging.ts";
 import { deleteFromOpeninary, getOpeninaryConfig, openinaryTarget, uploadToOpeninary } from "../_shared/openinary.ts";
 import { renameVideoTrackMetadata } from "../_shared/reelVideo.ts";
 
@@ -116,8 +117,6 @@ Deno.serve(async (req) => {
     const cleanNewName = newName.replace(/[^a-zA-Z0-9_-]/g, "_");
     const newPublicId = folder ? `${folder}/${cleanNewName}` : cleanNewName;
 
-    console.log(`Renaming file: ${currentPublicId} -> ${newPublicId}`);
-
     // Build timestamp and signature for Cloudinary API
     const timestamp = Math.floor(Date.now() / 1000);
     const signatureParams = [
@@ -194,7 +193,6 @@ Deno.serve(async (req) => {
       stagedOpeninary = { path: staged.path!, url: staged.url! };
     }
 
-    console.log(`Calling Cloudinary rename API: ${renameUrl}`);
     const renameResponse = await fetch(renameUrl, {
       method: "POST",
       body: formData,
@@ -210,7 +208,6 @@ Deno.serve(async (req) => {
     }
 
     const result = await renameResponse.json();
-    console.log("Cloudinary rename successful:", result);
 
     // The swap: everything below is DB-only, so the interval during which the old
     // version's now-dead Cloudinary URL is still current is a single round-trip.
@@ -262,6 +259,22 @@ Deno.serve(async (req) => {
       );
     }
     if (!updated) {
+      try {
+        const { error } = await dbAdmin.from("system_logs").insert({
+          level: "warn",
+          category: "edge",
+          source: "cloudinary-rename",
+          message: "Media rename refused after a version conflict",
+          user_id: user.id,
+          metadata: redactSensitive({
+            media_file_id: file.id,
+            reason: "rename_version_conflict",
+          }),
+        });
+        if (error) throw error;
+      } catch {
+        console.error("[cloudinary-rename] Conflict audit write failed");
+      }
       return new Response(
         JSON.stringify({ success: false, error: "The file changed while renaming; try again" }),
         { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
