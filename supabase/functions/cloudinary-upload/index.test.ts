@@ -942,3 +942,257 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     restoreEnv();
   }
 });
+
+Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503 before any origin fetch or upload", async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const restoreEnv = setFixtureEnv();
+
+  type Handler = (request: Request, url: URL) => Response | Promise<Response>;
+  let handler: ((req: Request) => Promise<Response>) | undefined;
+
+  const makeSupabaseHandler = (state: {
+    systemLogs: Array<Record<string, unknown>>;
+    insertedMedia: Array<Record<string, unknown>>;
+    lookup: () => Response | Promise<Response>;
+  }): Handler => async (request, url) => {
+    const path = url.pathname;
+    if (path === "/rest/v1/profiles") {
+      return Response.json({ id: USER_ID, email: "user@example.com", full_name: "Fixture" });
+    }
+    if (path === "/rest/v1/system_logs" && request.method === "POST") {
+      state.systemLogs.push(await request.json());
+      return new Response(null, { status: 201 });
+    }
+    if (path === "/rest/v1/user_subscriptions" || path === "/rest/v1/user_roles") {
+      return Response.json(null);
+    }
+    if (path === "/rest/v1/app_settings") return Response.json(null);
+    if (path === "/rest/v1/rpc/media_upload_quota_remaining") return Response.json(10);
+    if (path === "/rest/v1/rpc/effective_user_quotas") return Response.json({ max_media_uploads_per_day: 5 });
+    if (path === "/rest/v1/rpc/next_media_seq") return Response.json(1);
+    if (path === "/rest/v1/media_files") {
+      if (request.method === "GET") return state.lookup();
+      if (request.method === "POST") {
+        state.insertedMedia.push(await request.json());
+        return Response.json({ id: MEDIA_ID });
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/rest/v1/media_file_providers") {
+      return request.method === "POST" ? new Response(null, { status: 201 }) : Response.json([]);
+    }
+    throw new Error(`Unexpected Supabase request: ${request.method} ${path}`);
+  };
+
+  const base64Png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  try {
+    Deno.serve = ((registered: (req: Request) => Response | Promise<Response>) => {
+      handler = registered as unknown as (req: Request) => Promise<Response>;
+      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
+    }) as typeof Deno.serve;
+    const mod = await import("./index.ts?cloudinary-upload-idempotency-lookup-test");
+    Deno.serve = prevServe;
+    if (!handler) throw new Error("handler was not registered");
+
+    const scenarios: Array<{
+      name: string;
+      lookup: () => Response | Promise<Response>;
+      source: "url" | "base64";
+    }> = [
+      {
+        name: "lookup query returns a database error",
+        source: "url",
+        lookup: () => Response.json({ message: "db unavailable" }, { status: 500 }),
+      },
+      {
+        name: "lookup query rejects",
+        source: "url",
+        lookup: () => Promise.reject(new Error("network down")),
+      },
+      {
+        name: "lookup returns a non-array body",
+        source: "url",
+        lookup: () => Response.json({ unexpected: true }),
+      },
+      {
+        name: "row with missing id",
+        source: "url",
+        lookup: () => Response.json([{
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with empty file_path",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with array metadata",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: ["lookup-key-1"],
+        }]),
+      },
+      {
+        name: "row whose stored key does not match the requested key",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "other-key" },
+        }]),
+      },
+      {
+        name: "row with empty fingerprint",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1", idempotency_fingerprint: "" },
+        }]),
+      },
+      {
+        name: "row with non-integer current_object_version",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: "1",
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with non-string platform entry",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: ["facebook", 5],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "base64 upload with failed lookup",
+        source: "base64",
+        lookup: () => Response.json({ message: "db unavailable" }, { status: 500 }),
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      await t.step(scenario.name, async () => {
+        const state = {
+          systemLogs: [] as Array<Record<string, unknown>>,
+          insertedMedia: [] as Array<Record<string, unknown>>,
+          lookup: scenario.lookup,
+        };
+        const handleSupabase = makeSupabaseHandler(state);
+        let originFetches = 0;
+        let cloudinaryUploads = 0;
+        globalThis.fetch = async (input, init) => {
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          if (url.origin === SUPABASE_ORIGIN) return await handleSupabase(request, url);
+          if (url.hostname === "cdn.example.com") {
+            originFetches++;
+            return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200, headers: { "content-type": "image/png" } });
+          }
+          if (url.hostname === "api.cloudinary.com") {
+            cloudinaryUploads++;
+            return Response.json({ secure_url: "https://res.cloudinary.com/fixture-cloud/upload/v1/x", public_id: "x" });
+          }
+          throw new Error(`Unexpected fetch: ${request.method} ${url.toString()}`);
+        };
+
+        const body = scenario.source === "url"
+          ? {
+            userId: USER_ID,
+            externalUrl: "https://cdn.example.com/retry.png",
+            fileName: "retry.png",
+            fileType: "image",
+            idempotencyKey: "lookup-key-1",
+          }
+          : {
+            userId: USER_ID,
+            fileData: base64Png,
+            fileName: "retry.png",
+            fileType: "image",
+            idempotencyKey: "lookup-key-1",
+          };
+        const response = await handler!(
+          new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+            body: JSON.stringify(body),
+          }),
+        );
+        assertEquals(response.status, 503, scenario.name);
+        const payload = await response.json();
+        assertEquals(payload.success, false, scenario.name);
+        assertEquals(payload.code, "idempotency_lookup_unavailable", scenario.name);
+        assertEquals(payload.retryable, true, scenario.name);
+        assertEquals(originFetches, 0, scenario.name);
+        assertEquals(cloudinaryUploads, 0, scenario.name);
+        assertEquals(state.insertedMedia.length, 0, scenario.name);
+        assertEquals(state.systemLogs.length, 1, scenario.name);
+        assertEquals(
+          (state.systemLogs[0].metadata as Record<string, unknown>).reason,
+          "idempotency_lookup_unavailable",
+          scenario.name,
+        );
+      });
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.serve = prevServe;
+    restoreEnv();
+  }
+});

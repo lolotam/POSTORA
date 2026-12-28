@@ -194,3 +194,174 @@ Deno.test("replace swaps the row and never deletes the previous version's object
     assertEquals(updates.some((u) => u.table === "media_file_providers" && u.payload.status === "deleted"), false);
   }
 });
+
+Deno.test("video replacement replaces prior track evidence with new confirmation bound to the next version", () => {
+  const old = {
+    original_filename: "reel.mp4",
+    kind: "video",
+    video_track_confirmed: true,
+    video_track_version: 2,
+    idempotency_key: "old-key",
+    idempotency_fingerprint: "old-fp",
+  };
+
+  assertEquals(
+    mergeReplaceMetadata(old, {
+      width: 1080,
+      height: 1920,
+      format: "mp4",
+      duration: 12,
+      kind: "video",
+      contentSha256: "dddddddddddddddd",
+      videoTrackEvidence: { confirmed: false, version: 3 },
+    }),
+    {
+      original_filename: "reel.mp4",
+      width: 1080,
+      height: 1920,
+      format: "mp4",
+      duration: 12,
+      kind: "video",
+      video_track_confirmed: false,
+      video_track_version: 3,
+      content_sha256: "dddddddddddddddd",
+    },
+  );
+
+  assertEquals(
+    mergeReplaceMetadata(old, {
+      width: 1080,
+      height: 1920,
+      format: "mp4",
+      duration: 12,
+      kind: "video",
+      contentSha256: "eeeeeeeeeeeeeeee",
+      videoTrackEvidence: { confirmed: true, version: 3 },
+    }),
+    {
+      original_filename: "reel.mp4",
+      width: 1080,
+      height: 1920,
+      format: "mp4",
+      duration: 12,
+      kind: "video",
+      video_track_confirmed: true,
+      video_track_version: 3,
+      content_sha256: "eeeeeeeeeeeeeeee",
+    },
+  );
+});
+
+Deno.test("non-video replacement clears previous track evidence keys", () => {
+  const old = {
+    original_filename: "clip.png",
+    kind: "image",
+    video_track_confirmed: true,
+    video_track_version: 4,
+  };
+  const merged = mergeReplaceMetadata(old, {
+    width: 10,
+    height: 10,
+    format: "png",
+    duration: null,
+    kind: "image",
+    contentSha256: "ffffffffffffffff",
+  });
+  assertEquals(merged, {
+    original_filename: "clip.png",
+    width: 10,
+    height: 10,
+    format: "png",
+    duration: null,
+    kind: "image",
+    content_sha256: "ffffffffffffffff",
+  });
+  assertEquals("video_track_confirmed" in merged, false);
+  assertEquals("video_track_version" in merged, false);
+});
+
+Deno.test("commitMediaReplace writes new video track evidence using the computed next version", async () => {
+  const { db, updates } = fakeDb({ sentMessages: 0 });
+  const videoTarget: ReplaceTargetRow = {
+    id: "file-1",
+    file_path: "https://o.example/t/p/old.mp4",
+    file_type: "video",
+    mime_type: "video/mp4",
+    storage_bucket: "openinary",
+    metadata: {
+      original_filename: "old.mp4",
+      kind: "video",
+      video_track_confirmed: true,
+      video_track_version: 5,
+    },
+    current_object_version: 2,
+    retention_state: null,
+  };
+  const videoFacts: ReplaceUploadFacts = {
+    ...facts,
+    mimeType: "video/mp4",
+    storedFileType: "video",
+    kind: "video",
+    format: "mp4",
+    videoTrackConfirmed: true,
+    primaryUrl: "https://o.example/t/p/new.mp4",
+    openinaryPath: "p/new.mp4",
+    openinaryUrl: "https://o.example/t/p/new.mp4",
+  };
+  const outcome = await commitMediaReplace(db, videoTarget, videoFacts);
+  assertEquals(outcome.status, 200);
+  const fileUpdate = updates.find((u) => u.table === "media_files");
+  assertEquals(fileUpdate?.payload.current_object_version, 3);
+  const metadata = fileUpdate?.payload.metadata as Record<string, unknown>;
+  assertEquals(metadata.video_track_confirmed, true);
+  assertEquals(metadata.video_track_version, 3);
+  assertEquals(metadata.kind, "video");
+});
+
+Deno.test("commitMediaReplace records explicit negative track evidence for unconfirmed video", async () => {
+  const { db, updates } = fakeDb({ sentMessages: 0 });
+  const videoTarget: ReplaceTargetRow = {
+    id: "file-1",
+    file_path: "https://o.example/t/p/old.mp4",
+    file_type: "video",
+    mime_type: "video/mp4",
+    storage_bucket: "openinary",
+    metadata: { original_filename: "old.mp4", kind: "video", video_track_confirmed: true, video_track_version: 1 },
+    current_object_version: 1,
+    retention_state: null,
+  };
+  const videoFacts: ReplaceUploadFacts = {
+    ...facts,
+    mimeType: "video/mp4",
+    storedFileType: "video",
+    kind: "video",
+    format: "mp4",
+    videoTrackConfirmed: false,
+    primaryUrl: "https://o.example/t/p/new.mp4",
+    openinaryPath: "p/new.mp4",
+    openinaryUrl: "https://o.example/t/p/new.mp4",
+  };
+  const outcome = await commitMediaReplace(db, videoTarget, videoFacts);
+  assertEquals(outcome.status, 200);
+  const metadata = updates.find((u) => u.table === "media_files")?.payload.metadata as Record<string, unknown>;
+  assertEquals(metadata.video_track_confirmed, false);
+  assertEquals(metadata.video_track_version, 2);
+});
+
+Deno.test("commitMediaReplace clears video track evidence when replacing with a non-video kind", async () => {
+  const { db, updates } = fakeDb({ sentMessages: 0 });
+  const targetWithEvidence: ReplaceTargetRow = {
+    ...target,
+    metadata: {
+      original_filename: "old.png",
+      kind: "image",
+      video_track_confirmed: true,
+      video_track_version: 2,
+    },
+  };
+  const outcome = await commitMediaReplace(db, targetWithEvidence, facts);
+  assertEquals(outcome.status, 200);
+  const metadata = updates.find((u) => u.table === "media_files")?.payload.metadata as Record<string, unknown>;
+  assertEquals("video_track_confirmed" in metadata, false);
+  assertEquals("video_track_version" in metadata, false);
+});
