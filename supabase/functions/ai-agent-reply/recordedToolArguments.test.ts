@@ -8,10 +8,18 @@ function argsFor(capability = "search_products") {
   return Object.freeze({ capability, parameters: Object.freeze({ query: QUERY, limit: 3 }) });
 }
 
-for (const [label, endpoint] of [["opted in", ENDPOINT], ["invalid but configured", `${ENDPOINT}?stale=1`]]) {
-  Deno.test(`recorded arguments: ${label} catalog search omits query without changing the execution input`, () => {
+for (const [label, settings] of [
+  ["opted in", { rpc_body_endpoint: ENDPOINT }],
+  ["invalid endpoint", { rpc_body_endpoint: `${ENDPOINT}?stale=1` }],
+  ["absent endpoint", {}],
+  ["blank endpoint", { rpc_body_endpoint: "" }],
+  ["cleared endpoint", { rpc_body_endpoint: "-" }],
+  ["missing settings", undefined],
+] as const) {
+  Deno.test(`recorded arguments: Supabase catalog search with ${label} omits query without changing execution input`, () => {
     const args = argsFor();
-    const recorded = recordedToolArguments({ connector_type: "supabase", settings: { rpc_body_endpoint: endpoint } }, args);
+    const tool = { connector_type: "supabase", ...(settings === undefined ? {} : { settings }) };
+    const recorded = recordedToolArguments(tool, args);
 
     assertEquals(recorded, { capability: "search_products", parameters: { limit: 3 } });
     assertEquals(JSON.stringify(recorded).includes(QUERY), false);
@@ -19,15 +27,12 @@ for (const [label, endpoint] of [["opted in", ENDPOINT], ["invalid but configure
   });
 }
 
-Deno.test("recorded arguments: unrelated tools, capabilities and legacy GET settings keep their metadata", () => {
+Deno.test("recorded arguments: unrelated tools and capabilities keep their metadata", () => {
   const configured = { rpc_body_endpoint: ENDPOINT };
   for (const [tool, args] of [
     [undefined, argsFor()],
     [{ connector_type: "woocommerce", settings: configured }, argsFor()],
     [{ connector_type: "supabase", settings: configured }, argsFor("lookup_orders")],
-    [{ connector_type: "supabase", settings: {} }, argsFor()],
-    [{ connector_type: "supabase", settings: { rpc_body_endpoint: "" } }, argsFor()],
-    [{ connector_type: "supabase", settings: { rpc_body_endpoint: "-" } }, argsFor()],
   ] as const) {
     assertEquals(recordedToolArguments(tool, args), args);
   }

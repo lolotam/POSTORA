@@ -638,6 +638,7 @@ Deno.test("body RPC: connection probe uses the same fixed JSON contract without 
 
 for (const [label, settings] of [
   ["stale project origin", { project_url: "https://new-catalog.example.com" }],
+  ["project URL with a normalized-away path", { project_url: "https://catalog.example.com/a/.." }],
   ["missing allowed function", { rpc_allow_list: undefined }],
   ["reference function not first", { rpc_allow_list: "other_search,agent_search_products" }],
   ["non-public schema", { schema: "catalog" }],
