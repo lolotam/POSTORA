@@ -884,7 +884,8 @@ function rpcBodyEndpoint(settings: Record<string, unknown>): string | null {
     target.protocol !== "https:" ||
     project.username || project.password || target.username || target.password ||
     projectPath !== "/" || project.search || project.hash ||
-    target.search || target.hash
+    target.search || target.hash ||
+    (projectRaw !== project.origin && projectRaw !== `${project.origin}/`)
   ) {
     throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
   }
@@ -925,10 +926,10 @@ function rpcParamName(settings: Record<string, unknown>, key: string, fallback: 
 }
 
 /**
- * The query parameter names PostgREST reads for itself on a GET.
+ * The query parameter names PostgREST reads for itself on a legacy GET.
  *
- * The catalog call is a GET, so its arguments ride in the query string beside
- * the filters PostgREST understands: `?select=`, `?order=`, `?limit=`, `?offset=`
+ * On that path the catalog arguments ride in the query string beside the
+ * filters PostgREST understands: `?select=`, `?order=`, `?limit=`, `?offset=`
  * and the logical operators `?or=`, `?and=`, `?not=`. An argument named after one
  * of those would never reach the function -- PostgREST would take it as a filter
  * -- so the configuration is refused rather than guessed at.
@@ -936,11 +937,12 @@ function rpcParamName(settings: Record<string, unknown>, key: string, fallback: 
 const RESERVED_GET_PARAMS = ["select", "order", "limit", "offset", "and", "or", "not"];
 
 /**
- * The two argument names the function call carries.
+ * The two argument names the legacy GET function call carries.
  *
- * The body is one object, so two arguments with the same name are one argument:
- * the query would be dropped and the function would search with the row count
- * instead. The search is silently wrong, so the configuration is refused.
+ * The query string is one object, so two arguments with the same name are one
+ * argument: the query would be dropped and the function would search with the
+ * row count instead. The search is silently wrong, so the configuration is
+ * refused.
  */
 function rpcParamNames(settings: Record<string, unknown>): { queryParam: string; limitParam: string } {
   const queryParam = rpcParamName(settings, "rpc_query_param", "q");
@@ -1085,10 +1087,10 @@ interface RpcSearch {
 }
 
 /**
- * The call's URL, with the arguments in the query string.
+ * The legacy GET call's URL, with the arguments in the query string.
  *
  * The arguments ride in the query string, where PostgREST matches them to the
- * function's parameter names -- the same names the POST body used.
+ * function's parameter names.
  */
 function rpcCallUrl(search: RpcSearch, query: string): string {
   const url = new URL(search.url);
@@ -1115,11 +1117,13 @@ function rpcRows(payload: unknown, status: number): unknown[] {
  * write even when the anon role cannot: the connector's read-only promise is
  * only true if the CALL cannot leave a write behind, whatever the function does.
  *
- * The call is a GET. PostgREST gives a GET a READ ONLY transaction for every
- * volatility class -- VOLATILE, STABLE and IMMUTABLE alike -- so Postgres
+ * The legacy call is a GET. PostgREST gives a GET a READ ONLY transaction for
+ * every volatility class -- VOLATILE, STABLE and IMMUTABLE alike -- so Postgres
  * refuses a write inside it (SQLSTATE 25006) and nothing is committed. The
- * boundary is the server's own, not a preference the target may ignore, and it
- * does not depend on how the project ends its transactions.
+ * opted-in POST call relies on the operator-verified STABLE SECURITY INVOKER
+ * wrapper, which checks `transaction_read_only` before calling the function.
+ * The boundary is the server's own, not a preference the target may ignore,
+ * and it does not depend on how the project ends its transactions.
  *
  * The price is that a function that writes now fails instead of answering.
  * That is the price of a reader: the connector promised a read, and a write it
@@ -1158,9 +1162,10 @@ async function getRpc(
   );
   if (!response.ok) {
     // PostgREST maps Postgres' 25006 -- cannot execute in a read-only
-    // transaction -- onto 405. The GET's read-only transaction refused the
-    // write, so nothing was committed: the call failed closed, which is the
-    // promise the connector makes.
+    // transaction -- onto 405. On the legacy GET path the read-only
+    // transaction refused the write; on POST the verified wrapper refuses it.
+    // Nothing was committed: the call failed closed, which is the promise the
+    // connector makes.
     if (response.status === 405) {
       throw new SupabaseValidationError(
         "supabase_search_function_writes",
