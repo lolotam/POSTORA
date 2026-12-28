@@ -8051,9 +8051,9 @@ export type Database = {
         Relationships: [
           {
             foreignKeyName: "social_accounts_social_profile_id_fkey"
-            columns: ["social_profile_id"]
+            columns: ["social_profile_id", "user_id"]
             referencedRelation: "social_profiles"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "user_id"]
           },
           {
             foreignKeyName: "social_accounts_workspace_id_fkey"
@@ -11944,14 +11944,7 @@ export type Database = {
           platform_username?: string | null
           social_profile_id?: string | null
         }
-        Relationships: [
-          {
-            foreignKeyName: "social_accounts_social_profile_id_fkey"
-            columns: ["social_profile_id"]
-            referencedRelation: "social_profiles"
-            referencedColumns: ["id"]
-          },
-        ]
+        Relationships: []
       }
     }
     Functions: {
