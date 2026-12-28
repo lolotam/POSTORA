@@ -1,0 +1,7 @@
+MIGRATION=supabase/migrations/20261228005000_preserve_story_job_links.sql
+MIGRATION_SHA256=d40100516afe1a5721497234dbaab6dc263584a3a1e5a714be2d2721921bfab5
+OWNER=postgres
+SEARCH_PATH=public, pg_temp
+SECURITY_DEFINER=1
+STATEMENTS=CREATE OR REPLACE FUNCTION
+FUNCTION=public.sweep_background_jobs()|change|b9dc02bd6740dce8ffdc442dad7aa196|f284aedfae4466b6ec0aea17c953b3fb|postgres=X/postgres,service_role=X/postgres|v
