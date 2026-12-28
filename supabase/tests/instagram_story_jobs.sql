@@ -240,5 +240,41 @@ BEGIN
   ASSERT public.checkpoint_instagram_story(j,token,story_generation,'creating') IS TRUE,
     'the retried job passes its checkpoint on the refreshed generation';
 END $story_generation_fences$;
+
+-- A terminal Story job still referenced by instagram_story_jobs must survive the
+-- 7-day sweep; deleting it raises 23503 on the background_job_id foreign key.
+-- The equally old unreferenced row proves the sweep still removes expired work.
+DO $story_sweep_link$
+DECLARE
+  u uuid := 'e3910000-0000-4000-8000-000000000001';
+  p uuid := 'e3910000-0000-4000-8000-000000000004';
+  linked_job uuid;
+  linked_story uuid;
+  unreferenced_job uuid;
+BEGIN
+  SELECT id, background_job_id INTO linked_story, linked_job
+    FROM public.instagram_story_jobs WHERE post_id = p;
+  ASSERT linked_story IS NOT NULL AND linked_job IS NOT NULL,
+    'linked Story fixture exists before the sweep';
+  ASSERT (SELECT status = 'failed' FROM public.background_jobs WHERE id = linked_job),
+    'linked Story job is terminal before aging';
+  UPDATE public.background_jobs
+     SET finished_at = now() - interval '8 days',
+         updated_at = now() - interval '8 days'
+   WHERE id = linked_job;
+  INSERT INTO public.background_jobs (user_id, kind, status, finished_at, updated_at)
+    VALUES (u, 'story_sweep_probe', 'failed', now() - interval '8 days', now() - interval '8 days')
+    RETURNING id INTO unreferenced_job;
+
+  PERFORM public.sweep_background_jobs();
+
+  ASSERT EXISTS (SELECT 1 FROM public.background_jobs WHERE id = linked_job),
+    'a terminal job referenced by a Story survives the 7-day sweep';
+  ASSERT EXISTS (SELECT 1 FROM public.instagram_story_jobs
+                  WHERE id = linked_story AND background_job_id = linked_job),
+    'the linked Story row and its job reference survive the sweep';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.background_jobs WHERE id = unreferenced_job),
+    'an equally old unreferenced terminal job is still purged';
+END $story_sweep_link$;
 ROLLBACK;
 \echo '=== instagram_story_jobs: ALL CHECKS PASSED ==='
