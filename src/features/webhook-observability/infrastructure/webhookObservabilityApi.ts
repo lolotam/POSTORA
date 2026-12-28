@@ -3,7 +3,7 @@ import { supabase } from "@/integrations/supabase/client";
 /**
  * Supabase adapters for the webhook observability feature.
  *
- * All three reads go through RPCs rather than table selects. For subscriptions that is a
+ * Subscriptions and inbound activity use RPCs. For subscriptions that is a
  * security requirement, not a preference: the n8n registry lives in `app_settings` rows
  * whose jsonb value also holds `webhook_secret`, and RLS is row-level, so no policy could
  * expose the row while hiding the secret. The function projects explicitly instead.
@@ -61,13 +61,17 @@ export async function fetchInboundActivity(): Promise<Map<string, InboundActivit
   return new Map((data ?? []).map((row) => [row.social_account_id, row as InboundActivity]));
 }
 
-/** Admin-only: RLS returns nothing to a non-admin rather than erroring. */
+/** RLS limits visibility. The cutoff selects whole daily groups, not individual attempts. */
 export async function fetchUnmatchedObservations(limit = 100): Promise<UnmatchedObservationRow[]> {
+  const cutoff = new Date(Date.now() - 168 * 60 * 60 * 1000).toISOString();
   const { data, error } = await supabase
     .from("webhook_unmatched_observations")
     .select("id, platform, recipient_id, event_kind, reason, observed_on, first_seen_at, last_seen_at, attempts, social_account_id, user_id")
+    .gte("last_seen_at", cutoff)
     .order("last_seen_at", { ascending: false })
+    .order("id", { ascending: true })
     .limit(limit);
   if (error) throw error;
-  return (data ?? []) as UnmatchedObservationRow[];
+  if (!data) throw new Error("Missing unmatched observations response");
+  return data;
 }
