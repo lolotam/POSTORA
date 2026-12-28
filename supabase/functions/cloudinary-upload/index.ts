@@ -1,3 +1,4 @@
+import { inspectVideoContainerTrack } from "../_shared/base64Media.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isServiceRoleBearer } from "./serviceCaller.ts";
 import { getOpeninaryConfig, openinaryTarget, openinaryDeliveryUrl, uploadBytesToOpeninary, uploadStreamToOpeninary } from "../_shared/openinary.ts";
@@ -464,6 +465,7 @@ export async function handleCloudinaryUpload(
     const storedIn: string[] = [];
     const errors: string[] = [];
     let cloudinaryResult: {
+      video?: { codec?: string };
       secure_url?: string;
       public_id?: string;
       bytes?: number;
@@ -988,6 +990,12 @@ export async function handleCloudinaryUpload(
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (!skipMediaFiles) {
+      const inspected = payloadBytes ?? externalStream?.prefix;
+      const videoEvidence = resolved.upload.entry.kind === "video" ? {
+        video_track_version: 1,
+        video_track_confirmed: Boolean(cloudinaryResult?.video?.codec) ||
+          (!!inspected && inspectVideoContainerTrack(inspected, { isPrefix: !!externalStream }) === "video"),
+      } : {};
       const { data: mediaRecord, error: dbError } = await dbClient
         .from("media_files")
         .insert({
@@ -1009,6 +1017,7 @@ export async function handleCloudinaryUpload(
             duration: cloudinaryResult?.duration || null,
             original_filename: originalFilename,
             kind: resolved.upload.entry.kind,
+            ...videoEvidence,
             ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
             ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
             // Binds the key to this exact request, so a later reuse for different inputs is
