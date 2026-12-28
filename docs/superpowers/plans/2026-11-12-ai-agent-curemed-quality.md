@@ -47,7 +47,7 @@ All tenant/account identifiers in this plan are placeholders, never live identif
 - **Human mode:** exactly one fixed acknowledgement per escalation. After it, silence until staff replies or the escalation expires.
 - **Product links:** copied verbatim from the catalog's `product_url`. Never invented.
 - **Not found:** retry with a looser query. Then ask for the product name or a photo. Escalate only on an explicit request or after two failed searches.
-- **RPC:** only named functions in `settings.rpc_allow_list`, called with GET so PostgREST runs them in a read-only transaction, and always with the tool's anon key. `read_only_mode` stays true, and the CALL enforces it: a GET is READ ONLY for every volatility class, so Postgres refuses a write inside it and nothing can be committed.
+- **RPC:** only named functions in `settings.rpc_allow_list`, and always with the tool's anon key. Legacy search uses GET so PostgREST runs the function in a read-only transaction. Opting into `settings.rpc_body_endpoint` sends the same query as JSON over POST to the operator-verified STABLE SECURITY INVOKER wrapper (`docs/runbooks/sql/catalog-search-read-only-416.sql`), which checks `transaction_read_only` and refuses writes; keep the setting unset until that wrapper is installed and verified. `read_only_mode` stays true, and the CALL enforces the boundary: Postgres refuses a write inside the read-only transaction and nothing can be committed.
 - No customer-visible string is produced by the model where the spec fixes the wording.
 - **Test command:**
   `deno test --allow-env --allow-read --allow-write --allow-net=127.0.0.1 --node-modules-dir=none supabase/functions/<dir>`
@@ -285,6 +285,7 @@ export function escalationApologyText(
 - `rpc_allow_list`: comma list of function names, each matching `^[a-z_][a-z0-9_]*$`.
 - `rpc_query_param` (default `q`).
 - `rpc_limit_param` (default `max_results`).
+- `rpc_body_endpoint` (optional): the full operator-verified HTTPS URL `<project origin>/rest/v1/rpc/postora_catalog_search_v1`, stored as text. It must exactly match the configured HTTPS Project URL origin and the fixed public path, with the schema `public`, no userinfo, project subpaths, query string or fragment, and `rpc_allow_list` starting with `agent_search_products`. Missing, blank or the form's cleared `-` keeps legacy GET. Invalid or inconsistent values refuse search and probe before any network access; they never fall back to the table or GET. Reference definition and prerequisites: `docs/runbooks/sql/catalog-search-read-only-416.sql`. No external activation is claimed; keep unset until installed and verified.
 
 **Model parameters for `search_products`** gain:
 - `query` (string): required when the tool has an RPC.
@@ -299,10 +300,12 @@ export function escalationApologyText(
   - The call is a GET, and that is what makes the read-only promise true. PostgREST gives a GET a READ ONLY transaction for every volatility class -- VOLATILE, STABLE and IMMUTABLE alike -- so Postgres refuses a write inside it (SQLSTATE 25006) and nothing can be committed. A function runs with the rights of its owner, so a SECURITY DEFINER one can write even when the anon role cannot: the only thing that makes the read-only promise true is the call being unable to leave a write behind. The boundary is the server's own, not a preference the target may ignore, and it does not depend on how the project ends its transactions -- so the connector works on a stock Supabase project with no `db-tx-end` setting. The price is that a function that writes now fails instead of answering (PostgREST answers 405, which the adapter reports as `supabase_search_function_writes`); a reader that cannot write is better than a write it made by accident.
   - `rpc_query_param` and `rpc_limit_param` may not be the same name: the query string is one place, so two arguments with one name are one argument, and the query would be dropped.
   - `rpc_query_param` and `rpc_limit_param` may not be `select`, `order`, `limit` or `offset`: PostgREST reads those for itself on a GET, so an argument named after one of them would never reach the function. The configuration is refused rather than guessed at, and the connector card's help text says so.
-- Model-supplied `table` containing `rpc/` stays refused. Only settings can name a function.
+- When `settings.rpc_body_endpoint` is configured and valid, the same search and probe use `POST <project origin>/rest/v1/rpc/postora_catalog_search_v1` with fixed JSON keys `q` and `max_results`, `Content-Type: application/json`, `Content-Profile: public` and `maxRedirects: 0`; the endpoint is not taken from model arguments and no request downgrades to GET. Both attempts and the probe share this contract, while limits, projection, anon-only credentials, deadline and errors stay unchanged. `ai-agent-reply` records a separate copy of tool metadata with `parameters.query` removed for every Supabase catalog search -- legacy GET included -- and still passes the raw arguments to the connector; the adapter reloads settings after the reply starts, so the reply snapshot cannot decide the transport.
+- Model-supplied `table` containing `rpc/` stays refused. Only settings can name a function or endpoint.
 
-- [ ] **Step 1: Failing tests** in `ai-agent-adapters/supabase.test.ts`, with a fetch stub at the HTTP boundary asserting the request the adapter makes:
-  - The allow-listed RPC sends `POST /rest/v1/rpc/agent_search_products` with `{"q":"كريم الكعب","max_results":8}`.
+- [ ] **Step 1: Failing tests** in `ai-agent-adapters/supabaseRpc.test.ts`, with a fetch stub at the HTTP boundary asserting the request the adapter makes:
+  - Without the body endpoint, the allow-listed RPC uses `GET /rest/v1/rpc/agent_search_products` with query and limit in the URL.
+  - With `rpc_body_endpoint` set, it sends `POST /rest/v1/rpc/postora_catalog_search_v1` with `{"q":"كريم الكعب","max_results":8}` and JSON content type/profile; the retry and probe use the same endpoint, redirects and failures never fall back to GET, and an invalid endpoint refuses before network access.
   - An empty query → `supabase_query_required` and no fetch.
   - A model-supplied `table: "rpc/x"` → still `supabase_rpc_refused`.
   - `max_results: 99` → `25`.

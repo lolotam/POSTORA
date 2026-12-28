@@ -75,6 +75,7 @@ import {
   type ToolResult,
 } from "./tools.ts";
 import { executeProcedureStoreCall, executeRoutedCustomTool } from "./connectorExecution.ts";
+import { recordedToolArguments } from "./recordedToolArguments.ts";
 import { createProcedurePorts } from "./procedurePorts.ts";
 import { deliverModelOutageFloor } from "./outage-floor.ts";
 import { applyIntentLabel, intentLabelFor, shouldLabel, type LabelDb } from "./intentLabels.ts";
@@ -2290,9 +2291,9 @@ Deno.serve(async (req) => {
           argumentsValid = false;
           // leave args empty; the executor handles missing fields
         }
-        executedToolCalls.push({ name: toolCall.function.name, arguments: args });
-        sideEffectsHappened = true;
         const customTool = customToolByName.get(toolCall.function.name);
+        executedToolCalls.push({ name: toolCall.function.name, arguments: recordedToolArguments(customTool, args) });
+        sideEffectsHappened = true;
         const isProcedureTool = procedureTurn !== null && PROCEDURE_TOOL_NAMES.has(toolCall.function.name);
         if (isProcedureTool) procedureToolRanThisRound = true;
         const execute = () => timings.span(`tool:${toolCall.function.name}`, async () =>

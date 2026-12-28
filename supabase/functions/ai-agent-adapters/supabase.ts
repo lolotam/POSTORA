@@ -843,6 +843,68 @@ function rpcFunction(settings: Record<string, unknown>): string | null {
   return names[0];
 }
 
+const BODY_RPC_FUNCTION = "agent_search_products";
+const BODY_RPC_PATH = "/rest/v1/rpc/postora_catalog_search_v1";
+
+/**
+ * The operator's opted-in POST endpoint for the catalog search wrapper.
+ *
+ * Missing, blank and the card's cleared marker "-" all mean the legacy GET
+ * path. Any other value is configuration, and is validated in full before the
+ * adapter reads a table or sends a request.
+ */
+function rpcBodyEndpoint(settings: Record<string, unknown>): string | null {
+  const raw = settings.rpc_body_endpoint;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const endpoint = raw.trim();
+  if (!endpoint || endpoint === "-") return null;
+
+  const schema = requiredString(settings, "schema");
+  const projectRaw = requiredString(settings, "project_url");
+  if (!schema || schema !== "public" || !projectRaw) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint needs the public schema and a project URL.",
+    );
+  }
+  let project: URL;
+  let target: URL;
+  try {
+    project = new URL(projectRaw);
+    target = new URL(endpoint);
+  } catch {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const projectPath = project.pathname === "" ? "/" : project.pathname;
+  if (
+    project.protocol !== "https:" ||
+    target.protocol !== "https:" ||
+    project.username || project.password || target.username || target.password ||
+    projectPath !== "/" || project.search || project.hash ||
+    target.search || target.hash ||
+    (projectRaw !== project.origin && projectRaw !== `${project.origin}/`)
+  ) {
+    throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
+  }
+  const expected = `${project.origin}${BODY_RPC_PATH}`;
+  if (endpoint !== expected || target.origin !== project.origin || target.pathname !== BODY_RPC_PATH) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint must be the project origin plus /rest/v1/rpc/postora_catalog_search_v1.",
+    );
+  }
+  if (rpcFunction(settings) !== BODY_RPC_FUNCTION) {
+    throw new SupabaseValidationError(
+      "supabase_configuration_invalid",
+      "Supabase is not fully configured: the catalog POST endpoint requires agent_search_products in rpc_allow_list.",
+    );
+  }
+  return endpoint;
+}
+
 /**
  * The connector names only a function: no table allow-list, and a function to
  * search the catalog with. The search path reaches the function instead of the
@@ -864,10 +926,10 @@ function rpcParamName(settings: Record<string, unknown>, key: string, fallback: 
 }
 
 /**
- * The query parameter names PostgREST reads for itself on a GET.
+ * The query parameter names PostgREST reads for itself on a legacy GET.
  *
- * The catalog call is a GET, so its arguments ride in the query string beside
- * the filters PostgREST understands: `?select=`, `?order=`, `?limit=`, `?offset=`
+ * On that path the catalog arguments ride in the query string beside the
+ * filters PostgREST understands: `?select=`, `?order=`, `?limit=`, `?offset=`
  * and the logical operators `?or=`, `?and=`, `?not=`. An argument named after one
  * of those would never reach the function -- PostgREST would take it as a filter
  * -- so the configuration is refused rather than guessed at.
@@ -875,11 +937,12 @@ function rpcParamName(settings: Record<string, unknown>, key: string, fallback: 
 const RESERVED_GET_PARAMS = ["select", "order", "limit", "offset", "and", "or", "not"];
 
 /**
- * The two argument names the function call carries.
+ * The two argument names the legacy GET function call carries.
  *
- * The body is one object, so two arguments with the same name are one argument:
- * the query would be dropped and the function would search with the row count
- * instead. The search is silently wrong, so the configuration is refused.
+ * The query string is one object, so two arguments with the same name are one
+ * argument: the query would be dropped and the function would search with the
+ * row count instead. The search is silently wrong, so the configuration is
+ * refused.
  */
 function rpcParamNames(settings: Record<string, unknown>): { queryParam: string; limitParam: string } {
   const queryParam = rpcParamName(settings, "rpc_query_param", "q");
@@ -1020,13 +1083,14 @@ interface RpcSearch {
   queryParam: string;
   limitParam: string;
   limit: number;
+  body: boolean;
 }
 
 /**
- * The call's URL, with the arguments in the query string.
+ * The legacy GET call's URL, with the arguments in the query string.
  *
  * The arguments ride in the query string, where PostgREST matches them to the
- * function's parameter names -- the same names the POST body used.
+ * function's parameter names.
  */
 function rpcCallUrl(search: RpcSearch, query: string): string {
   const url = new URL(search.url);
@@ -1053,11 +1117,13 @@ function rpcRows(payload: unknown, status: number): unknown[] {
  * write even when the anon role cannot: the connector's read-only promise is
  * only true if the CALL cannot leave a write behind, whatever the function does.
  *
- * The call is a GET. PostgREST gives a GET a READ ONLY transaction for every
- * volatility class -- VOLATILE, STABLE and IMMUTABLE alike -- so Postgres
+ * The legacy call is a GET. PostgREST gives a GET a READ ONLY transaction for
+ * every volatility class -- VOLATILE, STABLE and IMMUTABLE alike -- so Postgres
  * refuses a write inside it (SQLSTATE 25006) and nothing is committed. The
- * boundary is the server's own, not a preference the target may ignore, and it
- * does not depend on how the project ends its transactions.
+ * opted-in POST call relies on the operator-verified STABLE SECURITY INVOKER
+ * wrapper, which checks `transaction_read_only` before calling the function.
+ * The boundary is the server's own, not a preference the target may ignore,
+ * and it does not depend on how the project ends its transactions.
  *
  * The price is that a function that writes now fails instead of answering.
  * That is the price of a reader: the connector promised a read, and a write it
@@ -1073,11 +1139,22 @@ async function getRpc(
   const hopDependencies = {
     ...dependencies,
     timeoutMs: Math.max(0, Math.min(dependencies.timeoutMs, deadline - Date.now())),
+    // A body call must never follow a redirect: a redirect could move the
+    // customer's words to another route or downgrade the POST to a GET.
+    ...(search.body ? { maxRedirects: 0 } : {}),
   };
+  const request: RequestInit = search.body
+    ? {
+      method: "POST",
+      headers: search.headers,
+      body: JSON.stringify({ q: query, max_results: search.limit }),
+      signal: abort.signal,
+    }
+    : { method: "GET", headers: search.headers, signal: abort.signal };
   const response = await withDeadline(
     safeVendorFetch(
-      rpcCallUrl(search, query),
-      { method: "GET", headers: search.headers, signal: abort.signal },
+      search.body ? search.url : rpcCallUrl(search, query),
+      request,
       hopDependencies,
     ),
     deadline - Date.now(),
@@ -1085,13 +1162,16 @@ async function getRpc(
   );
   if (!response.ok) {
     // PostgREST maps Postgres' 25006 -- cannot execute in a read-only
-    // transaction -- onto 405. The GET's read-only transaction refused the
-    // write, so nothing was committed: the call failed closed, which is the
-    // promise the connector makes.
+    // transaction -- onto 405. On the legacy GET path the read-only
+    // transaction refused the write; on POST the verified wrapper refuses it.
+    // Nothing was committed: the call failed closed, which is the promise the
+    // connector makes.
     if (response.status === 405) {
       throw new SupabaseValidationError(
         "supabase_search_function_writes",
-        "The search function tried to write. PostgREST calls a function with GET in a read-only transaction, so the write was refused and nothing was committed. Use a search function that only reads.",
+        search.body
+          ? "The search endpoint refused the call. Use the verified read-only POST wrapper for catalog search."
+          : "The search function tried to write. PostgREST calls a function with GET in a read-only transaction, so the write was refused and nothing was committed. Use a search function that only reads.",
         response.status,
       );
     }
@@ -1108,6 +1188,31 @@ function rpcSearchFor(invocation: ConnectorInvocation, fn: string, anonKey: stri
   if (!projectUrl || !schema) {
     throw new SupabaseValidationError("supabase_configuration_invalid", "Supabase is not fully configured.");
   }
+  // The operator's row ceiling binds the function too: the search path
+  // reuses max_rows, so a model asking for more rows cannot outrun the
+  // limit the connector card shows.
+  const limit = Math.min(
+    clampInteger(invocation.request.parameters.max_results, DEFAULT_RPC_RESULTS, 1, MAX_RPC_RESULTS),
+    resolveMaxRows(settings),
+  );
+  const bodyEndpoint = rpcBodyEndpoint(settings);
+  if (bodyEndpoint !== null) {
+    return {
+      url: bodyEndpoint,
+      headers: {
+        Accept: "application/json",
+        apikey: anonKey,
+        Authorization: `Bearer ${anonKey}`,
+        "Content-Type": "application/json",
+        "Content-Profile": "public",
+        "Cache-Control": "no-store",
+      },
+      queryParam: "q",
+      limitParam: "max_results",
+      limit,
+      body: true,
+    };
+  }
   const { queryParam, limitParam } = rpcParamNames(settings);
   return {
     url: `${projectUrl.replace(/\/+$/, "")}/rest/v1/rpc/${fn}`,
@@ -1123,13 +1228,8 @@ function rpcSearchFor(invocation: ConnectorInvocation, fn: string, anonKey: stri
     },
     queryParam,
     limitParam,
-    // The operator's row ceiling binds the function too: the search path
-    // reuses max_rows, so a model asking for more rows cannot outrun the
-    // limit the connector card shows.
-    limit: Math.min(
-      clampInteger(invocation.request.parameters.max_results, DEFAULT_RPC_RESULTS, 1, MAX_RPC_RESULTS),
-      resolveMaxRows(settings),
-    ),
+    limit,
+    body: false,
   };
 }
 
@@ -1222,6 +1322,10 @@ async function callSupabase(
   try {
     validateSupabaseAnonKey(anonKey);
     const settings = invocation.tool.settings;
+    // Refuse inconsistent catalog settings before either path can fall back to a table.
+    if (capability === "search_products" || invocation.request.action === "test_connection") {
+      rpcBodyEndpoint(settings);
+    }
     // The execution path is resolved BEFORE the table settings are read. A
     // catalog connector names a function, not a table, and must not be refused
     // for having no table allow-list (curemedkw, 2026-11-12).

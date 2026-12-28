@@ -39,7 +39,7 @@ interface Call { url: string; method: string; body: unknown; headers: Record<str
  */
 function recordingDeps(
   answers: unknown[][],
-  options: { status?: number } = {},
+  options: { status?: number; location?: string } = {},
 ): { deps: AdapterDependencies; calls: Call[] } {
   const status = options.status ?? 200;
   const calls: Call[] = [];
@@ -55,7 +55,7 @@ function recordingDeps(
       return Promise.resolve(
         new Response(JSON.stringify(rows), {
           status,
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(options.location ? { Location: options.location } : {}) },
         }),
       );
     },
@@ -578,4 +578,129 @@ Deno.test("the connection probe shares one deadline, so a hanging table probe ca
   assertEquals(outcome.result.ok, false);
   assertEquals(errorCodeOf(outcome.result), "supabase_timeout");
   assertEquals(calls.length, 2, "the function probe and the table probe both ran");
+});
+
+const BODY_ENDPOINT = "https://catalog.example.com/rest/v1/rpc/postora_catalog_search_v1";
+const SYNTHETIC_QUERY = "عبارة اختبار اصطناعية";
+
+function probe(tool: ConnectorTool, deps: AdapterDependencies) {
+  return executeConnector({
+    tool,
+    credentials: { anon_key: ANON_KEY },
+    request: { action: "test_connection", parameters: {} },
+  }, deps);
+}
+
+function assertBodyCalls(calls: Call[], bodies: Array<{ q: string; max_results: number }>) {
+  assertEquals(calls.map(({ url, method, body }) => ({ url, method, body })), bodies.map((body) => ({
+    url: BODY_ENDPOINT,
+    method: "POST",
+    body,
+  })));
+  for (const call of calls) {
+    const headers = new Headers(call.headers);
+    assertEquals(headers.get("content-type")?.split(";")[0], "application/json");
+    assertEquals(headers.get("content-profile"), "public");
+    assertEquals(headers.get("apikey"), ANON_KEY);
+    assertEquals(headers.get("authorization"), `Bearer ${ANON_KEY}`);
+  }
+}
+
+Deno.test("body RPC: search and its single empty-result retry only put text in JSON, preserving cap and projection", async () => {
+  const { deps, calls } = recordingDeps([[], [
+    { name_ar: "Synthetic item", internal_note: "Not in projection" },
+    { name_ar: "Over the configured row limit" },
+  ]]);
+  const result = await search(rpcOnlyTool({
+    rpc_body_endpoint: BODY_ENDPOINT,
+    rpc_query_param: "term",
+    rpc_limit_param: "lim",
+    max_rows: "1",
+    select_columns: "name_ar",
+  }), { query: ` ${SYNTHETIC_QUERY} `, limit: 25 }, deps);
+
+  assertBodyCalls(calls, [
+    { q: SYNTHETIC_QUERY, max_results: 1 },
+    { q: "اصطناعية", max_results: 1 },
+  ]);
+  const data = dataOf(result);
+  assertEquals(data.rows, [{ name_ar: "Synthetic item" }]);
+  assertEquals(data.row_count, 1);
+  assertEquals(data.retried_with, "اصطناعية");
+});
+
+Deno.test("body RPC: connection probe uses the same fixed JSON contract without customer text", async () => {
+  const { deps, calls } = recordingDeps([[]]);
+  const result = await probe(rpcOnlyTool({ rpc_body_endpoint: BODY_ENDPOINT }), deps);
+  assertBodyCalls(calls, [{ q: "postora-connection-probe", max_results: 1 }]);
+  assertEquals(result.ok, true, JSON.stringify(result));
+});
+
+for (const [label, settings] of [
+  ["stale project origin", { project_url: "https://new-catalog.example.com" }],
+  ["project URL with a normalized-away path", { project_url: "https://catalog.example.com/a/.." }],
+  ["missing allowed function", { rpc_allow_list: undefined }],
+  ["reference function not first", { rpc_allow_list: "other_search,agent_search_products" }],
+  ["non-public schema", { schema: "catalog" }],
+  ["non-exact endpoint", { rpc_body_endpoint: `${BODY_ENDPOINT}?unexpected=1` }],
+] as const) {
+  Deno.test(`body RPC: ${label} refuses search and probe before network access even with a table`, async () => {
+    const tool = catalogTool({ rpc_allow_list: "agent_search_products", rpc_body_endpoint: BODY_ENDPOINT, ...settings });
+    for (const invoke of [(deps: AdapterDependencies) => search(tool, { query: SYNTHETIC_QUERY }, deps),
+      (deps: AdapterDependencies) => probe(tool, deps)]) {
+      const { deps, calls } = recordingDeps([[]]);
+      const result = await invoke(deps);
+      assertEquals(calls.map(({ method }) => method), [], label);
+      assertEquals(result.ok, false, JSON.stringify(result));
+    }
+  });
+}
+
+for (const [label, response] of [
+  ["missing route", { status: 404 }],
+  ["same-origin redirect", { status: 307, location: "https://catalog.example.com/not-the-catalog" }],
+] as const) {
+  Deno.test(`body RPC: ${label} never follows a redirect or falls back to GET`, async () => {
+    const tool = catalogTool({ rpc_allow_list: "agent_search_products", rpc_body_endpoint: BODY_ENDPOINT });
+    for (const [q, max_results, invoke] of [
+      [SYNTHETIC_QUERY, 8, (deps: AdapterDependencies) => search(tool, { query: SYNTHETIC_QUERY }, deps)],
+      ["postora-connection-probe", 1, (deps: AdapterDependencies) => probe(tool, deps)],
+    ] as const) {
+      const { deps, calls } = recordingDeps([[]], response);
+      const result = await invoke(deps);
+      assertBodyCalls(calls, [{ q, max_results }]);
+      assertEquals(result.ok, false, JSON.stringify(result));
+      assertEquals(JSON.stringify(result).includes(SYNTHETIC_QUERY), false);
+    }
+  });
+}
+
+Deno.test("body RPC: absent, blank and cleared settings preserve legacy GET", async () => {
+  for (const extra of [{}, { rpc_body_endpoint: "" }, { rpc_body_endpoint: "-" }]) {
+    const { deps, calls } = recordingDeps([[{ name_ar: "Synthetic item" }]]);
+    const result = await search(rpcOnlyTool(extra), { query: SYNTHETIC_QUERY }, deps);
+    assertEquals(result.ok, true, JSON.stringify(result));
+    assertEquals(calls.map(({ url, method, body }) => [new URL(url).pathname, method, body]), [
+      ["/rest/v1/rpc/agent_search_products", "GET", null],
+    ]);
+    assertEquals(argsOf(calls[0]), { q: SYNTHETIC_QUERY, max_results: "8" });
+  }
+});
+
+Deno.test("body RPC: search deadline bounds a stalled JSON response and never retries it", async () => {
+  const { deps, calls } = recordingDeps([[]]);
+  const recordFetch = deps.fetch;
+  deps.callBudgetMs = 1_650;
+  deps.fetch = async (url, init) => {
+    await (await recordFetch(url, init)).body?.cancel();
+    const stream = new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+      },
+    });
+    return new Response(stream, { headers: { "Content-Type": "application/json" } });
+  };
+  const result = await search(rpcOnlyTool({ rpc_body_endpoint: BODY_ENDPOINT }), { query: SYNTHETIC_QUERY }, deps);
+  assertBodyCalls(calls, [{ q: SYNTHETIC_QUERY, max_results: 8 }]);
+  assertEquals(errorCodeOf(result), "supabase_timeout");
 });

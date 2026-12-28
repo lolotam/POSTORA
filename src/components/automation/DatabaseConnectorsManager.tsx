@@ -1476,6 +1476,9 @@ function DatabaseConnectorsEditor({
       rpc_allow_list: "-",
       rpc_query_param: "-",
       rpc_limit_param: "-",
+      // "-" cannot be a URL, so it unambiguously clears the POST endpoint and
+      // returns catalog search to the legacy GET path.
+      rpc_body_endpoint: "-",
       // "-" cannot be a table name, so it unambiguously means "this connector
       // reads no table". Every reader has to agree: the adapter's table list, the
       // tool's allowed tables and this form.
