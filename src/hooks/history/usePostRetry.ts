@@ -78,6 +78,9 @@ export function usePostRetry() {
       if (acceptance.reason === "no_targets") {
         throw new Error("No destinations are currently eligible to retry. Refresh History to see the latest results.");
       }
+      if (acceptance.reason === "POST_QUOTA_LOCK_UNAVAILABLE" && acceptance.retryable === true) {
+        throw new Error(t("retry.lockUnavailable", "This retry was not accepted. Please try again shortly."));
+      }
       // A refusal of the quota is a decision, not an unknown: the retry will
       // never run, so the owner is told the limit they reached instead of a
       // sentence about a request that could not be confirmed.

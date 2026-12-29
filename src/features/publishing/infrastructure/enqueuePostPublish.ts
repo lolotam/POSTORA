@@ -28,7 +28,8 @@ type RefusalReason =
   | "schedule_in_past"
   | "POST_RETRY_PENDING"
   | "SCHEDULED_AT_IN_PAST"
-  | "POST_TRANSITION_NOT_ALLOWED";
+  | "POST_TRANSITION_NOT_ALLOWED"
+  | "POST_QUOTA_LOCK_UNAVAILABLE";
 
 export type PublishAcceptance =
   | { accepted: true; alreadyRunning: boolean }
@@ -52,6 +53,13 @@ export type PublishAcceptance =
      * genuinely unknown.
      */
     refusal?: PostQuotaError;
+    /**
+     * Set only on the confirmed post quota lock conflict (#760): a retry
+     * whose quota row could not be locked, so nothing was admitted and the
+     * same retry may be submitted again later. It carries no quota object
+     * and never relays raw upstream diagnostics.
+     */
+    retryable?: true;
   };
 
 function isRecord(payload: unknown): payload is Record<string, unknown> {
@@ -101,7 +109,15 @@ export async function enqueuePostPublish({ postId, mode, accountIds, resultId, r
       },
     });
     if (error instanceof FunctionsHttpError) {
-      const refusal: unknown = await error.context.json();
+      const failure = error.context as Response;
+      const refusal: unknown = await failure.json();
+      // Only a confirmed pre-dispatch refusal is safe to retry.
+      if (
+        mode === "retry" && failure.status === 409 && isRecord(refusal) &&
+        refusal.code === "POST_QUOTA_LOCK_UNAVAILABLE" && refusal.retryable === true
+      ) {
+        return { accepted: false, reason: "POST_QUOTA_LOCK_UNAVAILABLE", retryable: true };
+      }
       if (isRecord(refusal) && isRefusal(refusal.error)) {
         // The typed refusal carries the code of the contract and the quota
         // beside it, when the server sent them. Both are kept, so the caller

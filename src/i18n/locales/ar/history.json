@@ -168,6 +168,9 @@
     "thumbnail": "الصورة المصغرة",
     "unconfirmed": "مش متأكد"
   },
+  "retry": {
+    "lockUnavailable": "طلب إعادة المحاولة ما اتقبلش. جرّب تاني بعد شوية."
+  },
   "retryDialog": {
     "failedPlatforms": "المنصات اللي فشلت",
     "retryCount": "إعادة المحاولة ({{count}})",
