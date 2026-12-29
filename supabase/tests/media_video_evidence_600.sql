@@ -12,6 +12,8 @@ DECLARE
   post_id constant uuid := 'b6000000-0000-4000-8000-000000000006';
   refused_id constant uuid := 'b6000000-0000-4000-8000-000000000007';
   unpinned_id constant uuid := 'b6000000-0000-4000-8000-000000000008';
+  deletable_id constant uuid := 'b6000000-0000-4000-8000-000000000009';
+  new_upload_id constant uuid := 'b6000000-0000-4000-8000-000000000010';
   positive constant jsonb := '{"video_track_confirmed":true,"video_track_version":1}';
   negative constant jsonb := '{"video_track_confirmed":false,"video_track_version":3}';
   unverified constant jsonb := '{"video_track_confirmed":null}';
@@ -111,6 +113,12 @@ BEGIN
   ASSERT NOT FOUND, 'V7 other owner cannot update the row';
 
   RESET ROLE;
+  SET LOCAL ROLE service_role;
+  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
+  ASSERT (SELECT m = v_before FROM public.media_files m WHERE id = evidence_id),
+    'V7 cross-owner write left the full row intact';
+
+  RESET ROLE;
   INSERT INTO public.posts (id, user_id, platforms, media_file_ids)
     VALUES (post_id, owner_id, ARRAY['youtube'], ARRAY[evidence_id]);
   INSERT INTO public.youtube_upload_sessions
@@ -119,10 +127,6 @@ BEGIN
     VALUES (owner_id, post_id, evidence_id, 1, 4096, 4096, '{}', '{}', '{}', 'open');
 
   SET LOCAL ROLE service_role;
-  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
-  ASSERT (SELECT m = v_before FROM public.media_files m WHERE id = evidence_id),
-    'V7 cross-owner write left the full row intact';
-
   UPDATE public.media_files SET file_path = 'video-evidence/renamed.mp4' WHERE id = evidence_id;
   ASSERT (SELECT file_path = 'video-evidence/renamed.mp4' AND current_object_version = 2
                  AND metadata = unverified || note
@@ -181,6 +185,44 @@ BEGIN
       AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')
       AND NOT has_function_privilege('anon', p.oid, 'EXECUTE')
   ), 'V13 evidence trigger is invoker-only and not client executable';
+
+  SET LOCAL ROLE service_role;
+  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
+  INSERT INTO public.media_files (id, user_id, file_path, file_type, file_size, mime_type, metadata)
+    VALUES (deletable_id, owner_id, 'video-evidence/deletable.mp4', 'video', 4096, 'video/mp4', positive);
+  ASSERT (SELECT metadata = positive FROM public.media_files WHERE id = deletable_id),
+    'V14 unreferenced media had evidence before deletion';
+
+  RESET ROLE;
+  SET LOCAL ROLE authenticated;
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', owner_id, 'role', 'authenticated')::text, true);
+  DELETE FROM public.media_files WHERE id = deletable_id;
+  ASSERT FOUND, 'V14 owner can delete unreferenced media with evidence';
+  INSERT INTO public.media_files (id, user_id, file_path, file_type, file_size, mime_type, metadata)
+    VALUES (new_upload_id, owner_id, 'video-evidence/new-upload.mp4', 'video', 4096, 'video/mp4', '{}');
+
+  RESET ROLE;
+  SET LOCAL ROLE service_role;
+  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
+  ASSERT NOT EXISTS (SELECT FROM public.media_files WHERE id = deletable_id),
+    'V14 deleted media is absent';
+  ASSERT (SELECT user_id = owner_id AND file_path = 'video-evidence/new-upload.mp4' AND metadata = '{}'::jsonb
+            FROM public.media_files WHERE id = new_upload_id), 'V14 ordinary keyless upload persisted';
+  RESET ROLE;
+
+  ASSERT to_regclass('media_evidence_private.protected_ids') IS NOT NULL,
+    'V14 private protected ID registry is missing';
+  ASSERT EXISTS (
+    SELECT FROM media_evidence_private.protected_ids WHERE media_file_id = deletable_id
+  ), 'V14 protected UUID remains reserved after deletion';
+  ASSERT NOT EXISTS (
+    SELECT FROM media_evidence_private.protected_ids WHERE media_file_id = new_upload_id
+  ), 'V14 ordinary keyless upload UUID is not reserved';
+  ASSERT NOT EXISTS (
+    SELECT FROM (VALUES ('anon'::name), ('authenticated'::name)) AS browser_roles(role_name)
+    WHERE has_any_column_privilege(role_name, 'media_evidence_private.protected_ids', 'SELECT, INSERT, UPDATE')
+       OR has_table_privilege(role_name, 'media_evidence_private.protected_ids', 'DELETE, TRUNCATE, TRIGGER')
+  ), 'V14 browser roles have no read or mutation grants on the private registry';
 END
 $video_evidence$;
 
