@@ -32,16 +32,16 @@ export function PlanComparison({ plans, tierLimits }: PlanComparisonProps) {
 
   const rows = [
     {
-      label: "Social Profiles",
+      label: t("pricing.planComparison.socialProfiles", "Social Profiles"),
       render: (plan: SubscriptionPlan) =>
         plan.profile_limit === -1
-          ? "Unlimited"
+          ? t("pricing.planComparison.unlimited", "Unlimited")
           // NULL falls back through effective_user_quotas() to the same
           // free-tier default used everywhere else.
           : String(plan.profile_limit ?? FREE_TIER_FALLBACK.max_profiles),
     },
-    { label: "Scheduling", render: (plan: SubscriptionPlan) => plan.slug === "free" ? "Basic" : "Unlimited" },
-    { label: "AI Caption Generation", icon: <Sparkles className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-caption")) },
+    { label: t("pricing.planComparison.scheduling", "Scheduling"), render: (plan: SubscriptionPlan) => plan.slug === "free" ? t("pricing.planComparison.basic", "Basic") : t("pricing.planComparison.unlimited", "Unlimited") },
+    { label: t("pricing.planComparison.aiCaptionLabel", "AI Caption Generation"), icon: <Sparkles className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-caption")) },
     {
       label: t("pricing.planComparison.aiImageLabel", "AI Image Generation"),
       icon: <ImagePlus className="w-4 h-4" />,
@@ -52,23 +52,23 @@ export function PlanComparison({ plans, tierLimits }: PlanComparisonProps) {
           ? t("pricing.planComparison.aiImageFree", "3 free images (one-time)")
           : formatRateLimit(getRateLimit(plan.slug, "generate-image")),
     },
-    { label: "AI Hashtag Generation", icon: <Hash className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-hashtags")) },
-    { label: "Analytics", render: (plan: SubscriptionPlan) => plan.slug === "free" ? <span className="text-muted-foreground">—</span> : <Check className="w-5 h-5 text-green-500 mx-auto" /> },
-    { label: "API Access", render: (plan: SubscriptionPlan) => plan.slug === "business" ? <Check className="w-5 h-5 text-green-500 mx-auto" /> : <span className="text-muted-foreground">—</span> },
-    { label: "Support", render: (plan: SubscriptionPlan) => plan.slug === "free" ? "Standard" : plan.slug === "pro" ? "Priority" : "Dedicated" },
+    { label: t("pricing.planComparison.aiHashtagLabel", "AI Hashtag Generation"), icon: <Hash className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-hashtags")) },
+    { label: t("pricing.planComparison.analytics", "Analytics"), render: (plan: SubscriptionPlan) => plan.slug === "free" ? <span className="text-muted-foreground">—</span> : <Check className="w-5 h-5 text-green-500 mx-auto" /> },
+    { label: t("pricing.planComparison.apiAccess", "API Access"), render: (plan: SubscriptionPlan) => plan.slug === "business" ? <Check className="w-5 h-5 text-green-500 mx-auto" /> : <span className="text-muted-foreground">—</span> },
+    { label: t("pricing.planComparison.support", "Support"), render: (plan: SubscriptionPlan) => plan.slug === "free" ? t("pricing.planComparison.standard", "Standard") : plan.slug === "pro" ? t("pricing.planComparison.priority", "Priority") : t("pricing.planComparison.dedicated", "Dedicated") },
   ];
 
   return (
     <div className="rounded-2xl border bg-card overflow-hidden">
       <div className="p-6 border-b">
-        <h2 className="text-xl font-semibold">Compare Plans</h2>
-        <p className="text-sm text-muted-foreground">See what's included in each plan</p>
+        <h2 className="text-xl font-semibold">{t("pricing.planComparison.title", "Compare Plans")}</h2>
+        <p className="text-sm text-muted-foreground">{t("pricing.planComparison.description", "See what's included in each plan")}</p>
       </div>
       <div className="overflow-x-auto">
         <table className="w-full">
           <thead>
             <tr className="border-b bg-muted/50">
-              <th className="text-start p-4 font-medium">Feature</th>
+              <th className="text-start p-4 font-medium">{t("pricing.planComparison.feature", "Feature")}</th>
               {plans.map((plan) => (
                 <th key={plan.id} className="text-center p-4 font-medium">{plan.name}</th>
               ))}
