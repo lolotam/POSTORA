@@ -105,7 +105,9 @@ Deno.serve(async (req) => {
       );
     }
     // Ownership was verified above (media_files row scoped to the caller). Provider rows are server-managed.
-    const dbAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const dbAdmin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
 
     const currentPublicId = file.cloudinary_public_id;
     
@@ -241,7 +243,7 @@ Deno.serve(async (req) => {
       );
     }
     const metadata = renameVideoTrackMetadata(file.metadata, file.current_object_version, nextVersion);
-    let update = supabase.from("media_files").update({
+    let update = (metadata === undefined ? supabase : dbAdmin).from("media_files").update({
       current_object_version: nextVersion,
       file_path: result.secure_url,
       cloudinary_public_id: result.public_id,

@@ -3,6 +3,7 @@ export interface ReelVideoRow {
   mime_type?: unknown;
   metadata?: unknown;
   current_object_version?: unknown;
+  storage_bucket?: unknown;
 }
 
 export function isVideoMimeType(mime: unknown): boolean {
@@ -47,7 +48,8 @@ export function isReelVideo(row: ReelVideoRow, source: "library" | "url" | "veri
   if (kind !== "video" && (kind || source !== "verified-bytes")) return false;
   if (row.mime_type && !isVideoMimeType(row.mime_type)) return false;
   if (hasVideoTrackEvidence(row.metadata)) {
-    return currentVideoTrackEvidence(row.metadata, row.current_object_version) === true;
+    return (row.storage_bucket === "cloudinary" || row.storage_bucket === "openinary") &&
+      currentVideoTrackEvidence(row.metadata, row.current_object_version) === true;
   }
   return source !== "url";
 }

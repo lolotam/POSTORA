@@ -29,10 +29,11 @@ export type StrictMediaUrlsResult =
   | { ok: true; urls: string[] }
   | { ok: false; errorCode: string; error: string };
 
-export interface MediaFileSummary {
+export interface MediaFileSummary extends ReelVideoRow {
   id: string;
   file_type?: string | null;
   mime_type?: string | null;
+  storage_bucket?: string | null;
 }
 
 export type ReelPreflightResult =
@@ -513,7 +514,7 @@ export async function preflightFacebookReelMedia(
     const client = supabase as ReelMediaLookupClient;
     const { data, error } = await client
       .from("media_files")
-      .select("id, file_type, mime_type, metadata, current_object_version")
+      .select("id, file_type, mime_type, metadata, current_object_version, storage_bucket")
       .eq("user_id", userId)
       .in("id", uniqueIds);
 

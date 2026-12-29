@@ -1022,11 +1022,12 @@ export async function handleCloudinaryUpload(
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (!skipMediaFiles) {
-      const videoEvidence = resolved.upload.entry.kind === "video" ? {
+      const writesVideoEvidence = resolved.upload.entry.kind === "video";
+      const videoEvidence = writesVideoEvidence ? {
         video_track_version: 1,
         video_track_confirmed: videoTrackConfirmed,
       } : {};
-      const { data: mediaRecord, error: dbError } = await dbClient
+      const { data: mediaRecord, error: dbError } = await (writesVideoEvidence ? dbAdmin : dbClient)
         .from("media_files")
         .insert({
           user_id: userId,
