@@ -1,3 +1,5 @@
+import { createInstance } from "i18next";
+import history from "@/i18n/locales/ar/history.json";
 import { describe, expect, it } from "vitest";
 import { getErrorExplanation } from "../errorExplanations";
 
@@ -59,4 +61,24 @@ describe("Instagram Story refusals", () => {
     expect(type?.recommendation).toContain("if the Story is already there, do nothing");
     expect(type?.icon).toBe("permission");
   });
+});
+
+it("translates every Instagram Story refusal without changing the icon or the default language", async () => {
+  const i18n = createInstance();
+  await i18n.init({ lng: "ar", fallbackLng: false, resources: { ar: { history } } });
+  const t = i18n.getFixedT("ar", "history");
+  for (const code of [
+    "story_worker_gave_up", "story_media_not_eligible", "story_account_capability_unverified",
+    "story_account_type_unverified", "story_account_not_business", "story_account_not_eligible",
+    "story_publish_unconfirmed", "story_worker_exhausted",
+  ]) {
+    const english = getErrorExplanation(code, "instagram");
+    const arabic = getErrorExplanation(code, "instagram", t);
+    expect(arabic?.icon).toBe(english?.icon);
+    for (const field of ["title", "explanation", "recommendation"] as const) {
+      expect(arabic?.[field]).toMatch(/\p{Script=Arabic}/u);
+      expect(english?.[field]).not.toMatch(/\p{Script=Arabic}/u);
+    }
+  }
+  expect(getErrorExplanation("story_publish_unconfirmed", "instagram", t)?.recommendation).toContain("لا تنشئ نسخة أخرى");
 });

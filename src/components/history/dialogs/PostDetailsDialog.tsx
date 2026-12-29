@@ -23,7 +23,7 @@ import { useTranslation } from "react-i18next";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useThreadsCapabilities } from "@/hooks/useThreadsCapabilities";
-import { getErrorExplanation, type ErrorExplanation } from "@/components/history/errorExplanations";
+import { useErrorExplanation } from "@/components/history/errorExplanations";
 import { LocationDebugView } from "@/components/history/LocationDebugView";
 import { TopicTagDebugView } from "@/components/history/TopicTagDebugView";
 import { YouTubePublishEvidence } from "@/components/history/YouTubePublishEvidence";
@@ -99,6 +99,7 @@ export function PostDetailsDialog({
   onDeletePlatformPost,
 }: PostDetailsDialogProps) {
   const { t } = useTranslation("history");
+  const getErrorExplanation = useErrorExplanation();
   const summary = publicationSummary(post?.platformResults ?? []);
   const subtypeLabels: Record<string, string> = {
     story: t("publicationType.story", "Story"),
