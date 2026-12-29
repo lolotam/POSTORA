@@ -12,6 +12,7 @@ import { useYouTubeThumbnails } from "@/hooks/useYouTubeThumbnails";
 import { useMediaEditors } from "@/hooks/useMediaEditors";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
+import type { Json } from "@/integrations/supabase/types";
 import { supabase } from "@/integrations/supabase/client";
 import { MEDIA_REQUIRED_PLATFORMS, TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
@@ -85,6 +86,30 @@ interface CreatePostComposerProps {
 /** Submit ids this tab has already seen accepted; no second enqueue per intent. */
 const acceptedSubmitIds = new Set<string>();
 
+/** Metadata keys that carry copy only; same-row repair may change these alone. */
+const REPAIR_COPY_METADATA_KEYS = [
+  "platform_captions",
+  "tiktok_title",
+  "twitter_custom_title",
+  "facebook_reel_description",
+  "linkedin_description",
+  "youtube_description",
+] as const;
+
+type RepairTargetState = { postId: string; fingerprint: string };
+
+// Compare the canonical submission excluding only the text the creator chose to edit.
+function nonCopyIntentIdentity(fingerprint: string): string | null {
+  try {
+    const intent = JSON.parse(fingerprint);
+    if (!intent?.youtube || typeof intent.youtube !== "object" || Array.isArray(intent.youtube)) return null;
+    delete intent.caption;
+    for (const key of REPAIR_COPY_METADATA_KEYS) delete intent.youtube[key];
+    return canonicalIntentJson(intent);
+  } catch {
+    return null;
+  }
+}
 
 export default function CreatePost() {
   const location = useLocation();
@@ -368,6 +393,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       return false;
     }
   });
+  // The offer appears only after a recovered pending unstamped row was refused
+  // for its credit. It binds the server-verified row id and its stored intent
+  // fingerprint captured at that refusal; session keys alone never authorize
+  // a repair. Until the owner picks the explicit repair, both retry keys and
+  // the saved intent stay untouched.
+  const [repairOffer, setRepairOffer] = useState<RepairTargetState | null>(null);
+  // Explicit same-row repair carries the verified identity captured at the
+  // refusal; every save revalidates the row and the unchanged non-copy intent.
+  const [repairMode, setRepairMode] = useState<RepairTargetState | null>(null);
 
   // Unsplash attribution management
   //
@@ -388,7 +422,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     // a credit the original submission never carried would change the intent
     // and turn the retry into a refusal, so the writes stay off until the
     // receipt is resolved. Fresh drafts and edits are unaffected.
-    autoAppend: !pendingRecovery,
+    autoAppend: !pendingRecovery && !repairMode,
     selectedPlatforms,
     copyOverrides,
     setPlatformCaption: platformSettings.setPlatformCaption,
@@ -1228,6 +1262,21 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     setLinkedinDescription,
   ]);
 
+  const showRepairHistoryError = () => {
+    showErrorToast(
+      t("toast.repairHistoryTitle", "Check History"),
+      t("toast.repairHistoryDesc", "The saved post changed or is no longer available for repair. Check History before trying again."),
+    );
+  };
+
+  // A repair selection uses only the identity captured from the verified
+  // refusal: a changed storage key can never widen it.
+  const enterSameRowRepair = () => {
+    if (!repairOffer) return;
+    setRepairMode({ ...repairOffer });
+    setRepairOffer(null);
+  };
+
   // Validate and post
   const handlePost = async () => {
     if (submittingRef.current) return;
@@ -1296,6 +1345,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         id: string;
         status: string;
         metadata: Record<string, unknown> | null;
+        mediaFileIds: string[] | null;
         /** Server-owned, trigger-pinned acceptance stamp. */
         publishRequestedAt: string | null;
       };
@@ -1310,20 +1360,23 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       const lookupPending = async (): Promise<PendingLookup> => {
         const { data: pending, error: pendingError } = await supabase
           .from("posts")
-          .select("id, user_id, status, metadata, publish_requested_at")
+          .select("id, user_id, status, metadata, publish_requested_at, media_file_ids")
           .eq("id", submitId)
           .eq("user_id", user?.id ?? "")
           .maybeSingle();
         if (pendingError) throw pendingError;
         if (!pending) return { state: "none" };
+        if (repairMode && (pending.id !== submitId || pending.user_id !== user?.id || pending.publish_requested_at !== null)) {
+          return { state: "conflict", reason: "owner" };
+        }
         const existingMetadata = pending.metadata as Record<string, unknown> | null;
         if (existingMetadata?.submit_id !== submitId) return { state: "conflict", reason: "owner" };
         const existingCaption = existingMetadata?.youtube_caption as Record<string, unknown> | undefined;
         const captionWasScrubbedOnSettlement =
           Boolean(existingCaption && typeof existingCaption === "object" && !("content" in existingCaption));
         const fingerprintMatches =
-          existingMetadata?.submit_fingerprint === submitFingerprint ||
-          (captionWasScrubbedOnSettlement &&
+          existingMetadata?.submit_fingerprint === (repairMode?.fingerprint ?? submitFingerprint) ||
+          (!repairMode && captionWasScrubbedOnSettlement &&
             settledCaptionSummaryFingerprint !== null &&
             normalizeStoredFingerprintCaptionSummary(existingMetadata?.submit_fingerprint) ===
               settledCaptionSummaryFingerprint);
@@ -1336,6 +1389,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             id: String(pending.id),
             status: String(pending.status),
             metadata: existingMetadata,
+            mediaFileIds: pending.media_file_ids,
             publishRequestedAt: typeof pending.publish_requested_at === "string"
               ? pending.publish_requested_at
               : null,
@@ -1358,7 +1412,27 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
 
       let recoveredPost: RecoveredPost | null = null;
       let pendingWasNone = false;
-      if (!editPostId) {
+      let repairTarget: RecoveredPost | null = null;
+      if (!editPostId && repairMode) {
+        const original = nonCopyIntentIdentity(repairMode.fingerprint);
+        if (!user || repairMode.postId !== submitId || acceptedSubmitIds.has(submitId) || scheduleEnabled ||
+            !original || original !== nonCopyIntentIdentity(submitFingerprint) || !hasUnsplashImages) {
+          showRepairHistoryError();
+          return;
+        }
+        if (!isAttributionValid) {
+          showErrorToast(t("toast.attributionRequiredTitle", "Attribution required"), unsplashValidationError ?? "");
+          return;
+        }
+        const lookup = await lookupPending().catch(() => null);
+        if (lookup?.state !== "found" || lookup.post.status !== "pending" || lookup.post.publishRequestedAt !== null ||
+            !lookup.post.mediaFileIds?.length || lookup.post.mediaFileIds.some(id => !id) ||
+            (uploadMethod === "local" && canonicalIntentJson(lookup.post.mediaFileIds) !== canonicalIntentJson(files.map(file => file.storagePath)))) {
+          showRepairHistoryError();
+          return;
+        }
+        repairTarget = lookup.post;
+      } else if (!editPostId) {
         const lookup = await lookupPending();
         if (lookup.state === "conflict") {
           // Never overwrite the accepted snapshot with a rejected draft.
@@ -1397,7 +1471,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       }
     }
 
-      let mediaFileIds: string[] = [];
+      let mediaFileIds: string[] = repairTarget?.mediaFileIds ?? [];
       if (!recoveredPost) {
         const hasComposioYouTubeTarget = connectedAccounts.some((account) =>
           selectedAccountIds.includes(account.id) && account.platform === "youtube" &&
@@ -1453,12 +1527,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           }
         }
 
-        if (files.some((file) => !file.uploaded || !file.storagePath)) {
-          throw new Error("Every selected media item must finish uploading and have a media ID. The post was not saved.");
+        if (!repairTarget) {
+          if (files.some((file) => !file.uploaded || !file.storagePath)) {
+            throw new Error("Every selected media item must finish uploading and have a media ID. The post was not saved.");
+          }
+          mediaFileIds = files.map((file) => file.storagePath!);
         }
-        mediaFileIds = files.map((file) => file.storagePath!);
 
-        if (uploadMethod === "url") {
+        if (!repairTarget && uploadMethod === "url") {
           // The same parser the Reel eligibility uses, so the media the post
           // carries and the media the cover was offered for are the same.
           const entries = mediaIntake.urlMediaEntries({ urlMediaType, imageUrls, videoUrl });
@@ -1537,6 +1613,44 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           throw error;
         }
         post = data;
+      } else if (repairTarget) {
+        // Explicit same-row repair: one conditional update of the saved row.
+        // The original id, owner, pending status and unstamped request are
+        // part of the WHERE clause, so a concurrent acceptance wins. Only the
+        // copy fields change; the row stays unstamped until the single enqueue
+        // below asks to publish it.
+        const currentMetadata = postPayload.metadata as Record<string, unknown>;
+        const repairedMetadata: Record<string, unknown> = {
+          ...repairTarget.metadata,
+          submit_fingerprint: submitFingerprint,
+        };
+        for (const key of REPAIR_COPY_METADATA_KEYS) {
+          if (key in currentMetadata) repairedMetadata[key] = currentMetadata[key];
+          else delete repairedMetadata[key];
+        }
+        try {
+          const { data, error } = await supabase
+            .from("posts")
+            .update({ caption: postPayload.caption, metadata: repairedMetadata as Json })
+            .eq("id", repairTarget.id)
+            .eq("user_id", user?.id ?? "")
+            .eq("status", "pending")
+            .is("publish_requested_at", null)
+            .select("id, user_id, status, metadata, publish_requested_at, media_file_ids")
+            .single();
+          const written = data?.metadata as Record<string, unknown> | null;
+          if (error || !data || data.id !== repairTarget.id || data.user_id !== user?.id ||
+              data.status !== "pending" || data.publish_requested_at !== null ||
+              written?.submit_id !== submitId || written.submit_fingerprint !== submitFingerprint ||
+              canonicalIntentJson(data.media_file_ids) !== canonicalIntentJson(repairTarget.mediaFileIds)) {
+            showRepairHistoryError();
+            return;
+          }
+          post = data;
+        } catch {
+          showRepairHistoryError();
+          return;
+        }
       } else if (recoveredPost) {
         // The row is already ours with the same source intent. No second
         // insert, no new quota charge, no re-upload of the same media.
@@ -1657,6 +1771,21 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
               t("toast.attributionRequiredTitle", "Attribution required"),
               unsplashValidationError ?? "",
             );
+            // Only a recovered pending UNSTAMPED row gets the explicit
+            // same-row repair offer. The offer binds the server-verified row
+            // id and its stored intent fingerprint; until the owner chooses
+            // it, the stored retry keys, the saved intent and the row stay
+            // untouched.
+            const recoveredFingerprint = recoveredPost?.metadata?.submit_fingerprint;
+            if (
+              recoveredPost &&
+              recoveredPost.publishRequestedAt === null &&
+              recoveredPost.status === "pending" &&
+              typeof recoveredFingerprint === "string" &&
+              recoveredFingerprint.length > 0
+            ) {
+              setRepairOffer({ postId: post.id, fingerprint: recoveredFingerprint });
+            }
             return;
           }
         // Track this post for realtime updates
@@ -2012,6 +2141,29 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             </div>
           </div>
         </fieldset>
+
+        {repairOffer && (
+          <div
+            role="status"
+            data-testid="composer-repair-offer"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/10 p-4"
+          >
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-foreground">
+                {t("composer.recovery.repairTitle", "Saved post without attribution")}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  "composer.recovery.repairBody",
+                  "This post was saved without the required Unsplash credit. Choose Repair this post, then restore the photographer credit in the text, then choose Post Now.",
+                )}
+              </p>
+            </div>
+            <Button type="button" variant="outline" onClick={enterSameRowRepair} disabled={isPosting}>
+              {t("composer.recovery.repairAction", "Repair this post")}
+            </Button>
+          </div>
+        )}
 
         <ComposerReadinessDock
           checklist={composerReadiness.checklist}
