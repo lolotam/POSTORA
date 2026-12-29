@@ -32,6 +32,8 @@ interface MediaRow {
   file_type: string | null;
   mime_type: string | null;
   file_path: string;
+  storage_bucket?: string | null;
+  cloudinary_public_id?: string | null;
   metadata?: Record<string, unknown>;
   current_object_version?: number;
 }
@@ -50,6 +52,7 @@ function createFixtureSupabase(options: {
     owner?: string;
     metadata?: Record<string, unknown>;
     currentObjectVersion?: number;
+    storageBucket?: string | null;
     error?: string;
     code?: string;
   };
@@ -64,6 +67,7 @@ function createFixtureSupabase(options: {
       file_type: "video",
       mime_type: "video/mp4",
       file_path: "https://cdn.example.com/clip.mp4",
+      storage_bucket: "media",
     },
     {
       id: IMAGE_ID,
@@ -71,6 +75,7 @@ function createFixtureSupabase(options: {
       file_type: "image",
       mime_type: "image/jpeg",
       file_path: "https://cdn.example.com/photo.jpg",
+      storage_bucket: "media",
     },
     {
       id: FOREIGN_VIDEO_ID,
@@ -78,6 +83,7 @@ function createFixtureSupabase(options: {
       file_type: "video",
       mime_type: "video/mp4",
       file_path: "https://cdn.example.com/other-user-clip.mp4",
+      storage_bucket: "media",
     },
   ];
   const uploadedLookups: Array<{ userId?: string; id?: string }> = [];
@@ -109,7 +115,13 @@ function createFixtureSupabase(options: {
           mime_type: uploaded.mimeType === undefined
             ? (uploaded.fileType === "video" ? "video/mp4" : uploaded.fileType ? "image/jpeg" : null)
             : uploaded.mimeType,
-          file_path: "https://cdn.example.com/uploaded",
+          file_path: uploaded.fileType === "video"
+            ? "https://res.cloudinary.com/fixture-cloud/video/upload/v1/media/uploaded-video.mp4"
+            : "https://cdn.example.com/uploaded",
+          storage_bucket: uploaded.storageBucket === undefined
+            ? (uploaded.fileType === "video" ? "cloudinary" : "openinary")
+            : uploaded.storageBucket,
+          cloudinary_public_id: uploaded.fileType === "video" ? "media/uploaded-video" : null,
           metadata: uploaded.metadata,
           current_object_version: uploaded.currentObjectVersion,
         });
@@ -140,8 +152,22 @@ function createFixtureSupabase(options: {
       }
       if (table === "media_files") {
         const filters: { userId?: string; ids?: string[]; id?: string } = {};
+        let selectedColumns: string | null = null;
+        // Respect the requested column list so a lookup that omits provider
+        // identity (storage_bucket, public id, path) cannot see it.
+        const project = (row: MediaRow): Record<string, unknown> => {
+          if (!selectedColumns || selectedColumns.trim() === "*") return row as unknown as Record<string, unknown>;
+          const projected: Record<string, unknown> = {};
+          for (const column of selectedColumns.split(",").map((part) => part.trim()).filter(Boolean)) {
+            projected[column] = (row as unknown as Record<string, unknown>)[column];
+          }
+          return projected;
+        };
         const chain = {
-          select: () => chain,
+          select: (columns: string) => {
+            selectedColumns = columns;
+            return chain;
+          },
           eq: (col: string, val: unknown) => {
             if (col === "user_id") filters.userId = String(val);
             if (col === "id") filters.id = String(val);
@@ -157,7 +183,7 @@ function createFixtureSupabase(options: {
                 (!filters.userId || r.user_id === filters.userId) &&
                 (!filters.ids || filters.ids.includes(r.id)) &&
                 (!filters.id || r.id === filters.id),
-            );
+            ).map(project);
             return Promise.resolve({ data: matched, error: null });
           },
           single: () => {
@@ -169,7 +195,7 @@ function createFixtureSupabase(options: {
               (!filters.id || r.id === filters.id) && (!filters.userId || r.user_id === filters.userId)
             );
             return found
-              ? Promise.resolve({ data: found, error: null })
+              ? Promise.resolve({ data: project(found), error: null })
               : Promise.resolve({ data: null, error: { code: "PGRST116", message: "No matching record" } });
           },
         };
@@ -1620,6 +1646,8 @@ Deno.test("fresh Reel eligibility requires strict base64 bytes or current positi
       { name: "fresh URL with negative evidence", track: false, trackVersion: 2, status: 400 },
       { name: "fresh URL with stale evidence", track: true, trackVersion: 1, status: 400 },
       { name: "fresh URL with current evidence", track: true, trackVersion: 2, status: 201 },
+      { name: "fresh URL with current evidence on user-writable storage", track: true, trackVersion: 2, storageBucket: "media", status: 400 },
+      { name: "fresh URL with current evidence and missing storage bucket", track: true, trackVersion: 2, storageBucket: null, status: 400 },
       { name: "fresh URL with conflicting MIME", track: true, trackVersion: 2, mime: "image/jpeg", status: 400 },
     ];
     for (const scenario of cases) {
@@ -1628,10 +1656,12 @@ Deno.test("fresh Reel eligibility requires strict base64 bytes or current positi
           mediaRows: [{
             id: VIDEO_ID, user_id: OWNER, file_type: "video", mime_type: null,
             file_path: "https://cdn.example.com/extensionless",
+            storage_bucket: "media",
           }],
           onCloudinaryUpload: () => ({
             id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: scenario.mime ?? "video/mp4",
             currentObjectVersion: 2,
+            ...(scenario.storageBucket === undefined ? {} : { storageBucket: scenario.storageBucket }),
             metadata: scenario.track === undefined ? undefined : {
               video_track_confirmed: scenario.track,
               video_track_version: scenario.trackVersion,
@@ -1652,6 +1682,55 @@ Deno.test("fresh Reel eligibility requires strict base64 bytes or current positi
           assertEquals(fixture.insertedPosts.length, 0);
         } else {
           assertEquals(fixture.insertedPosts[0].media_file_ids, [scenario.legacy ? VIDEO_ID : UPLOADED_VIDEO_ID]);
+        }
+      });
+    }
+  });
+});
+
+Deno.test("library media_file_ids accept positive evidence only on server-managed provider objects and keep keyless compatibility", async (t) => {
+  await withMockUploadDns(async () => {
+    const LIBRARY_ID = "a3000000-0000-4000-8000-000000000050";
+    const evidenced = { video_track_confirmed: true, video_track_version: 2 };
+    const scenarios: Array<{
+      name: string;
+      storage_bucket: string | null;
+      metadata?: Record<string, unknown>;
+      expected: number;
+    }> = [
+      { name: "positive evidence on cloudinary object", storage_bucket: "cloudinary", metadata: evidenced, expected: 201 },
+      { name: "positive evidence on openinary object", storage_bucket: "openinary", metadata: evidenced, expected: 201 },
+      { name: "positive evidence on user-writable media bucket", storage_bucket: "media", metadata: evidenced, expected: 400 },
+      { name: "positive evidence on user-writable supabase bucket", storage_bucket: "supabase", metadata: evidenced, expected: 400 },
+      { name: "positive evidence with missing storage bucket", storage_bucket: null, metadata: evidenced, expected: 400 },
+      { name: "negative evidence on cloudinary object", storage_bucket: "cloudinary", metadata: { video_track_confirmed: false, video_track_version: 2 }, expected: 400 },
+      { name: "stale evidence on cloudinary object", storage_bucket: "cloudinary", metadata: { video_track_confirmed: true, video_track_version: 1 }, expected: 400 },
+      { name: "keyless legacy video stays eligible on media bucket", storage_bucket: "media", metadata: { original_filename: "old.mp4", kind: "video" }, expected: 201 },
+    ];
+    for (const scenario of scenarios) {
+      await t.step(scenario.name, async () => {
+        const fixture = createFixtureSupabase({
+          mediaRows: [{
+            id: LIBRARY_ID,
+            user_id: OWNER,
+            file_type: "video",
+            mime_type: "video/mp4",
+            file_path: "https://fixture.invalid/library-reel.mp4",
+            storage_bucket: scenario.storage_bucket,
+            metadata: scenario.metadata,
+            current_object_version: 2,
+          }],
+        });
+        const result = await runScheduledPost(fixture, {
+          facebook_post_type: "reel",
+          media_file_ids: [LIBRARY_ID],
+        });
+        assertEquals(result.status, scenario.expected, scenario.name);
+        if (scenario.expected === 201) {
+          assertEquals(fixture.insertedPosts[0].media_file_ids, [LIBRARY_ID]);
+        } else {
+          assertEquals((await result.json()).error_code, "FACEBOOK_REELS_MEDIA_REQUIRED", scenario.name);
+          assertEquals(fixture.insertedPosts.length, 0, scenario.name);
         }
       });
     }

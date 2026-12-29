@@ -1196,3 +1196,147 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
     restoreEnv();
   }
 });
+
+Deno.test("browser-authenticated video insert writes track evidence through the service client with caller identity and owner-scoped read", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const prevDns = Deno.resolveDns;
+  const restoreEnv = setFixtureEnv();
+  const ANON_KEY = "fixture-anon-key";
+  const encode = (value: unknown) => btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const ownerJwt = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+    sub: USER_ID,
+    role: "authenticated",
+    aud: "authenticated",
+    email: "user@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })}.fixture-signature-abcd`;
+
+  type Handler = (request: Request, url: URL) => Response | Promise<Response>;
+  const events: Array<{ method: string; path: string; apiKey: string | null; bearer: string | null }> = [];
+  const insertedMedia: Array<Record<string, unknown>> = [];
+
+  function box(tag: string, payload: string): string {
+    return String.fromCharCode(0, 0, 0, payload.length + 8) + tag + payload;
+  }
+  const confirmedMp4 = Uint8Array.from(
+    box("ftyp", "isom\0\0\0\0isommp42") +
+      box("moov", box("trak", box("mdia", box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4))))),
+    (byte) => byte.charCodeAt(0),
+  );
+
+  const handler: Handler = async (request, url) => {
+    const path = url.pathname;
+    const apiKey = request.headers.get("apikey");
+    const bearer = request.headers.get("authorization");
+    events.push({ method: request.method, path, apiKey, bearer });
+    if (path === "/auth/v1/user") {
+      return Response.json({ id: USER_ID, aud: "authenticated", role: "authenticated", email: "user@example.com" });
+    }
+    if (path === "/rest/v1/profiles") {
+      return Response.json({ id: USER_ID, email: "user@example.com" });
+    }
+    if (path === "/rest/v1/system_logs" && request.method === "POST") {
+      return new Response(null, { status: 201 });
+    }
+    if (path === "/rest/v1/app_settings") {
+      if (url.searchParams.get("key") === "eq.cdn_storage") {
+        return Response.json({
+          value: { write_policy: { providers: ["cloudinary"], required: ["cloudinary"] }, read_preference: "cloudinary" },
+        });
+      }
+      return Response.json(null);
+    }
+    if (path === "/rest/v1/rpc/media_upload_quota_remaining") return Response.json(10);
+    if (path === "/rest/v1/rpc/effective_user_quotas") return Response.json({ max_media_uploads_per_day: 5 });
+    if (path === "/rest/v1/rpc/next_media_seq") return Response.json(1);
+    if (path === "/rest/v1/media_files") {
+      if (request.method === "GET") return Response.json([]);
+      if (request.method === "POST") {
+        insertedMedia.push(await request.json());
+        return Response.json({ id: MEDIA_ID });
+      }
+    }
+    if (path === "/rest/v1/media_file_providers") {
+      return request.method === "POST" ? new Response(null, { status: 201 }) : Response.json([]);
+    }
+    throw new Error(`Unexpected Supabase request: ${request.method} ${url.pathname}`);
+  };
+
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+
+  let call: ((req: Request) => Response | Promise<Response>) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.origin === SUPABASE_ORIGIN) return await handler(request, url);
+    if (url.hostname === "cdn.example.com") {
+      return new Response(confirmedMp4, { status: 200, headers: { "content-type": "video/mp4" } });
+    }
+    if (url.hostname === "api.cloudinary.com") {
+      return Response.json({
+        secure_url: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/asset",
+        public_id: "fixture-public-id",
+        bytes: confirmedMp4.length,
+        format: "mp4",
+        video: { codec: "h264" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${url.toString()}`);
+  };
+
+  try {
+    Deno.serve = ((registered: (req: Request) => Response | Promise<Response>) => {
+      call = registered;
+      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
+    }) as typeof Deno.serve;
+    await import("./index.ts?cloudinary-upload-browser-writer-test");
+    Deno.serve = prevServe;
+    assert(call);
+    const invoke = call;
+
+    const browserMp4 = `data:video/mp4;base64,${btoa(String.fromCharCode(...confirmedMp4))}`;
+    const response = await invoke(new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerJwt}`, apikey: ANON_KEY },
+      body: JSON.stringify({
+        fileData: browserMp4,
+        fileName: "browser-reel.mp4",
+        fileType: "video",
+        // Request-selected ownership must be ignored for a browser-authenticated caller.
+        userId: "f1000000-0000-4000-8000-000000000099",
+      }),
+    }));
+    assertEquals(response.status, 200, await response.clone().text());
+    assertEquals(insertedMedia.length, 1);
+    const row = insertedMedia[0];
+    assertEquals(row.user_id, USER_ID);
+    assertEquals(row.storage_bucket, "cloudinary");
+    const metadata = row.metadata as Record<string, unknown>;
+    assertEquals(metadata.video_track_confirmed, true);
+    assertEquals(metadata.video_track_version, 1);
+
+    // The evidence-bearing insert is issued by the service client, never the caller's user client.
+    const mediaInsert = events.find((event) => event.path === "/rest/v1/media_files" && event.method === "POST");
+    assert(mediaInsert);
+    assertEquals(mediaInsert.apiKey, SERVICE_KEY);
+    assertEquals(mediaInsert.bearer, `Bearer ${SERVICE_KEY}`);
+    // The caller's bearer never reaches the evidence write.
+    assertEquals(mediaInsert.bearer?.includes(ownerJwt), false);
+    // Identity was still derived from the authenticated caller's own JWT.
+    const userLookup = events.find((event) => event.path === "/auth/v1/user");
+    assert(userLookup);
+    assertEquals(userLookup.bearer, `Bearer ${ownerJwt}`);
+    // Owner-scoped reads stay on the caller's user client.
+    const mediaRead = events.find((event) => event.path === "/rest/v1/media_files" && event.method === "GET");
+    assert(mediaRead);
+    assertEquals(mediaRead.bearer, `Bearer ${ownerJwt}`);
+    assertEquals(mediaRead.apiKey, ANON_KEY);
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.serve = prevServe;
+    Deno.resolveDns = prevDns;
+    restoreEnv();
+  }
+});

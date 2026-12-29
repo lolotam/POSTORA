@@ -5,6 +5,9 @@ const baseVideoRow = {
   file_type: "video",
   mime_type: "video/mp4",
   current_object_version: 3,
+  storage_bucket: "cloudinary",
+  cloudinary_public_id: "media/reel-public-id",
+  file_path: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/media/reel-public-id.mp4",
 };
 
 Deno.test("rename carries matching true or false track evidence to the next object version", () => {
@@ -89,4 +92,51 @@ Deno.test("rename leaves legacy rows without evidence untouched", () => {
   assertEquals(renameVideoTrackMetadata(["video_track_confirmed"], 1, 2), undefined);
   // A legacy row without evidence stays eligible for library use.
   assertEquals(isReelVideo({ ...baseVideoRow, metadata: legacyMetadata }, "library"), true);
+});
+
+/** Spreads provider identity fields without triggering a fresh-literal excess property error. */
+function withFields<T extends object>(base: T, extra: Record<string, unknown>): T & Record<string, unknown> {
+  return { ...base, ...extra };
+}
+
+Deno.test("positive track evidence counts only on server-managed provider objects", () => {
+  const evidenced = { video_track_confirmed: true, video_track_version: 3 };
+  const cloudinaryRow = { ...baseVideoRow, metadata: evidenced };
+  // A cloudinary object carries positive proof.
+  assertEquals(isReelVideo(cloudinaryRow, "library"), true);
+  // An openinary delivery object carries positive proof.
+  assertEquals(
+    isReelVideo(withFields(cloudinaryRow, {
+      storage_bucket: "openinary",
+      cloudinary_public_id: null,
+      file_path: "https://openinary-fixture.invalid/t/postora.cloud/media/reel.mp4",
+    }), "library"),
+    true,
+  );
+
+  // A user-writable or missing storage bucket never carries positive proof, for any source.
+  for (const bucket of ["media", "supabase", "partner-media", null, undefined, ""]) {
+    for (const source of ["library", "url", "verified-bytes"] as const) {
+      assertEquals(
+        isReelVideo(withFields(cloudinaryRow, { storage_bucket: bucket }), source),
+        false,
+        `bucket ${String(bucket)} source ${source}`,
+      );
+    }
+  }
+});
+
+Deno.test("keyless legacy library rows stay eligible on user-writable buckets", () => {
+  const legacy = {
+    file_type: "video",
+    mime_type: "video/mp4",
+    current_object_version: 3,
+    storage_bucket: "media",
+    cloudinary_public_id: null,
+    file_path: "https://fixture.invalid/legacy.mp4",
+    metadata: { original_filename: "old.mp4", kind: "video" },
+  };
+  assertEquals(isReelVideo(legacy, "library"), true);
+  // A fresh URL is never proven by keyless metadata.
+  assertEquals(isReelVideo(legacy, "url"), false);
 });

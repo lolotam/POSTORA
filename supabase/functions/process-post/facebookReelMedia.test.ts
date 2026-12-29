@@ -28,20 +28,23 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
     file_type: string | null;
     mime_type: string | null;
     confirmed?: boolean;
+    /** Omitted keeps the Openinary delivery object the fixture serves. */
+    storage_bucket?: string | null;
     eligible?: false;
   };
+  const OPENINARY_PREFIX = "https://media-fixture.invalid/t/postora.cloud";
   const videoVariants: MediaVariant[] = [
     {
       name: "explicit file_type and mime_type without extension",
       cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
-      file_path: "https://media-fixture.invalid/reel-stream-asset",
+      file_path: `${OPENINARY_PREFIX}/reel-stream-asset`,
       file_type: "video",
       mime_type: "video/mp4",
     },
     {
       name: "image row with video-like URL does not beat explicit video row",
       cover_file_path: "https://media-fixture.invalid/cover-looks-like.mp4",
-      file_path: "https://media-fixture.invalid/real-reel-asset",
+      file_path: `${OPENINARY_PREFIX}/real-reel-asset`,
       file_type: "video",
       mime_type: null,
     },
@@ -49,7 +52,7 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
       name: "MIME alone does not qualify",
       eligible: false,
       cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
-      file_path: "https://media-fixture.invalid/reel-mime-only",
+      file_path: `${OPENINARY_PREFIX}/reel-mime-only`,
       file_type: null,
       mime_type: "video/quicktime",
     },
@@ -57,7 +60,7 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
       name: "URL extension alone does not qualify",
       eligible: false,
       cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
-      file_path: "https://media-fixture.invalid/reel-legacy.ogv",
+      file_path: `${OPENINARY_PREFIX}/reel-legacy.ogv`,
       file_type: null,
       mime_type: null,
     },
@@ -65,7 +68,7 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
       name: "stale first video does not beat the second video's current evidence",
       cover_file_path: "https://media-fixture.invalid/stale.mp4",
       cover_track: { confirmed: true, version: 1 },
-      file_path: "https://media-fixture.invalid/current",
+      file_path: `${OPENINARY_PREFIX}/current`,
       file_type: "video",
       mime_type: "video/mp4",
       confirmed: true,
@@ -73,11 +76,31 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
     {
       name: "explicit negative track evidence does not qualify as legacy",
       cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
-      file_path: "https://media-fixture.invalid/no-track.mp4",
+      file_path: `${OPENINARY_PREFIX}/no-track.mp4`,
       file_type: "video",
       mime_type: "video/mp4",
       confirmed: false,
       eligible: false,
+    },
+    {
+      name: "positive evidence on user-writable storage bucket does not qualify",
+      eligible: false,
+      cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
+      file_path: `${OPENINARY_PREFIX}/mutable-storage.mp4`,
+      storage_bucket: "media",
+      file_type: "video",
+      mime_type: "video/mp4",
+      confirmed: true,
+    },
+    {
+      name: "positive evidence with missing storage bucket does not qualify",
+      eligible: false,
+      cover_file_path: "https://media-fixture.invalid/cover-image.jpg",
+      file_path: `${OPENINARY_PREFIX}/missing-bucket.mp4`,
+      storage_bucket: null,
+      file_type: "video",
+      mime_type: "video/mp4",
+      confirmed: true,
     },
   ];
 
@@ -169,7 +192,7 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
           user_id: OWNER,
           file_path: currentVideoVariant.cover_file_path,
           file_type: currentVideoVariant.cover_track ? "video" : "image",
-          storage_bucket: "openinary",
+          storage_bucket: currentVideoVariant.storage_bucket === undefined ? "openinary" : currentVideoVariant.storage_bucket,
           mime_type: currentVideoVariant.cover_track ? "video/mp4" : "image/jpeg",
           current_object_version: 2,
           metadata: currentVideoVariant.cover_track && {
@@ -182,7 +205,7 @@ Deno.test("Facebook Reel dispatch selects the URL paired with an eligible file a
           user_id: OWNER,
           file_path: currentVideoVariant.file_path,
           file_type: currentVideoVariant.file_type,
-          storage_bucket: "openinary",
+          storage_bucket: currentVideoVariant.storage_bucket === undefined ? "openinary" : currentVideoVariant.storage_bucket,
           mime_type: currentVideoVariant.mime_type,
           current_object_version: 2,
           metadata: currentVideoVariant.confirmed === undefined ? undefined : {
