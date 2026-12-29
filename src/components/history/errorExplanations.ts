@@ -1,3 +1,6 @@
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+
 export interface ErrorExplanation {
   title: string;
   explanation: string;
@@ -9,12 +12,19 @@ interface ErrorPattern {
   pattern: RegExp;
   platform?: string;
   result: ErrorExplanation;
+  translate?: (t: TFunction<"history">, fallback: ErrorExplanation) => ErrorExplanation;
 }
 
 const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_worker_gave_up$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.workerStopped.title", fallback.title),
+      explanation: t("storyErrors.workerStopped.explanation", fallback.explanation),
+      recommendation: t("storyErrors.workerStopped.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story processing stopped",
       explanation: "The worker stopped before dispatching the Story. The published Reel is unchanged.",
@@ -25,6 +35,12 @@ const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_media_not_eligible$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.media.title", fallback.title),
+      explanation: t("storyErrors.media.explanation", fallback.explanation),
+      recommendation: t("storyErrors.media.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story media needs attention",
       explanation: "The separate Story copy could not pass the media checks. The published Reel is unchanged.",
@@ -35,6 +51,12 @@ const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_account_capability_unverified$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.permission.title", fallback.title),
+      explanation: t("storyErrors.permission.explanation", fallback.explanation),
+      recommendation: t("storyErrors.permission.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story permission not confirmed",
       explanation: "Postora could not confirm that this Instagram connection is allowed to publish Stories. The published Reel is unchanged.",
@@ -45,6 +67,12 @@ const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_account_type_unverified$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.accountType.title", fallback.title),
+      explanation: t("storyErrors.accountType.explanation", fallback.explanation),
+      recommendation: t("storyErrors.accountType.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story account type not confirmed",
       explanation: "Postora confirmed this Instagram connection's permissions, but Meta did not confirm whether it is a Business account. The published Reel is unchanged.",
@@ -55,6 +83,12 @@ const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_account_not_business$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.notBusiness.title", fallback.title),
+      explanation: t("storyErrors.notBusiness.explanation", fallback.explanation),
+      recommendation: t("storyErrors.notBusiness.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story publishing unavailable",
       explanation: "This Instagram account is not a Business account, and only a Business account can publish Stories. The published Reel is unchanged.",
@@ -67,6 +101,12 @@ const errorPatterns: ErrorPattern[] = [
     // that could not be read, so its advice stays neutral.
     pattern: /^story_account_not_eligible$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.legacy.title", fallback.title),
+      explanation: t("storyErrors.legacy.explanation", fallback.explanation),
+      recommendation: t("storyErrors.legacy.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story publishing unavailable",
       explanation: "Postora could not confirm Story publishing for this Instagram connection. The published Reel is unchanged.",
@@ -77,6 +117,12 @@ const errorPatterns: ErrorPattern[] = [
   {
     pattern: /^story_(publish_unconfirmed|worker_exhausted)$/,
     platform: "instagram",
+    translate: (t, fallback) => ({
+      icon: fallback.icon,
+      title: t("storyErrors.uncertain.title", fallback.title),
+      explanation: t("storyErrors.uncertain.explanation", fallback.explanation),
+      recommendation: t("storyErrors.uncertain.recommendation", fallback.recommendation),
+    }),
     result: {
       title: "Story outcome needs verification",
       explanation: "The Story worker could not confirm the final result. The Reel is a separate publication.",
@@ -276,7 +322,8 @@ const errorPatterns: ErrorPattern[] = [
 
 export function getErrorExplanation(
   errorMessage: string | null | undefined,
-  platform?: string
+  platform?: string,
+  t?: TFunction<"history">,
 ): ErrorExplanation | null {
   if (!errorMessage) return null;
 
@@ -284,7 +331,7 @@ export function getErrorExplanation(
   if (platform) {
     for (const entry of errorPatterns) {
       if (entry.platform === platform && entry.pattern.test(errorMessage)) {
-        return entry.result;
+        return t && entry.translate ? entry.translate(t, entry.result) : entry.result;
       }
     }
   }
@@ -297,4 +344,9 @@ export function getErrorExplanation(
   }
 
   return null;
+}
+
+export function useErrorExplanation() {
+  const { t } = useTranslation("history");
+  return (message: string | null | undefined, platform?: string) => getErrorExplanation(message, platform, t);
 }
