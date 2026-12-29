@@ -42,38 +42,83 @@
 --     metadata keys kept), never to a keyless row.
 --   * No grants, no RLS or quota or retention changes, no bulk rewrite.
 --
+-- PROTECTED ID CONTINUITY (#812 round one). A Library ID that carried either
+-- evidence key must never reappear keyless after deletion. Once a row first
+-- persists with either key, its UUID is permanently reserved in the private
+-- registry `media_evidence_private.protected_ids(media_file_id uuid PRIMARY
+-- KEY)` - one column only, no owner or payload, no cascading FK. The schema
+-- and table are revoked from PUBLIC, anon, authenticated and service_role.
+--   * The reservation is enforced by the trigger-only SECURITY DEFINER
+--     function `public.media_video_evidence_protected_ids_guard()` with a
+--     fixed `search_path = pg_catalog, pg_temp`, fully qualified registry
+--     references and no client EXECUTE grant. It runs independently of any
+--     caller-supplied role or claim.
+--   * BEFORE INSERT OR UPDATE (`..._pre`, alphabetically after
+--     `media_video_evidence_guard` so it sees the final evidence decision):
+--     whenever the row introduces an ID (INSERT, or UPDATE changing id), the
+--     function atomically claims the UUID on the registry primary key
+--     (`INSERT ... ON CONFLICT DO NOTHING`) and immediately releases that
+--     temporary claim for the row write itself. A failed claim means the ID
+--     is already reserved and is refused with SQLSTATE 42501 for every role,
+--     including keyless inserts and reassignment to another owner. Same-ID
+--     updates of the original live row and ordinary DELETEs stay allowed.
+--   * AFTER INSERT OR UPDATE (`..._post`): when the final stored row carries
+--     either top-level evidence key, the UUID is permanently inserted into
+--     the registry (`ON CONFLICT DO NOTHING`). Because the temporary claim is
+--     released and the permanent reservation happens only after the row
+--     actually persists, skipped or cancelled inserts/upserts leave no
+--     phantom reservation, and a failed statement rolls its reservation back
+--     atomically. Deletion never removes a reservation.
+--
 -- PREFLIGHT. One transaction takes SHARE ROW EXCLUSIVE on public.media_files
 -- before checking anything and holds it through trigger installation, with
 -- bounded lock and statement timeouts. Before a first install (no established
 -- guard: trigger and function both present and matching) every existing row
 -- is checked for either key at the top level of a JSON object; any match
--- refuses the migration so pre-existing client metadata is never certified.
--- A function or trigger with the same name but an incompatible definition
--- (including a column-limited trigger), a disabled trigger, a missing expected
--- column or a non-table public.media_files also refuses the migration.
--- Reapplying on the migrated state reinstalls the same function and trigger
--- definitions and leaves stored rows unchanged.
+-- refuses the migration so pre-existing client metadata is never certified,
+-- and any pre-existing dedicated schema, registry, function or trigger
+-- refuses as a conflicting object. On an established install the private
+-- registry schema and table must already exist with the exact compatible
+-- definition (single uuid primary key, no foreign keys); a missing or
+-- conflicting registry fails closed. A function or trigger with the same name
+-- but an incompatible definition (including a column-limited trigger), a
+-- disabled trigger, a missing expected column or a non-table
+-- public.media_files also refuses the migration. Reapplying on the migrated
+-- state reinstalls the same function and trigger definitions, preserves the
+-- registry and leaves stored rows unchanged.
 --
 -- Apply as supabase_admin with ON_ERROR_STOP=1.
 --
 -- ROLLBACK (bounded, transactional). Only before any dependent writer (#810
--- or later) relies on the guard, and only from a verified baseline. Never
+-- or later) relies on this guard, and only from a verified baseline. Never
 -- remove protection while consumers depend on it, and never erase or rewrite
--- evidence to make the check pass; the transaction below aborts and rolls
--- back if evidence exists.
+-- evidence or delete reservations to make the check pass; the transaction
+-- below aborts and rolls back if evidence exists OR if any protected ID
+-- remains reserved, including after its media row was deleted. Before first
+-- use it removes only dedicated objects created by this release in dependency
+-- order; never drop a shared schema and never use CASCADE.
 --   1. Prove the objects belong to this migration:
 --      SELECT p.oid, p.prosecdef, p.proconfig
 --        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
---       WHERE n.nspname = 'public' AND p.proname = 'media_video_evidence_guard';
+--       WHERE n.nspname = 'public'
+--         AND p.proname IN ('media_video_evidence_guard',
+--                           'media_video_evidence_protected_ids_guard');
 --      SELECT t.tgname, t.tgenabled, t.tgtype, t.tgfoid
 --        FROM pg_trigger t
 --       WHERE t.tgrelid = 'public.media_files'::regclass
---         AND t.tgname = 'media_video_evidence_guard';
+--         AND t.tgname IN ('media_video_evidence_guard',
+--                          'media_video_evidence_protected_ids_pre',
+--                          'media_video_evidence_protected_ids_post');
+--      SELECT n.oid, n.nspowner, c.relname, c.relkind
+--        FROM pg_namespace n
+--        LEFT JOIN pg_class c ON c.relnamespace = n.oid
+--       WHERE n.nspname = 'media_evidence_private';
 --   2. Confirm no deployed writer expects version-matched evidence to be
---      validated by this trigger.
+--      validated by this trigger and no writer depends on protected IDs.
 --   3. Roll back in one bounded transaction. The table lock is held from
---      before the evidence check through the drops; the DO block raises and
---      aborts the whole transaction if any row carries either protected key.
+--      before the evidence and registry checks through the drops; the DO
+--      block raises and aborts the whole transaction if any row carries
+--      either protected key or any UUID remains reserved.
 --   BEGIN;
 --   SET LOCAL lock_timeout = '5s';
 --   SET LOCAL statement_timeout = '30s';
@@ -81,6 +126,8 @@
 --   DO $rollback$
 --   DECLARE
 --     v_evidence bigint;
+--     v_reserved bigint := 0;
+--     v_registry_exists boolean;
 --   BEGIN
 --     SELECT count(*)
 --       INTO v_evidence
@@ -91,10 +138,30 @@
 --     IF v_evidence > 0 THEN
 --       RAISE EXCEPTION '% row(s) carry video track evidence; refusing to roll back the guard', v_evidence;
 --     END IF;
+--     SELECT EXISTS (
+--       SELECT 1
+--         FROM pg_catalog.pg_class c
+--         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+--        WHERE n.nspname = 'media_evidence_private'
+--          AND c.relname = 'protected_ids'
+--          AND c.relkind = 'r'
+--     ) INTO v_registry_exists;
+--     IF v_registry_exists THEN
+--       EXECUTE 'SELECT count(*) FROM media_evidence_private.protected_ids'
+--         INTO v_reserved;
+--     END IF;
+--     IF v_reserved > 0 THEN
+--       RAISE EXCEPTION '% protected media ID(s) remain reserved; refusing to roll back the guard', v_reserved;
+--     END IF;
 --   END
 --   $rollback$;
+--   DROP TRIGGER media_video_evidence_protected_ids_post ON public.media_files;
+--   DROP TRIGGER media_video_evidence_protected_ids_pre ON public.media_files;
 --   DROP TRIGGER media_video_evidence_guard ON public.media_files;
+--   DROP FUNCTION public.media_video_evidence_protected_ids_guard();
 --   DROP FUNCTION public.media_video_evidence_guard();
+--   DROP TABLE media_evidence_private.protected_ids;
+--   DROP SCHEMA media_evidence_private;
 --   NOTIFY pgrst, 'reload schema';
 --   COMMIT;
 
@@ -267,6 +334,53 @@ BEGIN
   RETURN NEW;
 END;
 $body$;
+  v_protected_body constant text := $pbody$
+DECLARE
+  v_introduces boolean;
+  v_claimed integer;
+BEGIN
+  IF TG_WHEN = 'BEFORE' THEN
+    IF TG_OP = 'INSERT' THEN
+      v_introduces := true;
+    ELSE
+      v_introduces := NEW.id IS DISTINCT FROM OLD.id;
+    END IF;
+
+    IF NOT v_introduces THEN
+      RETURN NEW;
+    END IF;
+
+    -- Atomic claim on the registry primary key: a conflicting reservation
+    -- blocks on uniqueness until the owning transaction finishes, so two
+    -- concurrent claims of one ID cannot both succeed. The temporary row is
+    -- released at once; only the AFTER trigger reserves an ID permanently,
+    -- and only after the media row actually persisted.
+    INSERT INTO media_evidence_private.protected_ids (media_file_id)
+    VALUES (NEW.id)
+    ON CONFLICT (media_file_id) DO NOTHING;
+    GET DIAGNOSTICS v_claimed = ROW_COUNT;
+    IF v_claimed = 0 THEN
+      RAISE EXCEPTION 'media_files: media ID belongs to protected video track evidence and cannot be reused'
+        USING ERRCODE = '42501';
+    END IF;
+    DELETE FROM media_evidence_private.protected_ids
+     WHERE media_file_id = NEW.id;
+    RETURN NEW;
+  END IF;
+
+  -- AFTER: permanently reserve the ID once the row persists with either
+  -- top-level evidence key.
+  IF NEW.metadata IS NOT NULL
+     AND pg_catalog.jsonb_typeof(NEW.metadata) = 'object'
+     AND (NEW.metadata ? 'video_track_confirmed'
+          OR NEW.metadata ? 'video_track_version') THEN
+    INSERT INTO media_evidence_private.protected_ids (media_file_id)
+    VALUES (NEW.id)
+    ON CONFLICT (media_file_id) DO NOTHING;
+  END IF;
+  RETURN NEW;
+END;
+$pbody$;
   v_relkind "char";
   v_col_count bigint;
   v_proc_count bigint;
@@ -275,6 +389,29 @@ $body$;
   v_trg_count bigint;
   v_trigger_compatible boolean;
   v_pre_existing bigint;
+  v_established boolean;
+  v_schema_count bigint;
+  v_registry_count bigint;
+  v_registry_oid oid;
+  v_registry_relkind "char";
+  v_registry_col_count bigint;
+  v_registry_col_compatible boolean;
+  v_registry_pk_compatible boolean;
+  v_registry_attnum smallint;
+  v_registry_pk bigint;
+  v_registry_fk bigint;
+  v_registry_incoming_fk bigint;
+  v_extra_relations bigint;
+  v_registry_compatible boolean;
+  v_registry_present boolean;
+  v_protected_proc_count bigint;
+  v_protected_proc_compatible boolean;
+  v_protected_function_oid oid;
+  v_pre_trg_count bigint;
+  v_pre_trg_compatible boolean;
+  v_post_trg_count bigint;
+  v_post_trg_compatible boolean;
+  v_first_install boolean := false;
 BEGIN
   SELECT c.relkind
     INTO v_relkind
@@ -351,8 +488,208 @@ BEGIN
 
   -- Established guard: our enabled BEFORE INSERT/UPDATE trigger backed by our
   -- compatible function. Anything less is a first install, which must find
-  -- zero rows already carrying evidence keys.
-  IF NOT (v_trg_count = 1 AND v_function_oid IS NOT NULL) THEN
+  -- zero rows already carrying evidence keys and no pre-existing dedicated
+  -- objects of this release.
+  v_established := (v_trg_count = 1 AND v_function_oid IS NOT NULL);
+
+  -- Protected-ID registry guard function.
+  SELECT count(*),
+         coalesce(bool_or(
+           l.lanname = 'plpgsql'
+           AND p.prokind = 'f'
+           AND p.pronargs = 0
+           AND p.prorettype = 'trigger'::regtype
+           AND p.prosecdef
+           AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+           AND p.prosrc = v_protected_body
+         ), false)
+    INTO v_protected_proc_count, v_protected_proc_compatible
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+   WHERE n.nspname = 'public'
+     AND p.proname = 'media_video_evidence_protected_ids_guard';
+
+  IF v_protected_proc_count > 1
+     OR (v_protected_proc_count = 1 AND NOT v_protected_proc_compatible) THEN
+    RAISE EXCEPTION 'function public.media_video_evidence_protected_ids_guard exists with an incompatible definition';
+  END IF;
+
+  IF v_protected_proc_count = 1 THEN
+    SELECT p.oid
+      INTO v_protected_function_oid
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public'
+       AND p.proname = 'media_video_evidence_protected_ids_guard';
+  END IF;
+
+  -- Protected-ID registry triggers: BEFORE claim/release and AFTER reserve.
+  SELECT count(*),
+         coalesce(bool_or(
+           NOT t.tgisinternal
+           AND t.tgenabled = 'O'
+           AND t.tgtype = 23 -- BEFORE (2) ROW (1) INSERT (4) UPDATE (16)
+           AND t.tgnargs = 0
+           AND t.tgattr = ''::int2vector
+           AND t.tgqual IS NULL
+           AND t.tgfoid = v_protected_function_oid
+         ), false)
+    INTO v_pre_trg_count, v_pre_trg_compatible
+    FROM pg_catalog.pg_trigger t
+   WHERE t.tgrelid = 'public.media_files'::regclass
+     AND t.tgname = 'media_video_evidence_protected_ids_pre';
+
+  SELECT count(*),
+         coalesce(bool_or(
+           NOT t.tgisinternal
+           AND t.tgenabled = 'O'
+           AND t.tgtype = 21 -- AFTER ROW (1) INSERT (4) UPDATE (16)
+           AND t.tgnargs = 0
+           AND t.tgattr = ''::int2vector
+           AND t.tgqual IS NULL
+           AND t.tgfoid = v_protected_function_oid
+         ), false)
+    INTO v_post_trg_count, v_post_trg_compatible
+    FROM pg_catalog.pg_trigger t
+   WHERE t.tgrelid = 'public.media_files'::regclass
+     AND t.tgname = 'media_video_evidence_protected_ids_post';
+
+  IF v_pre_trg_count > 0
+     AND (v_protected_function_oid IS NULL OR NOT v_pre_trg_compatible) THEN
+    RAISE EXCEPTION 'trigger media_video_evidence_protected_ids_pre on public.media_files exists with an incompatible or disabled definition';
+  END IF;
+  IF v_post_trg_count > 0
+     AND (v_protected_function_oid IS NULL OR NOT v_post_trg_compatible) THEN
+    RAISE EXCEPTION 'trigger media_video_evidence_protected_ids_post on public.media_files exists with an incompatible or disabled definition';
+  END IF;
+
+  -- Private registry schema, table and compatibility.
+  SELECT count(*)
+    INTO v_schema_count
+    FROM pg_catalog.pg_namespace n
+   WHERE n.nspname = 'media_evidence_private';
+
+  v_registry_present := false;
+  IF v_schema_count = 1 THEN
+    SELECT count(*)
+      INTO v_registry_count
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'media_evidence_private'
+       AND c.relname = 'protected_ids'
+       AND c.relkind = 'r';
+
+    IF v_registry_count > 1 THEN
+      RAISE EXCEPTION 'media_evidence_private.protected_ids exists with an incompatible definition';
+    END IF;
+
+    IF v_registry_count = 1 THEN
+      v_registry_present := true;
+      SELECT c.oid
+        INTO v_registry_oid
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'media_evidence_private'
+         AND c.relname = 'protected_ids';
+
+      SELECT count(*),
+             coalesce(bool_or(
+               a.attname = 'media_file_id'
+               AND a.atttypid = 'uuid'::regtype
+               AND a.attnotnull
+               AND NOT a.attisdropped
+               AND a.attgenerated = ''
+               AND a.attidentity = ''
+             ), false),
+             max(a.attnum)
+        INTO v_registry_col_count,
+             v_registry_col_compatible,
+             v_registry_attnum
+        FROM pg_catalog.pg_attribute a
+       WHERE a.attrelid = v_registry_oid
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+         AND a.attname = 'media_file_id';
+
+      SELECT count(*),
+             coalesce(bool_or(
+               con.contype = 'p'
+               AND con.conkey = ARRAY[v_registry_attnum]
+             ), false)
+        INTO v_registry_pk, v_registry_pk_compatible
+        FROM pg_catalog.pg_constraint con
+       WHERE con.conrelid = v_registry_oid
+         AND con.contype = 'p';
+
+      SELECT count(*)
+        INTO v_registry_fk
+        FROM pg_catalog.pg_constraint con
+       WHERE con.conrelid = v_registry_oid
+         AND con.contype = 'f';
+
+      SELECT count(*)
+        INTO v_registry_incoming_fk
+        FROM pg_catalog.pg_constraint con
+       WHERE con.confrelid = v_registry_oid;
+
+      SELECT count(*)
+        INTO v_extra_relations
+        FROM pg_catalog.pg_class c
+       WHERE c.relnamespace = (
+               SELECT n.oid
+                 FROM pg_catalog.pg_namespace n
+                WHERE n.nspname = 'media_evidence_private'
+             )
+         AND c.relkind NOT IN ('i', 'I')
+         AND c.relname <> 'protected_ids';
+
+      v_registry_compatible :=
+        v_registry_col_count = 1
+        AND v_registry_col_compatible
+        AND v_registry_attnum = 1
+        AND v_registry_pk = 1
+        AND v_registry_pk_compatible
+        AND v_registry_fk = 0
+        AND v_registry_incoming_fk = 0
+        AND v_extra_relations = 0;
+
+      IF NOT v_registry_compatible THEN
+        RAISE EXCEPTION 'media_evidence_private.protected_ids exists with an incompatible definition';
+      END IF;
+
+      -- Ensure no browser role or PUBLIC holds privileges on the registry.
+      IF has_schema_privilege('anon', 'media_evidence_private', 'USAGE')
+         OR has_schema_privilege('authenticated', 'media_evidence_private', 'USAGE') THEN
+        RAISE EXCEPTION 'media_evidence_private must not be usable by browser roles';
+      END IF;
+    END IF;
+  ELSIF v_schema_count > 1 THEN
+    RAISE EXCEPTION 'media_evidence_private schema lookup is ambiguous';
+  END IF;
+
+  IF v_established THEN
+    -- Reapply: every dedicated object must already exist with a compatible
+    -- definition and the registry must be intact.
+    IF v_protected_function_oid IS NULL THEN
+      RAISE EXCEPTION 'established media video evidence guard is missing public.media_video_evidence_protected_ids_guard';
+    END IF;
+    IF v_pre_trg_count <> 1 OR v_post_trg_count <> 1 THEN
+      RAISE EXCEPTION 'established media video evidence guard is missing its protected ID triggers';
+    END IF;
+    IF NOT v_registry_present THEN
+      RAISE EXCEPTION 'established media video evidence guard is missing media_evidence_private.protected_ids';
+    END IF;
+  ELSE
+    -- First install: refuse any pre-existing dedicated or conflicting object,
+    -- and refuse if any row already carries evidence keys.
+    IF v_schema_count > 0 THEN
+      RAISE EXCEPTION 'schema media_evidence_private already exists; refusing a first install over conflicting objects';
+    END IF;
+    IF v_protected_proc_count > 0 OR v_pre_trg_count > 0 OR v_post_trg_count > 0 THEN
+      RAISE EXCEPTION 'protected media ID guard objects already exist without an established evidence guard';
+    END IF;
+
     SELECT count(*)
       INTO v_pre_existing
       FROM public.media_files m
@@ -362,7 +699,17 @@ BEGIN
     IF v_pre_existing > 0 THEN
       RAISE EXCEPTION 'public.media_files has % row(s) carrying video track evidence keys without an established guard; refusing to certify pre-existing metadata', v_pre_existing;
     END IF;
+
+    EXECUTE 'CREATE SCHEMA media_evidence_private';
   END IF;
+
+  IF NOT v_registry_present THEN
+    EXECUTE 'CREATE TABLE media_evidence_private.protected_ids (media_file_id uuid PRIMARY KEY)';
+  END IF;
+
+  EXECUTE 'REVOKE ALL ON SCHEMA media_evidence_private FROM PUBLIC, anon, authenticated, service_role';
+  EXECUTE 'REVOKE ALL ON TABLE media_evidence_private.protected_ids FROM PUBLIC, anon, authenticated, service_role';
+  EXECUTE 'ALTER TABLE media_evidence_private.protected_ids ENABLE ROW LEVEL SECURITY';
 
   EXECUTE format(
     $ddl$CREATE OR REPLACE FUNCTION public.media_video_evidence_guard()
@@ -371,16 +718,36 @@ LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = public, pg_temp
 AS %L$ddl$, v_function_body);
+
+  EXECUTE format(
+    $ddl$CREATE OR REPLACE FUNCTION public.media_video_evidence_protected_ids_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS %L$ddl$, v_protected_body);
 END
 $preflight$;
 
 REVOKE ALL ON FUNCTION public.media_video_evidence_guard()
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.media_video_evidence_protected_ids_guard()
   FROM PUBLIC, anon, authenticated, service_role;
 
 DROP TRIGGER IF EXISTS media_video_evidence_guard ON public.media_files;
 CREATE TRIGGER media_video_evidence_guard
   BEFORE INSERT OR UPDATE ON public.media_files
   FOR EACH ROW EXECUTE FUNCTION public.media_video_evidence_guard();
+
+DROP TRIGGER IF EXISTS media_video_evidence_protected_ids_pre ON public.media_files;
+CREATE TRIGGER media_video_evidence_protected_ids_pre
+  BEFORE INSERT OR UPDATE ON public.media_files
+  FOR EACH ROW EXECUTE FUNCTION public.media_video_evidence_protected_ids_guard();
+
+DROP TRIGGER IF EXISTS media_video_evidence_protected_ids_post ON public.media_files;
+CREATE TRIGGER media_video_evidence_protected_ids_post
+  AFTER INSERT OR UPDATE ON public.media_files
+  FOR EACH ROW EXECUTE FUNCTION public.media_video_evidence_protected_ids_guard();
 
 NOTIFY pgrst, 'reload schema';
 COMMIT;
