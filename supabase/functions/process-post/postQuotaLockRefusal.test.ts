@@ -417,7 +417,15 @@ Deno.test("process-post action claim retryable post quota lock refusal (#760)", 
           serviceRoleKey: SERVICE,
         };
         const result = await retryFailedPost(deps, OWNER, { post_id: POST });
-        assertEquals(result.status, 502);
+        assertEquals(result.status, 409);
+        assertEquals(result.body, {
+          success: false,
+          error: {
+            code: "POST_QUOTA_LOCK_UNAVAILABLE",
+            message: "This retry was not accepted. Please try again shortly.",
+            details: { retryable: true },
+          },
+        });
         assertEquals(result.body.status, undefined);
         assertEquals(db.deleteCalls, []);
         assertEquals(db.rpcCalls.filter((c) => c.name === RELEASE_RPC), [{

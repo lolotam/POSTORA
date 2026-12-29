@@ -3072,6 +3072,49 @@ Deno.test("a publish the publishing service declines publishes nothing and gives
   assertEquals((failure.details?.reason ?? "").includes("not published"), true);
 });
 
+Deno.test("a retry refused by the quota lock returns a fixed 409 and releases only its claim", async () => {
+  const db = new FakeSupabase();
+  claimQueued(db);
+  db.queue("platform_posts", {
+    data: [platformResult("row-target", "instagram", ACCOUNT, "failed")],
+    error: null,
+  });
+  db.queueRpc(RELEASE_RPC, { data: true, error: null });
+  const { calls, fetcher } = fakeFetcher([{
+    status: 409,
+    body: {
+      error: "Synthetic upstream diagnostic",
+      code: "POST_QUOTA_LOCK_UNAVAILABLE",
+      retryable: true,
+    },
+  }]);
+  const result = await retryFailedPost(depsFor(db, fetcher), USER, { post_id: POST });
+
+  assertEquals(calls.length, 1);
+  assertEquals(JSON.parse(String(calls[0].body)).action_claim_id, CLAIM);
+  assertEquals(db.rpcCalls.filter(({ name }) => name === RELEASE_RPC).map(({ args }) => args), [{
+    p_user_id: USER,
+    p_post_id: POST,
+    p_claim_id: CLAIM,
+  }]);
+  assertEquals(callsFor(db, "platform_posts").map(({ op }) => op), ["select"]);
+  const rows = callsFor(db, "system_logs", "insert");
+  assertEquals(rows.length, 1);
+  const row = rows[0].payload as Record<string, unknown>;
+  assertEquals(row.user_id, USER);
+  assertEquals(row.metadata, { route: "posts/retry", code: errorCode(result), status: result.status, post_id: POST });
+
+  assertEquals(result.status, 409);
+  assertEquals(result.body, {
+    success: false,
+    error: {
+      code: "POST_QUOTA_LOCK_UNAVAILABLE",
+      message: "This retry was not accepted. Please try again shortly.",
+      details: { retryable: true },
+    },
+  });
+});
+
 Deno.test("a publish the publishing service declines with a quota refusal is answered 429 and gives the claim back", async () => {
   // The publishing service refused the publish BEFORE it touched a provider,
   // and it said which refusal it was (Appendix A r4805463545). A 429 with a

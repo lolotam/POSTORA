@@ -30,6 +30,18 @@ export function isInvalidMediaRetryError(error: unknown): error is InvalidMediaR
 }
 
 /**
+ * A confirmed temporary quota lock refusal: nothing was admitted, and the same
+ * retry may be submitted again shortly. Bulk retry counts it apart from
+ * unconfirmed failures by type, never by message text.
+ */
+class RetryLockUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RetryLockUnavailableError";
+  }
+}
+
+/**
  * Pure TikTok media-error policy, hoisted to module scope so the hook can hand
  * out one stable reference that survives re-renders (React.memo deps).
  */
@@ -77,6 +89,9 @@ export function usePostRetry() {
       }
       if (acceptance.reason === "no_targets") {
         throw new Error("No destinations are currently eligible to retry. Refresh History to see the latest results.");
+      }
+      if (acceptance.reason === "POST_QUOTA_LOCK_UNAVAILABLE" && acceptance.retryable === true) {
+        throw new RetryLockUnavailableError(t("retry.lockUnavailable", "This retry was not accepted. Please try again shortly."));
       }
       // A refusal of the quota is a decision, not an unknown: the retry will
       // never run, so the owner is told the limit they reached instead of a
@@ -312,21 +327,26 @@ export function usePostRetry() {
     if (failedPosts.length === 0) { toast({ title: "No failed posts", description: "There are no failed posts to retry." }); return; }
     setBulkRetrying(true);
     setBulkRetryProgress({ current: 0, total: failedPosts.length });
-    let acceptedCount = 0, errorCount = 0;
+    let acceptedCount = 0, lockedCount = 0, errorCount = 0;
     for (let i = 0; i < failedPosts.length; i++) {
       setBulkRetryProgress({ current: i + 1, total: failedPosts.length });
       try {
         await submitRetry(failedPosts[i].id);
         acceptedCount++;
       }
-      catch { errorCount++; }
+      catch (error) {
+        if (error instanceof RetryLockUnavailableError) lockedCount++;
+        else errorCount++;
+      }
     }
     setBulkRetrying(false);
     invalidatePostQueries(queryClient);
     toast({
       title: t("toast.retryRequestsSubmitted", "Retry requests submitted"),
-      description: t("toast.retryRequestsSummary", "{{accepted}} request(s) accepted, {{failed}} not confirmed. Check History for publishing results.", { accepted: acceptedCount, failed: errorCount }),
-      ...(errorCount > 0 ? { variant: "destructive" as const } : {}),
+      description: lockedCount > 0
+        ? t("toast.retryRequestsSummaryLocked", "{{accepted}} request(s) accepted, {{locked}} temporarily refused, {{failed}} not confirmed. Try the refused requests again shortly. Check History for publishing results.", { accepted: acceptedCount, locked: lockedCount, failed: errorCount })
+        : t("toast.retryRequestsSummary", "{{accepted}} request(s) accepted, {{failed}} not confirmed. Check History for publishing results.", { accepted: acceptedCount, failed: errorCount }),
+      ...((errorCount > 0 || lockedCount > 0) ? { variant: "destructive" as const } : {}),
     });
   };
 

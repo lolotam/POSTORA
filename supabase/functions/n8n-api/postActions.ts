@@ -1935,6 +1935,7 @@ type RetryDispatch =
   | { kind: "published" }
   | { kind: "pending" }
   | { kind: "failed"; message: string; details?: Record<string, unknown> }
+  | { kind: "lock_refused" }
   | {
     kind: "quota_refused";
     code: string;
@@ -2055,6 +2056,10 @@ async function dispatchRetry(
         quota: typedRefusal.quota,
       };
     }
+    // This conflict rolls back admission; it is not a hard limit or an uncertain outcome.
+    if (response.status === 409 && isPostQuotaLockRefusal(body)) {
+      return { kind: "lock_refused" };
+    }
     // Everything that is not a refusal keeps the claim. A 5xx, a 408 and a
     // 429 can all come from a gateway that lost the answer while the publish
     // was still going on behind it, so the publish may still be running: the
@@ -2107,6 +2112,14 @@ const QUOTA_REFUSAL_CODES = new Set([
   "SCHEDULED_AT_IN_PAST",
   "POST_RETRY_PENDING",
 ]);
+
+const POST_QUOTA_LOCK_UNAVAILABLE = "POST_QUOTA_LOCK_UNAVAILABLE";
+
+function isPostQuotaLockRefusal(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const envelope = value as { code?: unknown; retryable?: unknown };
+  return envelope.code === POST_QUOTA_LOCK_UNAVAILABLE && envelope.retryable === true;
+}
 
 function readTypedQuotaRefusal(
   value: unknown,
@@ -2403,6 +2416,21 @@ export async function retryFailedPost(
       route,
       { userId, postId },
       error(429, dispatch.code, dispatch.message, { quota: dispatch.quota }),
+    );
+  }
+  if (dispatch.kind === "lock_refused") {
+    // Preserve the failed results: the retry never reached a provider.
+    await releasePostActionClaim(deps, route, { userId, postId, claimId });
+    return await refuse(
+      deps,
+      route,
+      { userId, postId },
+      error(
+        409,
+        POST_QUOTA_LOCK_UNAVAILABLE,
+        "This retry was not accepted. Please try again shortly.",
+        { retryable: true },
+      ),
     );
   }
   if (dispatch.kind === "failed") {
