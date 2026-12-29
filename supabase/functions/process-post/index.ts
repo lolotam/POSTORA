@@ -1,3 +1,4 @@
+import { isReelVideo } from "../_shared/reelVideo.ts";
 import { checkpointThreadsImage, publishThreadsContainer, threadsParentContainer, ThreadsCheckpointUnavailable, ThreadsCheckpointCanceled, type ThreadsImageCheckpoint } from "./threadsPublish.ts";
 import { buildYoutubeUploadRequest, buildYoutubeUploadUrl } from "./youtubePublisher.ts";
 import { hashRequest } from "../_shared/partnerApiIdempotency.ts";
@@ -4705,6 +4706,7 @@ export async function handleProcessPostRequest(
     // Generate URLs for media files (provider-aware: prefer the delivery URL of the
     // read-preference provider, fall back to the other provider, then legacy paths).
     const mediaUrls: string[] = [];
+    let facebookReelUrl: string | undefined;
     const providerPreferenceOrder = await cdnReadPreferenceOrder(supabase);
     // The hosts a delivery URL may point at, and the owner the media belongs
     // to: a media row is a row the customer may write, so the resolver is told
@@ -4738,6 +4740,7 @@ export async function handleProcessPostRequest(
         return await failMediaPreparation("Could not create a delivery URL for post media. Retry the publish.");
       }
       mediaUrls.push(resolvedUrl);
+      if (!facebookReelUrl && isReelVideo(file, "library")) facebookReelUrl = resolvedUrl;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -4874,7 +4877,7 @@ export async function handleProcessPostRequest(
             result = await postToBluesky(account, post, mediaUrls, supabase);
             break;
           case "facebook":
-            result = await postToFacebook(account, post, mediaUrls, mediaFiles, observeMetaReply);
+            result = await postToFacebook(account, post, mediaUrls, mediaFiles, observeMetaReply, facebookReelUrl);
             break;
           case "instagram": {
             const primaryIsVideo = mediaFiles.length > 0
@@ -6728,6 +6731,7 @@ export async function postToFacebook(
   mediaUrls: string[],
   mediaFiles: MediaFile[] = [],
   observeReply?: ObserveMetaReply,
+  facebookReelUrl?: string,
 ): Promise<PlatformPostResult> {
   const pageId = account.platform_user_id;
   const accessToken = account.access_token;
@@ -6758,25 +6762,9 @@ export async function postToFacebook(
   for (const postType of postTypes) {
     // Handle Facebook Reels
     if (postType === "reel") {
-      if (mediaUrls.length === 0) {
-        throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires at least one image or video.");
+      if (!facebookReelUrl) {
+        throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires an eligible video.");
       }
-      const explicitVideoIndex = mediaFiles.findIndex(
-        (file) =>
-          file.file_type?.trim().toLowerCase() === "video" ||
-          file.mime_type?.trim().toLowerCase().startsWith("video/"),
-      );
-      const videoIndex = explicitVideoIndex >= 0
-        ? explicitVideoIndex
-        : mediaFiles.findIndex((file) => {
-          const fileType = file.file_type?.trim().toLowerCase();
-          const mimeType = file.mime_type?.trim().toLowerCase();
-          const isImageRow = fileType === "image" || fileType === "gif" || Boolean(mimeType?.startsWith("image/"));
-          return !isImageRow && typeof file.file_path === "string" && isVideoUrl(file.file_path);
-        });
-      const reelMediaUrl = (videoIndex >= 0 && videoIndex < mediaUrls.length ? mediaUrls[videoIndex] : undefined) ??
-        mediaUrls.find(isVideoUrl) ??
-        mediaUrls[0];
       // A Reel has its own description field, then the Facebook copy, then the
       // master copy of the post.
       const reelCaption = resolvePlatformCaption("facebook", post.caption, metadata, {
@@ -6787,7 +6775,7 @@ export async function postToFacebook(
         accessToken,
         username,
         reelCaption,
-        reelMediaUrl,
+        facebookReelUrl,
         post,
         observeReply
       );

@@ -1,5 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { redactSensitive } from "../_shared/logging.ts";
 import { deleteFromOpeninary, getOpeninaryConfig, openinaryTarget, uploadToOpeninary } from "../_shared/openinary.ts";
+import { renameVideoTrackMetadata } from "../_shared/reelVideo.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -103,7 +105,9 @@ Deno.serve(async (req) => {
       );
     }
     // Ownership was verified above (media_files row scoped to the caller). Provider rows are server-managed.
-    const dbAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const dbAdmin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
 
     const currentPublicId = file.cloudinary_public_id;
     
@@ -114,8 +118,6 @@ Deno.serve(async (req) => {
     // Clean the new name
     const cleanNewName = newName.replace(/[^a-zA-Z0-9_-]/g, "_");
     const newPublicId = folder ? `${folder}/${cleanNewName}` : cleanNewName;
-
-    console.log(`Renaming file: ${currentPublicId} -> ${newPublicId}`);
 
     // Build timestamp and signature for Cloudinary API
     const timestamp = Math.floor(Date.now() / 1000);
@@ -164,7 +166,7 @@ Deno.serve(async (req) => {
     const pathWithoutQuery = file.file_path?.split(/[?#]/)[0] || "";
     const extensionMatch = pathWithoutQuery.match(/\.([a-z0-9]+)$/i);
     const renamedFormat = extensionMatch?.[1]?.toLowerCase();
-    let stagedOpeninary: { path: string; url: string } | null = null;
+    let stagedOpeninary: { path: string; url: string; adopted: boolean } | null = null;
 
     if (providers.includes("openinary")) {
       const config = getOpeninaryConfig();
@@ -190,10 +192,9 @@ Deno.serve(async (req) => {
           { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
         );
       }
-      stagedOpeninary = { path: staged.path!, url: staged.url! };
+      stagedOpeninary = { path: staged.path!, url: staged.url!, adopted: staged.adopted === true };
     }
 
-    console.log(`Calling Cloudinary rename API: ${renameUrl}`);
     const renameResponse = await fetch(renameUrl, {
       method: "POST",
       body: formData,
@@ -209,7 +210,6 @@ Deno.serve(async (req) => {
     }
 
     const result = await renameResponse.json();
-    console.log("Cloudinary rename successful:", result);
 
     // The swap: everything below is DB-only, so the interval during which the old
     // version's now-dead Cloudinary URL is still current is a single round-trip.
@@ -242,8 +242,49 @@ Deno.serve(async (req) => {
         { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
-    const { error: versionUpdateError } = await supabase.from("media_files").update({ current_object_version: nextVersion }).eq("id", fileId);
-    if (versionUpdateError) throw new Error(`Media version update failed: ${versionUpdateError.message}`);
+    const metadata = renameVideoTrackMetadata(file.metadata, file.current_object_version, nextVersion);
+    if (stagedOpeninary?.adopted && metadata?.video_track_confirmed === true) {
+      metadata.video_track_confirmed = false;
+    }
+    let update = (metadata === undefined ? supabase : dbAdmin).from("media_files").update({
+      current_object_version: nextVersion,
+      file_path: result.secure_url,
+      cloudinary_public_id: result.public_id,
+      ...(metadata === undefined ? {} : { metadata }),
+    }).eq("id", fileId).eq("user_id", user.id);
+    update = file.current_object_version == null
+      ? update.is("current_object_version", null)
+      : update.eq("current_object_version", file.current_object_version);
+    const { data: updated, error: updateError } = await update.select("id").maybeSingle();
+    if (updateError) {
+      console.error("[cloudinary-rename] Media swap failed");
+      return new Response(
+        JSON.stringify({ success: false, error: "Could not save the rename" }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+    if (!updated) {
+      try {
+        const { error } = await dbAdmin.from("system_logs").insert({
+          level: "warn",
+          category: "edge",
+          source: "cloudinary-rename",
+          message: "Media rename refused after a version conflict",
+          user_id: user.id,
+          metadata: redactSensitive({
+            media_file_id: file.id,
+            reason: "rename_version_conflict",
+          }),
+        });
+        if (error) throw error;
+      } catch {
+        console.error("[cloudinary-rename] Conflict audit write failed");
+      }
+      return new Response(
+        JSON.stringify({ success: false, error: "The file changed while renaming; try again" }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
 
     // The swap has committed, so the old objects are no longer reachable through the
     // resolver. Retire the old Openinary object now — leaving it would cost storage
@@ -256,7 +297,7 @@ Deno.serve(async (req) => {
         .select("id, object_key")
         .eq("media_file_id", fileId).eq("provider", "openinary")
         .eq("object_version", file.current_object_version || 1).maybeSingle();
-      if (oldOpeninary?.object_key) {
+      if (oldOpeninary?.object_key && oldOpeninary.object_key !== stagedOpeninary.path) {
         const config = getOpeninaryConfig();
         if (config) {
           let removed: { success: boolean; error?: string };
@@ -268,23 +309,6 @@ Deno.serve(async (req) => {
           }).eq("id", oldOpeninary.id);
         }
       }
-    }
-
-    // Update database with new URL and public_id
-    const { error: updateError } = await supabase
-      .from("media_files")
-      .update({
-        file_path: result.secure_url,
-        cloudinary_public_id: result.public_id,
-      })
-      .eq("id", fileId);
-
-    if (updateError) {
-      console.error("Database update error:", updateError);
-      return new Response(
-        JSON.stringify({ success: false, error: `Database update failed: ${updateError.message}` }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
     }
 
     const response: RenameResponse = {

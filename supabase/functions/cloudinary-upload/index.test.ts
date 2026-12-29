@@ -50,6 +50,8 @@ function createSupabaseFetchHandler(state: {
   writeProviders?: string[];
   recentCandidates?: Array<Record<string, unknown>>;
   mediaSelectUrls?: string[];
+  /** When set, the media_files insert fails with this message (e.g. the quota trigger). */
+  mediaInsertError?: string;
   /** Overrides `recentCandidates` per query string, so lookups and refetches can differ. */
   mediaGetResponder?: (search: string) => Array<Record<string, unknown>>;
 }) {
@@ -98,6 +100,7 @@ function createSupabaseFetchHandler(state: {
         return new Response(null, { status: 204 });
       }
       if (request.method === "POST") {
+        if (state.mediaInsertError) return Response.json({ message: state.mediaInsertError }, { status: 400 });
         state.insertedMedia.push(await request.json());
         return Response.json({ id: MEDIA_ID });
       }
@@ -111,7 +114,7 @@ function createSupabaseFetchHandler(state: {
   };
 }
 
-Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and uploads Blob bytes to Cloudinary, and logs initial SSRF refusals", async () => {
+Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and uploads Blob bytes to Cloudinary, and logs initial SSRF refusals", async (t) => {
   const prevFetch = globalThis.fetch;
   const prevServe = Deno.serve;
   const prevDns = Deno.resolveDns;
@@ -892,10 +895,670 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     );
 
     patchReturnRows = false;
+
+    function box(tag: string, payload: string): string {
+      return String.fromCharCode(0, 0, 0, payload.length + 8) + tag + payload;
+    }
+    const confirmedMp4 = Uint8Array.from(
+      box("ftyp", "isom\0\0\0\0isommp42") +
+        box("moov", box("trak", box("mdia", box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4))))),
+      (byte) => byte.charCodeAt(0),
+    );
+    for (const [label, bytes, confirmed] of [
+      ["complete video track", confirmedMp4, true],
+      ["header-only video MIME", mp4Bytes, false],
+    ] as const) {
+      await t.step(`persists only confirmed track evidence from the original GET: ${label}`, async () => {
+        let originRequests = 0;
+        const insertIndex = state.insertedMedia.length;
+        const externalUrl = "https://cdn.example.com/versioned-track.bin";
+        globalThis.fetch = (input, init) => {
+          const request = new Request(input, init);
+          if (request.url === externalUrl) {
+            originRequests++;
+            assertEquals(request.method, "GET");
+            return Promise.resolve(new Response(bytes, { headers: { "content-type": "video/mp4" } }));
+          }
+          return baseMockFetch(request);
+        };
+        const response = await call(new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ userId: USER_ID, externalUrl, fileName: "versioned-track.bin", fileType: "video" }),
+        }));
+        assertEquals(response.status, 200);
+        assertEquals(originRequests, 1);
+        assertEquals(state.insertedMedia.length, insertIndex + 1);
+        const row = state.insertedMedia[insertIndex];
+        const track = row.metadata as Record<string, unknown> | undefined;
+        assertEquals(track?.video_track_confirmed === true, confirmed);
+        if (confirmed) {
+          assertEquals(track?.video_track_version, row.current_object_version ?? 1);
+        }
+      });
+    }
+
   } finally {
     globalThis.fetch = prevFetch;
     Deno.serve = prevServe;
     Deno.resolveDns = prevDns;
     restoreEnv();
+  }
+});
+
+Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503 before any origin fetch or upload", async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const restoreEnv = setFixtureEnv();
+
+  type Handler = (request: Request, url: URL) => Response | Promise<Response>;
+  let handler: ((req: Request) => Promise<Response>) | undefined;
+
+  const makeSupabaseHandler = (state: {
+    systemLogs: Array<Record<string, unknown>>;
+    insertedMedia: Array<Record<string, unknown>>;
+    lookup: () => Response | Promise<Response>;
+  }): Handler => async (request, url) => {
+    const path = url.pathname;
+    if (path === "/rest/v1/profiles") {
+      return Response.json({ id: USER_ID, email: "user@example.com", full_name: "Fixture" });
+    }
+    if (path === "/rest/v1/system_logs" && request.method === "POST") {
+      state.systemLogs.push(await request.json());
+      return new Response(null, { status: 201 });
+    }
+    if (path === "/rest/v1/user_subscriptions" || path === "/rest/v1/user_roles") {
+      return Response.json(null);
+    }
+    if (path === "/rest/v1/app_settings") return Response.json(null);
+    if (path === "/rest/v1/rpc/media_upload_quota_remaining") return Response.json(10);
+    if (path === "/rest/v1/rpc/effective_user_quotas") return Response.json({ max_media_uploads_per_day: 5 });
+    if (path === "/rest/v1/rpc/next_media_seq") return Response.json(1);
+    if (path === "/rest/v1/media_files") {
+      if (request.method === "GET") return state.lookup();
+      if (request.method === "POST") {
+        state.insertedMedia.push(await request.json());
+        return Response.json({ id: MEDIA_ID });
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/rest/v1/media_file_providers") {
+      return request.method === "POST" ? new Response(null, { status: 201 }) : Response.json([]);
+    }
+    throw new Error(`Unexpected Supabase request: ${request.method} ${path}`);
+  };
+
+  const base64Png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  try {
+    Deno.serve = ((registered: (req: Request) => Response | Promise<Response>) => {
+      handler = registered as unknown as (req: Request) => Promise<Response>;
+      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
+    }) as typeof Deno.serve;
+    const mod = await import("./index.ts?cloudinary-upload-idempotency-lookup-test");
+    Deno.serve = prevServe;
+    if (!handler) throw new Error("handler was not registered");
+
+    const scenarios: Array<{
+      name: string;
+      lookup: () => Response | Promise<Response>;
+      source: "url" | "base64";
+    }> = [
+      {
+        name: "lookup query returns a database error",
+        source: "url",
+        lookup: () => Response.json({ message: "db unavailable" }, { status: 500 }),
+      },
+      {
+        name: "lookup query rejects",
+        source: "url",
+        lookup: () => Promise.reject(new Error("network down")),
+      },
+      {
+        name: "lookup returns a non-array body",
+        source: "url",
+        lookup: () => Response.json({ unexpected: true }),
+      },
+      {
+        name: "row with missing id",
+        source: "url",
+        lookup: () => Response.json([{
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with empty file_path",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with array metadata",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: ["lookup-key-1"],
+        }]),
+      },
+      {
+        name: "row whose stored key does not match the requested key",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "other-key" },
+        }]),
+      },
+      {
+        name: "row with empty fingerprint",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1", idempotency_fingerprint: "" },
+        }]),
+      },
+      {
+        name: "row with non-integer current_object_version",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: [],
+          social_account_ids: [],
+          current_object_version: "1",
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "row with non-string platform entry",
+        source: "url",
+        lookup: () => Response.json([{
+          id: "row-1",
+          file_path: "https://cdn.example.com/old.png",
+          cloudinary_public_id: null,
+          file_type: "image",
+          platforms: ["facebook", 5],
+          social_account_ids: [],
+          current_object_version: 1,
+          retention_state: null,
+          metadata: { idempotency_key: "lookup-key-1" },
+        }]),
+      },
+      {
+        name: "base64 upload with failed lookup",
+        source: "base64",
+        lookup: () => Response.json({ message: "db unavailable" }, { status: 500 }),
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      await t.step(scenario.name, async () => {
+        const state = {
+          systemLogs: [] as Array<Record<string, unknown>>,
+          insertedMedia: [] as Array<Record<string, unknown>>,
+          lookup: scenario.lookup,
+        };
+        const handleSupabase = makeSupabaseHandler(state);
+        let originFetches = 0;
+        let cloudinaryUploads = 0;
+        globalThis.fetch = async (input, init) => {
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          if (url.origin === SUPABASE_ORIGIN) return await handleSupabase(request, url);
+          if (url.hostname === "cdn.example.com") {
+            originFetches++;
+            return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200, headers: { "content-type": "image/png" } });
+          }
+          if (url.hostname === "api.cloudinary.com") {
+            cloudinaryUploads++;
+            return Response.json({ secure_url: "https://res.cloudinary.com/fixture-cloud/upload/v1/x", public_id: "x" });
+          }
+          throw new Error(`Unexpected fetch: ${request.method} ${url.toString()}`);
+        };
+
+        const body = scenario.source === "url"
+          ? {
+            userId: USER_ID,
+            externalUrl: "https://cdn.example.com/retry.png",
+            fileName: "retry.png",
+            fileType: "image",
+            idempotencyKey: "lookup-key-1",
+          }
+          : {
+            userId: USER_ID,
+            fileData: base64Png,
+            fileName: "retry.png",
+            fileType: "image",
+            idempotencyKey: "lookup-key-1",
+          };
+        const response = await handler!(
+          new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+            body: JSON.stringify(body),
+          }),
+        );
+        assertEquals(response.status, 503, scenario.name);
+        const payload = await response.json();
+        assertEquals(payload.success, false, scenario.name);
+        assertEquals(payload.code, "idempotency_lookup_unavailable", scenario.name);
+        assertEquals(payload.retryable, true, scenario.name);
+        assertEquals(originFetches, 0, scenario.name);
+        assertEquals(cloudinaryUploads, 0, scenario.name);
+        assertEquals(state.insertedMedia.length, 0, scenario.name);
+        assertEquals(state.systemLogs.length, 1, scenario.name);
+        assertEquals(
+          (state.systemLogs[0].metadata as Record<string, unknown>).reason,
+          "idempotency_lookup_unavailable",
+          scenario.name,
+        );
+      });
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.serve = prevServe;
+    restoreEnv();
+  }
+});
+
+Deno.test("browser-authenticated video insert writes track evidence through the service client with caller identity and owner-scoped read", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const prevDns = Deno.resolveDns;
+  const restoreEnv = setFixtureEnv();
+  const ANON_KEY = "fixture-anon-key";
+  const encode = (value: unknown) => btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const ownerJwt = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+    sub: USER_ID,
+    role: "authenticated",
+    aud: "authenticated",
+    email: "user@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })}.fixture-signature-abcd`;
+
+  type Handler = (request: Request, url: URL) => Response | Promise<Response>;
+  const events: Array<{ method: string; path: string; apiKey: string | null; bearer: string | null }> = [];
+  const insertedMedia: Array<Record<string, unknown>> = [];
+
+  function box(tag: string, payload: string): string {
+    return String.fromCharCode(0, 0, 0, payload.length + 8) + tag + payload;
+  }
+  const confirmedMp4 = Uint8Array.from(
+    box("ftyp", "isom\0\0\0\0isommp42") +
+      box("moov", box("trak", box("mdia", box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4))))),
+    (byte) => byte.charCodeAt(0),
+  );
+
+  const handler: Handler = async (request, url) => {
+    const path = url.pathname;
+    const apiKey = request.headers.get("apikey");
+    const bearer = request.headers.get("authorization");
+    events.push({ method: request.method, path, apiKey, bearer });
+    if (path === "/auth/v1/user") {
+      return Response.json({ id: USER_ID, aud: "authenticated", role: "authenticated", email: "user@example.com" });
+    }
+    if (path === "/rest/v1/profiles") {
+      return Response.json({ id: USER_ID, email: "user@example.com" });
+    }
+    if (path === "/rest/v1/system_logs" && request.method === "POST") {
+      return new Response(null, { status: 201 });
+    }
+    if (path === "/rest/v1/app_settings") {
+      if (url.searchParams.get("key") === "eq.cdn_storage") {
+        return Response.json({
+          value: { write_policy: { providers: ["cloudinary"], required: ["cloudinary"] }, read_preference: "cloudinary" },
+        });
+      }
+      return Response.json(null);
+    }
+    if (path === "/rest/v1/rpc/media_upload_quota_remaining") return Response.json(10);
+    if (path === "/rest/v1/rpc/effective_user_quotas") return Response.json({ max_media_uploads_per_day: 5 });
+    if (path === "/rest/v1/rpc/next_media_seq") return Response.json(1);
+    if (path === "/rest/v1/media_files") {
+      if (request.method === "GET") return Response.json([]);
+      if (request.method === "POST") {
+        insertedMedia.push(await request.json());
+        return Response.json({ id: MEDIA_ID });
+      }
+    }
+    if (path === "/rest/v1/media_file_providers") {
+      return request.method === "POST" ? new Response(null, { status: 201 }) : Response.json([]);
+    }
+    throw new Error(`Unexpected Supabase request: ${request.method} ${url.pathname}`);
+  };
+
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+
+  let call: ((req: Request) => Response | Promise<Response>) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.origin === SUPABASE_ORIGIN) return await handler(request, url);
+    if (url.hostname === "cdn.example.com") {
+      return new Response(confirmedMp4, { status: 200, headers: { "content-type": "video/mp4" } });
+    }
+    if (url.hostname === "api.cloudinary.com") {
+      return Response.json({
+        secure_url: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/asset",
+        public_id: "fixture-public-id",
+        bytes: confirmedMp4.length,
+        format: "mp4",
+        video: { codec: "h264" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${url.toString()}`);
+  };
+
+  try {
+    Deno.serve = ((registered: (req: Request) => Response | Promise<Response>) => {
+      call = registered;
+      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
+    }) as typeof Deno.serve;
+    await import("./index.ts?cloudinary-upload-browser-writer-test");
+    Deno.serve = prevServe;
+    assert(call);
+    const invoke = call;
+
+    const browserMp4 = `data:video/mp4;base64,${btoa(String.fromCharCode(...confirmedMp4))}`;
+    const response = await invoke(new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerJwt}`, apikey: ANON_KEY },
+      body: JSON.stringify({
+        fileData: browserMp4,
+        fileName: "browser-reel.mp4",
+        fileType: "video",
+        // Request-selected ownership must be ignored for a browser-authenticated caller.
+        userId: "f1000000-0000-4000-8000-000000000099",
+      }),
+    }));
+    assertEquals(response.status, 200, await response.clone().text());
+    assertEquals(insertedMedia.length, 1);
+    const row = insertedMedia[0];
+    assertEquals(row.user_id, USER_ID);
+    assertEquals(row.storage_bucket, "cloudinary");
+    const metadata = row.metadata as Record<string, unknown>;
+    assertEquals(metadata.video_track_confirmed, true);
+    assertEquals(metadata.video_track_version, 1);
+
+    // The evidence-bearing insert is issued by the service client, never the caller's user client.
+    const mediaInsert = events.find((event) => event.path === "/rest/v1/media_files" && event.method === "POST");
+    assert(mediaInsert);
+    assertEquals(mediaInsert.apiKey, SERVICE_KEY);
+    assertEquals(mediaInsert.bearer, `Bearer ${SERVICE_KEY}`);
+    // The caller's bearer never reaches the evidence write.
+    assertEquals(mediaInsert.bearer?.includes(ownerJwt), false);
+    // Identity was still derived from the authenticated caller's own JWT.
+    const userLookup = events.find((event) => event.path === "/auth/v1/user");
+    assert(userLookup);
+    assertEquals(userLookup.bearer, `Bearer ${ownerJwt}`);
+    // Owner-scoped reads stay on the caller's user client.
+    const mediaRead = events.find((event) => event.path === "/rest/v1/media_files" && event.method === "GET");
+    assert(mediaRead);
+    assertEquals(mediaRead.bearer, `Bearer ${ownerJwt}`);
+    assertEquals(mediaRead.apiKey, ANON_KEY);
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.serve = prevServe;
+    Deno.resolveDns = prevDns;
+    restoreEnv();
+  }
+});
+
+Deno.test("an adopted Openinary video copy records negative track evidence at the new version while fresh objects keep positive evidence", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const prevDns = Deno.resolveDns;
+  const restoreEnv = setFixtureEnv();
+  const prevPrefix = Deno.env.get("OPENINARY_FOLDER_PREFIX");
+  Deno.env.set("OPENINARY_SERVER_URL", "https://openinary-fixture.invalid");
+  Deno.env.set("OPENINARY_API_KEY", "fixture-openinary-key");
+  Deno.env.delete("OPENINARY_FOLDER_PREFIX");
+
+  function box(tag: string, payload: string): string {
+    return String.fromCharCode(0, 0, 0, payload.length + 8) + tag + payload;
+  }
+  const confirmedMp4 = Uint8Array.from(
+    box("ftyp", "isom\0\0\0\0isommp42") +
+      box("moov", box("trak", box("mdia", box("hdlr", "\0".repeat(8) + "vide" + "\0".repeat(4))))),
+    (byte) => byte.charCodeAt(0),
+  );
+  const today = getTodayFolder();
+  const baseName = `postora_${today}_${USER_ID}_1`;
+  const folder = `postora.cloud/media/user_at_example_com/${today}`;
+  const requestedPath = `${folder}/${baseName}.mp4`;
+  const STREAM_BYTES = 15 * 1024 * 1024;
+
+  type Scenario = {
+    providers: string[];
+    listedSize: number | null;
+    streamed?: boolean;
+    insertError?: string;
+  };
+
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+  const uploadDeps = {
+    externalFetcher: (input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init),
+    resolveDns: (host: string, recordType: "A" | "AAAA") => Deno.resolveDns(host, recordType),
+  };
+
+  let invoke: ((req: Request) => Promise<Response>) | undefined;
+
+  async function run(scenario: Scenario) {
+    const state = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      recentCandidates: [] as Array<Record<string, unknown>>,
+      writeProviders: scenario.providers,
+      ...(scenario.insertError ? { mediaInsertError: scenario.insertError } : {}),
+    };
+    const handleSupabase = createSupabaseFetchHandler(state);
+    const providerInserts: Array<Record<string, unknown>> = [];
+    const openinary = { posts: 0, deletes: [] as string[] };
+    let originFetches = 0;
+    let streamCanceled = false;
+    let streamAborted = false;
+    let prefixSent = false;
+
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) {
+        if (url.pathname === "/rest/v1/media_file_providers" && request.method === "POST") {
+          const body = await request.json();
+          providerInserts.push(...(Array.isArray(body) ? body : [body]));
+          return new Response(null, { status: 201 });
+        }
+        return await handleSupabase(request, url);
+      }
+      if (url.hostname === "openinary-fixture.invalid") {
+        if (request.method === "GET" && url.pathname === "/api/storage") {
+          const files = scenario.listedSize === null
+            ? []
+            : [{ name: `${baseName}.mp4`, path: requestedPath, size: scenario.listedSize }];
+          return Response.json({ folders: [], files });
+        }
+        if (request.method === "POST" && url.pathname === "/api/upload") {
+          openinary.posts++;
+          const form = await request.formData();
+          const fileEntry = form.get("files");
+          const name = fileEntry instanceof File ? fileEntry.name : "";
+          return Response.json({ success: true, files: [{ path: `${String(form.get("folder"))}/${name}` }] });
+        }
+        if (request.method === "DELETE" && url.pathname.startsWith("/api/storage/")) {
+          openinary.deletes.push(decodeURIComponent(url.pathname.slice("/api/storage/".length)));
+          return Response.json({ success: true });
+        }
+      }
+      if (url.hostname === "cdn.example.com") {
+        originFetches++;
+        if (scenario.streamed) {
+          init?.signal?.addEventListener("abort", () => {
+            streamAborted = true;
+          });
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!prefixSent) {
+                prefixSent = true;
+                const prefix = new Uint8Array(4096);
+                prefix.set(confirmedMp4, 0);
+                controller.enqueue(prefix);
+                return;
+              }
+              return new Promise(() => {});
+            },
+            cancel() {
+              streamCanceled = true;
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "video/mp4", "content-length": String(STREAM_BYTES) },
+          });
+        }
+        return new Response(confirmedMp4, { status: 200, headers: { "content-type": "video/mp4" } });
+      }
+      if (url.hostname === "api.cloudinary.com") {
+        return Response.json({
+          secure_url: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/fresh",
+          public_id: "fresh-public-id",
+          bytes: confirmedMp4.length,
+          format: "mp4",
+          video: { codec: "h264" },
+        });
+      }
+      throw new Error(`Unexpected fetch during adopted evidence test: ${request.method} ${url.toString()}`);
+    };
+
+    assert(invoke);
+    const response = await invoke(new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+      body: JSON.stringify({
+        userId: USER_ID,
+        externalUrl: scenario.streamed ? "https://cdn.example.com/streamed.mp4" : "https://cdn.example.com/adopted.mp4",
+        fileName: "adopted.mp4",
+        fileType: "video",
+      }),
+    }));
+    return {
+      response,
+      state,
+      providerInserts,
+      openinary,
+      originFetches: () => originFetches,
+      streamCleanup: () => ({ streamCanceled, streamAborted }),
+    };
+  }
+
+  try {
+    Deno.serve = ((_registered: ServeHandler) => {
+      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
+    }) as typeof Deno.serve;
+    const mod = await import("./index.ts?cloudinary-upload-adopted-evidence-test");
+    Deno.serve = prevServe;
+    invoke = (req: Request) => mod.handleCloudinaryUpload(req, uploadDeps);
+
+    // Equal path and size at the destination is adoption, not proof of the same bytes:
+    // the positive source inspection must not certify the pre-existing Openinary object.
+    const adopted = await run({ providers: ["openinary"], listedSize: confirmedMp4.length });
+    assertEquals(adopted.response.status, 200);
+    assertEquals((await adopted.response.json()).storedIn, ["openinary"]);
+    assertEquals(adopted.openinary.posts, 0, "an adopted upload must not post bytes");
+    assertEquals(adopted.originFetches(), 1, "adoption must not fetch the source a second time");
+    assertEquals(adopted.state.insertedMedia.length, 1);
+    assertEquals(adopted.state.insertedMedia[0].storage_bucket, "openinary");
+    const adoptedMeta = adopted.state.insertedMedia[0].metadata as Record<string, unknown>;
+    assertEquals(adoptedMeta.video_track_confirmed, false, "an adopted Openinary copy must not record positive evidence");
+    assertEquals(adoptedMeta.video_track_version, 1);
+    const adoptedOpeninaryRow = adopted.providerInserts.find((row) => row.provider === "openinary");
+    assert(adoptedOpeninaryRow);
+    assertEquals(adoptedOpeninaryRow.object_key, requestedPath);
+    assertEquals(adoptedOpeninaryRow.object_version, 1);
+
+    // Another provider's codec cannot certify an adopted Openinary copy either.
+    const mixed = await run({ providers: ["openinary", "cloudinary"], listedSize: confirmedMp4.length });
+    assertEquals(mixed.response.status, 200);
+    assertEquals((await mixed.response.json()).storedIn, ["openinary", "cloudinary"]);
+    assertEquals(mixed.openinary.posts, 0);
+    const mixedMeta = mixed.state.insertedMedia[0].metadata as Record<string, unknown>;
+    assertEquals(mixedMeta.video_track_confirmed, false, "a mixed-provider write with an adopted copy must record negative evidence");
+    assertEquals(mixedMeta.video_track_version, 1);
+
+    // Fresh-object control: a real Openinary upload keeps the positive track evidence.
+    const fresh = await run({ providers: ["openinary"], listedSize: null });
+    assertEquals(fresh.response.status, 200);
+    assertEquals(fresh.openinary.posts, 1);
+    const freshMeta = fresh.state.insertedMedia[0].metadata as Record<string, unknown>;
+    assertEquals(freshMeta.video_track_confirmed, true);
+    assertEquals(freshMeta.video_track_version, 1);
+
+    // Streamed adoption keeps the stream cleanup and records negative evidence.
+    const streamed = await run({ providers: ["openinary"], listedSize: STREAM_BYTES, streamed: true });
+    assertEquals(streamed.response.status, 200);
+    assertEquals(streamed.openinary.posts, 0, "an adopted stream must not post bytes");
+    assertEquals(streamed.streamCleanup(), { streamCanceled: true, streamAborted: true });
+    const streamedMeta = streamed.state.insertedMedia[0].metadata as Record<string, unknown>;
+    assertEquals(streamedMeta.video_track_confirmed, false, "a streamed prefix inspection must not certify an adopted copy");
+    assertEquals(streamedMeta.video_track_version, 1);
+
+    // Quota refusal after adoption must not delete the pre-existing adopted object.
+    const refused = await run({
+      providers: ["openinary"],
+      listedSize: confirmedMp4.length,
+      insertError: "MEDIA_QUOTA_DAILY_EXCEEDED: Daily upload limit of 5 reached. Upgrade your plan or try again tomorrow.",
+    });
+    assertEquals(refused.response.status, 429);
+    assertEquals((await refused.response.json()).code, "MEDIA_QUOTA_DAILY_EXCEEDED");
+    assertEquals(refused.openinary.posts, 0);
+    assertEquals(refused.openinary.deletes, [], "quota cleanup must not delete an adopted object");
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.serve = prevServe;
+    Deno.resolveDns = prevDns;
+    restoreEnv();
+    if (prevPrefix === undefined) Deno.env.delete("OPENINARY_FOLDER_PREFIX");
+    else Deno.env.set("OPENINARY_FOLDER_PREFIX", prevPrefix);
   }
 });

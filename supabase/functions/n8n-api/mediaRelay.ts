@@ -75,9 +75,10 @@ export function relayUploadTarget(
   const trimmed = sourceName.trim();
   const base = trimmed ? originalBasename(trimmed) : "";
   const named = base ? mediaTypeForFileName(base) : null;
-  if (named) return { fileName: base, fileType: relayFileType(named.kind, named.mime) };
-
   const fromMime = mediaTypeForMime(contentType);
+  if (named && (!synthesizeExtension || !fromMime || named.mime === fromMime.entry.mime)) {
+    return { fileName: base, fileType: relayFileType(named.kind, named.mime) };
+  }
   const fallbackId = idPart?.trim()
     ? idPart.trim().replace(/\.+/g, "_")
     : (trimmed ? deterministicFallbackId(trimmed) : "file");

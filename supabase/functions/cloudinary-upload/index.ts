@@ -1,3 +1,4 @@
+import { inspectVideoContainerTrack } from "../_shared/base64Media.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isServiceRoleBearer } from "./serviceCaller.ts";
 import { getOpeninaryConfig, openinaryTarget, openinaryDeliveryUrl, uploadBytesToOpeninary, uploadStreamToOpeninary } from "../_shared/openinary.ts";
@@ -101,7 +102,7 @@ async function findIdempotentMediaRow(
   userId: string,
   idempotencyKey: string,
   windowStart: string,
-): Promise<IdempotentMediaRow | null> {
+): Promise<{ ok: true; row: IdempotentMediaRow | null } | { ok: false }> {
   const dbClient = rawClient as IdempotencyLookupClient;
   const { data, error } = await dbClient
     .from("media_files")
@@ -111,9 +112,26 @@ async function findIdempotentMediaRow(
     .gt("created_at", windowStart)
     .order("created_at", { ascending: false })
     .limit(5);
-  if (error || !Array.isArray(data)) return null;
-  const usable = (data as IdempotentMediaRow[]).filter((row) => row?.retention_state !== "deleting");
-  return usable[0] ?? null;
+  if (error || !Array.isArray(data)) return { ok: false };
+  let candidate: IdempotentMediaRow | null = null;
+  for (const row of data as IdempotentMediaRow[]) {
+    if (!row || typeof row.id !== "string" || !row.id ||
+      typeof row.file_path !== "string" || !row.file_path ||
+      (row.cloudinary_public_id !== null && typeof row.cloudinary_public_id !== "string") ||
+      typeof row.file_type !== "string" ||
+      (row.platforms !== null && (!Array.isArray(row.platforms) || !row.platforms.every((item) => typeof item === "string"))) ||
+      (row.social_account_ids !== null && (!Array.isArray(row.social_account_ids) || !row.social_account_ids.every((item) => typeof item === "string"))) ||
+      (row.current_object_version !== null && !Number.isInteger(row.current_object_version)) ||
+      (row.retention_state !== null && typeof row.retention_state !== "string") ||
+      !row.metadata || typeof row.metadata !== "object" || Array.isArray(row.metadata) ||
+      row.metadata.idempotency_key !== idempotencyKey ||
+      ("idempotency_fingerprint" in row.metadata &&
+        (typeof row.metadata.idempotency_fingerprint !== "string" || !row.metadata.idempotency_fingerprint))) {
+      return { ok: false };
+    }
+    if (!candidate && row.retention_state !== "deleting") candidate = row;
+  }
+  return { ok: true, row: candidate };
 }
 
 /**
@@ -464,6 +482,7 @@ export async function handleCloudinaryUpload(
     const storedIn: string[] = [];
     const errors: string[] = [];
     let cloudinaryResult: {
+      video?: { codec?: string };
       secure_url?: string;
       public_id?: string;
       bytes?: number;
@@ -474,6 +493,7 @@ export async function handleCloudinaryUpload(
     } | null = null;
     let openinaryPath: string | null = null;
     let openinaryUrl: string | null = null;
+    let openinaryAdopted = false;
 
     try {
       if (hasFileData) {
@@ -516,7 +536,16 @@ export async function handleCloudinaryUpload(
             : null;
         if (fingerprintSource) {
           idempotencyFingerprint = await sha256Hex(new TextEncoder().encode(fingerprintSource));
-          const candidate = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart);
+          const lookup = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart)
+            .catch(() => ({ ok: false } as const));
+          if (!lookup.ok) {
+            await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_lookup_unavailable" });
+            return new Response(
+              JSON.stringify({ success: false, code: "idempotency_lookup_unavailable", error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
+              { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          }
+          const candidate = lookup.row;
           if (candidate) {
             const matches = idempotencyRowMatches(candidate, idempotencyFingerprint, {
               originalFilename: originalBasename(fileName),
@@ -860,11 +889,12 @@ export async function handleCloudinaryUpload(
               });
             }
             if (openResult.success && openResult.path) {
+              openinaryAdopted = openResult.adopted === true;
               if (externalStream) {
                 // On adoption Openinary stored nothing and never read the stream, so the
                 // origin connection is still open: `finally` must still abort it.
-                externalStreamConsumed = !openResult.adopted;
-                unconsumedReader = openResult.adopted ? unconsumedReader : null;
+                externalStreamConsumed = !openinaryAdopted;
+                unconsumedReader = openinaryAdopted ? unconsumedReader : null;
               }
               openinaryPath = openResult.path;
               openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
@@ -972,23 +1002,35 @@ export async function handleCloudinaryUpload(
     // Store reference in database with platform/account tracking.
     // A replace swaps the loaded row instead of inserting, and ignores skipMediaFiles.
     let mediaFileId: string | null = null;
+    const inspected = payloadBytes ?? externalStream?.prefix;
+    const providerCodec = cloudinaryResult?.video?.codec;
+    // A path-and-size match does not bind the adopted delivery object to the inspected bytes.
+    const videoTrackConfirmed = resolved.upload.entry.kind === "video" && !openinaryAdopted && (
+      (typeof providerCodec === "string" && providerCodec.trim().length > 0) ||
+      (!!inspected && inspectVideoContainerTrack(inspected, { isPrefix: !!externalStream }) === "video")
+    );
     if (replaceRow) {
       const facts: ReplaceUploadFacts = {
         userId, primaryUrl: primaryUrl ?? null, bytes: bytesOut ?? null, mimeType: uploadMime,
         storedFileType: resolved.upload.entry.storedFileType, kind: resolved.upload.entry.kind,
         width: cloudinaryResult?.width ?? null, height: cloudinaryResult?.height ?? null,
         format: cloudinaryResult?.format || objectExt, duration: cloudinaryResult?.duration ?? null,
-        contentSha256,
+        contentSha256, videoTrackConfirmed,
         storageBucket: cloudinaryResult ? "cloudinary" : "openinary", storedIn, errors,
         providersAttempted: effectiveProviders, cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
         cloudinaryDeliveryUrl: cloudinaryResult?.secure_url ?? null, cloudinaryFallbackKey: `${folder}/${uniquePublicId}`,
-        openinaryPath, openinaryUrl, openinaryFallbackKey,
+        openinaryPath, openinaryUrl, openinaryFallbackKey, openinaryAdopted,
       };
       const outcome = await commitMediaReplace(dbAdmin, replaceRow, facts);
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (!skipMediaFiles) {
-      const { data: mediaRecord, error: dbError } = await dbClient
+      const writesVideoEvidence = resolved.upload.entry.kind === "video";
+      const videoEvidence = writesVideoEvidence ? {
+        video_track_version: 1,
+        video_track_confirmed: videoTrackConfirmed,
+      } : {};
+      const { data: mediaRecord, error: dbError } = await (writesVideoEvidence ? dbAdmin : dbClient)
         .from("media_files")
         .insert({
           user_id: userId,
@@ -1009,6 +1051,7 @@ export async function handleCloudinaryUpload(
             duration: cloudinaryResult?.duration || null,
             original_filename: originalFilename,
             kind: resolved.upload.entry.kind,
+            ...videoEvidence,
             ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
             ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
             // Binds the key to this exact request, so a later reuse for different inputs is
@@ -1022,7 +1065,7 @@ export async function handleCloudinaryUpload(
       if (dbError) {
         const quotaRace = await quotaInsertRefusal(dbError.message ?? "", () => deleteJustUploaded({
           storedIn,
-          openinaryPath,
+          openinaryPath: openinaryAdopted ? null : openinaryPath,
           cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
           kind: resolved.upload.entry.kind,
         }));

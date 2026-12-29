@@ -75,9 +75,12 @@ Deno.serve(async (req) => {
   const { data: pending, error: selectError } = await db
     .rpc("get_openinary_backfill_batch", { p_limit: limit, p_retry_failed: retryFailed })
     .returns<CloudinaryRow[]>();
-  if (selectError) return jsonResponse({ error: `Batch selection failed: ${selectError.message}` }, 500);
+  if (selectError || !Array.isArray(pending)) {
+    console.error("Openinary backfill batch selection failed");
+    return jsonResponse({ error: "Batch selection failed" }, 500);
+  }
 
-  const rows = pending ?? [];
+  const rows = pending;
   const failures: { media_file_id: string; error: string }[] = [];
   let succeeded = 0;
   let throttled = false;
@@ -127,6 +130,46 @@ Deno.serve(async (req) => {
       const result = await uploadToOpeninary(config!, row.delivery_url, target.folder, target.baseName);
 
       if (result.success && result.path) {
+        if (result.adopted) {
+          const { data: media, error: mediaReadError } = await db.from("media_files")
+            .select("current_object_version, metadata")
+            .eq("id", row.media_file_id)
+            .eq("current_object_version", row.object_version)
+            .abortSignal(AbortSignal.timeout(10_000))
+            .maybeSingle();
+          const reason = mediaReadError || !media || media.current_object_version !== row.object_version
+            ? "Cannot verify the media object version for Openinary adoption"
+            : media.metadata?.video_track_confirmed === true &&
+                media.metadata.video_track_version === row.object_version
+            ? "Openinary adoption cannot verify the confirmed video track"
+            : null;
+
+          if (reason) {
+            // A concurrent backfill may already have registered a ready copy.
+            const { error: writeError } = await db.from("media_file_providers").upsert({
+              media_file_id: row.media_file_id,
+              provider: "openinary",
+              object_version: row.object_version,
+              object_key: intendedKey,
+              status: "failed",
+              error: reason,
+            }, { onConflict: "media_file_id,provider,object_version", ignoreDuplicates: true })
+              .abortSignal(AbortSignal.timeout(10_000));
+            if (writeError) {
+              console.warn("Openinary adoption refusal could not be recorded", {
+                media_file_id: row.media_file_id,
+                object_version: row.object_version,
+                reason,
+              });
+            }
+            failures.push({
+              media_file_id: row.media_file_id,
+              error: writeError ? `${reason} (failure row could not be written)` : reason,
+            });
+            continue;
+          }
+        }
+
         const { error } = await db.from("media_file_providers").upsert({
           media_file_id: row.media_file_id,
           provider: "openinary",

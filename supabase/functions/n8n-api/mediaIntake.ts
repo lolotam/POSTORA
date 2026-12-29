@@ -1,3 +1,5 @@
+import { isReelVideo, isVideoMimeType, type ReelVideoRow } from "../_shared/reelVideo.ts";
+import { mediaTypeForFileName } from "../_shared/mediaTypes.ts";
 import {
   assertPublicMediaUrl,
   DEFAULT_MEDIA_PROBE_TIMEOUT_MS,
@@ -15,7 +17,7 @@ import {
 } from "../_shared/mediaUrlSecurity.ts";
 import {
   describeBase64Failure,
-  hasConfirmedVideoDataUrlBytes,
+  hasConfirmedVideoTrackDataUrlBytes,
   isDataUrlMimeCompatible,
   normalizeBase64Media,
 } from "../_shared/base64Media.ts";
@@ -27,10 +29,11 @@ export type StrictMediaUrlsResult =
   | { ok: true; urls: string[] }
   | { ok: false; errorCode: string; error: string };
 
-export interface MediaFileSummary {
+export interface MediaFileSummary extends ReelVideoRow {
   id: string;
   file_type?: string | null;
   mime_type?: string | null;
+  storage_bucket?: string | null;
 }
 
 export type ReelPreflightResult =
@@ -80,28 +83,31 @@ function validateSingleMediaUrlEntry(rawEntry: unknown): StrictMediaUrlsResult {
   return { ok: true, urls: [trimmed] };
 }
 
-const CLOUDINARY_TRANSFORM_PATH_RE =
-  /(\/(?:image|video|raw)\/(?:upload|fetch|private|authenticated)\/(?:v\d+\/)?)((?:[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)*)(?:\/[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)*)*)(\/)/gi;
-
-function splitCommaSeparatedUrls(trimmed: string): string[] {
-  const protectedCommas = new Set<number>();
-  for (const match of trimmed.matchAll(CLOUDINARY_TRANSFORM_PATH_RE)) {
-    const start = (match.index ?? 0) + match[1].length;
-    const end = start + match[2].length;
-    for (let i = start; i < end; i++) {
-      if (trimmed[i] === ",") protectedCommas.add(i);
-    }
-  }
+function splitCommaSeparatedUrls(raw: string): string[] | null {
   const parts: string[] = [];
-  let last = 0;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === "," && !protectedCommas.has(i)) {
-      parts.push(trimmed.slice(last, i).trim());
-      last = i + 1;
+  let start = 0;
+  for (const match of raw.matchAll(/,\s*(?=https?:\/\/)/gi)) {
+    const current = raw.slice(start, match.index).trim();
+    const query = current.indexOf("?");
+    if (query >= 0) {
+      // A nested URL list is one query parameter, not extra upload destinations.
+      const param = current.slice(query + 1).split("&").at(-1) ?? "";
+      if (/^[^=]+=https?:\/\//i.test(param)) continue;
+      return null;
     }
+    parts.push(current);
+    start = match.index! + match[0].length;
   }
-  parts.push(trimmed.slice(last).trim());
-  return parts;
+  parts.push(raw.slice(start).trim());
+  return parts.flatMap(part => {
+    if (part.includes("?")) return [part];
+    const comma = part.indexOf(",");
+    if (comma < 0) return [part];
+    const head = part.slice(0, comma);
+    const tail = part.slice(comma + 1);
+    if (tail && (!mediaTypeForFileName(head) || tail.includes("/") || mediaTypeForFileName(tail))) return [part];
+    return [head, tail];
+  });
 }
 
 function parseSingleUrlField(
@@ -164,12 +170,11 @@ function parseSingleUrlField(
     return parseSingleUrlField(parsed, { allowCommaSplit: true });
   }
 
-  // Never split a singular `media_url` or any URL carrying query parameters (`?`).
-  if (!allowCommaSplit || trimmed.includes("?")) {
-    return validateSingleMediaUrlEntry(trimmed);
-  }
-
+  if (!allowCommaSplit) return validateSingleMediaUrlEntry(trimmed);
   const candidates = splitCommaSeparatedUrls(trimmed);
+  if (!candidates) {
+    return { ok: false, errorCode: INVALID_MEDIA_URL, error: "Use a JSON array for multiple URLs containing query strings." };
+  }
   if (candidates.some((candidate) => candidate.length === 0)) {
     return {
       ok: false,
@@ -253,55 +258,17 @@ export function extractDataUrlMime(dataUrl: string): string | null {
   return match ? match[1].trim().toLowerCase() : null;
 }
 
-const AMBIGUOUS_CONTAINER_VIDEO_MIMES = new Set([
-  "video/ogg",
-  "video/x-ogg",
-  "application/ogg",
-]);
-
-export function isVideoMimeType(mimeType: string | null | undefined): boolean {
-  if (typeof mimeType !== "string") return false;
-  const bare = mimeType.split(";")[0].trim().toLowerCase();
-  return bare.startsWith("video/") && !AMBIGUOUS_CONTAINER_VIDEO_MIMES.has(bare);
+export function isConfirmedBase64Video(dataUrl: string, mimeType: string | null | undefined): boolean {
+  return isVideoMimeType(mimeType) && hasConfirmedVideoTrackDataUrlBytes(dataUrl);
 }
 
-export function isVideoMediaRow(row: { file_type?: unknown; mime_type?: unknown }): boolean {
-  if (typeof row.file_type === "string" && row.file_type.trim() !== "") {
-    return row.file_type.trim().toLowerCase() === "video";
-  }
-  return isVideoMimeType(typeof row.mime_type === "string" ? row.mime_type : null);
-}
-
-/**
- * True only when both declared MIME and decoded magic bytes confirm a real
- * video stream (never an ambiguous container such as `OggS`).
- */
-export function isConfirmedBase64Video(
-  dataUrl: string,
-  mimeType: string | null | undefined,
-): boolean {
-  return isVideoMimeType(mimeType) && hasConfirmedVideoDataUrlBytes(dataUrl);
-}
-
-/**
- * Determines whether a newly uploaded `media_files` row is a video using its
- * persisted metadata, falling back to verified MIME / confirmed bytes
- * only when the row omits both `file_type` and `mime_type` (never URL extension).
- */
 export function isUploadedMediaVideo(
-  mediaFile: { file_type?: unknown; mime_type?: unknown },
+  mediaFile: ReelVideoRow,
   fallbackMime?: string | null,
   options?: { dataUrl?: string },
 ): boolean {
-  if (isVideoMediaRow(mediaFile)) return true;
-  const hasRowMetadata =
-    (typeof mediaFile.file_type === "string" && mediaFile.file_type.trim() !== "") ||
-    (typeof mediaFile.mime_type === "string" && mediaFile.mime_type.trim() !== "");
-  if (hasRowMetadata) return false;
-  if (options?.dataUrl) {
-    return isConfirmedBase64Video(options.dataUrl, fallbackMime);
-  }
-  return isVideoMimeType(fallbackMime);
+  if (!options?.dataUrl) return isReelVideo(mediaFile, "url");
+  return isConfirmedBase64Video(options.dataUrl, fallbackMime) && isReelVideo(mediaFile, "verified-bytes");
 }
 
 export interface ValidatedBase64MediaItem {
@@ -328,9 +295,11 @@ export function validateBase64MediaBatch(
 
   for (let i = 0; i < items.length; i++) {
     const raw = items[i];
+    const name = names[i];
+    const named = typeof name === "string" ? mediaTypeForFileName(name) : null;
     const normalized = normalizeBase64Media(
       typeof raw === "string" ? raw : "",
-      mimeHint,
+      mimeHint || named?.mime,
     );
     if (!normalized.ok) {
       errors.push({ index: i, error: describeBase64Failure(normalized.reason) });
@@ -545,7 +514,7 @@ export async function preflightFacebookReelMedia(
     const client = supabase as ReelMediaLookupClient;
     const { data, error } = await client
       .from("media_files")
-      .select("id, file_type, mime_type")
+      .select("id, file_type, mime_type, metadata, current_object_version, storage_bucket")
       .eq("user_id", userId)
       .in("id", uniqueIds);
 
@@ -572,7 +541,7 @@ export async function preflightFacebookReelMedia(
       };
     }
 
-    hasVideoFromIds = rows.some(isVideoMediaRow);
+    hasVideoFromIds = rows.some(row => isReelVideo(row, "library"));
     if (!hasVideoFromIds && !hasPendingUrls && !hasPendingBase64) {
       return {
         ok: false,

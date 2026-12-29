@@ -46,6 +46,7 @@ export interface ReplaceUploadFacts {
   duration: number | null;
   /** SHA-256 of the new bytes, or null when they were streamed and never buffered. */
   contentSha256?: string | null;
+  videoTrackConfirmed?: boolean;
   storageBucket: string;
   storedIn: string[];
   errors: string[];
@@ -56,6 +57,7 @@ export interface ReplaceUploadFacts {
   openinaryPath: string | null;
   openinaryUrl: string | null;
   openinaryFallbackKey: string;
+  openinaryAdopted?: boolean;
 }
 
 export function isReplaceUuid(value: unknown): value is string {
@@ -121,6 +123,7 @@ export function mergeReplaceMetadata(
     duration: number | null;
     kind: MediaKind;
     contentSha256?: string | null;
+    videoTrackEvidence?: { confirmed: boolean; version: number };
   },
 ): Record<string, unknown> {
   const old = oldMetadata && typeof oldMetadata === "object" && !Array.isArray(oldMetadata)
@@ -139,6 +142,12 @@ export function mergeReplaceMetadata(
   // must go, or a later retry would be served the replaced file.
   delete merged.idempotency_key;
   delete merged.idempotency_fingerprint;
+  delete merged.video_track_confirmed;
+  delete merged.video_track_version;
+  if (incoming.kind === "video" && incoming.videoTrackEvidence) {
+    merged.video_track_confirmed = incoming.videoTrackEvidence.confirmed;
+    merged.video_track_version = incoming.videoTrackEvidence.version;
+  }
   if (typeof incoming.contentSha256 === "string" && incoming.contentSha256.length > 0) {
     merged.content_sha256 = incoming.contentSha256;
   } else {
@@ -209,7 +218,7 @@ export async function prepareMediaReplace(
 }
 
 async function deleteNewRemote(facts: ReplaceUploadFacts): Promise<void> {
-  if (facts.storedIn.includes("openinary") && facts.openinaryPath) {
+  if (!facts.openinaryAdopted && facts.storedIn.includes("openinary") && facts.openinaryPath) {
     const config = getOpeninaryConfig();
     if (config) {
       try { await deleteFromOpeninary(config, facts.openinaryPath); } catch { console.error("[cloudinary-upload] replace cleanup openinary failed"); }
@@ -274,6 +283,9 @@ export async function commitMediaReplace(
       duration: facts.duration,
       kind: facts.kind,
       contentSha256: facts.contentSha256 ?? null,
+      videoTrackEvidence: facts.kind === "video"
+        ? { confirmed: facts.videoTrackConfirmed === true, version: nextVersion }
+        : undefined,
     }),
     current_object_version: nextVersion,
     last_used_at: usedAt,
