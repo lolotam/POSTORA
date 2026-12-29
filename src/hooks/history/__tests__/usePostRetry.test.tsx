@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FunctionsHttpError } from "@supabase/supabase-js";
+import { createInstance } from "i18next";
+import { I18nextProvider } from "react-i18next";
 import { usePostRetry } from "../usePostRetry";
 
 interface MediaPayload { file_path: string; file_size: number }
@@ -143,6 +145,45 @@ describe("post retry submission", () => {
       ? { post_id: post.id, mode: "retry", account_ids: ["account-1"] }
       : { post_id: post.id, mode: "retry" } });
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: kind === "bulk" ? "Retry requests submitted" : "Retry submitted" }));
+  });
+
+  it("reports temporary quota lock refusals separately from unconfirmed bulk retries", async () => {
+    const lockedPost = { id: "post-2" };
+    const unconfirmedPost = { id: "post-3" };
+    invoke
+      .mockResolvedValueOnce({ data: { accepted: true, post_id: post.id, status: "processing" }, error: null })
+      .mockResolvedValueOnce({
+        data: null,
+        error: new FunctionsHttpError(Response.json({
+          error: "Synthetic upstream diagnostic",
+          code: "POST_QUOTA_LOCK_UNAVAILABLE",
+          retryable: true,
+        }, { status: 409 })),
+      })
+      .mockRejectedValueOnce(new Error("Acknowledgement lost"));
+    const i18n = createInstance();
+    await i18n.init({ lng: "en", resources: {} });
+    const client = new QueryClient();
+    const { result } = renderHook(() => usePostRetry(), {
+      wrapper: ({ children }) => (
+        <I18nextProvider i18n={i18n}>
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        </I18nextProvider>
+      ),
+    });
+
+    await act(async () => { await result.current.handleBulkRetry([post, lockedPost, unconfirmedPost]); });
+
+    expect(invoke.mock.calls).toEqual([
+      ["enqueue-post-publish", { body: { post_id: post.id, mode: "retry" } }],
+      ["enqueue-post-publish", { body: { post_id: lockedPost.id, mode: "retry" } }],
+      ["enqueue-post-publish", { body: { post_id: unconfirmedPost.id, mode: "retry" } }],
+    ]);
+    expect(from).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      description: "1 request(s) accepted, 1 temporarily refused, 1 not confirmed. Try the refused requests again shortly. Check History for publishing results.",
+      variant: "destructive",
+    }));
   });
 
   it("keeps a refused retry visibly failed", async () => {
