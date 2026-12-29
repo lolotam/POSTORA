@@ -154,6 +154,29 @@ describe("post retry submission", () => {
     expect(from).not.toHaveBeenCalled();
   });
 
+  it("tells History users to retry a quota lock refusal manually", async () => {
+    invoke.mockResolvedValue({
+      data: null,
+      error: new FunctionsHttpError(Response.json({
+        error: "Synthetic upstream diagnostic",
+        code: "POST_QUOTA_LOCK_UNAVAILABLE",
+        retryable: true,
+      }, { status: 409 })),
+    });
+    const { result } = renderRetry();
+    await act(async () => { await result.current.handleRetryFailed(post); });
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("enqueue-post-publish", {
+      body: { post_id: post.id, mode: "retry", account_ids: ["account-1"] },
+    });
+    expect(from).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      title: "Retry failed",
+      description: "This retry was not accepted. Please try again shortly.",
+      variant: "destructive",
+    }));
+  });
+
   it("does not offer a result whose outcome is unknown, because a retry could publish twice", async () => {
     const uncertain = { id: "post-2", platformResults: [
       { id: "failed-2", platform: "tiktok", status: "failed", social_account_id: "account-9", response_data: { publish_outcome: "uncertain" } },

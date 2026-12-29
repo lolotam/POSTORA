@@ -23,6 +23,33 @@ describe("enqueuePostPublish", () => {
       .toEqual({ accepted: false, reason });
   });
 
+  const lockRefusal = {
+    error: "This retry was not accepted. Please try again shortly.",
+    code: "POST_QUOTA_LOCK_UNAVAILABLE",
+    retryable: true,
+  };
+
+  it("returns the typed retry lock refusal without a quota", async () => {
+    invoke.mockResolvedValue({ data: null, error: new FunctionsHttpError(Response.json(lockRefusal, { status: 409 })) });
+
+    expect(await enqueuePostPublish({ postId: "post-1", mode: "retry" })).toStrictEqual({
+      accepted: false,
+      reason: "POST_QUOTA_LOCK_UNAVAILABLE",
+      retryable: true,
+    });
+  });
+
+  it.each([
+    [500, lockRefusal, "retry"],
+    [409, { ...lockRefusal, code: "POST_QUOTA_LOCK_UNAVAILABLE_OTHER" }, "retry"],
+    [409, { ...lockRefusal, retryable: "true" }, "retry"],
+    [409, lockRefusal, "retry_story"],
+  ] as const)("keeps a non-matching HTTP %s response unconfirmed (%j, %s)", async (status, body, mode) => {
+    invoke.mockResolvedValue({ data: null, error: new FunctionsHttpError(Response.json(body, { status })) });
+
+    expect(await enqueuePostPublish({ postId: "post-1", mode })).toEqual({ accepted: false, reason: "error" });
+  });
+
   it.each([null, { accepted: true }, { accepted: true, post_id: "other", status: "processing" }])("does not report acceptance for a malformed acknowledgement %j", async (data) => {
     invoke.mockResolvedValue({ data, error: null });
     expect(await enqueuePostPublish({ postId: "post-1", mode: "publish_now" })).toEqual({ accepted: false, reason: "error" });
