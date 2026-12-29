@@ -179,6 +179,21 @@
       "title": "اختار خطتك"
     },
     "planComparison": {
+      "title": "مقارنة الباقات",
+      "description": "تعرّف على مزايا كل باقة",
+      "feature": "الميزة",
+      "socialProfiles": "الملفات الاجتماعية",
+      "unlimited": "غير محدود",
+      "scheduling": "جدولة المنشورات",
+      "basic": "أساسية",
+      "aiCaptionLabel": "توليد النصوص بالذكاء الاصطناعي",
+      "aiHashtagLabel": "توليد الوسوم بالذكاء الاصطناعي",
+      "analytics": "التحليلات",
+      "apiAccess": "الوصول إلى واجهة البرمجة (API)",
+      "support": "الدعم الفني",
+      "standard": "عادي",
+      "priority": "ذو أولوية",
+      "dedicated": "مخصّص",
       "aiImageFree": "3 صور مجانية (مرة واحدة)",
       "aiImageLabel": "توليد صور بالذكاء الاصطناعي",
       "rate": "{{hour}}/ساعة، {{day}}/يوم"
