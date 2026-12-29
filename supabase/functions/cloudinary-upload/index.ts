@@ -493,6 +493,7 @@ export async function handleCloudinaryUpload(
     } | null = null;
     let openinaryPath: string | null = null;
     let openinaryUrl: string | null = null;
+    let openinaryAdopted = false;
 
     try {
       if (hasFileData) {
@@ -888,11 +889,12 @@ export async function handleCloudinaryUpload(
               });
             }
             if (openResult.success && openResult.path) {
+              openinaryAdopted = openResult.adopted === true;
               if (externalStream) {
                 // On adoption Openinary stored nothing and never read the stream, so the
                 // origin connection is still open: `finally` must still abort it.
-                externalStreamConsumed = !openResult.adopted;
-                unconsumedReader = openResult.adopted ? unconsumedReader : null;
+                externalStreamConsumed = !openinaryAdopted;
+                unconsumedReader = openinaryAdopted ? unconsumedReader : null;
               }
               openinaryPath = openResult.path;
               openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
@@ -1002,7 +1004,8 @@ export async function handleCloudinaryUpload(
     let mediaFileId: string | null = null;
     const inspected = payloadBytes ?? externalStream?.prefix;
     const providerCodec = cloudinaryResult?.video?.codec;
-    const videoTrackConfirmed = resolved.upload.entry.kind === "video" && (
+    // A path-and-size match does not bind the adopted delivery object to the inspected bytes.
+    const videoTrackConfirmed = resolved.upload.entry.kind === "video" && !openinaryAdopted && (
       (typeof providerCodec === "string" && providerCodec.trim().length > 0) ||
       (!!inspected && inspectVideoContainerTrack(inspected, { isPrefix: !!externalStream }) === "video")
     );
@@ -1016,7 +1019,7 @@ export async function handleCloudinaryUpload(
         storageBucket: cloudinaryResult ? "cloudinary" : "openinary", storedIn, errors,
         providersAttempted: effectiveProviders, cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
         cloudinaryDeliveryUrl: cloudinaryResult?.secure_url ?? null, cloudinaryFallbackKey: `${folder}/${uniquePublicId}`,
-        openinaryPath, openinaryUrl, openinaryFallbackKey,
+        openinaryPath, openinaryUrl, openinaryFallbackKey, openinaryAdopted,
       };
       const outcome = await commitMediaReplace(dbAdmin, replaceRow, facts);
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -1062,7 +1065,7 @@ export async function handleCloudinaryUpload(
       if (dbError) {
         const quotaRace = await quotaInsertRefusal(dbError.message ?? "", () => deleteJustUploaded({
           storedIn,
-          openinaryPath,
+          openinaryPath: openinaryAdopted ? null : openinaryPath,
           cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
           kind: resolved.upload.entry.kind,
         }));

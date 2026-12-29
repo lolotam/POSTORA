@@ -166,7 +166,7 @@ Deno.serve(async (req) => {
     const pathWithoutQuery = file.file_path?.split(/[?#]/)[0] || "";
     const extensionMatch = pathWithoutQuery.match(/\.([a-z0-9]+)$/i);
     const renamedFormat = extensionMatch?.[1]?.toLowerCase();
-    let stagedOpeninary: { path: string; url: string } | null = null;
+    let stagedOpeninary: { path: string; url: string; adopted: boolean } | null = null;
 
     if (providers.includes("openinary")) {
       const config = getOpeninaryConfig();
@@ -192,7 +192,7 @@ Deno.serve(async (req) => {
           { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
         );
       }
-      stagedOpeninary = { path: staged.path!, url: staged.url! };
+      stagedOpeninary = { path: staged.path!, url: staged.url!, adopted: staged.adopted === true };
     }
 
     const renameResponse = await fetch(renameUrl, {
@@ -243,6 +243,9 @@ Deno.serve(async (req) => {
       );
     }
     const metadata = renameVideoTrackMetadata(file.metadata, file.current_object_version, nextVersion);
+    if (stagedOpeninary?.adopted && metadata?.video_track_confirmed === true) {
+      metadata.video_track_confirmed = false;
+    }
     let update = (metadata === undefined ? supabase : dbAdmin).from("media_files").update({
       current_object_version: nextVersion,
       file_path: result.secure_url,
@@ -294,7 +297,7 @@ Deno.serve(async (req) => {
         .select("id, object_key")
         .eq("media_file_id", fileId).eq("provider", "openinary")
         .eq("object_version", file.current_object_version || 1).maybeSingle();
-      if (oldOpeninary?.object_key) {
+      if (oldOpeninary?.object_key && oldOpeninary.object_key !== stagedOpeninary.path) {
         const config = getOpeninaryConfig();
         if (config) {
           let removed: { success: boolean; error?: string };

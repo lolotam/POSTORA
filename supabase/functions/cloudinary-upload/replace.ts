@@ -57,6 +57,7 @@ export interface ReplaceUploadFacts {
   openinaryPath: string | null;
   openinaryUrl: string | null;
   openinaryFallbackKey: string;
+  openinaryAdopted?: boolean;
 }
 
 export function isReplaceUuid(value: unknown): value is string {
@@ -217,7 +218,7 @@ export async function prepareMediaReplace(
 }
 
 async function deleteNewRemote(facts: ReplaceUploadFacts): Promise<void> {
-  if (facts.storedIn.includes("openinary") && facts.openinaryPath) {
+  if (!facts.openinaryAdopted && facts.storedIn.includes("openinary") && facts.openinaryPath) {
     const config = getOpeninaryConfig();
     if (config) {
       try { await deleteFromOpeninary(config, facts.openinaryPath); } catch { console.error("[cloudinary-upload] replace cleanup openinary failed"); }
