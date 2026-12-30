@@ -308,7 +308,7 @@ test("release source manifest requires direct and transitive E2E helpers", (cont
   ledger.artifacts.push(...entries);
   const complete = fixture.evaluate({ phase: "release", evidence: ledger });
   assert.ok(!complete.failures.some(({ code }) => ["source_manifest_incomplete", "source_manifest_unexpected", "source_hash_mismatch"].includes(code)));
-  const blockers = complete.blocked.map(({ code }) => code);
+  const blockers = complete.failures.map(({ code }) => code);
   assert.ok(blockers.includes("migration_workflow_execution_unverified"));
   assert.ok(blockers.includes("evidence_origin_unverified"));
   assert.equal(complete.releaseReady, false);
