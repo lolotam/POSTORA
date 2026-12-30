@@ -260,6 +260,11 @@ SUITES=(
 # test. They must never run against the restored production-shaped database.
 ISOLATED_SUITES=(website_setup_jobs.sql)
 ISOLATED_DB_NAME=website_setup_test
+# Release manifest catalog proof (#784). Off by default; the transport-proof
+# job sets RELEASE_CATALOG_PROOF=1. See the release catalog section above the
+# migration loop.
+RELEASE_CATALOG_PROOF="${RELEASE_CATALOG_PROOF:-0}"
+RELEASE_CATALOG_TMP=""
 SEED_USER_ID="0e5eeee1-0000-4000-8000-000000000001"
 SEED_USER_EMAIL="harness-seed@example.invalid"
 
@@ -1319,6 +1324,9 @@ harness_cleanup() {
   if [ -n "${BASELINE_TMP:-}" ]; then
     rm -f "$BASELINE_TMP" 2>/dev/null || true
   fi
+  if [ -n "${RELEASE_CATALOG_TMP:-}" ]; then
+    rm -f "$RELEASE_CATALOG_TMP" 2>/dev/null || true
+  fi
   if [ -n "${HARNESS_UNCONFIRMED_APP:-}" ] && [ "$exit_status" -eq 0 ]; then
     # The parent was going to exit 0, but an active backend was never
     # confirmed terminated: the run did NOT finish cleanly.
@@ -1919,6 +1927,166 @@ END
 $vault_probe$;
 VAULT
 
+# --- release manifest catalog proof (#784) ----------------------------------
+# Off unless RELEASE_CATALOG_PROOF=1 (the transport-proof workflow sets it).
+# Every manifest under scripts/deploy/manifests/ is compared with a read-only
+# catalog capture of this disposable database at the boundary of its migration:
+# immediately after the migration is applied (state applied), or before the
+# next newer migration when the manifest names a migration that is not in the
+# applied chain (state absent: change lines NOT COMPARED, keep lines compared
+# when the function is present). A mismatch fails the run naming the identity
+# and both values. The manifest is parsed as data by the comparator; it is
+# never sourced or evaluated, and no release helper operation is run.
+RELEASE_MANIFESTS_DIR="$REPO_ROOT/scripts/deploy/manifests"
+RELEASE_CATALOG_SCRIPT="$REPO_ROOT/scripts/ci/check-release-catalog.sh"
+RELEASE_CATALOG_PRONAMES=""
+RELEASE_MANIFEST_FILES=()
+RELEASE_MANIFEST_MIGRATIONS=()
+RELEASE_MANIFEST_DONE=()
+
+release_catalog_manifest_migration() {
+  # The MIGRATION value of a manifest, read as data (the first MIGRATION= line).
+  sed -n 's/^MIGRATION=//p' "$1" | head -n 1
+}
+
+release_catalog_on_chain() {
+  local mig="$1" f
+  for f in "${NEW_MIGRATIONS[@]}"; do
+    if [ "supabase/migrations/$f" = "$mig" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+release_catalog_prepare() {
+  local manifest line identity fname name
+  local -A seen=()
+  local -a names=()
+  shopt -s nullglob
+  for manifest in "$RELEASE_MANIFESTS_DIR"/*.manifest; do
+    RELEASE_MANIFEST_FILES+=("$manifest")
+    RELEASE_MANIFEST_MIGRATIONS+=("$(release_catalog_manifest_migration "$manifest")")
+    RELEASE_MANIFEST_DONE+=("")
+    while IFS= read -r line; do
+      identity="${line%%|*}"
+      fname="${identity#*.}"
+      name="${fname%%(*}"
+      if [[ "$name" =~ ^[A-Za-z0-9_]+$ ]] && [ -z "${seen[$name]:-}" ]; then
+        seen["$name"]=1
+        names+=("'$name'")
+      fi
+    done < <(sed -n 's/^FUNCTION=//p' "$manifest")
+  done
+  shopt -u nullglob
+  if [ "${#RELEASE_MANIFEST_FILES[@]}" -eq 0 ]; then
+    fail 1 "release catalog proof is enabled but no manifests exist in $RELEASE_MANIFESTS_DIR"
+  fi
+  if [ "${#names[@]}" -eq 0 ]; then
+    fail 1 "release catalog proof is enabled but the manifests name no function"
+  fi
+  local IFS=,
+  RELEASE_CATALOG_PRONAMES="${names[*]}"
+  RELEASE_CATALOG_TMP="$(mktemp)"
+}
+
+release_catalog_snapshot() {
+  STEP="release catalog capture"
+  echo "db-harness: release catalog: capturing the public catalog (read-only)"
+  assert_harness_locks_alive
+  if ! PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' \
+    run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -At -F '|' \
+    >"$RELEASE_CATALOG_TMP" <<SQL
+select regexp_replace(p.oid::regprocedure::text, '^(public\.)?', 'public.'), p.oid, p.prosecdef, pg_get_userbyid(p.proowner), (select string_agg(replace(v, 'search_path=', ''), ', ') from unnest(p.proconfig) v where v like 'search_path=%'), array_to_string(p.proacl, ','), p.provolatile, md5(pg_get_functiondef(p.oid)), (select count(*) from pg_proc q where q.proname = p.proname and q.pronamespace = p.pronamespace) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in ($RELEASE_CATALOG_PRONAMES) order by p.proname, p.oid;
+SQL
+  then
+    fail 1 "release catalog capture failed"
+  fi
+}
+
+release_catalog_compare() {
+  local manifest="$1" state="$2" label
+  label="$(basename "$manifest")"
+  echo "db-harness: release catalog: comparing $label (state: $state)"
+  if ! bash "$RELEASE_CATALOG_SCRIPT" "$manifest" "$state" < "$RELEASE_CATALOG_TMP"; then
+    STEP="release catalog proof for $label"
+    fail 1 "release catalog mismatch for $label ($state)"
+  fi
+}
+
+# Manifests whose migration is not in the applied chain are compared before
+# the first applied migration whose filename sorts after the manifest's. A
+# manifest whose migration sits inside the baseline dump has no boundary in
+# this run and is reported NOT COMPARED. Called with an empty argument after
+# the loop, it settles the remaining manifests (migration at or below the
+# marker, or a migration that does not exist in supabase/migrations).
+release_catalog_absent_boundary() {
+  local before_f="$1" i mig mig_name pending=0
+  [ -n "$RELEASE_CATALOG_TMP" ] || return 0
+  for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
+    [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
+    mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
+    release_catalog_on_chain "$mig" && continue
+    mig_name="${mig##*/}"
+    if [ -n "$before_f" ]; then
+      if [[ "$mig_name" > "$before_f" ]]; then
+        continue
+      fi
+      if [[ ! "$mig_name" > "$MARKER" ]]; then
+        continue
+      fi
+    fi
+    pending=1
+  done
+  [ "$pending" -eq 1 ] || return 0
+  release_catalog_snapshot
+  for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
+    [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
+    mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
+    release_catalog_on_chain "$mig" && continue
+    mig_name="${mig##*/}"
+    if [ -n "$before_f" ]; then
+      if [[ "$mig_name" > "$before_f" ]]; then
+        continue
+      fi
+      if [[ ! "$mig_name" > "$MARKER" ]]; then
+        continue
+      fi
+    fi
+    RELEASE_MANIFEST_DONE[i]=1
+    if [[ -n "$mig_name" && ! "$mig_name" > "$MARKER" ]]; then
+      echo "db-harness: release catalog: NOT COMPARED $(basename "${RELEASE_MANIFEST_FILES[i]}"): migration ${mig:-<none>} is inside the baseline dump ($MARKER), no boundary exists in this run"
+      continue
+    fi
+    echo "db-harness: release catalog: $(basename "${RELEASE_MANIFEST_FILES[i]}") names ${mig:-<none>}, which is not in the applied chain — compared with state absent"
+    release_catalog_compare "${RELEASE_MANIFEST_FILES[i]}" absent
+  done
+}
+
+# Manifests naming the migration just applied are compared immediately, before
+# any later migration (such as #759 after #760) changes a keep row's hash.
+release_catalog_applied_boundary() {
+  local f="$1" i mig pending=0
+  [ -n "$RELEASE_CATALOG_TMP" ] || return 0
+  for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
+    [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
+    mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
+    if [ "$mig" = "supabase/migrations/$f" ]; then
+      pending=1
+    fi
+  done
+  [ "$pending" -eq 1 ] || return 0
+  release_catalog_snapshot
+  for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
+    [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
+    mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
+    if [ "$mig" = "supabase/migrations/$f" ]; then
+      RELEASE_MANIFEST_DONE[i]=1
+      release_catalog_compare "${RELEASE_MANIFEST_FILES[i]}" applied
+    fi
+  done
+}
+
 # --- 5. apply only migrations strictly newer than the marker -----------------
 # Pure-bash glob (not `ls *.sql` under nullglob, and not `find -printf`,
 # which does not exist on BusyBox userlands like the postgres image's):
@@ -2014,11 +2182,17 @@ ERR="$(mktemp)"
 OUT="$(mktemp)"   # suite stdout: the TAP stream is parsed, not just discarded
 BOTH="$(mktemp)"  # stdout+stderr: NOTICE-based suites report on stderr
 trap harness_cleanup EXIT
+if [ "$RELEASE_CATALOG_PROOF" = "1" ]; then
+  release_catalog_prepare
+fi
 n=0
 for f in "${NEW_MIGRATIONS[@]}"; do
   n=$((n + 1))
   STEP="migration $f"
   printf 'db-harness: [%3d/%d] %s\n' "$n" "${#NEW_MIGRATIONS[@]}" "$f"
+  if [ "$RELEASE_CATALOG_PROOF" = "1" ]; then
+    release_catalog_absent_boundary "$f"
+  fi
   assert_harness_locks_alive
   migration_options=()
   if [ "$f" = "20261113180100_ai_model_catalog_drop_legacy_unique.sql" ]; then
@@ -2101,6 +2275,9 @@ for f in "${NEW_MIGRATIONS[@]}"; do
     echo "db-harness: production (see README)." >&2
     exit 1
   fi
+  if [ "$RELEASE_CATALOG_PROOF" = "1" ]; then
+    release_catalog_applied_boundary "$f"
+  fi
   if [ "$f" = "20261113180000_ai_provider_health.sql" ]; then
     STEP="expand-only catalogue compatibility proof"
     echo "db-harness: proving the deployed two-column writer against EXPAND alone"
@@ -2116,6 +2293,9 @@ for f in "${NEW_MIGRATIONS[@]}"; do
 done
 if [ "${#NEW_MIGRATIONS[@]}" -eq 0 ]; then
   echo "db-harness: nothing newer than the baseline — running suites against the baseline as-is"
+fi
+if [ "$RELEASE_CATALOG_PROOF" = "1" ]; then
+  release_catalog_absent_boundary ""
 fi
 
 # --- 5a. seed the one auth user the partner suite needs ----------------------
