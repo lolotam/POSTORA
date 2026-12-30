@@ -1,5 +1,5 @@
 import { useMemo, useState, useCallback, useEffect, useRef, useLayoutEffect } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { Label } from "@/components/ui/label";
 import { Platform } from "@/lib/types";
 import { useToast } from "@/hooks/use-toast";
@@ -201,10 +201,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   }, [flags, isAdmin]);
 
   // Core form state hook
+  const navigationType = useNavigationType();
   const quotaRedirect = location.state?.quotaRedirect;
-  const postForm = usePostForm(quotaRedirect?.toastId && quotaRedirect.toastId === toasts?.[0]?.id
-    ? quotaRedirect.postId
-    : undefined);
+  const notice = toasts?.[0];
+  const postForm = usePostForm(
+    navigationType === "REPLACE" && notice?.open === true && quotaRedirect?.toastId === notice.id
+      ? quotaRedirect.postId
+      : undefined,
+  );
   const {
     caption, setCaption,
     selectedPlatforms, setSelectedPlatforms,
