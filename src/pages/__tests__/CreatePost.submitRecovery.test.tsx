@@ -13,6 +13,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
+import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProcessingJobsProvider } from "@/contexts/ProcessingJobsContext";
 import { canonicalIntentJson, fingerprintYoutubeSettings } from "@/features/publishing/domain/submissionFingerprint";
@@ -50,7 +51,14 @@ vi.mock("@/hooks/useSocialAccounts", () => ({
     isLoading: false,
   }),
 }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: (input: { title?: string; description?: string }) => fixture.toasts.push(`${input.title ?? ""} ${input.description ?? ""}`) }) }));
+vi.mock("@/hooks/use-toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/use-toast")>();
+  const toast: typeof actual.toast = (input) => {
+    fixture.toasts.push(`${input.title ?? ""} ${input.description ?? ""}`);
+    return actual.toast(input);
+  };
+  return { ...actual, toast, useToast: () => ({ ...actual.useToast(), toast }) };
+});
 vi.mock("@/hooks/useFeatureFlags", () => ({ useFeatureFlags: () => ({ flags: {}, isLoading: false }) }));
 vi.mock("@/hooks/useUserRole", () => ({ useUserRole: () => ({ isAdmin: false }) }));
 vi.mock("@/hooks/useQuotas", () => ({
@@ -402,8 +410,8 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     // and the refusal of the server is what the composer has to answer.
     fixture.acknowledgeInsert = true;
     const user = userEvent.setup();
-    render(<CreatePost />, { wrapper: wrapper() });
-    await submit(user, "A post for today");
+    render(<><Toaster /><CreatePost /></>, { wrapper: wrapper() });
+    await submit(user, "A post for today ");
 
     // The owner reads the limit they reached.
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Daily limit reached/i));
@@ -414,6 +422,13 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     await waitFor(() => expect(fixture.location.search).toBe(`?edit=${postId}`));
     expect(fixture.location.pathname).toBe("/post");
 
+    // The local draft keeps the trailing space; only the persisted caption is trimmed.
+    await waitFor(() => expect(screen.getByLabelText("Caption")).toHaveValue("A post for today"));
+    expect(fixture.stored).toMatchObject({ id: postId, caption: "A post for today" });
+    expect(fixture.inserted).toHaveLength(1);
+    expect(fixture.updated).toHaveLength(0);
+    expect(fixture.enqueue).toHaveBeenCalledExactlyOnceWith({ postId, mode: "publish_now" });
+
     // The draft is NOT cleared: the caption of the owner is still there.
     expect(sessionStorage.getItem("postora_post_draft")).toBeTruthy();
 
@@ -422,6 +437,7 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     expect(fixture.toasts.join(" ")).not.toMatch(/Could not confirm/i);
     expect(screen.queryByText(/could not be confirmed/i)).toBeNull();
     expect(screen.queryByText("Post saved")).toBeNull();
+    expect(screen.getByText(/Daily limit reached/i)).toBeVisible();
   });
 });
 
