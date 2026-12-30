@@ -33,6 +33,14 @@ export interface KickPayload {
   expected_publish_requested_at: string;
 }
 
+export interface KickFailure {
+  status: number | null;
+  error?: unknown;
+}
+
+/** Per-attempt reporter shared by registration and background failures. Logs at most once. */
+export type KickFailureReporter = (failure: KickFailure) => Promise<void>;
+
 export interface EnqueueDependencies {
   requestStoryRetry?(postId: string, resultId: string, userId: string): Promise<boolean>;
   /**
@@ -51,7 +59,7 @@ export interface EnqueueDependencies {
   requestPostRetry(postId: string, userId: string, accountIds?: string[], replacementMediaIds?: string[]): Promise<RetryResult>;
   readPostStatus(postId: string, userId: string, signal?: AbortSignal): Promise<string | null>;
   /** Resolves after registering bounded background work, not after publishing. */
-  kick(payload: KickPayload, callerId: string): Promise<void>;
+  kick(payload: KickPayload, reportFailure: KickFailureReporter): Promise<void>;
   logRefusal(row: Record<string, unknown>): Promise<void>;
 }
 
@@ -107,8 +115,24 @@ export async function readFailedKickPostStatus(
 }
 
 async function accept(deps: EnqueueDependencies, callerId: string, postId: string, requestedAt: string): Promise<EnqueueResponse> {
+  // One diagnostic per kick attempt: a registration failure and a later
+  // background failure of the same kick share this claim, so only the first
+  // reporter reads the post and writes the warning.
+  let reported = false;
+  const reportFailure: KickFailureReporter = async (failure) => {
+    if (reported) return;
+    reported = true;
+    const postStatus = await readFailedKickPostStatus(deps, postId, callerId);
+    await deps.logRefusal(refusalRow("publish_kick_failed", null, {
+      post_id: postId,
+      status: failure.status,
+      post_status: postStatus,
+      stale_processing_threshold_minutes: STALE_PROCESSING_THRESHOLD_MINUTES,
+      ...("error" in failure ? { error: sanitizeErrorMessage(failure.error) } : {}),
+    }));
+  };
   try {
-    await deps.kick({ post_id: postId, expected_publish_requested_at: requestedAt }, callerId);
+    await deps.kick({ post_id: postId, expected_publish_requested_at: requestedAt }, reportFailure);
   } catch (error) {
     // The durable request is already committed, so the request is not lost.
     // The scheduler re-selects the post while it is still `pending` or
@@ -117,14 +141,7 @@ async function accept(deps: EnqueueDependencies, callerId: string, postId: strin
     // scheduler no longer selects: that post waits for the stale-post sweeper.
     // This line says the kick failed; the post's own row says which case it was,
     // so the diagnostic read is the only way to tell them apart.
-    const postStatus = await readFailedKickPostStatus(deps, postId, callerId);
-    await deps.logRefusal(refusalRow("publish_kick_failed", null, {
-      post_id: postId,
-      status: null,
-      post_status: postStatus,
-      stale_processing_threshold_minutes: STALE_PROCESSING_THRESHOLD_MINUTES,
-      error: sanitizeErrorMessage(error),
-    }));
+    await reportFailure({ status: null, error });
   }
   return { status: 202, body: { accepted: true, post_id: postId, status: "processing" } };
 }
