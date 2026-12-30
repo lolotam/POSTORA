@@ -462,6 +462,11 @@ applied before the merge that ships its code**, per `AGENTS.md` reviewer rule 2.
 
 ## 7. Resource model
 
+**Shipped subset — [#174](https://github.com/lolotam/POSTORA/issues/174), checked at `ed9ca237`.** The tables below describe the design target, not a list of available operations. The [OpenAPI contract](../../api/openapi.yaml) matches 72 method/path pairs across the [v1](../../../supabase/functions/partner-api/v1/router.ts) and [platform](../../../supabase/functions/partner-api/platform/router.ts) routers. Use it for current routes and request bodies.
+
+- Shipped here: the QR number lifecycle, conversation and message reads, text/media/template sends, template listing, comments, automation, agents and assignment routes. Explicit active-session teardown emits `whatsapp_number.disconnected` (#517).
+- Deferred: conversation deletion/read marking/state, interactive/voice/product/product-list sends, forwarding and message modification, contacts, template writes, WhatsApp catalog/products, broadcasts, scheduled messages and analytics. The wider target's media download, immediate post publish, analytics and AI generation endpoints are not supplied by these routes. A proposed scope or action below does not authorize it.
+
 Alias action, scope and risk class are given for every route. A star marks a
 route that already exists and is being extended rather than added.
 
@@ -639,22 +644,21 @@ and the database constraint, not the handler, is what guarantees it.
 
 ## 8. Event catalogue additions (G4)
 
-Appended to `CERTIFIED_EVENT_TYPES`. Naming follows the existing convention and
-current industry practice: singular resource, `resource.action`, past tense.
+Only [CERTIFIED_EVENT_TYPES](../../../supabase/functions/_shared/partnerWebhookEvents.ts) can be subscribed to. The 13 entries match `CertifiedEventType` in OpenAPI at `ed9ca237`. A working API route does not by itself certify a webhook event.
 
-| Event | Producer |
-|---|---|
-| `comment.created` | comment ingest (`threadsCommentIngest`, `youtube-poll-comments`, Meta webhooks) |
-| `comment.replied` | `_shared/commentActions.ts` |
-| `comment.hidden` | comment use-case |
-| `comment.deleted` | comment use-case |
-| `conversation.assigned` | assignment trigger |
-| `conversation.unassigned` | assignment trigger |
-| `conversation.mode_changed` | conversation-mode use-case |
-| `whatsapp_number.connected` | `reconcileAccountConnection` in the Evolution bridge |
-| `whatsapp_number.disconnected` | same |
-| `whatsapp_number.pairing_expired` | QR status poll |
-| `history_sync.completed` | history sync worker |
+| Event proposed here | Subscription status | Producer or proposed source |
+|---|---|---|
+| `comment.created` | Deferred | Comment ingest |
+| `comment.replied` | Deferred | Comment reply |
+| `comment.hidden` | Deferred | Comment moderation |
+| `comment.deleted` | Deferred | Comment deletion |
+| `conversation.assigned` | Certified | Assignment trigger |
+| `conversation.unassigned` | Certified | Assignment trigger |
+| `conversation.mode_changed` | Deferred | Conversation mode change |
+| `whatsapp_number.connected` | Certified | Evolution QR connection transition |
+| `whatsapp_number.disconnected` | Certified | Evolution QR transition or explicit active-session teardown |
+| `whatsapp_number.pairing_expired` | Deferred | QR status poll |
+| `history_sync.completed` | Certified | History sync worker |
 
 **Producer placement rule.** Where a database trigger can produce the event, it
 must, exactly as `post.scheduled` already does via migration `20260902150000`.
