@@ -1188,7 +1188,8 @@ function sweepStaleTempRuns(root, cutoff) {
     const dir = join(root, entry.name);
     try {
       const marker = join(dir, TEMP_RUN_MARKER);
-      if (!lstatSync(dir).isDirectory() || lstatSync(dir).mtimeMs >= cutoff) continue;
+      const dirStat = lstatSync(dir);
+      if (!dirStat.isDirectory() || dirStat.mtimeMs >= cutoff) continue;
       const markerStat = lstatSync(marker);
       if (!markerStat.isFile() || markerStat.mtimeMs >= cutoff) continue;
       if (readFileSync(marker, "utf8") !== `${hostname()}\n${entry.name}\n`) continue;
