@@ -290,6 +290,30 @@ test("complete synthetic ledger retains local bookkeeping while executable boots
   assert.ok(codes(release).includes("live_evidence_pending"));
 });
 
+test("release source manifest requires direct and transitive E2E helpers", (context) => {
+  const helpers = [
+    ["e2e/fixtures/auth.ts", 'export { authenticate } from "./session";\n'],
+    ["e2e/fixtures/session.ts", "export function authenticate() {}\n"],
+  ];
+  const fixture = fullLedger(context, ({ put }) => {
+    put("e2e/analytics.spec.ts", 'import { authenticate } from "./fixtures/auth";\nauthenticate();\n');
+    for (const [path, source] of helpers) put(path, source);
+  });
+  const entries = helpers.map(([path, source]) => ({ path, sha256: digest(source) }));
+  const helperPaths = entries.map(({ path }) => path);
+  const ledger = { ...fixture.ledger, artifacts: fixture.ledger.artifacts.filter(({ path }) => !helperPaths.includes(path)) };
+  const omitted = fixture.evaluate({ phase: "release", evidence: ledger });
+  assert.deepEqual(omitted.failures.filter(({ code }) => code === "source_manifest_incomplete").map(({ detail }) => detail).sort(), helperPaths);
+
+  ledger.artifacts.push(...entries);
+  const complete = fixture.evaluate({ phase: "release", evidence: ledger });
+  assert.ok(!complete.failures.some(({ code }) => ["source_manifest_incomplete", "source_manifest_unexpected", "source_hash_mismatch"].includes(code)));
+  const blockers = complete.blocked.map(({ code }) => code);
+  assert.ok(blockers.includes("migration_workflow_execution_unverified"));
+  assert.ok(blockers.includes("evidence_origin_unverified"));
+  assert.equal(complete.releaseReady, false);
+});
+
 function executionReceipt(proof, changes = {}) {
   return { formatVersion: 1, scope: "instagram-release-execution",
     ...Object.fromEntries(Object.entries(proof).filter(([key]) => !["artifact", "reporter"].includes(key))), ...changes };
