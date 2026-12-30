@@ -1156,7 +1156,7 @@ DECLARE
 BEGIN
   PERFORM extensions.dblink_exec('tiktok_race_a', 'BEGIN');
   SELECT lease_token INTO STRICT v_token_a FROM extensions.dblink('tiktok_race_a', v_query) AS t(lease_token uuid);
-  PERFORM extensions.dblink_exec('tiktok_race_b', 'SET lock_timeout = ''2 seconds''');
+  PERFORM extensions.dblink_exec('tiktok_race_b', 'SET lock_timeout = ''2s''');
   ASSERT NOT EXISTS (SELECT 1 FROM extensions.dblink('tiktok_race_b', v_query) AS t(lease_token uuid)),
     'G0 session B skips the row locked by session A';
   PERFORM extensions.dblink_exec('tiktok_race_b', 'RESET lock_timeout');
