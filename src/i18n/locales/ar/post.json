@@ -85,6 +85,11 @@
     },
     "dock": {
       "discard": "امسح"
+    },
+    "recovery": {
+      "repairTitle": "المنشور المحفوظ من غير إسناد",
+      "repairBody": "المنشور ده اتحفظ قبل كده من غير ذكر مصوّر Unsplash المطلوب في النص. اختار «أصلح المنشور ده»، بعدين رجّع اسم المصوّر في النص، وبعدها اضغط «انشر دلوقتي».",
+      "repairAction": "أصلح المنشور ده"
     }
   },
   "saved": {
@@ -324,6 +329,8 @@
     "submitConflictTitle": "تعارض في الإرسال",
     "submitIntentChangedDesc": "اتغير مسودة المنشور بعد ما اتبعت. راجع المنشور المحفوظ قبل ما تنشر تاني.",
     "submitIntentChangedTitle": "اتغير الإرسال",
+    "repairHistoryTitle": "راجع السجل",
+    "repairHistoryDesc": "المنشور المحفوظ اتغير أو مش متاح للإصلاح دلوقتي. راجع صفحة السجل قبل ما تحاول تاني.",
     "tiktokValidationFailed": "فشل التحقق من TikTok"
   },
   "tiktokReview": {

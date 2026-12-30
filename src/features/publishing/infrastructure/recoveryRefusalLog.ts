@@ -4,7 +4,12 @@ import { Sentry } from "@/lib/sentry";
 // besides the server-verified row id may join the record — no caption,
 // photographer, URL, fingerprint, account detail or raw error.
 const RECOVERED_SUBMISSION_REFUSED_EVENT = "composer.recovered_submission_refused";
-const RECOVERED_SUBMISSION_REFUSED_REASON = "attribution_required";
+
+export type RecoveredSubmissionRefusalReason =
+  | "attribution_required"
+  | "repair_read_failed"
+  | "repair_conflict"
+  | "repair_write_failed";
 
 /**
  * Records one refusal of a recovered, not-yet-accepted submission.
@@ -13,12 +18,16 @@ const RECOVERED_SUBMISSION_REFUSED_REASON = "attribution_required";
  * acceptance stamp; when its restored copy fails the current credit rules the
  * submit refuses without enqueueing. That refusal is diagnostic — the row and
  * its recovery identity stay untouched — so the composer records it once in
- * the structured log before telling the owner.
+ * the structured log before telling the owner. An explicit same-row repair
+ * records its own fixed reasons through the same event.
  */
-export function logRecoveredSubmissionRefused(postId: string): void {
+export function logRecoveredSubmissionRefused(
+  postId: string,
+  reason: RecoveredSubmissionRefusalReason = "attribution_required",
+): void {
   try {
     Sentry.logger.warn(RECOVERED_SUBMISSION_REFUSED_EVENT, {
-      reason: RECOVERED_SUBMISSION_REFUSED_REASON,
+      reason,
       post_id: postId,
     });
   } catch {
