@@ -10,7 +10,8 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const REQUIRED_ENV = [
@@ -73,7 +74,9 @@ function isLoopbackHost(hostname) {
 
 const ADMISSION_RESERVATIONS_SIG = "public.posts_admit_reservations()";
 const ADMISSION_RETRY_SIG = "public.post_admit_retry_targets(uuid,uuid,uuid[])";
-
+const HISTORICAL_MIGRATION_REL = "supabase/migrations/20261219185000_post_quota_reservation_races_731.sql";
+const HISTORICAL_MIGRATION_SHA256 = "5a991a56b2261a51652f0144c40939ba626f3de50f8f12e4fde14437a1b29145";
+const HISTORICAL_PROOF_DB_NAME = "post_quota_proof_harness";
 function validateTargetEnv(env) {
   const dockerKeys = Object.keys(env).filter((k) => k.startsWith("DOCKER_") && String(env[k] ?? "").trim() !== "");
   if (dockerKeys.length > 0) {
@@ -250,11 +253,15 @@ export function assertDrainSucceeded(drain, afterRpc) {
 }
 
 /**
- * Pure decision function for draining aborted PostgREST backends.
- * Returns 'reset' if the sequence moved, 'drained' if quiet for quietMs with no
- * active authenticator transaction, 'timeout' if maxWaitMs elapsed, else 'wait'.
+ * Pure step function for draining aborted PostgREST backends.
+ * 'drained' only when the sequence is unchanged, no active authenticator
+ * transaction remains and the quiet window elapsed. Otherwise the deadline
+ * wins over a reset, then 'reset' if the sequence moved, else 'wait'.
+ * lastChangeAtMs moves to nowMs after a reset or after another termination of
+ * a still-active transaction, so a lingering backend restarts the full quiet
+ * window.
  */
-export function evaluateDrainWait({
+export function evaluateDrainStep({
   currentSeq,
   lastSeq,
   activeTxCount,
@@ -264,10 +271,31 @@ export function evaluateDrainWait({
   startMs,
   maxWaitMs,
 }) {
-  if (currentSeq !== lastSeq) return "reset";
-  if (activeTxCount === 0 && nowMs - lastChangeAtMs >= quietMs) return "drained";
-  if (nowMs - startMs >= maxWaitMs) return "timeout";
-  return "wait";
+  const seqMoved = currentSeq !== lastSeq;
+  let decision;
+  if (!seqMoved && activeTxCount === 0 && nowMs - lastChangeAtMs >= quietMs) {
+    decision = "drained";
+  } else if (nowMs - startMs >= maxWaitMs) {
+    decision = "timeout";
+  } else if (seqMoved) {
+    decision = "reset";
+  } else {
+    decision = "wait";
+  }
+  const restartedQuietWindow = decision === "reset" || (decision === "wait" && activeTxCount > 0);
+  return {
+    decision,
+    lastChangeAtMs: restartedQuietWindow ? nowMs : lastChangeAtMs,
+  };
+}
+
+/**
+ * Pure decision function for draining aborted PostgREST backends.
+ * Returns 'reset' if the sequence moved, 'drained' if quiet for quietMs with no
+ * active authenticator transaction, 'timeout' if maxWaitMs elapsed, else 'wait'.
+ */
+export function evaluateDrainWait(input) {
+  return evaluateDrainStep(input).decision;
 }
 
 /**
@@ -769,20 +797,31 @@ function terminateActiveAuthenticatorBackends(config) {
  * listeners alive), re-terminating inside the loop whenever the sequence moves
  * or an authenticator backend is still in a transaction.
  */
-async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxWaitMs = DRAIN_MAX_WAIT_MS) {
-  const start = Date.now();
+async function drainAuthenticatorBackends(
+  config,
+  quietMs = DRAIN_QUIET_MS,
+  maxWaitMs = DRAIN_MAX_WAIT_MS,
+  io = {
+    now: () => Date.now(),
+    delay,
+    readAttemptSeq,
+    countAuthenticatorInTransaction,
+    terminateActiveAuthenticatorBackends,
+  },
+) {
+  const start = io.now();
   let rounds = 1;
-  let terminated = terminateActiveAuthenticatorBackends(config);
+  let terminated = io.terminateActiveAuthenticatorBackends(config);
 
-  let lastSeq = readAttemptSeq(config);
-  let lastChangeAt = Date.now();
-  let activeTxCount = countAuthenticatorInTransaction(config);
+  let lastSeq = io.readAttemptSeq(config);
+  let lastChangeAt = io.now();
+  let activeTxCount = io.countAuthenticatorInTransaction(config);
   while (true) {
-    await delay(200);
-    const now = Date.now();
-    const currentSeq = readAttemptSeq(config);
-    activeTxCount = countAuthenticatorInTransaction(config);
-    const decision = evaluateDrainWait({
+    await io.delay(200);
+    const currentSeq = io.readAttemptSeq(config);
+    activeTxCount = io.countAuthenticatorInTransaction(config);
+    const now = io.now();
+    const step = evaluateDrainStep({
       currentSeq,
       lastSeq,
       activeTxCount,
@@ -792,16 +831,25 @@ async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxW
       startMs: start,
       maxWaitMs,
     });
-    if (decision === "reset") {
+    lastChangeAt = step.lastChangeAtMs;
+    const decision = step.decision;
+    if (decision === "reset" || (decision === "wait" && activeTxCount > 0)) {
       rounds += 1;
-      terminated += terminateActiveAuthenticatorBackends(config);
+      terminated += io.terminateActiveAuthenticatorBackends(config);
+      const afterTermination = io.now();
+      lastChangeAt = afterTermination;
       lastSeq = currentSeq;
-      lastChangeAt = now;
-      continue;
-    }
-    if (decision === "wait" && activeTxCount > 0) {
-      rounds += 1;
-      terminated += terminateActiveAuthenticatorBackends(config);
+      if (afterTermination - start >= maxWaitMs) {
+        return {
+          drained: false,
+          rounds,
+          terminated,
+          waitedMs: afterTermination - start,
+          quietMs: 0,
+          finalSeq: currentSeq,
+          remainingInTx: activeTxCount,
+        };
+      }
       continue;
     }
     if (decision === "drained") {
@@ -1339,7 +1387,7 @@ async function runProof() {
   }
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   const checks = [];
   const check = (name, fn) => {
     fn();
@@ -1536,6 +1584,20 @@ function runSelfTest() {
     assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1 }), "wait");
     assert.equal(evaluateDrainWait({ ...base, nowMs: 1500 }), "wait");
     assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1, nowMs: 15000 }), "timeout");
+    const atDeadline = { ...base, nowMs: base.startMs + base.maxWaitMs };
+    assert.equal(evaluateDrainWait(atDeadline), "drained");
+    assert.equal(evaluateDrainWait({ ...atDeadline, currentSeq: 6 }), "timeout", "a moving sequence cannot reset the drain at its deadline");
+  });
+
+  check("drain-wait-after-repeated-termination", () => {
+    const lingering = { currentSeq: 5, lastSeq: 5, activeTxCount: 1, nowMs: 2000, lastChangeAtMs: 900, quietMs: 1000, startMs: 0, maxWaitMs: 15000 };
+    const step = evaluateDrainStep(lingering);
+    assert.equal(step.decision, "wait");
+    assert.equal(step.lastChangeAtMs, lingering.nowMs);
+    const cleared = { ...lingering, activeTxCount: 0, lastChangeAtMs: step.lastChangeAtMs };
+    const quietAt = lingering.nowMs + lingering.quietMs;
+    assert.equal(evaluateDrainWait({ ...cleared, nowMs: quietAt - 1 }), "wait");
+    assert.equal(evaluateDrainWait({ ...cleared, nowMs: quietAt }), "drained");
   });
 
   check("derive-expected-from-function-counts", () => {
@@ -1590,20 +1652,36 @@ function runSelfTest() {
     });
   });
 
+  {
+    const quietMs = 1000;
+    let nowMs = 0;
+    let terminationCalls = 0;
+    let repeatedTerminationReturnedAtMs;
+    const drain = await drainAuthenticatorBackends(null, quietMs, 15000, {
+      now: () => nowMs,
+      delay: async (ms) => { nowMs += ms; },
+      readAttemptSeq: () => 5,
+      countAuthenticatorInTransaction: () => terminationCalls < 2 ? 1 : 0,
+      terminateActiveAuthenticatorBackends: () => {
+        terminationCalls += 1;
+        if (terminationCalls !== 2) return 0;
+        nowMs += 800;
+        repeatedTerminationReturnedAtMs = nowMs;
+        return 1;
+      },
+    });
+    assert.equal(terminationCalls, 2, "the lingering transaction must trigger a repeated termination");
+    assert.equal(drain.drained, true);
+    const elapsedMs = nowMs - repeatedTerminationReturnedAtMs;
+    assert.ok(elapsedMs >= quietMs, `drain returned ${elapsedMs} ms after repeated termination; expected at least ${quietMs} ms`);
+    checks.push("drain-loop-quiet-window-after-termination-returns");
+  }
+
   console.log(`SELFTEST OK (${checks.length}/${checks.length}): ${checks.join(", ")}`);
   return 0;
 }
 
-function runDeriveExpect() {
-  let config;
-  try {
-    config = validateTargetEnv(process.env);
-    assertContainerLabel(config.container);
-  } catch (error) {
-    console.error(error.message);
-    return 1;
-  }
-
+function readAdmissionFunctionCounts(config) {
   const sql = `
     WITH expected(signature) AS (
       VALUES
@@ -1629,12 +1707,24 @@ function runDeriveExpect() {
     )::text
     FROM stripped s;
   `;
+  const raw = psql(config, sql, {
+    pgOptions: "-c default_transaction_read_only=on -c statement_timeout=60000",
+  });
+  return JSON.parse(raw);
+}
+
+function runDeriveExpect() {
+  let config;
+  try {
+    config = validateTargetEnv(process.env);
+    assertContainerLabel(config.container);
+  } catch (error) {
+    console.error(error.message);
+    return 1;
+  }
 
   try {
-    const raw = psql(config, sql, {
-      pgOptions: "-c default_transaction_read_only=on -c statement_timeout=60000",
-    });
-    const rows = JSON.parse(raw);
+    const rows = readAdmissionFunctionCounts(config);
     const expect = deriveExpectedFromFunctionCounts(rows);
     console.log(expect);
     return 0;
@@ -1644,15 +1734,63 @@ function runDeriveExpect() {
   }
 }
 
+// The historical control runs last, only in the CI container removed by the job.
+function runApplyHistoricalFixture() {
+  try {
+    const config = validateTargetEnv(process.env);
+    if (process.env.GITHUB_ACTIONS !== "true" || config.container !== "pg-post-quota-proof" || config.dbName !== HISTORICAL_PROOF_DB_NAME) {
+      throw new Error("Refusing: historical fixture requires the disposable transport CI job");
+    }
+    assertContainerLabel(config.container);
+    if (deriveExpectedFromFunctionCounts(readAdmissionFunctionCounts(config)) !== "conflict") {
+      throw new Error("Refusing: current chain must demonstrate conflict before the retry control");
+    }
+    const raw = readFileSync(new URL(`../${HISTORICAL_MIGRATION_REL}`, import.meta.url));
+    if (createHash("sha256").update(raw).digest("hex") !== HISTORICAL_MIGRATION_SHA256) {
+      throw new Error("Refusing: historical migration digest changed");
+    }
+    // These two CREATE OR REPLACE statements are pinned by the file digest above.
+    const lines = raw.toString("utf8").split("\n");
+    const definitions = [...lines.slice(247, 1015), ...lines.slice(1048, 1428)].join("\n");
+    psql(config, `
+      BEGIN;
+      DO $guard$ BEGIN
+        IF current_database() <> '${HISTORICAL_PROOF_DB_NAME}' OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_database WHERE datname = current_database()
+            AND pg_catalog.shobj_description(oid, 'pg_database') ~ '^postora_disposable_harness:run_[0-9]+_[0-9]+_[0-9]+$'
+        ) THEN RAISE EXCEPTION 'Missing disposable harness identity'; END IF;
+      END $guard$;
+      CREATE TEMP TABLE proof_priv_before ON COMMIT DROP AS
+        SELECT oid, proowner, proacl, prosecdef, proconfig FROM pg_catalog.pg_proc
+        WHERE oid IN ('${ADMISSION_RESERVATIONS_SIG}'::regprocedure, '${ADMISSION_RETRY_SIG}'::regprocedure);
+      ${definitions}
+      DO $guard$ BEGIN
+        IF (SELECT count(*) FROM proof_priv_before) <> 2 OR EXISTS (
+          SELECT 1 FROM proof_priv_before b LEFT JOIN pg_catalog.pg_proc p USING (oid)
+          WHERE (b.proowner, b.proacl, b.prosecdef, b.proconfig)
+            IS DISTINCT FROM (p.proowner, p.proacl, p.prosecdef, p.proconfig)
+        ) THEN RAISE EXCEPTION 'Historical fixture changed admission privileges or identity'; END IF;
+      END $guard$;
+      COMMIT;
+    `);
+    return 0;
+  } catch (error) {
+    emit("historical_fixture_error", { reason: error.message });
+    return 2;
+  }
+}
+
 if (process.argv.includes("--selftest")) {
   try {
-    process.exitCode = runSelfTest();
+    process.exitCode = await runSelfTest();
   } catch (err) {
     console.error(`SELFTEST FAIL: ${err.message}`);
     process.exitCode = 1;
   }
 } else if (process.argv.includes("--derive-expect")) {
   process.exitCode = runDeriveExpect();
+} else if (process.argv.includes("--apply-historical-fixture")) {
+  process.exitCode = runApplyHistoricalFixture();
 } else {
   process.exitCode = await runProof();
 }

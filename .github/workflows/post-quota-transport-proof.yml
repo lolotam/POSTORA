@@ -170,19 +170,37 @@ jobs:
           # must not start before that. The condition is read from the log of the
           # container, as the release helper reads it on production, and not from
           # the root path: on the seventh run the root answered neither 200 nor
-          # anything the access log records.
+          # anything the access log records. A container that exited, is
+          # restarting or restarted reports status, exit code, OOM flag and
+          # restart count before its log; a log line from before a restart is
+          # never trusted.
+          report_pgrst_failure() {
+            echo "PostgREST readiness failed: $1 (status=$status exitCode=$exit_code oomKilled=$oom restarts=$restarts)" >&2
+            docker logs "$PGRST_CONTAINER" || true
+          }
           for _ in $(seq 1 60); do
-            running="$(docker inspect -f '{{.State.Running}}' "$PGRST_CONTAINER" 2>/dev/null || echo false)"
-            if [ "$running" != "true" ]; then
-              docker logs "$PGRST_CONTAINER"
+            state="$(docker inspect -f '{{.State.Status}}|{{.RestartCount}}|{{.State.ExitCode}}|{{.State.OOMKilled}}' "$PGRST_CONTAINER" 2>/dev/null || echo 'missing|unknown|unknown|unknown')"
+            IFS='|' read -r status restarts exit_code oom <<< "$state"
+            if [ "$status" = "running" ] && [ "$restarts" = "0" ]; then
+              if docker logs "$PGRST_CONTAINER" 2>&1 | grep -q "Schema cache loaded"; then
+                exit 0
+              fi
+            elif [ "$status" = "missing" ]; then
+              report_pgrst_failure "container not found"
               exit 1
-            fi
-            if docker logs "$PGRST_CONTAINER" 2>&1 | grep -q "Schema cache loaded"; then
-              exit 0
+            elif [ "$status" = "restarting" ] || [ "$restarts" != "0" ]; then
+              report_pgrst_failure "container restarted"
+              exit 1
+            elif [ "$oom" = "true" ]; then
+              report_pgrst_failure "container OOM killed"
+              exit 1
+            else
+              report_pgrst_failure "container not running"
+              exit 1
             fi
             sleep 1
           done
-          docker logs "$PGRST_CONTAINER"
+          report_pgrst_failure "timed out waiting for schema cache"
           exit 1
 
       - name: Derive expected proof outcome
@@ -205,6 +223,27 @@ jobs:
           set -o pipefail
           node scripts/test-post-quota-lock-refusal.mjs | tee "$RUNNER_TEMP/post-quota-transport-proof.receipt.log"
 
+      - name: Apply pinned historical retry fixture in disposable database
+        run: |
+          set -o pipefail
+          PROOF_PG_CONTAINER="$PG_CONTAINER" PROOF_DB_NAME="$PROOF_DB_NAME" PROOF_PSQL_USER=supabase_admin \
+            node scripts/test-post-quota-lock-refusal.mjs --apply-historical-fixture
+
+      - name: Run historical retry transport proof
+        env:
+          PROOF_REST_URL: "http://127.0.0.1:15436"
+        run: |
+          set -o pipefail
+          expect="$(PROOF_PG_CONTAINER="$PG_CONTAINER" PROOF_DB_NAME="$PROOF_DB_NAME" PROOF_PSQL_USER=postgres \
+            node scripts/test-post-quota-lock-refusal.mjs --derive-expect | tail -n 1)"
+          if [ "$expect" != "retry" ]; then
+            echo "ERROR: --derive-expect returned '$expect' after the historical fixture, expected 'retry'" >&2
+            exit 1
+          fi
+          echo "Historical fixture derived PROOF_EXPECT=$expect"
+          PROOF_PG_CONTAINER="$PG_CONTAINER" PROOF_DB_NAME="$PROOF_DB_NAME" PROOF_PSQL_USER=supabase_admin PROOF_EXPECT="$expect" \
+            node scripts/test-post-quota-lock-refusal.mjs | tee "$RUNNER_TEMP/post-quota-transport-proof-historical-retry.receipt.log"
+
       - name: Upload proof receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -212,6 +251,7 @@ jobs:
           name: post-quota-transport-proof-receipt
           path: |
             ${{ runner.temp }}/post-quota-transport-proof.receipt.log
+            ${{ runner.temp }}/post-quota-transport-proof-historical-retry.receipt.log
             ${{ runner.temp }}/post-quota-catalog.txt
           if-no-files-found: warn
           retention-days: 7
