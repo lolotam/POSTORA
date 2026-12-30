@@ -80,7 +80,17 @@ export async function dispatchOwnedAnalyticsDaily(input: DispatchInput): Promise
               ...(next.ticket.platform === "facebook" ? { ownerId: next.ticket.owner_id } : {}) });
           } catch (error) {
             if (error instanceof AdmissionProviderUnavailable) {
-              const failed = await input.store.recordAdmissionFailure(next.ticket, error.reason, crypto.randomUUID());
+              let failed: Awaited<ReturnType<OwnedAnalyticsStore["recordAdmissionFailure"]>>;
+              try {
+                failed = await input.store.recordAdmissionFailure(next.ticket, error.reason, crypto.randomUUID());
+              } catch (recordError) {
+                // A stale ticket (MAH04) concerns only the platform that owns it; an uncertain write still stops the run.
+                if (isTargetRefusal(recordError) && recordError.sqlstate === "MAH04") {
+                  partialReason ??= "dispatch_changed";
+                  break;
+                }
+                throw recordError;
+              }
               if (failed.state === "advanced") {
                 counts[failed.outcome]++;
                 refusedEarlier ||= failed.refused_count > 0;
