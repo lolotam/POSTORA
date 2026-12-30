@@ -17,6 +17,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { MEDIA_REQUIRED_PLATFORMS, TIKTOK_PHOTO_WARNING, platformCharLimits } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { logRecoveredSubmissionRefused } from "@/features/publishing/infrastructure/recoveryRefusalLog";
+import { repairRecoveredPost } from "@/features/publishing/infrastructure/repairRecoveredPost";
 import {
   canonicalIntentJson,
   fingerprintYoutubeSettings,
@@ -1417,17 +1418,30 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         const original = nonCopyIntentIdentity(repairMode.fingerprint);
         if (!user || repairMode.postId !== submitId || acceptedSubmitIds.has(submitId) || scheduleEnabled ||
             !original || original !== nonCopyIntentIdentity(submitFingerprint) || !hasUnsplashImages) {
+          logRecoveredSubmissionRefused(repairMode.postId, "repair_conflict");
           showRepairHistoryError();
           return;
         }
         if (!isAttributionValid) {
+          logRecoveredSubmissionRefused(repairMode.postId, "attribution_required");
           showErrorToast(t("toast.attributionRequiredTitle", "Attribution required"), unsplashValidationError ?? "");
           return;
         }
-        const lookup = await lookupPending().catch(() => null);
-        if (lookup?.state !== "found" || lookup.post.status !== "pending" || lookup.post.publishRequestedAt !== null ||
+        let lookup: PendingLookup | null = null;
+        try {
+          lookup = await lookupPending();
+        } catch {
+          lookup = null;
+        }
+        if (lookup === null) {
+          logRecoveredSubmissionRefused(repairMode.postId, "repair_read_failed");
+          showRepairHistoryError();
+          return;
+        }
+        if (lookup.state !== "found" || lookup.post.status !== "pending" || lookup.post.publishRequestedAt !== null ||
             !lookup.post.mediaFileIds?.length || lookup.post.mediaFileIds.some(id => !id) ||
             (uploadMethod === "local" && canonicalIntentJson(lookup.post.mediaFileIds) !== canonicalIntentJson(files.map(file => file.storagePath)))) {
+          logRecoveredSubmissionRefused(repairMode.postId, "repair_conflict");
           showRepairHistoryError();
           return;
         }
@@ -1614,11 +1628,13 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         }
         post = data;
       } else if (repairTarget) {
-        // Explicit same-row repair: one conditional update of the saved row.
-        // The original id, owner, pending status and unstamped request are
-        // part of the WHERE clause, so a concurrent acceptance wins. Only the
-        // copy fields change; the row stays unstamped until the single enqueue
-        // below asks to publish it.
+        // Explicit same-row repair: ONE conditional UPDATE in feature
+        // infrastructure writes the corrected copy AND the acceptance stamp
+        // together. The original id, owner, pending status and unstamped
+        // request are part of the WHERE clause, so a concurrent acceptance or
+        // competing repair matches zero rows. Only the verified winner may
+        // reach the single enqueue below; the database pins the stamp to its
+        // own clock and enqueue-post-publish reuses it.
         const currentMetadata = postPayload.metadata as Record<string, unknown>;
         const repairedMetadata: Record<string, unknown> = {
           ...repairTarget.metadata,
@@ -1628,29 +1644,25 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           if (key in currentMetadata) repairedMetadata[key] = currentMetadata[key];
           else delete repairedMetadata[key];
         }
-        try {
-          const { data, error } = await supabase
-            .from("posts")
-            .update({ caption: postPayload.caption, metadata: repairedMetadata as Json })
-            .eq("id", repairTarget.id)
-            .eq("user_id", user?.id ?? "")
-            .eq("status", "pending")
-            .is("publish_requested_at", null)
-            .select("id, user_id, status, metadata, publish_requested_at, media_file_ids")
-            .single();
-          const written = data?.metadata as Record<string, unknown> | null;
-          if (error || !data || data.id !== repairTarget.id || data.user_id !== user?.id ||
-              data.status !== "pending" || data.publish_requested_at !== null ||
-              written?.submit_id !== submitId || written.submit_fingerprint !== submitFingerprint ||
-              canonicalIntentJson(data.media_file_ids) !== canonicalIntentJson(repairTarget.mediaFileIds)) {
-            showRepairHistoryError();
-            return;
-          }
-          post = data;
-        } catch {
+        const outcome = await repairRecoveredPost({
+          postId: repairTarget.id,
+          ownerId: user?.id ?? "",
+          caption: postPayload.caption,
+          metadata: repairedMetadata as Json,
+          publishRequestedAt: postPayload.publish_requested_at,
+          submitId,
+          submitFingerprint,
+          expectedMediaFileIds: repairTarget.mediaFileIds,
+        });
+        if (outcome.state !== "accepted") {
+          logRecoveredSubmissionRefused(
+            repairTarget.id,
+            outcome.state === "conflict" ? "repair_conflict" : "repair_write_failed",
+          );
           showRepairHistoryError();
           return;
         }
+        post = outcome.post;
       } else if (recoveredPost) {
         // The row is already ours with the same source intent. No second
         // insert, no new quota charge, no re-upload of the same media.
