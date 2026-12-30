@@ -101,6 +101,12 @@ export async function fetchTextWithDeadline(
   const maxBytes = resolveMaxBytes(options);
   return requestWithTimeout(async (signal) => {
     const response = await fetcher(url, { ...init, signal });
+    if (signal.aborted) {
+      if (response.body && typeof response.body.cancel === "function") {
+        void response.body.cancel().catch(() => {});
+      }
+      throw new Error("Request timed out");
+    }
     const text = await readResponseText(response, signal, maxBytes);
     return { response, text };
   }, timeoutMs);

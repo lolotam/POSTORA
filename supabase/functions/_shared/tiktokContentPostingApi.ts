@@ -9,12 +9,12 @@ const TIKTOK_TIMEOUT_MS = 10_000;
 const CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/";
 const STATUS_FETCH_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/";
 
-const POSTING_BLOCKED_REASONS: Record<string, string> = {
-  spam_risk_too_many_posts: "You've reached your TikTok daily posting limit. Try again later.",
-  spam_risk_user_banned_from_posting: "TikTok is blocking new posts from this account.",
-  reached_active_user_cap: "TikTok is temporarily limiting new posts. Try again later.",
-  user_posting_banned: "TikTok is blocking new posts from this account.",
-};
+const POSTING_BLOCKED_REASONS: ReadonlyMap<string, string> = new Map([
+  ["spam_risk_too_many_posts", "You've reached your TikTok daily posting limit. Try again later."],
+  ["spam_risk_user_banned_from_posting", "TikTok is blocking new posts from this account."],
+  ["reached_active_user_cap", "TikTok is temporarily limiting new posts. Try again later."],
+  ["user_posting_banned", "TikTok is blocking new posts from this account."],
+]);
 
 const TOKEN_INVALID_CODES = new Set(["access_token_invalid", "scope_not_authorized"]);
 
@@ -162,9 +162,10 @@ export async function queryCreatorInfo(
   } catch {
     return { kind: "unavailable" };
   }
+  if (status === 401) return { kind: "token_invalid" };
   const parsed = CreatorEnvelope.safeParse(payload);
   if (!parsed.success) {
-    return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
+    return { kind: "unavailable" };
   }
 
   const is2xx = status >= 200 && status < 300;
@@ -174,7 +175,7 @@ export async function queryCreatorInfo(
   const interactionFlagsKnown = readInteractionFlagsKnown(rawRow);
   if (errorCode && errorCode !== "ok") {
     if (TOKEN_INVALID_CODES.has(errorCode)) return { kind: "token_invalid" };
-    const reason = POSTING_BLOCKED_REASONS[errorCode];
+    const reason = POSTING_BLOCKED_REASONS.get(errorCode);
     if (reason) {
       const exposedCapabilities = is2xx ? capabilities : null;
       return {
@@ -191,9 +192,8 @@ export async function queryCreatorInfo(
         ),
       };
     }
-    return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
+    return { kind: "unavailable" };
   }
-  if (status === 401) return { kind: "token_invalid" };
   if (!is2xx || !capabilities) return { kind: "unavailable" };
   return {
     kind: "ok",
