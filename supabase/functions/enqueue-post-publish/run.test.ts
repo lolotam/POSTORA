@@ -161,14 +161,43 @@ for (const reason of ["not_found", "not_retryable", "no_targets", "invalid_media
   });
 }
 
-Deno.test("a rejected kick leaves the durable request accepted and records a sanitized warning", async () => {
-  const f = fixture({ kick: () => Promise.reject(new Error('permission denied for table "posts"')) });
-  assertEquals(await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } }), {
-    status: 202, body: { accepted: true, post_id: POST, status: "processing" },
-  });
-  assertEquals(f.logs.length, 1);
-  assertEquals(f.logs[0].message, "publish_kick_failed");
-  assertEquals(JSON.stringify(f.logs).includes("permission denied"), false);
+Deno.test("a rejected kick leaves the durable request accepted and records a sanitized warning", async (t) => {
+  for (const postStatus of ["pending", null] as const) {
+    await t.step(postStatus ?? "status read fails", async () => {
+      const f = fixture({
+        kick: async (payload) => {
+          f.calls.push(["kick", payload]);
+          await Promise.resolve();
+          f.calls.push(["kick rejected"]);
+          throw new Error('permission denied for table "posts"');
+        },
+        readPostStatus: (postId, userId) => {
+          f.calls.push(["status", postId, userId]);
+          return postStatus === null
+            ? Promise.reject(new Error("private lookup detail"))
+            : Promise.resolve(postStatus);
+        },
+      });
+      assertEquals(await run(f.deps, { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } }), {
+        status: 202, body: { accepted: true, post_id: POST, status: "processing" },
+      });
+      assertEquals(f.logs.length, 1);
+      assertEquals(f.logs[0].message, "publish_kick_failed");
+      assertEquals(JSON.stringify(f.logs).includes("permission denied"), false);
+      assertEquals(JSON.stringify(f.logs).includes("private lookup detail"), false);
+      const { error, ...metadata } = f.logs[0].metadata as Record<string, unknown>;
+      assertEquals(typeof error, "string");
+      assertEquals(metadata, {
+        post_id: POST, status: null, post_status: postStatus, stale_processing_threshold_minutes: 20,
+      });
+      assertEquals(f.calls, [
+        ["publish_now", POST, OWNER],
+        ["kick", { post_id: POST, expected_publish_requested_at: STAMP }],
+        ["kick rejected"],
+        ["status", POST, OWNER],
+      ]);
+    });
+  }
 });
 
 Deno.test("invalid enqueue bodies refuse before any RPC and log once", async () => {
@@ -397,7 +426,7 @@ Deno.test("the real adapter scopes the fallback read by owner and rejects malfor
   }
 });
 
-Deno.test("background kicks return 202 before completion, drain responses, and log only unexpected outcomes", async () => {
+Deno.test("background kicks return 202 before completion, drain responses, and log only unexpected outcomes", async (t) => {
   const oldFetch = globalThis.fetch;
   const oldUrl = Deno.env.get("SUPABASE_URL");
   const oldKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
@@ -409,44 +438,74 @@ Deno.test("background kicks return 202 before completion, drain responses, and l
   Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "fixture-service");
   try {
     for (const outcome of [200, 409, 503, 500, "network"] as const) {
-      const logs: Record<string, unknown>[] = [];
-      let finish!: () => void;
-      const blocked = new Promise<void>((resolve) => { finish = resolve; });
-      let drained = false;
-      globalThis.fetch = async (input, init) => {
-        const req = new Request(input, init);
-        const url = new URL(req.url);
-        assertEquals(url.origin, "https://enqueue-fixture.invalid");
-        if (url.pathname === "/rest/v1/posts") return Response.json([{
-          status: "pending", source: null, publish_requested_at: null, metadata: {},
-        }]);
-        if (url.pathname === "/rest/v1/rpc/request_immediate_publish") return Response.json(STAMP);
-        if (url.pathname === "/rest/v1/system_logs") {
-          logs.push(await req.json());
-          return new Response(null, { status: 201 });
+      await t.step(String(outcome), async () => {
+        const logs: Record<string, unknown>[] = [];
+        const statusReads: unknown[][] = [];
+        let kicks = 0;
+        let finish!: () => void;
+        const blocked = new Promise<void>((resolve) => { finish = resolve; });
+        let drained = false;
+        let networkFailed = false;
+        globalThis.fetch = async (input, init) => {
+          const req = new Request(input, init);
+          const url = new URL(req.url);
+          assertEquals(url.origin, "https://enqueue-fixture.invalid");
+          if (url.pathname === "/rest/v1/posts") {
+            if (url.searchParams.get("select") === "status") {
+              statusReads.push([req.method, url.searchParams.get("id"), url.searchParams.get("user_id"), drained || networkFailed]);
+              return outcome === "network"
+                ? Response.json({ message: "private lookup detail" }, { status: 400 })
+                : Response.json([{ status: "processing" }]);
+            }
+            return Response.json([{
+              status: "pending", source: null, publish_requested_at: null, metadata: {},
+            }]);
+          }
+          if (url.pathname === "/rest/v1/rpc/request_immediate_publish") return Response.json(STAMP);
+          if (url.pathname === "/rest/v1/system_logs") {
+            logs.push(await req.json());
+            return new Response(null, { status: 201 });
+          }
+          assertEquals(url.pathname, "/functions/v1/process-post");
+          kicks++;
+          assertEquals(req.headers.get("Authorization"), "Bearer fixture-service");
+          assertEquals(await req.json(), { post_id: POST, expected_publish_requested_at: STAMP });
+          await blocked;
+          if (outcome === "network") {
+            networkFailed = true;
+            throw new Error("credential-like private detail");
+          }
+          const response = new Response("private body", { status: outcome });
+          const read = response.text.bind(response);
+          response.text = async () => { const body = await read(); drained = true; return body; };
+          return response;
+        };
+        try {
+          const response = await run(createDependencies(), { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
+          assertEquals(response, { status: 202, body: { accepted: true, post_id: POST, status: "processing" } });
+          assertEquals(drained, false);
+          assertEquals(statusReads.length, 0);
+          assertEquals(pending.length, 1);
+        } finally {
+          finish();
+          await Promise.all(pending.splice(0));
         }
-        assertEquals(url.pathname, "/functions/v1/process-post");
-        assertEquals(req.headers.get("Authorization"), "Bearer fixture-service");
-        assertEquals(await req.json(), { post_id: POST, expected_publish_requested_at: STAMP });
-        await blocked;
-        if (outcome === "network") throw new Error("credential-like private detail");
-        const response = new Response("private body", { status: outcome });
-        const read = response.text.bind(response);
-        response.text = async () => { const body = await read(); drained = true; return body; };
-        return response;
-      };
-      const response = await run(createDependencies(), { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
-      assertEquals(response.status, 202);
-      assertEquals(drained, false);
-      finish();
-      await Promise.all(pending.splice(0));
-      assertEquals(drained, outcome !== "network");
-      assertEquals(logs.length, outcome === 500 || outcome === "network" ? 1 : 0);
-      if (logs.length) {
-        assertEquals(logs[0].message, "publish_kick_failed");
-        assertEquals(logs[0].metadata, { post_id: POST, status: outcome === "network" ? null : outcome });
-        assertEquals(JSON.stringify(logs).includes("private"), false);
-      }
+        const failed = outcome === 500 || outcome === "network";
+        assertEquals(kicks, 1);
+        assertEquals(drained, outcome !== "network");
+        assertEquals(logs.length, failed ? 1 : 0);
+        if (failed) {
+          assertEquals(logs[0].message, "publish_kick_failed");
+          assertEquals(JSON.stringify(logs).includes("private"), false);
+          assertEquals(logs[0].metadata, {
+            post_id: POST,
+            status: outcome === "network" ? null : outcome,
+            post_status: outcome === "network" ? null : "processing",
+            stale_processing_threshold_minutes: 20,
+          });
+        }
+        assertEquals(statusReads, failed ? [["GET", `eq.${POST}`, `eq.${OWNER}`, true]] : []);
+      });
     }
   } finally {
     globalThis.fetch = oldFetch;
