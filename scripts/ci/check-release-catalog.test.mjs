@@ -78,4 +78,33 @@ test('760 catalog comparison accepts applied rows, skips absent changes, and rej
   for (const detail of [serviceCheck, driftAcl, serviceAcl]) {
     assert.ok(mismatch.output.includes(detail), `missing ${detail} in diagnostic:\n${mismatch.output}`);
   }
+
+  const invalid = original.replace(/^MIGRATION=.*$/m, 'MIGRATION=1');
+  assert.notEqual(invalid, original, 'fixture must modify MIGRATION in the manifest copy');
+  writeFileSync(driftManifest, invalid);
+
+  const harness = readFileSync(new URL('scripts/db-harness.sh', repoRoot), 'utf8');
+  const definitions = harness.match(/^release_catalog_\w+\(\) \{\n[\s\S]*?^\}$/gm).join('\n');
+  const preparation = spawnSync('bash', ['-s', '--', dir], {
+    cwd: repoRoot,
+    env: { PATH: process.env.PATH, TMPDIR: dir },
+    encoding: 'utf8',
+    timeout: 5000,
+    input: `set -euo pipefail
+REPO_ROOT="$PWD"
+RELEASE_MANIFESTS_DIR="$1"
+RELEASE_CATALOG_SCRIPT="$REPO_ROOT/scripts/ci/check-release-catalog.sh"
+RELEASE_MANIFEST_FILES=()
+RELEASE_MANIFEST_MIGRATIONS=()
+RELEASE_MANIFEST_DONE=()
+fail() { printf '%s\\n' "$2" >&2; exit "$1"; }
+${definitions}
+release_catalog_prepare
+`,
+  });
+  if (preparation.error) throw preparation.error;
+  const diagnostic = `${preparation.stdout}\n${preparation.stderr}`.trim();
+  assert.equal(preparation.signal, null, diagnostic);
+  assert.notEqual(preparation.status, 0, 'release_catalog_prepare accepted MIGRATION=1');
+  assert.match(diagnostic, /invalid[^\n]*\bmigration\b|\bmigration\b[^\n]*(?:invalid|must be)/i);
 });
