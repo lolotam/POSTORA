@@ -162,6 +162,9 @@ function createStatusFixture(options: {
         }
         return Promise.resolve({ data: options.budget ?? true, error: null });
       }
+      if (name === "settle_tiktok_orphan_publish" && options.orphanRefusal) {
+        return Promise.resolve({ data: { settled: false, reason: options.orphanRefusal }, error: null });
+      }
       if (name === "partner_settle_platform_post" || name === "settle_tiktok_orphan_publish") {
         currentPlatformPost = {
           id: (params.p_platform_post_id as string) ?? "pp-settled-1",
@@ -180,9 +183,6 @@ function createStatusFixture(options: {
           },
         };
         if (name === "settle_tiktok_orphan_publish") {
-          if (options.orphanRefusal) {
-            return Promise.resolve({ data: { settled: false, reason: options.orphanRefusal }, error: null });
-          }
           return Promise.resolve({ data: { settled: true }, error: null });
         }
       }
@@ -642,22 +642,34 @@ Deno.test("a failed budget read is not an exhausted budget and makes no status c
 // The reasons this reader must be able to see.
 // ---------------------------------------------------------------------------
 
-Deno.test("an orphan refusal logs the reason the SQL gave, not a single code", async () => {
-  const f = createStatusFixture({
-    platformPost: null,
-    submissionState: "publishing",
-    providerPublishId: testPublishId,
-    submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
-    claimSucceeds: true,
-    orphanRefusal: "submission_superseded",
+for (const [reason, code] of [
+  ["submission_superseded", "SUBMISSION_SUPERSEDED"],
+  ["target_exists", "TARGET_EXISTS"],
+]) {
+  Deno.test(`orphan refusal ${reason} preserves review state and platform result`, async () => {
+    const f = createStatusFixture({
+      platformPost: null,
+      submissionState: "publishing",
+      providerPublishId: testPublishId,
+      submissionUpdatedAt: new Date(nowMs - 4 * 60 * 1000).toISOString(),
+      claimSucceeds: true,
+      orphanRefusal: reason,
+    });
+
+    const res = await readStatus(f.deps, testUserId, testSubmissionId);
+    assertEquals(res.status, 200);
+
+    const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
+    assert(refused, "Expected an orphan refusal log entry");
+    assertEquals((refused as Record<string, unknown>).code, code);
+
+    const platformResult = await f.admin.from("platform_posts").select("*").maybeSingle();
+    assertEquals({ state: stateOf(res), platformResult }, {
+      state: "processing",
+      platformResult: { data: null, error: null },
+    });
   });
-
-  await readStatus(f.deps, testUserId, testSubmissionId);
-
-  const refused = f.logs.find((log) => log.event === "tiktok_review_orphan_refused");
-  assert(refused, "Expected an orphan refusal log entry");
-  assertEquals((refused as Record<string, unknown>).code, "SUBMISSION_SUPERSEDED");
-});
+}
 
 Deno.test("an orphan refusal with an unknown reason is still logged under a stable code", async () => {
   const f = createStatusFixture({
