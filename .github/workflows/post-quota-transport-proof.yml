@@ -8,6 +8,9 @@ on:
       - "supabase/tests/post_quota*"
       - "scripts/test-post-quota-lock-refusal.mjs"
       - "scripts/db-harness.sh"
+      - "scripts/ci/check-release-catalog.sh"
+      - "scripts/ci/check-release-catalog.test.mjs"
+      - "scripts/deploy/manifests/**"
       - ".github/workflows/post-quota-transport-proof.yml"
   push:
     branches:
@@ -18,6 +21,9 @@ on:
       - "supabase/tests/post_quota*"
       - "scripts/test-post-quota-lock-refusal.mjs"
       - "scripts/db-harness.sh"
+      - "scripts/ci/check-release-catalog.sh"
+      - "scripts/ci/check-release-catalog.test.mjs"
+      - "scripts/deploy/manifests/**"
       - ".github/workflows/post-quota-transport-proof.yml"
   workflow_dispatch:
 
@@ -54,6 +60,9 @@ jobs:
       - name: Run proof script self-test
         run: node scripts/test-post-quota-lock-refusal.mjs --selftest
 
+      - name: Run release catalog comparison self-test
+        run: node --test scripts/ci/check-release-catalog.test.mjs
+
       - name: Start disposable Postgres and network
         run: |
           docker network create --label "$CONTAINER_LABEL" "$PROOF_NETWORK"
@@ -87,7 +96,7 @@ jobs:
 
       - name: Prepare disposable database with db-harness
         run: |
-          docker exec -e HARNESS_DB_NAME="$PROOF_DB_NAME" "$PG_CONTAINER" \
+          docker exec -e HARNESS_DB_NAME="$PROOF_DB_NAME" -e RELEASE_CATALOG_PROOF=1 "$PG_CONTAINER" \
             bash -c "cd /repo && bash scripts/db-harness.sh 'postgres://supabase_admin:postgres@localhost:5432/postgres'"
 
       - name: Print the catalog of the quota functions
