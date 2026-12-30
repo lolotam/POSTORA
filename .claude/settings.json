@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:/Users/HP/.local/bin/graphify.EXE hook-guard search"
+            "command": "node .claude/hooks/graphify-guard.mjs search"
           }
         ]
       },
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:/Users/HP/.local/bin/graphify.EXE hook-guard read"
+            "command": "node .claude/hooks/graphify-guard.mjs read"
           }
         ]
       },
