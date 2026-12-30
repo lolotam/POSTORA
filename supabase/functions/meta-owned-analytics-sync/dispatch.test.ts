@@ -369,7 +369,12 @@ Deno.test("caller abort during provider admission never consumes a failure attem
   assertEquals([commits, failureWrites], [1, 0]);
 });
 
-Deno.test("platform-local stop on facebook during all-platform dispatch still dispatches threads", async (test) => {
+for (const { name, stopReasons } of [
+  { name: "platform-local stop on facebook during all-platform dispatch still dispatches threads",
+    stopReasons: ["rate_limited", "dispatch_changed", "commit_dispatch_changed", "pending_admission_failure"] },
+  { name: "all-platform dispatch distinguishes stale failure recording from an uncertain write",
+    stopReasons: ["stale_failure_record", "uncertain_failure_record"] },
+] as const) Deno.test(name, async (test) => {
   const fbAccount = "c3000000-0000-4000-8000-000000000001";
   const thAccount = "c4000000-0000-4000-8000-000000000001";
   const { credential_generation: _, ...baseAuthority } = authority;
@@ -380,14 +385,20 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
     credential_revision: 1,
     provider_user_id: "793001",
   };
-  for (const stopReason of ["rate_limited", "dispatch_changed", "commit_dispatch_changed", "pending_admission_failure"] as const) {
+  for (const stopReason of stopReasons) {
     await test.step(stopReason, async () => {
+      const startedPlatforms: string[] = [];
       const committedPlatforms: string[] = [];
+      let failureWrites = 0;
+      const uncertain = stopReason === "uncertain_failure_record";
+      const stale = stopReason === "stale_failure_record";
+      const providerUnavailable = stale || uncertain || stopReason === "pending_admission_failure";
       const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
         app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
         rpc: async (name, args) => {
           if (name === "next_meta_analytics_dispatch_target") {
             const platform = args.p_platform as "facebook" | "threads";
+            if (args.p_start) startedPlatforms.push(platform);
             return { data: { state: "target", served_at: STAMP, ticket: {
               ...ticket, platform, ...(platform === "facebook" ? { owner_id: OWNER, account_id: fbAccount } : { account_id: thAccount }),
             } }, error: null };
@@ -401,21 +412,30 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
             return { data: { state: "advanced", outcome: "queued", complete: true, refused_count: 0 }, error: null };
           }
           // The failure counter only records a retry for the stale facebook ticket; threads must still be served.
-          if (name === "record_meta_analytics_admission_failure") return { data: { state: "pending", attempts: 1 }, error: null };
+          if (name === "record_meta_analytics_admission_failure") {
+            failureWrites++;
+            assertEquals(args.p_ticket, { ...ticket, platform: "facebook", owner_id: OWNER, account_id: fbAccount });
+            assertEquals(args.p_reason, "provider_unavailable");
+            if (stale || uncertain) return { data: null, error: { code: stale ? "MAH04" : "57014" } };
+            return { data: { state: "pending", attempts: 1 }, error: null };
+          }
           if (stopReason === "dispatch_changed") return { data: null, error: { code: "MAH04" } };
           return { data: { ...credential, account_id: fbAccount, authority: fbAuthority }, error: null };
         },
-        fetch: async () => stopReason === "pending_admission_failure"
+        fetch: async () => providerUnavailable
           ? Response.json({ error: { code: 2 } }, { status: 503 })
           : Response.json({ error: { code: 190 } }, { status: 429 }) });
       const response = await handler(request("all"));
       const body = await response.json();
-      assertEquals(response.status, 200);
-      assertEquals(body.status, "partial");
-      assertEquals(body.reason, stopReason === "commit_dispatch_changed" ? "dispatch_changed"
+      const expectedPlatforms = uncertain ? ["facebook"] : ["facebook", "threads"];
+      assertEquals(failureWrites, providerUnavailable ? 1 : 0);
+      assertEquals(startedPlatforms, expectedPlatforms);
+      assertEquals(committedPlatforms, expectedPlatforms);
+      assertEquals(response.status, uncertain ? 503 : 200);
+      assertEquals(body.status, uncertain ? "unavailable" : "partial");
+      assertEquals(body.reason, uncertain ? "storage_unavailable" : stale || stopReason === "commit_dispatch_changed" ? "dispatch_changed"
         : stopReason === "pending_admission_failure" ? "admission_unavailable" : stopReason);
-      assertEquals(body.counts, { visited: 2, queued: 1, refused: 0 });
-      assertEquals(committedPlatforms, ["facebook", "threads"]);
+      assertEquals(body.counts, { visited: uncertain ? 1 : 2, queued: uncertain ? 0 : 1, refused: 0 });
     });
   }
 });
