@@ -1363,7 +1363,7 @@ async function runProof() {
   }
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   const checks = [];
   const check = (name, fn) => {
     fn();
@@ -1628,6 +1628,31 @@ function runSelfTest() {
     });
   });
 
+  {
+    const quietMs = 1000;
+    let nowMs = 0;
+    let terminationCalls = 0;
+    let repeatedTerminationReturnedAtMs;
+    const drain = await drainAuthenticatorBackends(null, quietMs, 15000, {
+      now: () => nowMs,
+      delay: async (ms) => { nowMs += ms; },
+      readAttemptSeq: () => 5,
+      countAuthenticatorInTransaction: () => terminationCalls < 2 ? 1 : 0,
+      terminateActiveAuthenticatorBackends: () => {
+        terminationCalls += 1;
+        if (terminationCalls !== 2) return 0;
+        nowMs += 800;
+        repeatedTerminationReturnedAtMs = nowMs;
+        return 1;
+      },
+    });
+    assert.equal(terminationCalls, 2, "the lingering transaction must trigger a repeated termination");
+    assert.equal(drain.drained, true);
+    const elapsedMs = nowMs - repeatedTerminationReturnedAtMs;
+    assert.ok(elapsedMs >= quietMs, `drain returned ${elapsedMs} ms after repeated termination; expected at least ${quietMs} ms`);
+    checks.push("drain-loop-quiet-window-after-termination-returns");
+  }
+
   console.log(`SELFTEST OK (${checks.length}/${checks.length}): ${checks.join(", ")}`);
   return 0;
 }
@@ -1733,7 +1758,7 @@ function runApplyHistoricalFixture() {
 
 if (process.argv.includes("--selftest")) {
   try {
-    process.exitCode = runSelfTest();
+    process.exitCode = await runSelfTest();
   } catch (err) {
     console.error(`SELFTEST FAIL: ${err.message}`);
     process.exitCode = 1;
