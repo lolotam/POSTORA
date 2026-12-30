@@ -33,6 +33,14 @@ export interface KickPayload {
   expected_publish_requested_at: string;
 }
 
+export interface KickFailure {
+  status: number | null;
+  error?: unknown;
+}
+
+/** Per-attempt reporter shared by registration and background failures. Logs at most once. */
+export type KickFailureReporter = (failure: KickFailure) => Promise<void>;
+
 export interface EnqueueDependencies {
   requestStoryRetry?(postId: string, resultId: string, userId: string): Promise<boolean>;
   /**
@@ -49,9 +57,9 @@ export interface EnqueueDependencies {
   } | null>;
   requestImmediatePublish(postId: string, userId: string): Promise<string | null>;
   requestPostRetry(postId: string, userId: string, accountIds?: string[], replacementMediaIds?: string[]): Promise<RetryResult>;
-  readPostStatus(postId: string, userId: string): Promise<string | null>;
+  readPostStatus(postId: string, userId: string, signal?: AbortSignal): Promise<string | null>;
   /** Resolves after registering bounded background work, not after publishing. */
-  kick(payload: KickPayload): Promise<void>;
+  kick(payload: KickPayload, reportFailure: KickFailureReporter): Promise<void>;
   logRefusal(row: Record<string, unknown>): Promise<void>;
 }
 
@@ -73,19 +81,67 @@ async function refuse(
   return { status: reason === "not_found" ? 404 : 409, body: { error: reason, ...extra } };
 }
 
-async function accept(deps: EnqueueDependencies, postId: string, requestedAt: string): Promise<EnqueueResponse> {
+/** Default of `sweep_stale_processing_posts`; a hint for operators, not a retry promise. */
+export const STALE_PROCESSING_THRESHOLD_MINUTES = 20;
+// Leave time to log inside the two-second degraded background budget.
+const FAILED_KICK_STATUS_READ_TIMEOUT_MS = 1_000;
+
+/**
+ * Best-effort diagnostic read after a failed kick. Bounded and never throws:
+ * a failed, rejected, missing or timed-out read answers `null`, never a raw
+ * error and never a fabricated status.
+ */
+export async function readFailedKickPostStatus(
+  deps: Pick<EnqueueDependencies, "readPostStatus">,
+  postId: string,
+  userId: string,
+): Promise<string | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await deps.kick({ post_id: postId, expected_publish_requested_at: requestedAt });
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, FAILED_KICK_STATUS_READ_TIMEOUT_MS);
+    });
+    const status = await Promise.race([deps.readPostStatus(postId, userId, controller.signal), timeout]);
+    return typeof status === "string" && status.length > 0 ? status : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function accept(deps: EnqueueDependencies, callerId: string, postId: string, requestedAt: string): Promise<EnqueueResponse> {
+  // One diagnostic per kick attempt: a registration failure and a later
+  // background failure of the same kick share this claim, so only the first
+  // reporter reads the post and writes the warning.
+  let reported = false;
+  const reportFailure: KickFailureReporter = async (failure) => {
+    if (reported) return;
+    reported = true;
+    const postStatus = await readFailedKickPostStatus(deps, postId, callerId);
+    await deps.logRefusal(refusalRow("publish_kick_failed", null, {
+      post_id: postId,
+      status: failure.status,
+      post_status: postStatus,
+      stale_processing_threshold_minutes: STALE_PROCESSING_THRESHOLD_MINUTES,
+      ...("error" in failure ? { error: sanitizeErrorMessage(failure.error) } : {}),
+    }));
+  };
+  try {
+    await deps.kick({ post_id: postId, expected_publish_requested_at: requestedAt }, reportFailure);
   } catch (error) {
     // The durable request is already committed, so the request is not lost.
     // The scheduler re-selects the post while it is still `pending` or
     // `scheduled` — a kick that never reached process-post. A kick that failed
     // AFTER process-post claimed the post leaves it in `processing`, which the
     // scheduler no longer selects: that post waits for the stale-post sweeper.
-    // This line says the kick failed; the post's own row says which case it was.
-    await deps.logRefusal(refusalRow("publish_kick_failed", null, {
-      post_id: postId, status: null, error: sanitizeErrorMessage(error),
-    }));
+    // This line says the kick failed; the post's own row says which case it was,
+    // so the diagnostic read is the only way to tell them apart.
+    await reportFailure({ status: null, error });
   }
   return { status: 202, body: { accepted: true, post_id: postId, status: "processing" } };
 }
@@ -172,7 +228,7 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
       return { status: 409, body: lockRefusal };
     }
     if (retry.status === "accepted") {
-      return await accept(deps, body.post_id, retry.requested_at);
+      return await accept(deps, callerId, body.post_id, retry.requested_at);
     }
     // The admission of a retry destination refused with the quota of the day
     // that is full. The browser shows the customer the limit it reached, so
@@ -205,7 +261,7 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
   // decision.
   if (existing && existing.status === "pending" &&
       existing.source !== "tiktok_review" && !existing.isRetry) {
-    return await accept(deps, body.post_id, existing.stamp);
+    return await accept(deps, callerId, body.post_id, existing.stamp);
   }
   const requestedAt = await requestImmediatePublish(deps, callerId, body.post_id);
   if (requestedAt.kind === "refused") {
@@ -226,7 +282,7 @@ async function enqueue(deps: EnqueueDependencies, callerId: string, body: z.infe
       code: requestedAt.errorCode,
     });
   }
-  if (requestedAt.stamp !== null) return await accept(deps, body.post_id, requestedAt.stamp);
+  if (requestedAt.stamp !== null) return await accept(deps, callerId, body.post_id, requestedAt.stamp);
   const postStatus = await deps.readPostStatus(body.post_id, callerId);
   if (postStatus === "processing") {
     await deps.logRefusal(refusalRow("already_processing", callerId, { post_id: body.post_id }));

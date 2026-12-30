@@ -39,6 +39,13 @@ export function createDependencies(): HttpDependencies {
       console.error("[enqueue-post-publish] log write failed:", sanitizeErrorMessage(error));
     }
   };
+  const readPostStatus: EnqueueDependencies["readPostStatus"] = async (postId, userId, signal) => {
+    const query = admin.from("posts").select("status").eq("id", postId).eq("user_id", userId);
+    if (signal) query.abortSignal(signal);
+    const { data, error } = await query.maybeSingle();
+    if (error) throw error;
+    return data?.status ?? null;
+  };
   return {
     authenticate: (req) => authenticateCaller(req),
     logRefusal,
@@ -78,13 +85,8 @@ export function createDependencies(): HttpDependencies {
       if (error) throw error;
       return RetryResultSchema.parse(data);
     },
-    readPostStatus: async (postId, userId) => {
-      const { data, error } = await admin.from("posts").select("status")
-        .eq("id", postId).eq("user_id", userId).maybeSingle();
-      if (error) throw error;
-      return data?.status ?? null;
-    },
-    kick: async (payload) => {
+    readPostStatus,
+    kick: async (payload, reportFailure) => {
       await runInBackground("kick process-post", async () => {
         let status: number | null = null;
         try {
@@ -111,7 +113,13 @@ export function createDependencies(): HttpDependencies {
         } catch {
           // No raw network error or response body enters logs: it can carry credentials.
         }
-        await logRefusal(refusalRow("publish_kick_failed", null, { post_id: payload.post_id, status }));
+        // Read the post row only after the failure, scoped to its verified
+        // owner: the HTTP status alone cannot say whether the scheduler can
+        // still select this post. The read is bounded and never throws.
+        // The per-attempt reporter owns the bounded owner-scoped read and the
+        // warning, so a registration failure that already reported this kick
+        // keeps this background outcome from writing a second one.
+        await reportFailure({ status });
       });
     },
   };
