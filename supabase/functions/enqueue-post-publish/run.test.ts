@@ -433,12 +433,18 @@ Deno.test("background kicks return 202 before completion, drain responses, and l
   const runtime = globalThis as typeof globalThis & { EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void } };
   const oldRuntime = runtime.EdgeRuntime;
   const pending: Promise<unknown>[] = [];
-  runtime.EdgeRuntime = { waitUntil: (promise) => pending.push(promise) };
   Deno.env.set("SUPABASE_URL", "https://enqueue-fixture.invalid");
   Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "fixture-service");
   try {
-    for (const outcome of [200, 409, 503, 500, "network"] as const) {
+    for (const outcome of [200, 409, 503, 500, "network", "waitUntil throws before HTTP 500"] as const) {
       await t.step(String(outcome), async () => {
+        const registrationFails = outcome === "waitUntil throws before HTTP 500";
+        runtime.EdgeRuntime = {
+          waitUntil: (promise) => {
+            pending.push(promise);
+            if (registrationFails) throw new Error("private waitUntil registration detail");
+          },
+        };
         const logs: Record<string, unknown>[] = [];
         const statusReads: unknown[][] = [];
         let kicks = 0;
@@ -475,7 +481,7 @@ Deno.test("background kicks return 202 before completion, drain responses, and l
             networkFailed = true;
             throw new Error("credential-like private detail");
           }
-          const response = new Response("private body", { status: outcome });
+          const response = new Response("private body", { status: registrationFails ? 500 : outcome });
           const read = response.text.bind(response);
           response.text = async () => { const body = await read(); drained = true; return body; };
           return response;
@@ -484,11 +490,31 @@ Deno.test("background kicks return 202 before completion, drain responses, and l
           const response = await run(createDependencies(), { callerId: OWNER, body: { post_id: POST, mode: "publish_now" } });
           assertEquals(response, { status: 202, body: { accepted: true, post_id: POST, status: "processing" } });
           assertEquals(drained, false);
-          assertEquals(statusReads.length, 0);
+          if (registrationFails) {
+            assertEquals(kicks, 1);
+          } else {
+            assertEquals(statusReads.length, 0);
+          }
           assertEquals(pending.length, 1);
         } finally {
           finish();
           await Promise.all(pending.splice(0));
+        }
+        if (registrationFails) {
+          assertEquals(kicks, 1);
+          assertEquals(drained, true);
+          assertEquals({ warnings: logs.length, reads: statusReads.length }, { warnings: 1, reads: 1 });
+          assertEquals(statusReads[0].slice(0, 3), ["GET", `eq.${POST}`, `eq.${OWNER}`]);
+          assertEquals(logs[0].level, "warn");
+          assertEquals(logs[0].message, "publish_kick_failed");
+          assertEquals(JSON.stringify(logs).includes("private"), false);
+          assertEquals(JSON.stringify(logs).includes("fixture-service"), false);
+          const metadata = logs[0].metadata as Record<string, unknown>;
+          assertEquals(metadata.status === null || metadata.status === 500, true);
+          assertEquals(metadata.post_id, POST);
+          assertEquals(metadata.post_status, "processing");
+          assertEquals(metadata.stale_processing_threshold_minutes, 20);
+          return;
         }
         const failed = outcome === 500 || outcome === "network";
         assertEquals(kicks, 1);
