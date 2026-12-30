@@ -96,11 +96,14 @@ const getInitialDraftState = () => {
   return null;
 };
 
-export function usePostForm() {
+export function usePostForm(quotaRedirectId?: string) {
   const { toast } = useToast();
   const { user, profile } = useAuth();
   const { data: connectedAccounts = [], isLoading: accountsLoading } = useSocialAccounts();
   const [searchParams, setSearchParams] = useSearchParams();
+  const editPostId = searchParams.get("edit");
+  // The composer remounts on edit ID changes. Only the initial load shares the refusal toast slot.
+  const refusalOnMount = useRef(Boolean(editPostId && editPostId === quotaRedirectId));
 
   // Load draft synchronously during initial render to avoid hook ordering issues
   const initialDraft = useMemo(() => getInitialDraftState(), []);
@@ -190,6 +193,7 @@ export function usePostForm() {
   useEffect(() => {
     if (initialDraft && !draftNotifiedRef.current) {
       draftNotifiedRef.current = true;
+      if (refusalOnMount.current) return;
       toast({
         title: "Draft restored",
         description: "Your previous post draft has been loaded.",
@@ -312,7 +316,6 @@ export function usePostForm() {
   }, []);
 
   // ---- Edit scheduled post mode ----
-  const editPostId = searchParams.get("edit");
   const [isLoadingEditPost, setIsLoadingEditPost] = useState(Boolean(editPostId));
   const [editStatus, setEditStatus] = useState<"idle" | "loading" | "ready" | "error">(editPostId ? "loading" : "idle");
   const [editMetadata, setEditMetadata] = useState<Record<string, unknown> | null>(null);
@@ -391,13 +394,16 @@ export function usePostForm() {
         setFilesState(editFiles);
         setMediaValidation(null);
         setEditStatus("ready");
-        editContextRef.current.toast({ title: "Post loaded", description: "Edit the scheduled post and save changes." });
+        if (!refusalOnMount.current) {
+          editContextRef.current.toast({ title: "Post loaded", description: "Edit the scheduled post and save changes." });
+        }
       } catch (err) {
         if (!activeRef.current || editRequestRef.current !== requestId) return;
         const message = err instanceof Error ? err.message : "Failed to load post for editing.";
         console.error("Error loading edit post:", err);
         setEditStatus("error");
         setEditLoadError(message);
+        refusalOnMount.current = false;
         editContextRef.current.toast({ title: "Error", description: message, variant: "destructive" });
       } finally {
         if (activeRef.current && editRequestRef.current === requestId) setIsLoadingEditPost(false);

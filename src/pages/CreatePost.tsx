@@ -1,5 +1,5 @@
 import { useMemo, useState, useCallback, useEffect, useRef, useLayoutEffect } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { Label } from "@/components/ui/label";
 import { Platform } from "@/lib/types";
 import { useToast } from "@/hooks/use-toast";
@@ -167,7 +167,7 @@ function CreatePostSession() {
 
 function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps) {
   const { t } = useTranslation("post");
-  const { toast } = useToast();
+  const { toast, toasts } = useToast();
   const location = useLocation();
   // The composer moves ITSELF onto the persisted row when the server refuses
   // a publish: the owner stays on the post they wrote instead of being sent
@@ -201,7 +201,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   }, [flags, isAdmin]);
 
   // Core form state hook
-  const postForm = usePostForm();
+  const navigationType = useNavigationType();
+  const quotaRedirect = location.state?.quotaRedirect;
+  const notice = toasts?.[0];
+  const postForm = usePostForm(
+    navigationType === "REPLACE" && notice?.open === true && quotaRedirect?.toastId === notice.id
+      ? quotaRedirect.postId
+      : undefined,
+  );
   const {
     caption, setCaption,
     selectedPlatforms, setSelectedPlatforms,
@@ -1814,7 +1821,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           // the caption and the media of the composer stay available for the
           // owner who wants to move the post to another day.
           const quotaRefusal = acceptance.refusal ?? null;
-          toast({
+          const notice = toast({
             title: t("toast.publishingIssueTitle", "Publishing issue"),
             description: quotaRefusal
               ? formatQuotaMessage(quotaRefusal)
@@ -1833,7 +1840,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
             // new intent on a row that already exists, and the old identity
             // would make the database reject the update as a duplicate.
             clearSubmitId(submitId);
-            navigate(`/post?edit=${post.id}`, { replace: true });
+            navigate(`/post?edit=${post.id}`, {
+              replace: true,
+              state: { quotaRedirect: { postId: post.id, toastId: notice?.id } },
+            });
             // The draft stays in the composer and the row stays in the
             // database: returning early keeps both, and keeps the composer
             // out of the "unconfirmed" completion screen.

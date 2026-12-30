@@ -8,7 +8,7 @@ import {
   POST_TRANSITION_NOT_ALLOWED,
   type PostQuota,
   type PostQuotaError,
-} from "@/features/post-quota/domain/postQuota";
+} from "@/features/post-quota";
 
 interface PublishRequest {
   postId: string;
