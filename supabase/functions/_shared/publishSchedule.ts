@@ -4,17 +4,22 @@
  *
  * A create asks for one of three things, and the difference matters:
  *
- *   1. **No time at all.** The post is DUE NOW. It is stamped with the
+ *   1. **No time at all.** An immediate request is due now. It is stamped with the
  *      instant the request was accepted, and the stamp is the identity of
  *      the attempt, so a row that changed between the create and the
  *      publisher is not published under a decision the customer never made.
  *      WHAT THE ROUTE DOES WITH IT is the route's own answer, and this
  *      module does not decide it: `n8n-api` starts the publish inside the
- *      create call and answers the result of every platform, while
- *      `partner-api` hands the row to the worker, which picks it up on its
- *      next pass. The sweep is the safety net for either of them: a row
- *      whose handoff was interrupted is picked up by its schedule or by its
- *      acceptance stamp.
+ *      create call and answers the result of every platform. A partner
+ *      `POST /v1/posts` WITHOUT `scheduled_at` does not publish and does not
+ *      hand the row to the worker: it PARKS the draft (status `pending`, no
+ *      schedule, no acceptance stamp) until `POST /v1/posts/{id}/schedule`
+ *      gives it a `scheduled_at` for the sweep to publish when due. Browser
+ *      immediate publishing is not this module's path either: the composer
+ *      writes its own `publish_requested_at` and starts the publish through
+ *      `enqueue-post-publish`. The sweep is the safety net for the routes
+ *      that do accept: a row whose handoff was interrupted is picked up by
+ *      its schedule or by its acceptance stamp.
  *
  *   2. **A time in the future.** The post is SCHEDULED for that time.
  *

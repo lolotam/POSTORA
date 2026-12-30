@@ -437,7 +437,7 @@ describe("CreatePost refusal of the quota keeps the draft", () => {
     expect(fixture.toasts.join(" ")).not.toMatch(/Could not confirm/i);
     expect(screen.queryByText(/could not be confirmed/i)).toBeNull();
     expect(screen.queryByText("Post saved")).toBeNull();
-    expect(screen.getByText(/Daily limit reached/i)).toBeVisible();
+    expect(screen.getByText(/Daily limit reached/i, { selector: '[role="status"][data-state="open"] *' })).toBeVisible();
   });
 });
 
