@@ -1,6 +1,6 @@
 # Phase 8 — release reliability and integrations
 
-Approved Phase 0 plan, part 3c (28 December). Starting main `1aacf435`. Manual Spec Kit fallback: `.specify` contains only the constitution. Sequential, one initial attempt and one focused correction at most per task. Twenty minutes per assignment. Keep unrelated items deferred. No further phase.
+Approved Phase 0 plan, part 3c (28 December). Starting main `1aacf435`. Manual Spec Kit fallback: `.specify` contains only the constitution. Sequential, one initial attempt and one focused correction at most per task. Twenty minutes per assignment. Keep unrelated items deferred. This is Phase 8 of the [10-phase delivery roadmap](../plans/2026-12-30-postora-roadmap.md). This authorization ends at Phase 8; it does not start Phase 9 or 10.
 
 ## Phase End Goal
 
