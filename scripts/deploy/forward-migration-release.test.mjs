@@ -5997,9 +5997,19 @@ describe("T. Real shapes", () => {
       id: "T18f",
       attrLine: "RETURNS NULL ON NULL INPUT AS $a$ SELECT 1; $a$",
     },
+    {
+      id: "T18a-semicolon-free",
+      attrLine: "STABLE SECURITY DEFINER AS $a$ SELECT 1",
+      expectAttributeRefusal: true,
+    },
+    {
+      id: "T18f-semicolon-free",
+      attrLine: "RETURNS NULL ON NULL INPUT AS $a$ SELECT 1",
+      expectAttributeRefusal: true,
+    },
   ];
 
-  for (const { id, attrLine } of NEGATIVE_COMBINED_ATTR_CASES) {
+  for (const { id, attrLine, expectAttributeRefusal } of NEGATIVE_COMBINED_ATTR_CASES) {
     test(`${id} (#759): combined attribute negative control "${attrLine}" is refused in migration and rollback`, () => {
       const badMigrationBytes = build759MigrationWithAttrLine(attrLine);
       const badManifestBytes = build759ManifestWithMigrationHash(badMigrationBytes);
@@ -6037,6 +6047,13 @@ describe("T. Real shapes", () => {
         const backupRes = rbSb.run(["backup"]);
         assert.notEqual(backupRes.status, 0, backupRes.combined);
         assert.match(backupRes.combined, /^(FAIL|REFUSED)\s+definitions\b/m, backupRes.combined);
+        const attributeRefusal = `a line between the header and the body of a function is not a PostgreSQL function attribute: ${attrLine}`;
+        if (expectAttributeRefusal) {
+          for (const result of [preflightRes, backupRes]) {
+            assert.ok(result.combined.includes(attributeRefusal), result.combined);
+            assert.equal(result.calls.filter((c) => c.kind === "psql_write").length, 0);
+          }
+        }
 
         const setDir = writeRealBackupSet(rbSb, {
           functionsBefore: badFunctionsBefore,
@@ -6051,6 +6068,9 @@ describe("T. Real shapes", () => {
         assert.equal(applyRes.status, 2, applyRes.combined);
         assert.match(applyRes.combined, /^REFUSED\s+preconditions\b/m, applyRes.combined);
         assert.equal(applyRes.calls.filter((c) => c.kind === "psql_write").length, 0);
+        if (expectAttributeRefusal) {
+          assert.ok(applyRes.combined.includes(attributeRefusal), applyRes.combined);
+        }
       } finally {
         rbSb.cleanup();
         migSb.cleanup();

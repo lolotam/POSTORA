@@ -1118,9 +1118,20 @@ DECLARE
   v_t_cmode    timestamptz := now();
   v_exp_ctrl_d integer;
   v_exp_ctrl_m integer;
+  v_creation_d integer;
+  v_creation_m integer;
+  v_previous_month timestamptz := (date_trunc('month', v_t_cmode AT TIME ZONE 'UTC')
+                                   - interval '1 day') AT TIME ZONE 'UTC';
   v_cmode      jsonb;
   v_err        text;
 BEGIN
+  -- Share the RPC's transaction clock so the control stays discriminating at UTC boundaries.
+  SET LOCAL session_replication_role = 'replica';
+  INSERT INTO public.posts (id, user_id, platforms, status, publish_requested_at, created_at, reservation_at, reservation_rule_version, tiktok_reserved_account_ids)
+  VALUES ('f3000000-0000-4000-8000-000000000016', c_ctrl, ARRAY['facebook'], 'scheduled',
+          v_previous_month, v_t_cmode, v_previous_month, 2, ARRAY[]::uuid[]);
+  SET LOCAL session_replication_role = 'origin';
+
   PERFORM set_config('request.jwt.claim.sub', c_admin::text, true);
   PERFORM set_config('request.jwt.claims', json_build_object('sub', c_admin, 'role', 'authenticated')::text, true);
 
@@ -1137,6 +1148,21 @@ BEGIN
      AND p.status IS DISTINCT FROM 'failed'
      AND date_trunc('month', p.reservation_at AT TIME ZONE 'UTC')
          = date_trunc('month', v_t_cmode AT TIME ZONE 'UTC');
+
+  SELECT count(*) FILTER (WHERE (p.created_at AT TIME ZONE 'UTC')::date
+                                  = (v_t_cmode AT TIME ZONE 'UTC')::date),
+         count(*) FILTER (WHERE date_trunc('month', p.created_at AT TIME ZONE 'UTC')
+                                  = date_trunc('month', v_t_cmode AT TIME ZONE 'UTC'))
+    INTO v_creation_d, v_creation_m
+    FROM public.posts p
+   WHERE p.user_id = c_ctrl
+     AND p.status IS DISTINCT FROM 'failed';
+
+  PERFORM pg_temp.pqa_assert(
+    v_creation_d <> v_exp_ctrl_d AND v_creation_m <> v_exp_ctrl_m,
+    'D-creation-fixture', format('creation counts %s/%s must differ from reservation counts %s/%s for both periods',
+      v_creation_d, v_creation_m, v_exp_ctrl_d, v_exp_ctrl_m)
+  );
 
   v_cmode := public.admin_post_quota_usage(ARRAY[c_ctrl]);
   PERFORM pg_temp.pqa_assert(
@@ -1860,7 +1886,8 @@ DECLARE
   v_public boolean;
   v_acl    text;
 BEGIN
-  -- 4 advisory RPCs: STABLE, SECURITY DEFINER, supabase_admin, search_path, exact ACLs
+  -- 4 advisory RPCs: STABLE, SECURITY DEFINER, supabase_admin, search_path, and explicit ACLs.
+  -- Check EXECUTE for PUBLIC, anon, and authenticated on all four, and service_role on post_quota_check_service only.
   FOR v_rec IN
     SELECT * FROM (VALUES
       ('public.post_quota_check_service(uuid,timestamptz,uuid)', false, true),
