@@ -2,6 +2,7 @@
 
 > Multi-platform social media management platform with AI-assisted publishing, scheduling, analytics, unified messaging, and a complete admin operations suite.
 
+- **Delivery plan:** [Postora roadmap — 10 phases](docs/plans/2026-12-30-postora-roadmap.md)
 - **Live app:** https://postora.cloud
 - **Preview / staging:** https://postora.lovable.app
 - **Operating entity:** WALEED PROLIFE LLC — 200 N Vineyard Blvd, Ste A325 334, Honolulu, HI 96817, USA
