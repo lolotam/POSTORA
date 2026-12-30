@@ -1942,119 +1942,149 @@ BEGIN
 END $$;
 
 -- Q1-Q5: the fan-out queue rotates instead of stranding the rows behind it.
+-- #741: the sixth attempt must already be terminal before the first claim.
+SAVEPOINT tiktok_fanout_rotation;
 DO $$
 DECLARE
   v_acct uuid := '7a7a7a7a-aaaa-4111-8111-7a7a7a7a7a7a';
+  v_fb uuid := '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a';
+  v_first_post uuid;
   v_post uuid;
   v_started timestamptz;
-  v_recorded jsonb;
-  v_claimed uuid[];
-  v_token uuid;
-  v_released boolean;
-  v_recovery jsonb;
-  v_count integer;
+  v_result jsonb;
+  v_attempt jsonb;
+  v_status_state jsonb[] := ARRAY[]::jsonb[];
+  v_fanout_keys text[] := ARRAY['fanout_next_check_at', 'fanout_last_reason', 'fanout_checks',
+                                'fanout_last_check_at', 'fanout_claimed_until', 'fanout_lease_token'];
+  v_rows uuid[] := ARRAY[]::uuid[];
+  v_claimed uuid[] := ARRAY[]::uuid[];
+  v_claim record;
+  v_first_token uuid;
+  v_due timestamptz := now() + interval '10 minutes';
   v_i integer;
 BEGIN
   -- Five early-terminal parents whose fan-out is blocked by a foreign pending
   -- sibling: every recovery refuses them, so without a rotation they would
   -- occupy the head of the queue for ever.
-  FOR v_i IN 1..5 LOOP
+  FOR v_i IN 1..6 LOOP
     v_post := ('7c00004' || v_i || '-0000-4000-8000-00000000004' || v_i)::uuid;
     INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
     VALUES (v_post, '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a', ARRAY['tiktok','facebook'], 'processing',
-            now() - interval '2 hours', 'rotation ' || v_i,
-            jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid)));
-    SELECT processing_started_at INTO v_started FROM public.posts WHERE id = v_post;
-    PERFORM public.enroll_post_notification_recovery(
-      v_post, v_started, pg_temp.tiktok_expected_content(v_post),
-      ARRAY[v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid], ARRAY[]::uuid[]);
-    v_recorded := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-rotation-' || v_i,
-      '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL,
-      ARRAY[v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid]);
+            now() - interval '1 day' + v_i * interval '1 second', 'rotation ' || v_i,
+            jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct, v_fb)))
+    RETURNING processing_started_at INTO v_started;
+    v_result := public.enroll_post_notification_recovery(
+      v_post, v_started, pg_temp.tiktok_expected_content(v_post), ARRAY[v_acct, v_fb], ARRAY[]::uuid[]);
+    ASSERT v_result ->> 'enrolled' = 'true', format('Q1 enrol parent %s: %s', v_i, v_result);
+    v_result := pg_temp.tiktok_record(v_post, v_acct, v_started, 'publish-rotation-' || v_i,
+      '{}'::jsonb, pg_temp.tiktok_expected_content(v_post), NULL, ARRAY[v_acct, v_fb]);
+    ASSERT v_result ->> 'recorded' = 'true', format('Q1 record attempt %s: %s', v_i, v_result);
+    v_rows := array_append(v_rows, (v_result ->> 'platform_post_id')::uuid);
     INSERT INTO public.platform_posts (post_id, social_account_id, platform, status, platform_post_id, created_at)
-    VALUES (v_post, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid, 'facebook', 'pending', 'fb-foreign-' || v_i,
-            now() - interval '5 hours');
-    PERFORM public.settle_tiktok_publish_attempt(
-      (v_recorded ->> 'platform_post_id')::uuid, 'publish-rotation-' || v_i, v_acct, 'success', 'video-' || v_i);
+    VALUES (v_post, v_fb, 'facebook', 'pending', 'fb-foreign-' || v_i, v_started - interval '1 second');
+    v_result := public.settle_tiktok_publish_attempt(
+      v_rows[v_i], 'publish-rotation-' || v_i, v_acct, 'success', 'video-' || v_i);
+    ASSERT v_result ->> 'settled' = 'true' AND v_result ->> 'status' = 'success'
+       AND v_result #>> '{fanout_recovery,reason}' = 'foreign_attempt_pending',
+      format('Q1 terminal evidence leaves fan-out open for parent %s: %s', v_i, v_result);
+    SELECT response_data -> 'tiktok_attempt' INTO STRICT v_attempt
+      FROM public.platform_posts WHERE id = v_rows[v_i];
+    v_status_state := array_append(v_status_state, v_attempt - v_fanout_keys);
   END LOOP;
+
+  -- Clear only the sixth blocker before either batch. Its attempt is terminal,
+  -- so the pending-only queues cannot pick it up. Its fan-out is still open;
+  -- a dedicated queue that never rotates would never reach it.
+  DELETE FROM public.platform_posts WHERE post_id = v_post AND social_account_id = v_fb;
+  ASSERT (SELECT status = 'processing'
+                 AND metadata #>> '{legacy_notification_candidate,fanout_closed}' = 'false'
+                 AND metadata #>> '{legacy_notification_candidate,ready}' = 'false'
+            FROM public.posts WHERE id = v_post),
+    'Q1 the sixth parent is open and not ready before the first claim';
 
   -- Q1: the claim hands these rows out.
-  SELECT array_agg(c.platform_post_id) INTO v_claimed
-    FROM public.claim_tiktok_publish_fanout_work(10) c
-    JOIN public.platform_posts pp ON pp.id = c.platform_post_id
-   WHERE pp.post_id IN ('7c000041-0000-4000-8000-000000000041','7c000042-0000-4000-8000-000000000042',
-                        '7c000043-0000-4000-8000-000000000043','7c000044-0000-4000-8000-000000000044',
-                        '7c000045-0000-4000-8000-000000000045');
-  ASSERT coalesce(cardinality(v_claimed), 0) >= 1,
-    format('Q1 the claim hands the refused rows out (got %s)', coalesce(cardinality(v_claimed), 0));
-
   -- Q2: every refused claim is released with a next clock.
-  FOR v_i IN 1..coalesce(cardinality(v_claimed), 0) LOOP
-    SELECT (response_data #>> '{tiktok_attempt,fanout_lease_token}')::uuid INTO v_token
-      FROM public.platform_posts WHERE id = v_claimed[v_i];
-    v_released := public.release_tiktok_publish_fanout_claim(
-      v_claimed[v_i], v_token, now() + interval '10 minutes', 'foreign_attempt_pending');
-    ASSERT v_released, format('Q2 the holder releases row %s', v_i);
-    ASSERT (SELECT response_data #>> '{tiktok_attempt,fanout_next_check_at}'
-              FROM public.platform_posts WHERE id = v_claimed[v_i]) IS NOT NULL,
-      format('Q2 the release of row %s stores the next clock', v_i);
+  FOR v_claim IN SELECT * FROM public.claim_tiktok_publish_fanout_work() LOOP
+    v_i := array_position(v_rows, v_claim.platform_post_id);
+    ASSERT v_i BETWEEN 1 AND 5 AND v_claim.row_status = 'success',
+      'Q1 only the five older terminal attempts fill the first batch';
+    v_claimed := array_append(v_claimed, v_claim.platform_post_id);
+    IF v_i = 1 THEN
+      v_first_token := v_claim.lease_token;
+      v_first_post := v_claim.post_id;
+    END IF;
+
+    v_result := public.recover_tiktok_publish_fanout(v_claim.post_id, v_claim.platform_post_id);
+    ASSERT v_result ->> 'recovered' = 'false' AND v_result ->> 'reason' = 'foreign_attempt_pending',
+      format('Q2 the foreign pending sibling still refuses attempt %s: %s', v_i, v_result);
+    ASSERT public.release_tiktok_publish_fanout_claim(
+      v_claim.platform_post_id, v_claim.lease_token, v_due, v_result ->> 'reason'),
+      format('Q2 the holder releases attempt %s', v_i);
+    SELECT response_data -> 'tiktok_attempt' INTO v_attempt
+      FROM public.platform_posts WHERE id = v_claim.platform_post_id;
+    ASSERT (v_attempt ->> 'fanout_next_check_at')::timestamptz = v_due
+       AND v_attempt ->> 'fanout_last_reason' = 'foreign_attempt_pending'
+       AND v_attempt ->> 'fanout_checks' = '1'
+       AND v_attempt ->> 'fanout_claimed_until' IS NULL
+       AND v_attempt ->> 'fanout_lease_token' IS NULL,
+      format('Q2 the hand-back stores the reason and bounded clock for attempt %s', v_i);
+    ASSERT v_attempt - v_fanout_keys IS NOT DISTINCT FROM v_status_state[v_i],
+      format('Q2 fan-out work does not change polling or event state for attempt %s', v_i);
   END LOOP;
+  ASSERT cardinality(v_claimed) = 5 AND v_claimed @> v_rows[1:5],
+    format('Q1 all five older attempts were claimed (got %s)', v_claimed);
 
   -- Q3: a released row is NOT handed out again before its clock.
-  SELECT count(*) INTO v_count
-    FROM public.claim_tiktok_publish_fanout_work(10) c
-    JOIN public.platform_posts pp ON pp.id = c.platform_post_id
-   WHERE pp.post_id IN ('7c000041-0000-4000-8000-000000000041','7c000042-0000-4000-8000-000000000042',
-                        '7c000043-0000-4000-8000-000000000043','7c000044-0000-4000-8000-000000000044',
-                        '7c000045-0000-4000-8000-000000000045');
-  ASSERT v_count = 0,
-    format('Q3 a released row is not claimed again before its clock (got %s)', v_count);
-
   -- Q4: a sixth parent, created behind them, is reachable and closes.
-  INSERT INTO public.posts (id, user_id, platforms, status, processing_started_at, caption, metadata)
-  VALUES ('7c000046-0000-4000-8000-000000000046', '7a7a7a7a-1111-4111-8111-7a7a7a7a7a7a',
-          ARRAY['tiktok','facebook'], 'processing', now() - interval '2 hours', 'rotation six',
-          jsonb_build_object('selected_account_ids', jsonb_build_array(v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid)));
-  SELECT processing_started_at INTO v_started FROM public.posts WHERE id = '7c000046-0000-4000-8000-000000000046';
-  PERFORM public.enroll_post_notification_recovery(
-    '7c000046-0000-4000-8000-000000000046', v_started,
-    pg_temp.tiktok_expected_content('7c000046-0000-4000-8000-000000000046'),
-    ARRAY[v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid], ARRAY[]::uuid[]);
-  -- Its attempt row is still pending, so its fan-out is open and it is real
-  -- fan-out work - the kind a queue that never rotated would never reach.
-  v_recorded := pg_temp.tiktok_record('7c000046-0000-4000-8000-000000000046', v_acct, v_started,
-    'publish-rotation-6', '{}'::jsonb,
-    pg_temp.tiktok_expected_content('7c000046-0000-4000-8000-000000000046'), NULL,
-    ARRAY[v_acct, '7a7a7a7a-dddd-4111-8111-7a7a7a7a7a7a'::uuid]);
+  SELECT array_agg(c.platform_post_id) INTO v_claimed
+    FROM public.claim_tiktok_publish_fanout_work() c
+   WHERE c.platform_post_id = ANY(v_rows);
+  ASSERT v_claimed = ARRAY[v_rows[6]],
+    format('Q3/Q4 only the sixth fixture is in the next batch (got %s)', v_claimed);
 
-  SELECT count(*) INTO v_count
-    FROM public.claim_tiktok_publish_fanout_work(10) c
-    JOIN public.platform_posts pp ON pp.id = c.platform_post_id
-   WHERE pp.post_id = '7c000046-0000-4000-8000-000000000046';
-  ASSERT v_count = 1,
-    format('Q4 the parent behind the refused ones is reachable (got %s)', v_count);
-
-  v_recovery := public.recover_tiktok_publish_fanout(
-    '7c000046-0000-4000-8000-000000000046',
-    (SELECT id FROM public.platform_posts
-      WHERE post_id = '7c000046-0000-4000-8000-000000000046' AND platform = 'tiktok'));
-  ASSERT (v_recovery ->> 'recovered') = 'true',
-    format('Q4 the parent behind the refused ones closes (got %s)', v_recovery);
+  v_result := public.recover_tiktok_publish_fanout(v_post, v_rows[6]);
+  ASSERT v_result ->> 'recovered' = 'true', format('Q4 the sixth fan-out closes: %s', v_result);
+  ASSERT (SELECT status = 'completed'
+                 AND metadata #>> '{legacy_notification_candidate,fanout_closed}' = 'true'
+                 AND metadata #>> '{legacy_notification_candidate,ready}' = 'true'
+            FROM public.posts WHERE id = v_post),
+    'Q4 closure readies the final notification without the sweep';
+  v_result := public.claim_legacy_notification_candidate(v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT v_result ->> 'claimed' = 'true', 'Q4 the final notification is claimable';
+  v_result := public.claim_legacy_notification_candidate(v_post, v_started, pg_temp.tiktok_expected_content(v_post));
+  ASSERT v_result ->> 'claimed' = 'false', 'Q4 the final notification cannot be claimed twice';
+  v_result := public.recover_tiktok_publish_fanout(v_post, v_rows[6]);
+  ASSERT v_result ->> 'reason' = 'parent_not_processing', 'Q4 a second recovery cannot close the parent again';
+  ASSERT (SELECT count(*) FROM public.platform_posts WHERE post_id = v_post) = 2
+     AND EXISTS (SELECT 1 FROM public.platform_posts WHERE id = v_rows[6]
+                  AND status = 'success' AND platform_post_id = 'video-6')
+     AND EXISTS (SELECT 1 FROM public.platform_posts WHERE post_id = v_post AND social_account_id = v_fb
+                  AND status = 'failed' AND platform_post_id IS NULL
+                  AND response_data ->> 'publish_outcome' = 'uncertain'
+                  AND error_message = 'partner_publish_reconcile_required'),
+    'Q4 recovery preserves the TikTok result and writes only the non-retryable unknown sibling';
 
   -- Q5: a stale release cannot alter the live claim of that row.
-  SELECT (response_data #>> '{tiktok_attempt,fanout_lease_token}')::uuid INTO v_token
-    FROM public.platform_posts
-   WHERE post_id = '7c000046-0000-4000-8000-000000000046' AND platform = 'tiktok';
-  ASSERT NOT public.release_tiktok_publish_fanout_claim(
-    (SELECT id FROM public.platform_posts
-      WHERE post_id = '7c000046-0000-4000-8000-000000000046' AND platform = 'tiktok'),
-    gen_random_uuid(), now() + interval '10 minutes', 'stale'),
+  -- now() is fixed in this transaction; advance eligibility for just one row.
+  UPDATE public.platform_posts
+     SET response_data = jsonb_set(response_data, '{tiktok_attempt,fanout_next_check_at}',
+                                   to_jsonb(now() - interval '1 day'), true)
+   WHERE id = v_rows[1];
+  SELECT c.* INTO STRICT v_claim FROM public.claim_tiktok_publish_fanout_work() c
+   WHERE c.platform_post_id = v_rows[1];
+  ASSERT v_claim.fanout_checks = 1 AND v_claim.lease_token IS DISTINCT FROM v_first_token,
+    'Q5 deferred work is eligible again once its next clock is due, with a new lease';
+  ASSERT NOT public.release_tiktok_publish_fanout_claim(v_rows[1], v_first_token, v_due, 'stale'),
     'Q5 a release without the live token changes nothing';
-  ASSERT (SELECT (response_data #>> '{tiktok_attempt,fanout_lease_token}')::uuid
-            FROM public.platform_posts
-           WHERE post_id = '7c000046-0000-4000-8000-000000000046' AND platform = 'tiktok') = v_token,
+  ASSERT (SELECT response_data #>> '{tiktok_attempt,fanout_lease_token}'
+            FROM public.platform_posts WHERE id = v_rows[1]) = v_claim.lease_token::text,
     'Q5 the live claim is untouched';
+  DELETE FROM public.platform_posts WHERE post_id = v_first_post AND social_account_id = v_fb;
+  v_result := public.recover_tiktok_publish_fanout(v_first_post, v_rows[1]);
+  ASSERT v_result ->> 'recovered' = 'true', format('Q5 the deferred row recovers after clearing its blocker: %s', v_result);
 END $$;
+ROLLBACK TO SAVEPOINT tiktok_fanout_rotation;
+RELEASE SAVEPOINT tiktok_fanout_rotation;
 
 -- Y1: the replay bounds its page to the events it can act on. This is the
 -- query the client sends, run against the real table.

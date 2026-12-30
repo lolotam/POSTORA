@@ -1143,6 +1143,45 @@ BEGIN
     (SELECT platform_user_id FROM public.social_accounts WHERE id = v_acct));
 END $g_pre$;
 
+-- A correct fan-out claim skips a locked row rather than waiting at the barrier.
+DO $g_claim$
+DECLARE
+  v_row uuid := (SELECT id FROM public.platform_posts WHERE post_id = '8c000008-0000-4000-8000-000000000008');
+  v_query text := format('SELECT lease_token FROM public.claim_tiktok_publish_fanout_work(10) WHERE platform_post_id = %L', v_row);
+  v_token_a uuid;
+  v_token_b uuid;
+  v_release text;
+  v_released boolean;
+  v_before jsonb;
+BEGIN
+  PERFORM extensions.dblink_exec('tiktok_race_a', 'BEGIN');
+  SELECT lease_token INTO STRICT v_token_a FROM extensions.dblink('tiktok_race_a', v_query) AS t(lease_token uuid);
+  PERFORM extensions.dblink_exec('tiktok_race_b', 'SET lock_timeout = ''2s''');
+  ASSERT NOT EXISTS (SELECT 1 FROM extensions.dblink('tiktok_race_b', v_query) AS t(lease_token uuid)),
+    'G0 session B skips the row locked by session A';
+  PERFORM extensions.dblink_exec('tiktok_race_b', 'RESET lock_timeout');
+  PERFORM extensions.dblink_exec('tiktok_race_a', 'COMMIT');
+
+  PERFORM extensions.dblink_exec('tiktok_race_a', format(
+    'UPDATE public.platform_posts SET response_data = jsonb_set(response_data, ''{tiktok_attempt,fanout_claimed_until}'',
+       to_jsonb(now() - interval ''1 second''), true) WHERE id = %L', v_row));
+  v_release := format('SELECT public.release_tiktok_publish_fanout_claim(%L, %L, now() + interval ''10 minutes'', %L)',
+                      v_row, v_token_a, 'stale');
+  SELECT released INTO STRICT v_released FROM extensions.dblink('tiktok_race_a', v_release) AS t(released boolean);
+  ASSERT v_released IS FALSE, 'G0 session A cannot release its expired lease';
+
+  SELECT lease_token INTO STRICT v_token_b FROM extensions.dblink('tiktok_race_b', v_query) AS t(lease_token uuid);
+  ASSERT v_token_b IS NOT NULL AND v_token_a IS NOT NULL AND v_token_b <> v_token_a,
+    'G0 session B takes over with a distinct lease';
+  SELECT response_data INTO STRICT v_before FROM public.platform_posts WHERE id = v_row;
+  ASSERT v_before #>> '{tiktok_attempt,fanout_lease_token}' = v_token_b::text,
+    'G0 session B holds the stored lease';
+  SELECT released INTO STRICT v_released FROM extensions.dblink('tiktok_race_a', v_release) AS t(released boolean);
+  ASSERT v_released IS FALSE
+     AND (SELECT response_data FROM public.platform_posts WHERE id = v_row) IS NOT DISTINCT FROM v_before,
+    'G0 an old worker cannot change the replacement lease or schedule';
+END $g_claim$;
+
 SELECT public.tiktok_race_baseline('public.tiktok_race_hold'::regclass) AS hold_base \gset
 
 SELECT extensions.dblink_send_query('tiktok_race_a', format(
