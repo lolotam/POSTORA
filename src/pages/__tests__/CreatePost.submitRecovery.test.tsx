@@ -30,6 +30,7 @@ const fixture = vi.hoisted(() => ({
   media: [] as PostRow[],
   postReadError: null as { message: string } | null,
   beforePostUpdate: null as (() => void) | null,
+  afterPostUpdate: null as ((written: PostRow, compete: (patch: PostRow) => PostRow | null) => void) | null,
   toasts: [] as string[],
   quotaAllowed: true,
   quotaCalls: 0,
@@ -98,6 +99,21 @@ vi.mock("@/integrations/supabase/client", () => ({
     from: (table: string) => {
       if (table === "posts") {
         const query = (payload: PostRow | null, returning: boolean, filters: PostFilter[] = []) => {
+          const matchingRow = () => {
+            const row = fixture.stored;
+            return row && filters.every(({ column, operator, value }) =>
+              operator === "is" ? row[column] === null : value !== null && row[column] === value,
+            ) ? row : null;
+          };
+          const update = (patch: PostRow) => {
+            const row = matchingRow();
+            if (!row) return null;
+            fixture.stored = { ...row, ...patch };
+            if (typeof patch.publish_requested_at === "string" && patch.publish_requested_at !== row.publish_requested_at) {
+              fixture.stored.publish_requested_at = "2026-11-22T10:01:00.000Z";
+            }
+            return structuredClone(fixture.stored);
+          };
           const run = async (cardinality: "many" | "maybe" | "one") => {
             if (payload) {
               fixture.updated.push(filters);
@@ -105,12 +121,8 @@ vi.mock("@/integrations/supabase/client", () => ({
             } else if (fixture.postReadError) {
               return { data: null, error: fixture.postReadError };
             }
-            const row = fixture.stored;
-            const matches = row && filters.every(({ column, operator, value }) =>
-              operator === "is" ? row[column] === null : value !== null && row[column] === value,
-            );
-            if (matches && payload) fixture.stored = { ...row, ...payload };
-            const result = matches ? structuredClone(fixture.stored) : null;
+            const result = payload ? update(payload) : structuredClone(matchingRow());
+            if (payload && result) fixture.afterPostUpdate?.(result, update);
             if (cardinality === "one" && !result) {
               return { data: null, error: { code: "PGRST116", message: "Expected one row, got zero" } };
             }
@@ -222,6 +234,7 @@ beforeEach(() => {
   fixture.media = [];
   fixture.postReadError = null;
   fixture.beforePostUpdate = null;
+  fixture.afterPostUpdate = null;
   fixture.toasts = [];
   fixture.quotaAllowed = true;
   fixture.quotaCalls = 0;
@@ -685,13 +698,32 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     return { user, submitId, originalRow };
   }
 
-  it("repairs the same saved post only on a corrected Post Now", async () => {
-    const { user, submitId } = await openUnstampedRepair();
+  function expectRepairRefusal(submitId: string, reason: "repair_conflict" | "repair_read_failed") {
+    expect(fixture.structuredWarn.mock.calls).toEqual([
+      ["composer.recovered_submission_refused", { reason: "attribution_required", post_id: submitId }],
+      ["composer.recovered_submission_refused", { reason, post_id: submitId }],
+    ]);
+    expect(fixture.structuredWarn.mock.results[1]?.value).toBe(0);
+  }
+
+  it("repairs and accepts the same saved post atomically before a competing repair can overwrite it", async () => {
+    const { user, submitId, originalRow } = await openUnstampedRepair();
     await user.click(screen.getByRole("button", { name: "Post Now" }));
     expect(fixture.updated).toHaveLength(0);
     expect(fixture.inserted).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
 
+    let stampAtRepairCommit: unknown;
+    let competingWriteMatched: boolean | undefined;
+    fixture.afterPostUpdate = (written, compete) => {
+      stampAtRepairCommit = written.publish_requested_at;
+      // Both tabs read the old intent. The stale tab writes before the first tab gets its UPDATE response.
+      competingWriteMatched = compete({
+        caption: `Competing repair: ${MASTER}`,
+        publish_requested_at: "2026-11-22T10:02:00.000Z",
+      }) !== null;
+    };
+    expect(originalRow.publish_requested_at).toBeNull();
     let rowAtEnqueue: PostRow | null = null;
     fixture.enqueue.mockImplementationOnce(async () => {
       rowAtEnqueue = fixture.stored;
@@ -708,11 +740,14 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     expect(fixture.inserted).toHaveLength(0);
     expect(fixture.invoke).not.toHaveBeenCalledWith("cloudinary-upload", expect.anything());
     expect(fixture.enqueue).toHaveBeenCalledExactlyOnceWith({ postId: submitId, mode: "publish_now" });
+    expect.soft(stampAtRepairCommit).toBe("2026-11-22T10:01:00.000Z");
+    expect.soft(competingWriteMatched).toBe(false);
     expect(rowAtEnqueue).toMatchObject({
       id: submitId,
       caption: MASTER,
       media_file_ids: ["u1"],
       metadata: { platform_captions: { instagram: IG_CREDITED } },
+      publish_requested_at: stampAtRepairCommit,
     });
   });
 
@@ -726,6 +761,7 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
       fixture.beforePostUpdate = null;
     };
     fixture.toasts = [];
+    fixture.structuredWarn.mockImplementationOnce(() => fixture.toasts.length);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/History/i));
@@ -739,16 +775,18 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     expect(fixture.stored).toEqual(acceptedRow);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     expect(fixture.inserted).toHaveLength(0);
+    expectRepairRefusal(submitId, "repair_conflict");
   });
 
   it.each(["unreadable", "foreign"])("directs to History without writing when the repair row becomes %s", async (state) => {
-    const { user, originalRow } = await openUnstampedRepair();
+    const { user, submitId, originalRow } = await openUnstampedRepair();
     await user.clear(screen.getByLabelText("Caption"));
     await user.type(screen.getByLabelText("Caption"), IG_CREDITED);
     const expectedRow = state === "foreign" ? { ...originalRow, user_id: "another-owner" } : originalRow;
     fixture.stored = expectedRow;
     if (state === "unreadable") fixture.postReadError = { message: "read failed" };
     fixture.toasts = [];
+    fixture.structuredWarn.mockImplementationOnce(() => fixture.toasts.length);
     await user.click(screen.getByRole("button", { name: "Post Now" }));
 
     await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/History/i));
@@ -756,5 +794,6 @@ describe("CreatePost recovery of a submission an older client accepted", () => {
     expect(fixture.inserted).toHaveLength(0);
     expect(fixture.enqueue).not.toHaveBeenCalled();
     expect(fixture.stored).toEqual(expectedRow);
+    expectRepairRefusal(submitId, state === "unreadable" ? "repair_read_failed" : "repair_conflict");
   });
 });

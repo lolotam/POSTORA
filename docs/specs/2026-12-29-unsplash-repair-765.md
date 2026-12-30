@@ -2,6 +2,12 @@
 
 Medium T403 of [Phase 6](2026-12-29-phase6-publishing.md), base `51f3fbfd`. Manual fallback: Spec Kit scripts and graphify CLI unavailable. Twenty minutes per assignment, one attempt plus one targeted correction maximum. No migration or live publish.
 
+## Approved single correction after review of 3e8bb0b3
+
+Astra and Codex identified two repair saves that can both pass the null-stamp filter before either enqueue starts. Save corrected copy and a non-null `publish_requested_at` in **one** conditional UPDATE in `features/publishing/infrastructure`. The existing `trg_posts_pin_publish_requested_at` stamps server time; `enqueue-post-publish` reuses that stamp. Only the returned winner may enqueue. A second writer must match zero rows and be directed to History. Never put the original text or fingerprint in the filter. Preserve the existing read-time intent comparison. Verify the winning write itself carries the stamp and simulate a competing repair committed before enqueue.
+
+Record each new repair refusal once before returning using the existing non-throwing structured logger. Only the previously verified post ID and a fixed reason are allowed: distinguish read failure, state conflict and write failure; preserve the existing attribution refusal. No raw database details or content. Keep controls and targeted composer suite. No SQL changes.
+
 ## Evidence and contract
 
 `CreatePost.tsx` compares the submitted fingerprint before recovering a row. At the attribution refusal the immutable snapshot survives but a corrected caption subsequently fails that comparison. The normal edit write currently filters only by ID. Do not silently relax the original retry or reuse that unconditional edit for a repair.
