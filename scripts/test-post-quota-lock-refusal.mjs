@@ -797,19 +797,30 @@ function terminateActiveAuthenticatorBackends(config) {
  * listeners alive), re-terminating inside the loop whenever the sequence moves
  * or an authenticator backend is still in a transaction.
  */
-async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxWaitMs = DRAIN_MAX_WAIT_MS) {
-  const start = Date.now();
+async function drainAuthenticatorBackends(
+  config,
+  quietMs = DRAIN_QUIET_MS,
+  maxWaitMs = DRAIN_MAX_WAIT_MS,
+  io = {
+    now: () => Date.now(),
+    delay,
+    readAttemptSeq,
+    countAuthenticatorInTransaction,
+    terminateActiveAuthenticatorBackends,
+  },
+) {
+  const start = io.now();
   let rounds = 1;
-  let terminated = terminateActiveAuthenticatorBackends(config);
+  let terminated = io.terminateActiveAuthenticatorBackends(config);
 
-  let lastSeq = readAttemptSeq(config);
-  let lastChangeAt = Date.now();
-  let activeTxCount = countAuthenticatorInTransaction(config);
+  let lastSeq = io.readAttemptSeq(config);
+  let lastChangeAt = io.now();
+  let activeTxCount = io.countAuthenticatorInTransaction(config);
   while (true) {
-    await delay(200);
-    const now = Date.now();
-    const currentSeq = readAttemptSeq(config);
-    activeTxCount = countAuthenticatorInTransaction(config);
+    await io.delay(200);
+    const currentSeq = io.readAttemptSeq(config);
+    activeTxCount = io.countAuthenticatorInTransaction(config);
+    const now = io.now();
     const step = evaluateDrainStep({
       currentSeq,
       lastSeq,
@@ -824,8 +835,21 @@ async function drainAuthenticatorBackends(config, quietMs = DRAIN_QUIET_MS, maxW
     const decision = step.decision;
     if (decision === "reset" || (decision === "wait" && activeTxCount > 0)) {
       rounds += 1;
-      terminated += terminateActiveAuthenticatorBackends(config);
+      terminated += io.terminateActiveAuthenticatorBackends(config);
+      const afterTermination = io.now();
+      lastChangeAt = afterTermination;
       lastSeq = currentSeq;
+      if (afterTermination - start >= maxWaitMs) {
+        return {
+          drained: false,
+          rounds,
+          terminated,
+          waitedMs: afterTermination - start,
+          quietMs: 0,
+          finalSeq: currentSeq,
+          remainingInTx: activeTxCount,
+        };
+      }
       continue;
     }
     if (decision === "drained") {
