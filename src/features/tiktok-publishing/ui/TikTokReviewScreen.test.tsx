@@ -281,6 +281,38 @@ describe("TikTokReviewWorkspace Screen", () => {
     expect(screen.getByRole("heading", { name: "Test draft caption" })).toBeInTheDocument();
   });
 
+  it("ignores a concurrent New post click but allows another create after settlement", async () => {
+    const { gateway } = renderReviewFixture();
+    const create = vi.mocked(gateway.create);
+    const createDraft = create.getMockImplementation()!;
+    let releaseCreate!: () => void;
+    const pendingCreate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    create.mockImplementation(async (accountId) => {
+      await pendingCreate;
+      return createDraft(accountId);
+    });
+
+    const newPost = await screen.findByRole("button", { name: "New post" });
+    await waitFor(() => expect(newPost).toBeEnabled());
+
+    await act(async () => {
+      fireEvent.click(newPost);
+      fireEvent.click(newPost);
+    });
+    await waitFor(() => expect(newPost).toBeDisabled());
+    expect(create).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      releaseCreate();
+    });
+    await waitFor(() => expect(newPost).toBeEnabled());
+
+    fireEvent.click(newPost);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  });
+
   it("list read failure renders an error state with Retry, not an empty queue", async () => {
     const { gateway } = renderReviewFixture();
     (gateway.list as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
