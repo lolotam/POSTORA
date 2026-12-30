@@ -70,6 +70,7 @@ export function TikTokReviewWorkspace({ headerLink }: TikTokReviewWorkspaceProps
   const commands = useTikTokReviewCommands();
   const { clearRevisionConflict } = commands;
   const draft = draftQuery.data ?? null;
+  const creatingRef = useRef(false);
   const selectionRef = useRef({ draftId: selectedId, accountId });
   if (selectionRef.current.draftId !== selectedId || selectionRef.current.accountId !== accountId) {
     selectionRef.current = { draftId: selectedId, accountId };
@@ -335,11 +336,13 @@ export function TikTokReviewWorkspace({ headerLink }: TikTokReviewWorkspaceProps
             if (pendingQuery.isError) void pendingQuery.refetch();
           }}
           onCreate={() => {
-            if (!accountId) return;
+            if (!accountId || creatingRef.current) return;
+            creatingRef.current = true;
             void commands.createDraft.mutateAsync(accountId).then((created) => {
               setFilter("pending_review");
               setSelectedId(created.id);
-            }).catch((error: unknown) => setActionError(describeError(translate, error)));
+            }).catch((error: unknown) => setActionError(describeError(translate, error)))
+              .finally(() => { creatingRef.current = false; });
           }}
         />
         <ReviewDetail
