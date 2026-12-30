@@ -1536,6 +1536,20 @@ function runSelfTest() {
     assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1 }), "wait");
     assert.equal(evaluateDrainWait({ ...base, nowMs: 1500 }), "wait");
     assert.equal(evaluateDrainWait({ ...base, activeTxCount: 1, nowMs: 15000 }), "timeout");
+    const atDeadline = { ...base, nowMs: base.startMs + base.maxWaitMs };
+    assert.equal(evaluateDrainWait(atDeadline), "drained");
+    assert.equal(evaluateDrainWait({ ...atDeadline, currentSeq: 6 }), "timeout", "a moving sequence cannot reset the drain at its deadline");
+  });
+
+  check("drain-wait-after-repeated-termination", () => {
+    const lingering = { currentSeq: 5, lastSeq: 5, activeTxCount: 1, nowMs: 2000, lastChangeAtMs: 900, quietMs: 1000, startMs: 0, maxWaitMs: 15000 };
+    const step = evaluateDrainStep(lingering);
+    assert.equal(step.decision, "wait");
+    assert.equal(step.lastChangeAtMs, lingering.nowMs);
+    const cleared = { ...lingering, activeTxCount: 0, lastChangeAtMs: step.lastChangeAtMs };
+    const quietAt = lingering.nowMs + lingering.quietMs;
+    assert.equal(evaluateDrainWait({ ...cleared, nowMs: quietAt - 1 }), "wait");
+    assert.equal(evaluateDrainWait({ ...cleared, nowMs: quietAt }), "drained");
   });
 
   check("derive-expected-from-function-counts", () => {
