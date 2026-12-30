@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
@@ -122,8 +122,9 @@ test("the lint CLI removes its failed run and reclaims only stale marked runs fr
     const foreign = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 3}`;
     const freshMarker = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 4}`;
     const wrongName = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 5}`;
+    const freshDir = `postora-lint-i18n-${previousRun.pid}-${old.getTime() - 6}`;
     const fixture = "postora-lint-i18n-test-retained";
-    const protectedRuns = [active, recent, unmarked, fixture, foreign, freshMarker, wrongName];
+    const protectedRuns = [active, recent, unmarked, fixture, foreign, freshMarker, wrongName, freshDir];
     for (const name of [stale, ...protectedRuns]) {
       const dir = join(root, name);
       mkdirSync(dir);
@@ -133,13 +134,17 @@ test("the lint CLI removes its failed run and reclaims only stale marked runs fr
         writeFileSync(marker, `${host}\n${name === wrongName ? stale : name}\n`);
         if (name !== freshMarker) utimesSync(marker, old, old);
       }
-      utimesSync(dir, old, old);
+      if (name !== freshDir) utimesSync(dir, old, old);
     }
     // A stale-looking run name behind a symlink/junction must survive: the
     // sweeper inspects the link itself, never the target it points at.
     const linkedTarget = join(root, "postora-lint-i18n-test-linked-target");
     mkdirSync(linkedTarget);
     writeFileSync(join(linkedTarget, "sentinel.txt"), "keep me\n");
+    const linkedMarker = join(linkedTarget, ".postora-lint-i18n-owner");
+    writeFileSync(linkedMarker, `${hostname()}\n${linked}\n`);
+    utimesSync(linkedMarker, old, old);
+    utimesSync(linkedTarget, old, old);
     symlinkSync(linkedTarget, join(root, linked), process.platform === "win32" ? "junction" : "dir");
 
     const run = spawnSync(process.execPath, [join(HERE, "lint-i18n-regression.mjs"),
@@ -148,11 +153,35 @@ test("the lint CLI removes its failed run and reclaims only stale marked runs fr
       encoding: "utf8",
     });
     assert.equal(run.status, 1, run.stderr);
+    assert.doesNotMatch(run.stderr, /lint temp cleanup failed:/);
     assert.equal(JSON.parse(readFileSync(join(root, "report.json"), "utf8")).ok, false);
     assert.deepEqual(readdirSync(root).sort(), [...protectedRuns, linked, "postora-lint-i18n-test-linked-target", "report.json"].sort());
     assert.equal(lstatSync(join(root, linked)).isSymbolicLink(), true);
     assert.equal(readFileSync(join(linkedTarget, "sentinel.txt"), "utf8"), "keep me\n");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the lint CLI reports EACCES from the temp sweep and still writes its report", {
+  skip: process.platform === "win32" || process.getuid?.() === 0 ? "requires non-root POSIX permissions" : false,
+}, () => {
+  const root = ownedTemp();
+  const reportPath = join(root, "report.json");
+  try {
+    chmodSync(root, 0o300);
+    const run = spawnSync(process.execPath, [join(HERE, "lint-i18n-regression.mjs"),
+      "--event", "pull_request", "--base", BASE, "--head", BASE, "--report", reportPath], {
+      env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /^lint temp sweep skipped: EACCES$/m);
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.equal(report.ok, false);
+    assert.equal(report.reason, "self_baseline");
+  } finally {
+    chmodSync(root, 0o700);
     rmSync(root, { recursive: true, force: true });
   }
 });
