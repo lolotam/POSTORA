@@ -513,6 +513,29 @@ function addRuntimeClosure(context, paths, pending) {
   }
 }
 
+function addE2eHelpers(context, paths) {
+  const visited = new Set();
+  const pending = [...paths].filter((path) => path.startsWith("e2e/") && /\.[cm]?[jt]sx?$/.test(path));
+  while (pending.length) {
+    const path = pending.pop();
+    if (visited.has(path)) continue;
+    visited.add(path);
+    collect(context, () => {
+      for (const specifier of moduleImports(committedBytes(context, path), path).imports) {
+        if (!specifier.startsWith(".")) continue;
+        const target = posix.normalize(posix.join(posix.dirname(path), specifier));
+        // Non-E2E dependencies (scripts, supabase functions) stay under their existing policies.
+        if (!target.startsWith("e2e/")) continue;
+        const resolved = [target, ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"].map((extension) => `${target}${extension}`),
+          ...[".ts", ".tsx", ".js", ".jsx"].map((extension) => `${target}/index${extension}`)].find((candidate) => context.files.has(candidate));
+        if (!resolved) throw new GateError("runtime_import_unresolved", `${ident(path)}: ${ident(specifier)}`);
+        paths.add(resolved);
+        if (/\.[cm]?[jt]sx?$/.test(resolved)) pending.push(resolved);
+      }
+    });
+  }
+}
+
 function releaseSources(context) {
   const paths = new Set([context.spec, SOURCE_SPEC, TASK8_SPEC, ...REQUIRED_FILES, ...context.manifest.map((row) => row.path)]);
   for (const requirement of context.evidence.acceptance) for (const expected of requirement.requiredTests) paths.add(sourcePath(expected.file));
@@ -544,6 +567,7 @@ function releaseSources(context) {
     collect(context, () => addRuntimeClosure(context, runtime, [path]));
   }
   for (const path of runtime) paths.add(path);
+  addE2eHelpers(context, paths);
   context.runtimeFiles = runtime;
   return paths;
 }
