@@ -3,6 +3,8 @@
 #
 # Usage: bash scripts/ci/check-release-catalog.sh <manifest-file> <applied|absent>
 #        (catalog rows on stdin, nine pipe-separated columns)
+#        bash scripts/ci/check-release-catalog.sh <manifest-file> validate
+#        (parse-only: validates the manifest and exits without reading stdin)
 #
 # Compares the FUNCTION lines of a release manifest with a catalog capture of
 # the disposable database at the boundary of the manifest's migration. The
@@ -35,9 +37,9 @@ fi
 MANIFEST="$1"
 STATE="$2"
 case "$STATE" in
-    applied|absent) ;;
+    applied|absent|validate) ;;
     *)
-        echo "check-release-catalog: REFUSED: state '$STATE' is neither applied nor absent" >&2
+        echo "check-release-catalog: REFUSED: state '$STATE' is neither applied, absent nor validate" >&2
         exit 2
         ;;
 esac
@@ -167,8 +169,8 @@ for key in MIGRATION MIGRATION_SHA256 OWNER SEARCH_PATH SECURITY_DEFINER STATEME
         refuse "the manifest holds no $key line"
     fi
 done
-if [[ "$MIGRATION_REL" != *"/"* || "$MIGRATION_REL" == "/"* || "$MIGRATION_REL" == *".."* ]]; then
-    refuse "MIGRATION must be a path inside the repository: '$MIGRATION_REL'"
+if [[ "$MIGRATION_REL" == *".."* || ! "$MIGRATION_REL" =~ ^supabase/migrations/[A-Za-z0-9][A-Za-z0-9_.-]*\.sql$ ]]; then
+    refuse "MIGRATION must be the canonical path supabase/migrations/<filename>.sql: '$MIGRATION_REL'"
 fi
 if [[ "$SECURITY_DEFINER_VALUE" != "1" ]]; then
     refuse "SECURITY_DEFINER must be 1"
@@ -187,6 +189,10 @@ for ((i = 0; i < N_FUNCTIONS; i++)); do
 done
 if (( has_change == 0 )); then
     refuse "the manifest holds no line with change"
+fi
+if [[ "$STATE" == "validate" ]]; then
+    echo "check-release-catalog: OK $MANIFEST (validate): $N_FUNCTIONS functions, migration $MIGRATION_REL"
+    exit 0
 fi
 
 # ------------------------------- catalog on stdin ----------------------------

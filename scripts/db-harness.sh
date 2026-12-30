@@ -265,6 +265,9 @@ ISOLATED_DB_NAME=website_setup_test
 # migration loop.
 RELEASE_CATALOG_PROOF="${RELEASE_CATALOG_PROOF:-0}"
 RELEASE_CATALOG_TMP=""
+RELEASE_CATALOG_FIXTURE_TMP=""
+RELEASE_CATALOG_FIXTURE_PRE=""
+RELEASE_CATALOG_FIXTURE_POST=""
 SEED_USER_ID="0e5eeee1-0000-4000-8000-000000000001"
 SEED_USER_EMAIL="harness-seed@example.invalid"
 
@@ -1327,6 +1330,12 @@ harness_cleanup() {
   if [ -n "${RELEASE_CATALOG_TMP:-}" ]; then
     rm -f "$RELEASE_CATALOG_TMP" 2>/dev/null || true
   fi
+  local fixture_tmp
+  for fixture_tmp in "${RELEASE_CATALOG_FIXTURE_TMP:-}" "${RELEASE_CATALOG_FIXTURE_PRE:-}" "${RELEASE_CATALOG_FIXTURE_POST:-}"; do
+    if [ -n "$fixture_tmp" ]; then
+      rm -f "$fixture_tmp" 2>/dev/null || true
+    fi
+  done
   if [ -n "${HARNESS_UNCONFIRMED_APP:-}" ] && [ "$exit_status" -eq 0 ]; then
     # The parent was going to exit 0, but an active backend was never
     # confirmed terminated: the run did NOT finish cleanly.
@@ -1943,6 +1952,26 @@ RELEASE_CATALOG_PRONAMES=""
 RELEASE_MANIFEST_FILES=()
 RELEASE_MANIFEST_MIGRATIONS=()
 RELEASE_MANIFEST_DONE=()
+# The Story manifest pins the production creation context: applied as
+# `postgres`, owning the replaced function with a postgres-grantor ACL. The
+# default harness chain applies every migration as `supabase_admin`, which is
+# a different owner and ACL. The manifest is compared against a rolled-back
+# isolated fixture that recreates the postgres creation context, and the
+# default chain is checked separately against the known CI values and the
+# fixture's definition. Nothing is normalized and no persistent permission or
+# ownership is changed.
+RELEASE_CATALOG_STORY_MIGRATION="20261228005000_preserve_story_job_links.sql"
+RELEASE_CATALOG_STORY_FUNCTION="sweep_background_jobs"
+RELEASE_CATALOG_DEFAULT_STORY_OWNER="supabase_admin"
+RELEASE_CATALOG_DEFAULT_STORY_ACL="supabase_admin=X/supabase_admin,postgres=X/supabase_admin,service_role=X/supabase_admin"
+# One definition of the nine catalog columns, shared by every snapshot below.
+read -r -d '' RELEASE_CATALOG_SQL <<'SQL' || true
+select regexp_replace(p.oid::regprocedure::text, '^(public\.)?', 'public.'), p.oid, p.prosecdef, pg_get_userbyid(p.proowner), (select string_agg(replace(v, 'search_path=', ''), ', ') from unnest(p.proconfig) v where v like 'search_path=%'), array_to_string(p.proacl, ','), p.provolatile, md5(pg_get_functiondef(p.oid)), (select count(*) from pg_proc q where q.proname = p.proname and q.pronamespace = p.pronamespace) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in (__PRONAMES__) order by p.proname, p.oid;
+SQL
+
+release_catalog_sql_for() {
+  printf '%s\n' "${RELEASE_CATALOG_SQL/__PRONAMES__/$1}"
+}
 
 release_catalog_manifest_migration() {
   # The MIGRATION value of a manifest, read as data (the first MIGRATION= line).
@@ -1960,11 +1989,20 @@ release_catalog_on_chain() {
 }
 
 release_catalog_prepare() {
-  local manifest line identity fname name
+  local manifest line identity fname name validation_status
   local -A seen=()
   local -a names=()
   shopt -s nullglob
   for manifest in "$RELEASE_MANIFESTS_DIR"/*.manifest; do
+    # Parse every manifest as data before any classification or boundary use;
+    # the comparator's validate-only path is the single parser, and its
+    # failure stops the run with the comparator's own status.
+    validation_status=0
+    bash "$RELEASE_CATALOG_SCRIPT" "$manifest" validate >/dev/null || validation_status=$?
+    if (( validation_status != 0 )); then
+      shopt -u nullglob
+      fail "$validation_status" "release catalog proof: manifest validation failed for $manifest"
+    fi
     RELEASE_MANIFEST_FILES+=("$manifest")
     RELEASE_MANIFEST_MIGRATIONS+=("$(release_catalog_manifest_migration "$manifest")")
     RELEASE_MANIFEST_DONE+=("")
@@ -1997,7 +2035,7 @@ release_catalog_snapshot() {
   if ! PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60000' \
     run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -At -F '|' \
     >"$RELEASE_CATALOG_TMP" <<SQL
-select regexp_replace(p.oid::regprocedure::text, '^(public\.)?', 'public.'), p.oid, p.prosecdef, pg_get_userbyid(p.proowner), (select string_agg(replace(v, 'search_path=', ''), ', ') from unnest(p.proconfig) v where v like 'search_path=%'), array_to_string(p.proacl, ','), p.provolatile, md5(pg_get_functiondef(p.oid)), (select count(*) from pg_proc q where q.proname = p.proname and q.pronamespace = p.pronamespace) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in ($RELEASE_CATALOG_PRONAMES) order by p.proname, p.oid;
+$(release_catalog_sql_for "$RELEASE_CATALOG_PRONAMES")
 SQL
   then
     fail 1 "release catalog capture failed"
@@ -2005,13 +2043,149 @@ SQL
 }
 
 release_catalog_compare() {
-  local manifest="$1" state="$2" label
+  local manifest="$1" state="$2" catalog="${3:-$RELEASE_CATALOG_TMP}" label
   label="$(basename "$manifest")"
   echo "db-harness: release catalog: comparing $label (state: $state)"
-  if ! bash "$RELEASE_CATALOG_SCRIPT" "$manifest" "$state" < "$RELEASE_CATALOG_TMP"; then
+  if ! bash "$RELEASE_CATALOG_SCRIPT" "$manifest" "$state" < "$catalog"; then
     STEP="release catalog proof for $label"
     fail 1 "release catalog mismatch for $label ($state)"
   fi
+}
+
+# Run the Story manifest against an isolated fixture that recreates its
+# production creation context inside ONE rolled-back transaction on the
+# disposable transport-proof database ONLY: the original function is renamed
+# aside, a temporary in-transaction CREATE grant lets `postgres` create the
+# original 20261108 signature (with its original REVOKE and
+# GRANT), the checked-in Story migration is then replayed as `postgres` via
+# -f in the same transaction, and the real pg_proc nine-column snapshot is
+# taken before ROLLBACK. The manifest is parsed as data by the comparator,
+# never sourced or evaluated; nothing persists after ROLLBACK.
+release_catalog_story_fixture() {
+  local migration="$1" manifest found=0
+  STEP="release catalog isolated Story creation-context fixture"
+  if [ "$RELEASE_CATALOG_PROOF" != "1" ]; then
+    fail 2 "the isolated Story creation-context fixture runs only under RELEASE_CATALOG_PROOF=1"
+  fi
+  if [ "$HARNESS_DB_NAME" != "post_quota_proof_harness" ]; then
+    fail 2 "REFUSING: the isolated Story creation-context fixture requires database post_quota_proof_harness (got '$HARNESS_DB_NAME')"
+  fi
+  if [ -n "$RELEASE_CATALOG_FIXTURE_PRE" ] || [ -n "$RELEASE_CATALOG_FIXTURE_POST" ] || [ -n "$RELEASE_CATALOG_FIXTURE_TMP" ]; then
+    fail 2 "REFUSING: the isolated Story creation-context fixture already ran in this harness run"
+  fi
+  # Replay only the reviewed, transaction-compatible Story file. A later
+  # revision could contain transaction control and must be reviewed separately.
+  local story_digest
+  story_digest="$(sha256sum "$MIGRATIONS_DIR/$migration" | cut -d' ' -f1)"
+  if [[ "$story_digest" != d40100516afe1a5721497234dbaab6dc263584a3a1e5a714be2d2721921bfab5 ]]; then
+    fail 2 "REFUSING: unreviewed Story fixture migration"
+  fi
+  RELEASE_CATALOG_FIXTURE_PRE="$(mktemp)"
+  RELEASE_CATALOG_FIXTURE_POST="$(mktemp)"
+  RELEASE_CATALOG_FIXTURE_TMP="$(mktemp)"
+  cat >"$RELEASE_CATALOG_FIXTURE_PRE" <<'SQL'
+BEGIN;
+SET LOCAL postora.release_catalog_expected_marker = :'expected_marker';
+DO $release_catalog_fixture_guard$
+BEGIN
+  IF current_database() <> 'post_quota_proof_harness' THEN
+    RAISE EXCEPTION 'release catalog isolated fixture refuses database %', current_database();
+  END IF;
+  IF (SELECT pg_catalog.shobj_description(oid, 'pg_database')
+        FROM pg_catalog.pg_database
+       WHERE datname = current_database())
+       IS DISTINCT FROM current_setting('postora.release_catalog_expected_marker', true) THEN
+    RAISE EXCEPTION 'release catalog isolated fixture refuses a database without the exact disposable harness ownership marker';
+  END IF;
+END
+$release_catalog_fixture_guard$;
+ALTER FUNCTION public.sweep_background_jobs() RENAME TO sweep_background_jobs_release_catalog_fixture_original;
+GRANT CREATE ON SCHEMA public TO postgres;
+SET LOCAL ROLE postgres;
+-- Only the signature and original grants survive CREATE OR REPLACE.
+CREATE FUNCTION public.sweep_background_jobs() RETURNS int LANGUAGE plpgsql
+AS $fn$ BEGIN RAISE EXCEPTION 'fixture must never run'; END $fn$;
+REVOKE ALL ON FUNCTION public.sweep_background_jobs() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sweep_background_jobs() TO service_role;
+SQL
+  {
+    printf 'RESET ROLE;\n'
+    release_catalog_sql_for "'$RELEASE_CATALOG_STORY_FUNCTION'"
+    printf 'ROLLBACK;\n'
+  } >"$RELEASE_CATALOG_FIXTURE_POST"
+  assert_harness_locks_alive
+  if ! run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -At -F '|' \
+      -v "expected_marker=postora_disposable_harness:${HARNESS_RUN_ID}" \
+      -f "$RELEASE_CATALOG_FIXTURE_PRE" \
+      -f "$MIGRATIONS_DIR/$migration" \
+      -f "$RELEASE_CATALOG_FIXTURE_POST" >"$RELEASE_CATALOG_FIXTURE_TMP" 2>"$ERR"; then
+    sed 's/^/  /' "$ERR" >&2
+    fail 1 "release catalog isolated Story creation-context fixture failed; the rolled-back transaction did not complete"
+  fi
+  for manifest in "${RELEASE_MANIFEST_FILES[@]}"; do
+    if [ "$(release_catalog_manifest_migration "$manifest")" = "supabase/migrations/$migration" ]; then
+      found=1
+      release_catalog_compare "$manifest" applied "$RELEASE_CATALOG_FIXTURE_TMP"
+      echo "db-harness: release catalog: $(basename "$manifest") matched the isolated postgres creation-context fixture literally (state applied, rolled back)"
+    fi
+  done
+  if [ "$found" -ne 1 ]; then
+    fail 1 "release catalog proof: no manifest names migration supabase/migrations/$migration for the isolated Story fixture"
+  fi
+}
+
+# The default chain applied Story as supabase_admin, so its owner and ACL are
+# necessarily different from the manifest's postgres owner/ACL. Check the
+# default owner and ACL literally against the exact known CI values, check
+# every other catalog field and the definition digest against the independent
+# rolled-back fixture, and report the owner/ACL difference explicitly. Any
+# deviation fails the run; nothing is normalized, dropped or ignored.
+release_catalog_story_default_check() {
+  local manifest="$1" identity fixture_row default_row
+  local -a ff=() df=()
+  STEP="release catalog default-chain Story checks"
+  if [ ! -s "$RELEASE_CATALOG_FIXTURE_TMP" ]; then
+    fail 1 "release catalog proof: the isolated Story creation-context fixture snapshot is missing"
+  fi
+  identity="public.${RELEASE_CATALOG_STORY_FUNCTION}()"
+  fixture_row="$(awk -F'|' -v id="$identity" '$1 == id { print }' "$RELEASE_CATALOG_FIXTURE_TMP")"
+  default_row="$(awk -F'|' -v id="$identity" '$1 == id { print }' "$RELEASE_CATALOG_TMP")"
+  if [ -z "$fixture_row" ] || [[ "$fixture_row" == *$'\n'* ]]; then
+    fail 1 "release catalog proof: the isolated Story fixture must produce exactly one $identity row"
+  fi
+  if [ -z "$default_row" ] || [[ "$default_row" == *$'\n'* ]]; then
+    fail 1 "release catalog proof: the default chain must produce exactly one $identity row"
+  fi
+  IFS='|' read -r -a ff <<< "$fixture_row"
+  IFS='|' read -r -a df <<< "$default_row"
+  if (( ${#ff[@]} != 9 )) || (( ${#df[@]} != 9 )); then
+    fail 1 "release catalog proof: expected nine catalog columns for $identity"
+  fi
+  if [ "${df[3]}" != "$RELEASE_CATALOG_DEFAULT_STORY_OWNER" ]; then
+    fail 1 "release catalog default chain Story owner deviation: expected=$RELEASE_CATALOG_DEFAULT_STORY_OWNER actual=${df[3]}"
+  fi
+  if [ "${df[5]}" != "$RELEASE_CATALOG_DEFAULT_STORY_ACL" ]; then
+    fail 1 "release catalog default chain Story ACL deviation: expected=$RELEASE_CATALOG_DEFAULT_STORY_ACL actual=${df[5]}"
+  fi
+  if [ "${df[0]}" != "${ff[0]}" ]; then
+    fail 1 "release catalog default chain Story signature deviation: fixture=${ff[0]} actual=${df[0]}"
+  fi
+  if [ "${df[2]}" != "${ff[2]}" ]; then
+    fail 1 "release catalog default chain Story prosecdef deviation: fixture=${ff[2]} actual=${df[2]}"
+  fi
+  if [ "${df[4]}" != "${ff[4]}" ]; then
+    fail 1 "release catalog default chain Story search_path deviation: fixture=${ff[4]} actual=${df[4]}"
+  fi
+  if [ "${df[6]}" != "${ff[6]}" ]; then
+    fail 1 "release catalog default chain Story volatility deviation: fixture=${ff[6]} actual=${df[6]}"
+  fi
+  if [ "${df[7]}" != "${ff[7]}" ]; then
+    fail 1 "release catalog default chain Story definition digest deviation: fixture=${ff[7]} actual=${df[7]}"
+  fi
+  if [ "${df[8]}" != "${ff[8]}" ]; then
+    fail 1 "release catalog default chain Story definition count deviation: fixture=${ff[8]} actual=${df[8]}"
+  fi
+  echo "db-harness: release catalog: explicit default-chain difference for $(basename "$manifest"): manifest/fixture owner=${ff[3]} ACL=${ff[5]}; default chain applied as supabase_admin has owner=${df[3]} ACL=${df[5]}; the difference is reported, not normalized; fixture and default definition agree (${df[7]})"
 }
 
 # Manifests whose migration is not in the applied chain are compared before
@@ -2066,23 +2240,33 @@ release_catalog_absent_boundary() {
 # Manifests naming the migration just applied are compared immediately, before
 # any later migration (such as #759 after #760) changes a keep row's hash.
 release_catalog_applied_boundary() {
-  local f="$1" i mig pending=0
+  local f="$1" i mig pending=0 story_pending=0
   [ -n "$RELEASE_CATALOG_TMP" ] || return 0
   for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
     [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
     mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
     if [ "$mig" = "supabase/migrations/$f" ]; then
       pending=1
+      if [ "$f" = "$RELEASE_CATALOG_STORY_MIGRATION" ]; then
+        story_pending=1
+      fi
     fi
   done
   [ "$pending" -eq 1 ] || return 0
   release_catalog_snapshot
+  if [ "$story_pending" -eq 1 ]; then
+    release_catalog_story_fixture "$f"
+  fi
   for ((i = 0; i < ${#RELEASE_MANIFEST_FILES[@]}; i++)); do
     [ -z "${RELEASE_MANIFEST_DONE[i]}" ] || continue
     mig="${RELEASE_MANIFEST_MIGRATIONS[i]}"
     if [ "$mig" = "supabase/migrations/$f" ]; then
       RELEASE_MANIFEST_DONE[i]=1
-      release_catalog_compare "${RELEASE_MANIFEST_FILES[i]}" applied
+      if [ "$f" = "$RELEASE_CATALOG_STORY_MIGRATION" ]; then
+        release_catalog_story_default_check "${RELEASE_MANIFEST_FILES[i]}"
+      else
+        release_catalog_compare "${RELEASE_MANIFEST_FILES[i]}" applied
+      fi
     fi
   done
 }
