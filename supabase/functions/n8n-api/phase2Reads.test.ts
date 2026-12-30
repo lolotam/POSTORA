@@ -1760,6 +1760,13 @@ Deno.test("Round 2 Stage B/C: composite and legacy cursors on listAutoReplyRules
   assertEquals(blankCursor.status, 400);
   assertEquals((blankCursor.body.error as { code: string }).code, "INVALID_CURSOR");
 
+  const escapedUnicode = btoa(String.raw`{"ar":{"t":"2026-12-01T00:00:00Z","i":"\u2603"},"cw":null}`);
+  const unicodeCursorUrl = new URL("https://api.example/api/v1/automation/auto-replies?platform=instagram");
+  unicodeCursorUrl.searchParams.set("cursor", escapedUnicode);
+  const unicodeCursor = await listAutoReplyRulesForOwner(db, OWNER, unicodeCursorUrl);
+  assertEquals(unicodeCursor.status, 400);
+  assertEquals((unicodeCursor.body.error as { code: string }).code, "INVALID_CURSOR");
+
   const badOffset = await listMediaForOwner(db, OWNER, new URL("https://api.example/api/v1/media?offset=100001"));
   assertEquals(badOffset.status, 400);
   const badKsOffset = await listKnowledgeSourcesForOwner(
@@ -2368,6 +2375,21 @@ Deno.test("Round 3: TikTok non-2xx/401, Pinterest rename/bookmark/privacy, Whats
   if (tt429Blocked.kind === "blocked") {
     assertEquals(tt429Blocked.capabilities, null);
   }
+
+  const creatorErrorCases = [
+    { status: 401, code: "spam_risk_too_many_posts", expected: "token_invalid" },
+    { status: 429, code: "toString", expected: "unavailable" },
+  ];
+  const creatorErrorResults = await Promise.all(creatorErrorCases.map(async ({ status, code }) => [
+    code,
+    (await queryCreatorInfo(
+      () => Promise.resolve(Response.json({ error: { code } }, { status })),
+      fakeTok("tt"),
+      null,
+      null,
+    )).kind,
+  ]));
+  assertEquals(creatorErrorResults, creatorErrorCases.map(({ code, expected }) => [code, expected]));
 
   const tt401Status = await fetchPublishStatus(
     (() => Promise.resolve(Response.json({ message: "Unauthorized" }, { status: 401 }))) as typeof fetch,

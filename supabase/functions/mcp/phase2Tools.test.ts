@@ -706,15 +706,15 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
       after: "   ",
     });
     assertEquals(badCatalogAfter.isError, true);
-    const badBookmark = await callMcpTool(app, "/mcp", ownerApiKey, "list_pinterest_boards", {
+    const badBookmark = await callMcpTool(app, "/mcp/read", ownerApiKey, "list_pinterest_boards", {
       bookmark: "   ",
     });
     assertEquals(badBookmark.isError, true);
-    const badBookmarkSpace = await callMcpTool(app, "/mcp", ownerApiKey, "list_pinterest_boards", {
+    const badBookmarkSpace = await callMcpTool(app, "/mcp/read", ownerApiKey, "list_pinterest_boards", {
       bookmark: "bm 1",
     });
     assertEquals(badBookmarkSpace.isError, true);
-    const badBookmarkLen = await callMcpTool(app, "/mcp", ownerApiKey, "list_pinterest_boards", {
+    const badBookmarkLen = await callMcpTool(app, "/mcp/read", ownerApiKey, "list_pinterest_boards", {
       bookmark: "b".repeat(2049),
     });
     assertEquals(badBookmarkLen.isError, true);
@@ -1169,6 +1169,7 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
     if (u.includes("pinterest.com")) {
       return Promise.resolve(Response.json({
         items: [{ id: "b-1", name: "Lookbook", privacy: "PUBLIC", pin_count: 4, owner: { username: "pin_d1" } }],
+        bookmark: "next-pin-d1",
       }));
     }
     if (u.includes("creator_info")) {
@@ -1244,11 +1245,14 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
     "/functions/v1/n8n-api/api/v1/whatsapp/catalog": (u) => getWhatsAppCatalogForOwner({ supabase: db, fetcher: upstreamFetcher }, ownerId, u),
   };
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = new URL(String(input));
     const handler = routeMap[u.pathname];
     if (!handler) {
       return Response.json({ success: false, error: { code: "NOT_FOUND", message: u.pathname } }, { status: 404 });
+    }
+    if (u.pathname === "/functions/v1/n8n-api/api/v1/pinterest/boards") {
+      assertEquals(new Headers(init?.headers).get("x-api-key"), ownerApiKey);
     }
     const res = await handler(u);
     return Response.json(res.body, { status: res.status });
@@ -1311,6 +1315,19 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
       if (c.tool === "get_tiktok_creator_info") {
         assertEquals("creator_username" in res.parsed, false);
         assertEquals("creator_nickname" in res.parsed, false);
+      }
+      if (c.tool === "list_pinterest_boards") {
+        assertEquals(typeof res.parsed.notice, "string");
+        assertEquals((res.parsed.notice as string).includes("untrusted"), true);
+        assertEquals(res.parsed.content, {
+          success: true,
+          social_account_id: accPin,
+          boards: [{ id: "b-1", name: "Lookbook", privacy: "PUBLIC", pin_count: 4 }],
+          next_bookmark: "next-pin-d1",
+        });
+        const provenance = TOOL_REGISTRY.list_pinterest_boards.outputProvenance;
+        assertEquals(provenance["boards[].id"], "third_party");
+        assertEquals(provenance.next_bookmark, "third_party");
       }
       if (c.tool === "get_whatsapp_catalog") {
         assertEquals(typeof res.parsed.notice, "string");

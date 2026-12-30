@@ -232,8 +232,12 @@ function validateWireCursorPosition(value: unknown): CursorPosition | null | "in
   if (value === null) return null;
   const obj = asRecord(value);
   if (!obj || typeof obj.t !== "string" || typeof obj.i !== "string") return "invalid";
-  const roundtrip = decodeCursor(encodeCursor({ timestamp: obj.t, id: obj.i }));
-  return roundtrip ?? "invalid";
+  try {
+    const roundtrip = decodeCursor(encodeCursor({ timestamp: obj.t, id: obj.i }));
+    return roundtrip ?? "invalid";
+  } catch {
+    return "invalid";
+  }
 }
 
 function encodeCompositeAutoReplyCursor(

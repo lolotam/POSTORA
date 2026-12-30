@@ -60,6 +60,26 @@ Deno.test("fetchTextWithDeadline cancels stalled body stream on timeout", async 
   assertEquals(cancelled, true);
 });
 
+Deno.test("fetchTextWithDeadline cancels late response body when injected fetch ignores abort", async () => {
+  const lateResponse = Promise.withResolvers<Response>();
+  let cancelled = false;
+  const stream = new ReadableStream({
+    cancel() {
+      cancelled = true;
+    },
+  });
+
+  await assertRejects(
+    () => fetchTextWithDeadline("https://api.example.com/late-body", {}, 10, () => lateResponse.promise),
+    Error,
+    "Request timed out",
+  );
+
+  lateResponse.resolve(new Response(stream));
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assertEquals(cancelled, true);
+});
+
 Deno.test("fetchTextWithDeadline rejects Content-Length over maxBytes before reading body", async () => {
   let pulled = false;
   let cancelled = false;

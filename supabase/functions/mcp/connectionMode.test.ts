@@ -128,7 +128,6 @@ Deno.test("the inbox connection does not offer list_accounts, which returns priv
 
 Deno.test("Phase 2 read-only tools are offered on the expected modes and never on inbox", () => {
   const phase2ReadTools = [
-    "list_pinterest_boards",
     "get_tiktok_creator_info",
     "check_all_accounts_health",
     "list_media",
@@ -151,6 +150,10 @@ Deno.test("Phase 2 read-only tools are offered on the expected modes and never o
     assertEquals(read.includes(tool), true, `read should offer ${tool}`);
     assertEquals(inbox.includes(tool), false, `inbox must not offer ${tool}`);
   }
+  assertEquals(kindOf("list_pinterest_boards"), "untrusted_read");
+  assertEquals(full.includes("list_pinterest_boards"), false, "full must not offer list_pinterest_boards");
+  assertEquals(read.includes("list_pinterest_boards"), true, "read should offer list_pinterest_boards");
+  assertEquals(inbox.includes("list_pinterest_boards"), false, "inbox must not offer list_pinterest_boards");
   // get_whatsapp_catalog returns Meta-sourced catalog/product text, so it is untrusted_read (offered on read only).
   assertEquals(full.includes("get_whatsapp_catalog"), false, "full must not offer get_whatsapp_catalog");
   assertEquals(read.includes("get_whatsapp_catalog"), true, "read should offer get_whatsapp_catalog");

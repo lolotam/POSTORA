@@ -1370,24 +1370,6 @@
     ],
     "additionalProperties": false
   },
-  "list_pinterest_boards": {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "properties": {
-      "social_account_id": {
-        "description": "Optional Pinterest social account UUID (from list_accounts). Required when multiple Pinterest accounts are connected.",
-        "type": "string",
-        "format": "uuid",
-        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-      },
-      "bookmark": {
-        "description": "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
-        "type": "string",
-        "pattern": "^\\S{1,2048}$"
-      }
-    },
-    "additionalProperties": false
-  },
   "get_tiktok_creator_info": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",

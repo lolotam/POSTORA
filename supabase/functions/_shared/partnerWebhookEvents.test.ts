@@ -238,7 +238,7 @@ Deno.test("F5: the certified allowlist matches the migration in its published or
     "../../migrations/20260910170000_partner_assignment_events.sql", import.meta.url,
   ));
   const allowed = migration.match(/AND events <@ ARRAY\[([\s\S]*?)\]/)![1];
-  assertEquals(CERTIFIED_EVENT_TYPES, [...allowed.matchAll(/'([^']+)'/g)].map((match) => match[1]));
+  assertEquals([...CERTIFIED_EVENT_TYPES], [...allowed.matchAll(/'([^']+)'/g)].map((match) => match[1]));
   assert(isCertifiedEventType("webhook.test"));
   assert(isCertifiedEventType("message.received"));
   assert(isCertifiedEventType("account.reauthorization_required"));
