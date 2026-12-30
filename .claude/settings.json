@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/graphify-guard.mjs\"search"
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/graphify-guard.mjs\" search"
           }
         ]
       },
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/graphify-guard.mjs\"read"
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/graphify-guard.mjs\" read"
           }
         ]
       },
