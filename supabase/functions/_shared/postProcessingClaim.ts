@@ -489,11 +489,11 @@ export type PostQuotaLockRefusal = {
 const POST_QUOTA_LOCK_UNAVAILABLE = "POST_QUOTA_LOCK_UNAVAILABLE";
 
 /** The fixed body of the conflict, the same at both retry entry points. */
-const POST_QUOTA_LOCK_CONFLICT: PostQuotaLockRefusal = {
+const POST_QUOTA_LOCK_CONFLICT: PostQuotaLockRefusal = Object.freeze({
   error: "This retry was not accepted. Please try again shortly.",
   code: POST_QUOTA_LOCK_UNAVAILABLE,
   retryable: true,
-};
+});
 
 /**
  * Reads the structured lock exception out of an admission error.
@@ -514,7 +514,9 @@ export function readPostQuotaLockRefusal(error: unknown): PostQuotaLockRefusal |
       !message.startsWith(`${POST_QUOTA_LOCK_UNAVAILABLE}:`)) {
     return null;
   }
-  return POST_QUOTA_LOCK_CONFLICT;
+  // Each caller gets its own copy, so a mutation of one answer can never
+  // change what a later request is told.
+  return { ...POST_QUOTA_LOCK_CONFLICT };
 }
 
 /**
@@ -582,15 +584,14 @@ export async function claimPostForActionProcessing(
       p_action_claim_id: request.actionClaimId,
       p_target_account_ids: request.accountIds,
     }));
-  } catch (transportError) {
+  } catch {
     // A rejected transport promise says the answer was lost, never what the
     // answer was: it is not read as a lock refusal here, and it is converted
     // to the generic unavailability so the handler logs it instead of the
     // fault escaping to the route's outer catch.
-    console.error(
-      "[post-processing-claim] the action claim did not answer:",
-      transportError instanceof Error ? transportError.message : String(transportError),
-    );
+    // The transport error may carry arbitrary upstream text, so the log
+    // carries only a fixed diagnostic.
+    console.error("[post-processing-claim] the action claim did not answer");
     return {
       claimed: false,
       error: CLAIM_UNAVAILABLE_MESSAGE,

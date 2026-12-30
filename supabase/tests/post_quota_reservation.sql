@@ -616,6 +616,7 @@ DECLARE
   v_message text;
   v_today date;
   v_utc_today date;
+  v_30x_month date;
   v_tomorrow date;
   v_slot_day date;
   v_monthly_before integer;
@@ -705,25 +706,28 @@ BEGIN
   -- -----------------------------------------------------------------------
   -- A user whose monthly limit is unlimited
   -- -----------------------------------------------------------------------
+  v_30x_month := (date_trunc('month', v_utc_today::timestamp) + interval '1 month')::date;
   FOR v_i IN 1..30 LOOP
-    INSERT INTO public.posts (user_id, platforms, status)
-    VALUES (u_30x, ARRAY['facebook'], 'pending');
+    INSERT INTO public.posts (user_id, platforms, status, scheduled_at)
+    VALUES (u_30x, ARRAY['facebook'], 'scheduled',
+            (v_30x_month + time '12:00') AT TIME ZONE 'UTC');
   END LOOP;
 
   BEGIN
-    INSERT INTO public.posts (user_id, platforms, status)
-    VALUES (u_30x, ARRAY['facebook'], 'pending');
+    INSERT INTO public.posts (user_id, platforms, status, scheduled_at)
+    VALUES (u_30x, ARRAY['facebook'], 'scheduled',
+            (v_30x_month + time '12:00') AT TIME ZONE 'UTC');
     RAISE EXCEPTION 'M27 the thirty-first post of a full day was accepted';
   EXCEPTION WHEN check_violation THEN
     ASSERT SQLERRM LIKE 'POST_QUOTA_DAILY_EXCEEDED%', 'M27 the thirty-first post of a full day is refused';
   END;
 
   -- The month now holds thirty posts and the monthly limit is unlimited: the
-  -- post of tomorrow is accepted, so the monthly scope was skipped.
+  -- post on its second UTC day is accepted, so the monthly scope was skipped.
   INSERT INTO public.posts (user_id, platforms, status, scheduled_at)
   VALUES (u_30x, ARRAY['facebook'], 'scheduled',
-          (v_tomorrow::text || ' 12:00:00+03')::timestamptz);
-  ASSERT (SELECT public.post_quota_usage(u_30x, v_utc_today, 'monthly')) = 31,
+          ((v_30x_month + 1) + time '12:00') AT TIME ZONE 'UTC');
+  ASSERT (SELECT public.post_quota_usage(u_30x, v_30x_month, 'monthly')) = 31,
     'M28 an unlimited monthly scope never refuses a post of the same month';
 
   -- -----------------------------------------------------------------------
