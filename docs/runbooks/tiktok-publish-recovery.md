@@ -522,8 +522,21 @@ re-bound to another identity, cannot be resolved: the close refuses
 retention the owner has not approved.
 - A closed parent has **no result row** for the receipt's destination, so the final
   notification names it by platform and status only and cannot show a URL.
-- The claim prevents duplicate notification attempts. A crash after a committed claim
-  but before delivery can still lose a notice.
+- **A single claim is not confirmed delivery.** `claim_legacy_notification_snapshot`
+  marks the candidate `consumed` and stamps `final_notified_at` before
+  `handleNotificationOnly` calls `sendFinalNotifications`. A crash between commit
+  and dispatch can lose the notice. `notification_scheduled: true` does not prove
+  the provider accepted it or the recipient received it. If dispatch started but
+  acknowledgement is missing, the outcome is unknown. Check delivery records for
+  that destination; do not clear the claim, reopen the post or blindly resend.
+- **Proposed recovery, not available today** ([#746](https://github.com/lolotam/POSTORA/issues/746)):
+  record inspectable pending deliveries in the claim transaction, with a stable key
+  per publication attempt, event and destination. Concurrent consumers must not
+  dispatch the same pending item twice. Resume unsent work after interruption without
+  changing the terminal publication. After an ambiguous send, reconcile with the
+  provider or retry only under its documented idempotency guarantee using the same
+  key. Otherwise leave the outcome unknown for investigation. A local key alone
+  cannot guarantee exactly-once delivery.
 - A receipt that stays `pending` with no live row and no webhook event ever arriving is
   not terminal evidence, so nothing closes the post: it stays `processing` until an event
   arrives or an operator intervenes. This is deliberate; a pending receipt does not prove
