@@ -569,6 +569,8 @@ const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
+  ["missing message under PT409", { code: "PT409" }],
+  ["non-string SQLSTATE", { code: ["PT409"], message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
   ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
   ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
@@ -817,29 +819,57 @@ Deno.test("S4: lock held across two explicit requests returns conflict each time
   }
 });
 
-Deno.test("S6: lost enqueue reply stays 500 enqueue_failed with no retry signal, kick, or replay for both variants", async () => {
+Deno.test("S6: lost enqueue reply after commit stays 500 with no retry signal, kick, replay or rollback for both variants", async () => {
   for (const variant of ["plain", "with_media"] as const) {
-    let rpcCalls = 0;
-    const f = fixture({
-      requestPostRetry: () => {
-        rpcCalls++;
-        return Promise.reject(new Error("connection reset by peer"));
-      },
+    const rpcPath = variant === "with_media"
+      ? "/rest/v1/rpc/request_post_retry_with_media"
+      : "/rest/v1/rpc/request_post_retry";
+    const originalMedia = ["e5000000-0000-4000-8000-000000000003"];
+    const post = { status: "failed", retry_request_at: null as string | null, media_file_ids: originalMedia };
+    const rpcCalls: Record<string, unknown>[] = [];
+    const logs: Record<string, unknown>[] = [];
+    const otherCalls: string[] = [];
+    await withEnqueueEnv(async (req, url) => {
+      if (req.method === "POST" && url.pathname === rpcPath) {
+        const payload = await req.json() as Record<string, unknown>;
+        rpcCalls.push(payload);
+        post.status = "pending";
+        post.retry_request_at = STAMP;
+        if (variant === "with_media") post.media_file_ids = payload.p_media_ids as string[];
+        throw new Error("connection reset by peer");
+      }
+      if (req.method === "POST" && url.pathname === "/rest/v1/system_logs") {
+        logs.push(await req.json() as Record<string, unknown>);
+        return new Response(null, { status: 201 });
+      }
+      otherCalls.push(`${req.method} ${url.pathname}`);
+      throw new Error(`Unexpected call: ${req.method} ${url.pathname}`);
+    }, async (deps) => {
+      const body = {
+        post_id: POST,
+        mode: "retry" as const,
+        account_ids: [ACCOUNT],
+        ...(variant === "with_media" ? { replacement_media_ids: [MEDIA_ONE, MEDIA_TWO] } : {}),
+      };
+      const response = await run(deps, { callerId: OWNER, body });
+      assertEquals(response.status, 500, variant);
+      assertEquals(response.body.code, undefined, variant);
+      assertEquals(response.body.retryable, undefined, variant);
+      assertEquals(rpcCalls, [{
+        p_post_id: POST,
+        p_user_id: OWNER,
+        p_account_ids: [ACCOUNT],
+        ...(variant === "with_media" ? { p_media_ids: [MEDIA_ONE, MEDIA_TWO] } : {}),
+      }], variant);
+      assertEquals(otherCalls, [], `${variant}: no kick, rollback, or fallback RPC`);
+      assertEquals(post, {
+        status: "pending",
+        retry_request_at: STAMP,
+        media_file_ids: variant === "with_media" ? [MEDIA_ONE, MEDIA_TWO] : originalMedia,
+      }, variant);
+      assertEquals(logs.length, 1, variant);
+      assertEquals(logs[0].message, "enqueue_failed", variant);
     });
-    const body = {
-      post_id: POST,
-      mode: "retry" as const,
-      account_ids: [ACCOUNT],
-      ...(variant === "with_media" ? { replacement_media_ids: [MEDIA_ONE, MEDIA_TWO] } : {}),
-    };
-    const response = await run(f.deps, { callerId: OWNER, body });
-    assertEquals(response.status, 500, variant);
-    assertEquals(response.body.code, undefined, variant);
-    assertEquals(response.body.retryable, undefined, variant);
-    assertEquals(rpcCalls, 1, variant);
-    assertEquals(f.kicks, [], variant);
-    assertEquals(f.logs.length, 1, variant);
-    assertEquals(f.logs[0].message, "enqueue_failed", variant);
   }
 });
 

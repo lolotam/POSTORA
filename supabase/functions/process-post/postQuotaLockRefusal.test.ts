@@ -33,6 +33,8 @@ const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
+  ["missing message under PT409", { code: "PT409" }],
+  ["non-string SQLSTATE", { code: ["PT409"], message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
   ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
   ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
@@ -388,6 +390,16 @@ Deno.test("process-post action claim retryable post quota lock refusal (#760)", 
       assertEquals(claimCalls[1].p_action_claim_id, CLAIM_TWO);
       assertEquals(providerCalls.filter((c) => c.endsWith("/media_publish")).length, 1);
       assertEquals(post.status, "completed");
+    });
+
+    await test.step("#795: lock diagnostic identifies admission contention without naming the blocking row", async () => {
+      reset();
+      await invoke(CLAIM_ONE);
+      assertEquals(logs.length, 1);
+      const message = String(logs[0].message);
+      assert(/\badmission\b/i.test(message), message);
+      assert(/\b(lock\w*|contention)\b/i.test(message), message);
+      assert(!/\b(quota\s+row|profile\s+row|user_quotas|profiles)\b/i.test(message), message);
     });
 
     await test.step("S3/log failure: a failed system_logs insert does not change the Conflict response", async () => {

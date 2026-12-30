@@ -470,6 +470,8 @@ const NON_LOCK_FAULTS: Array<[string, Record<string, unknown>]> = [
   ["57014 statement_timeout", { code: "57014", message: "POST_QUOTA_LOCK_UNAVAILABLE: statement timeout" }],
   ["wrong SQLSTATE", { code: "40002", message: "POST_QUOTA_LOCK_UNAVAILABLE: wrong code" }],
   ["missing SQLSTATE", { message: "POST_QUOTA_LOCK_UNAVAILABLE: missing code" }],
+  ["missing message under PT409", { code: "PT409" }],
+  ["non-string SQLSTATE", { code: ["PT409"], message: "POST_QUOTA_LOCK_UNAVAILABLE" }],
   ["prefixed lookalike token under PT409", { code: "PT409", message: "XPOST_QUOTA_LOCK_UNAVAILABLE: lookalike" }],
   ["extended lookalike token under PT409", { code: "PT409", message: "POST_QUOTA_LOCK_UNAVAILABLE_EXTRA: lookalike" }],
   ["lock text only in details under PT409", { code: "PT409", message: "internal failure", details: "POST_QUOTA_LOCK_UNAVAILABLE: in details" }],
@@ -520,6 +522,19 @@ Deno.test("readPostQuotaLockRefusal matches only PT409 token-only or colon forms
   );
   for (const [label, fault] of NON_LOCK_FAULTS) {
     assertEquals(readPostQuotaLockRefusal(fault), null, label);
+  }
+});
+
+Deno.test("#795: mutating one lock conflict cannot change a later response", () => {
+  const first = readPostQuotaLockRefusal(LOCK_ERROR);
+  assertEquals(first, LOCK_CONFLICT);
+  if (!first) throw new Error("Expected a lock conflict");
+  const original = first.error;
+  try {
+    Reflect.set(first, "error", "changed by the first caller");
+    assertEquals(readPostQuotaLockRefusal(LOCK_ERROR_TOKEN_ONLY), LOCK_CONFLICT);
+  } finally {
+    if (first.error !== original) Reflect.set(first, "error", original);
   }
 });
 
@@ -617,6 +632,26 @@ Deno.test("S7: action claim connection error and rejected promise both resolve a
   assertEquals(rejected.quotaRefusal, null);
   assertEquals(lockRefusalOf(rejected), null);
   assertEquals(calls.length, 2);
+});
+
+Deno.test("#795: action claim transport rejection logs a fixed diagnostic without raw error text", async () => {
+  const { client } = actionSequenceStub([
+    { kind: "reject", error: new Error("fixture transport detail one") },
+    { kind: "reject", error: "fixture transport detail two" },
+  ]);
+  const messages: string[] = [];
+  const originalError = console.error;
+  console.error = (...args) => { messages.push(args.map(String).join(" ")); };
+  try {
+    await claimPostForActionProcessing(client, AGENT_CLAIM);
+    await claimPostForActionProcessing(client, AGENT_CLAIM);
+  } finally {
+    console.error = originalError;
+  }
+  assertEquals(messages.length, 2);
+  assertEquals(messages.some((message) => message.includes("fixture transport detail")), false);
+  assertEquals(messages[0], messages[1]);
+  assertEquals(messages[0].includes("[post-processing-claim]"), true);
 });
 
 Deno.test("S9: action claim full TikTok cap keeps quotaRefusal and sets lockRefusal to null", async () => {
