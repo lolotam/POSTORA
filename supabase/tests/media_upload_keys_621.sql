@@ -305,6 +305,42 @@ BEGIN
       format('%s must have no access to the ledger or RPC', v_role);
   END LOOP;
 
+  DECLARE
+    v_case record;
+    v_key text;
+    v_object_key text;
+    v_url text;
+    v_claim jsonb;
+  BEGIN
+    UPDATE public.user_quotas SET max_media_uploads_per_day = 3 WHERE user_id = f.owner_b;
+    FOR v_case IN SELECT * FROM (VALUES
+      ('audio', 'audio/mpeg', 'mp3'), ('document', 'application/pdf', 'pdf')
+    ) AS kinds(file_type, mime_type, extension) LOOP
+      v_key := f.upload_key || '-' || v_case.file_type;
+      v_object_key := 'fixture621/' || v_key || '.' || v_case.extension;
+      v_url := 'https://media.example.invalid/' || v_object_key;
+
+      SET LOCAL ROLE service_role;
+      v_claim := public.media_upload_key_621(f.owner_b, v_key, f.fingerprint, 'claim', v_empty);
+      ASSERT v_claim ->> 'kind' IS NOT DISTINCT FROM 'claimed'
+        AND (v_claim ->> 'claimId')::uuid IS NOT NULL,
+        format('The %s fixture must reserve its upload key', v_case.file_type);
+      v_result := public.media_upload_key_621(f.owner_b, v_key, f.fingerprint, 'finish',
+        v_empty || jsonb_build_object('claimId', v_claim ->> 'claimId', 'partial', false,
+          'media', jsonb_build_object('file_path', v_url, 'file_type', v_case.file_type,
+            'file_size', 128, 'mime_type', v_case.mime_type, 'storage_bucket', 'openinary'),
+          'providers', jsonb_build_array(jsonb_build_object('provider', 'openinary',
+            'object_key', v_object_key, 'status', 'ready', 'delivery_url', v_url,
+            'bytes', 128, 'mime_type', v_case.mime_type))));
+      RESET ROLE;
+      ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'completed'
+        AND EXISTS (SELECT 1 FROM public.media_files
+                    WHERE id = (v_result ->> 'mediaFileId')::uuid AND user_id = f.owner_b
+                      AND file_type = v_case.file_type AND mime_type = v_case.mime_type),
+        format('Keyed finish must store supported %s media without changing its type', v_case.file_type);
+    END LOOP;
+  END;
+
   DELETE FROM public.social_accounts WHERE id IN (f.account_a, f.account_b);
   DELETE FROM auth.users WHERE id IN (f.owner_a, f.owner_b);
   ASSERT NOT EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys WHERE user_id IN (f.owner_a, f.owner_b)),
