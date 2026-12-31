@@ -285,6 +285,99 @@ Deno.test("invalid request body returns 400 and makes no database calls", async 
   assertEquals(f.calls.length, 0);
 });
 
+Deno.test("create_once requires an authenticated user before accessing the database", async () => {
+  const f = createFixture();
+  const res = await f.run({
+    action: "create_once",
+    accountId: testAccountId,
+    requestId: testRequestId,
+  }, "invalid-user-token");
+  assertEquals(res.status, 401);
+  assertEquals(res.body.code, "UNAUTHORIZED");
+  assertEquals(f.calls, []);
+});
+
+Deno.test("create_once passes the authenticated owner and request UUID to the keyed RPC and projects the draft", async () => {
+  const ownerId = "88888888-8888-4888-8888-888888888888";
+  const f = createFixture({
+    userId: ownerId,
+    rpcResults: {
+      tiktok_review_create_draft_once: {
+        data: { ...defaultDraftRow, user_id: ownerId, request_id: testRequestId },
+        error: null,
+      },
+    },
+  });
+  const res = await f.run({ action: "create_once", accountId: testAccountId, requestId: testRequestId });
+
+  assertEquals(f.calls.filter((call) => call.name.startsWith("rpc:")), [{
+    name: "rpc:tiktok_review_create_draft_once",
+    args: [{ p_user_id: ownerId, p_social_account_id: testAccountId, p_request_id: testRequestId }],
+  }]);
+  assertEquals(res.status, 200);
+  assertEquals(res.body, {
+    ok: true,
+    data: {
+      id: testDraftId,
+      accountId: testAccountId,
+      revision: defaultDraftRow.revision,
+      state: defaultDraftRow.state,
+      caption: defaultDraftRow.caption,
+      mediaFileId: testMediaId,
+      mediaDurationSec: defaultDraftRow.media_duration_sec,
+      settings: defaultSettings,
+      rejectionReason: null,
+      updatedAt: defaultDraftRow.updated_at,
+      submission: null,
+    },
+  });
+});
+
+Deno.test("create_once rejects invalid or missing UUIDs and legacy create rejects a request key", async () => {
+  const invalidBodies = [
+    { action: "create_once", accountId: testAccountId },
+    { action: "create_once", accountId: testAccountId, requestId: "not-a-uuid" },
+    { action: "create_once", requestId: testRequestId },
+    { action: "create_once", accountId: "not-a-uuid", requestId: testRequestId },
+    { action: "create", accountId: testAccountId, requestId: testRequestId },
+  ];
+  for (const body of invalidBodies) {
+    const f = createFixture();
+    const res = await f.run(body);
+    assertEquals(res.status, 400, JSON.stringify(body));
+    assertEquals(res.body.code, "INVALID_REQUEST");
+    assertEquals(f.calls, []);
+  }
+});
+
+Deno.test("create_once never falls back to legacy create when the keyed RPC is unavailable", async () => {
+  const f = createFixture({
+    rpcResults: {
+      tiktok_review_create_draft_once: {
+        data: null,
+        error: { code: "PGRST202", message: "Could not find the function in the schema cache" },
+      },
+    },
+  });
+  const res = await f.run({ action: "create_once", accountId: testAccountId, requestId: testRequestId });
+
+  assertEquals(res.body.ok, false);
+  assertEquals(f.calls.filter((call) => call.name.startsWith("rpc:")).map((call) => call.name), [
+    "rpc:tiktok_review_create_draft_once",
+  ]);
+});
+
+Deno.test("unkeyed legacy create still calls the legacy RPC", async () => {
+  const f = createFixture();
+  const res = await f.run({ action: "create", accountId: testAccountId });
+
+  assertEquals(res.status, 200);
+  assertEquals(f.calls.filter((call) => call.name.startsWith("rpc:")), [{
+    name: "rpc:tiktok_review_create_draft",
+    args: [{ p_user_id: testUserId, p_social_account_id: testAccountId }],
+  }]);
+});
+
 Deno.test("list and get database read errors return 500 INTERNAL and never empty data", async () => {
   const fList = createFixture({
     tableResults: {

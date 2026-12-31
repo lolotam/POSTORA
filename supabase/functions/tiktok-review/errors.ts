@@ -37,6 +37,16 @@ const RPC_ERRORS: Record<string, { status: number; code: string; message: string
     code: "REQUEST_REUSED",
     message: "This request was already used for another post. Try again.",
   },
+  TIKTOK_REVIEW_REQUEST_CONFLICT: {
+    status: 409,
+    code: "REQUEST_REUSED",
+    message: "This request was already used for another post. Try again.",
+  },
+  TIKTOK_REVIEW_DRAFT_NOT_FOUND: {
+    status: 404,
+    code: "NOT_FOUND",
+    message: "That draft could not be found.",
+  },
   TIKTOK_REVIEW_ACCOUNT_NOT_FOUND: {
     status: 404,
     code: "ACCOUNT_NOT_FOUND",

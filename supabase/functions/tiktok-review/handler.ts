@@ -61,6 +61,7 @@ const ACTIONS = [
   "list",
   "get",
   "create",
+  "create_once",
   "save",
   "reject",
   "archive",
@@ -452,6 +453,14 @@ async function perform(
       const data = await callRpc(deps.admin, "tiktok_review_create_draft", {
         p_user_id: userId,
         p_social_account_id: request.accountId,
+      });
+      return success(await draftFromRpc(deps.admin, userId, data));
+    }
+    case "create_once": {
+      const data = await callRpc(deps.admin, "tiktok_review_create_draft_once", {
+        p_user_id: userId,
+        p_social_account_id: request.accountId,
+        p_request_id: request.requestId,
       });
       return success(await draftFromRpc(deps.admin, userId, data));
     }

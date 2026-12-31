@@ -25,7 +25,8 @@ const ReviewRequestSchema = z.discriminatedUnion("action", [
     state: z.enum(REVIEW_STATES),
   }),
   z.object({ action: z.literal("get"), draftId: uuid }),
-  z.object({ action: z.literal("create"), accountId: uuid }),
+  z.object({ action: z.literal("create"), accountId: uuid }).strict(),
+  z.object({ action: z.literal("create_once"), accountId: uuid, requestId: uuid }),
   z.object({
     action: z.literal("save"),
     draftId: uuid,
