@@ -1,206 +1,127 @@
-/**
- * E2E Tests for Authentication Flow
- * Tests login, signup, logout, and protected routes
- */
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import {
-  renderWithProviders,
-  mockAuthUser,
-  mockSession,
-} from "../test-utils";
-import {
-  mockSupabaseAuth,
-  setupAuthenticatedState,
-  setupUnauthenticatedState,
-  resetSupabaseMocks,
-} from "../mocks/supabase";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Toaster } from "@/components/ui/toaster";
 import Auth from "@/pages/Auth";
 
-// Use vi.hoisted() to ensure mocks are available when vi.mock() runs
-const mockAuth = vi.hoisted(() => ({
+const auth = vi.hoisted(() => ({
   signInWithPassword: vi.fn(),
   signUp: vi.fn(),
   signOut: vi.fn(),
-  resetPasswordForEmail: vi.fn(),
-  signInWithOAuth: vi.fn(),
-  getSession: vi.fn(),
-  onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
+  signInWithGoogle: vi.fn(),
+  listFactors: vi.fn(),
 }));
 
-// Mock the supabase client
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({
+    user: null,
+    isLoading: false,
+    signIn: auth.signInWithPassword,
+    signUp: auth.signUp,
+    signInWithGoogle: auth.signInWithGoogle,
+  }),
+}));
+
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
-    auth: mockAuth,
-    from: vi.fn(() => ({
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      single: vi.fn().mockResolvedValue({ data: null, error: null }),
-      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-    })),
+    auth: {
+      signInWithPassword: auth.signInWithPassword,
+      signOut: auth.signOut,
+      mfa: { listFactors: auth.listFactors },
+    },
   },
 }));
 
-// Mock react-router-dom navigation
-const mockNavigate = vi.fn();
-vi.mock("react-router-dom", async () => {
-  const actual = await vi.importActual("react-router-dom");
-  return {
-    ...actual,
-    useNavigate: () => mockNavigate,
-    useSearchParams: () => [new URLSearchParams(), vi.fn()],
-  };
-});
+vi.mock("@/components/Logo", () => ({ Logo: () => <span>Logo</span> }));
 
-describe.skip("Authentication E2E Tests", () => {
+const email = "auth-fixture@example.invalid";
+const password = "synthetic-password";
+
+function renderAuth() {
+  render(
+    <MemoryRouter initialEntries={["/auth"]}>
+      <Routes>
+        <Route path="/auth" element={<Auth />} />
+        <Route path="/dashboard" element={<h1>Dashboard</h1>} />
+      </Routes>
+      <Toaster />
+    </MemoryRouter>,
+  );
+}
+
+function enterCredentials(inputPassword = password) {
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: email } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: inputPassword } });
+}
+
+describe("Auth page", () => {
   beforeEach(() => {
-    resetSupabaseMocks();
-    mockNavigate.mockClear();
+    vi.resetAllMocks();
   });
 
-  describe("Login Flow", () => {
-    it("should render login form by default", () => {
-      renderWithProviders(<Auth />);
-
-      expect(screen.getByRole("heading", { level: 1 })).toBeInTheDocument();
-      expect(screen.getByLabelText(/email/i)).toBeInTheDocument();
-      expect(screen.getByLabelText(/password/i)).toBeInTheDocument();
-    });
-
-    it("should show validation errors for empty fields", async () => {
-      const user = userEvent.setup();
-      renderWithProviders(<Auth />);
-
-      const submitButton = screen.getByRole("button", { name: /sign in/i });
-      await user.click(submitButton);
-
-      // Browser validation should trigger
-      const emailInput = screen.getByLabelText(/email/i);
-      expect(emailInput).toBeInvalid();
-    });
-
-    it("should handle successful login", async () => {
-      const user = userEvent.setup();
-      mockSupabaseAuth.signInWithPassword.mockResolvedValue({
-        data: { user: mockAuthUser, session: mockSession },
-        error: null,
-      });
-
-      renderWithProviders(<Auth />);
-
-      await user.type(screen.getByLabelText(/email/i), "test@example.com");
-      await user.type(screen.getByLabelText(/password/i), "password123");
-      await user.click(screen.getByRole("button", { name: /sign in/i }));
-
-      await waitFor(() => {
-        expect(mockSupabaseAuth.signInWithPassword).toHaveBeenCalledWith({
-          email: "test@example.com",
-          password: "password123",
-        });
-      });
-    });
-
-    it("should display error message on failed login", async () => {
-      const user = userEvent.setup();
-      mockSupabaseAuth.signInWithPassword.mockResolvedValue({
-        data: { user: null, session: null },
-        error: { message: "Invalid login credentials" },
-      });
-
-      renderWithProviders(<Auth />);
-
-      await user.type(screen.getByLabelText(/email/i), "wrong@example.com");
-      await user.type(screen.getByLabelText(/password/i), "wrongpassword");
-      await user.click(screen.getByRole("button", { name: /sign in/i }));
-
-      await waitFor(() => {
-        expect(mockSupabaseAuth.signInWithPassword).toHaveBeenCalled();
-      });
-    });
+  it("renders the sign-in form by default", () => {
+    renderAuth();
+    expect(screen.getByLabelText("Email")).toBeVisible();
+    expect(screen.getByLabelText("Password")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign In" })).toBeVisible();
   });
 
-  describe("Signup Flow", () => {
-    it("should switch to signup mode", async () => {
-      const user = userEvent.setup();
-      renderWithProviders(<Auth />);
+  it("rejects a short password without calling the sign-in boundary", () => {
+    renderAuth();
+    enterCredentials("short");
+    fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
 
-      // Find and click "Sign Up" link/button
-      const signUpLink = screen.getByText(/sign up/i);
-      await user.click(signUpLink);
-
-      // Should now show signup form
-      await waitFor(() => {
-        expect(screen.getByText(/create.*account/i)).toBeInTheDocument();
-      });
-    });
-
-    it("should handle successful signup", async () => {
-      const user = userEvent.setup();
-      mockSupabaseAuth.signUp.mockResolvedValue({
-        data: { user: mockAuthUser, session: null },
-        error: null,
-      });
-
-      renderWithProviders(<Auth />);
-
-      // Switch to signup
-      await user.click(screen.getByText(/sign up/i));
-
-      await waitFor(async () => {
-        const emailInputs = screen.getAllByLabelText(/email/i);
-        const passwordInputs = screen.getAllByLabelText(/password/i);
-
-        if (emailInputs.length > 0) {
-          await user.type(emailInputs[0], "newuser@example.com");
-        }
-        if (passwordInputs.length > 0) {
-          await user.type(passwordInputs[0], "newpassword123");
-        }
-      });
-    });
+    expect(screen.getByText("Password must be at least 6 characters")).toBeVisible();
+    expect(auth.signInWithPassword).not.toHaveBeenCalled();
   });
 
-  describe("Logout Flow", () => {
-    it("should handle logout correctly", async () => {
-      setupAuthenticatedState();
-      mockSupabaseAuth.signOut.mockResolvedValue({ error: null });
+  it("navigates to the dashboard after successful sign-in without MFA", async () => {
+    auth.signInWithPassword.mockResolvedValue({ data: { user: { id: "fixture-user" } }, error: null });
+    auth.listFactors.mockResolvedValue({ data: { totp: [] }, error: null });
+    renderAuth();
+    enterCredentials();
+    fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
 
-      // The signOut should clear session
-      await mockSupabaseAuth.signOut();
-
-      expect(mockSupabaseAuth.signOut).toHaveBeenCalled();
-    });
+    expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeVisible();
+    expect(auth.signInWithPassword).toHaveBeenCalledExactlyOnceWith({ email, password });
+    expect(auth.listFactors).toHaveBeenCalledTimes(1);
   });
 
-  describe("Password Reset", () => {
-    it("should handle password reset request", async () => {
-      mockSupabaseAuth.resetPasswordForEmail.mockResolvedValue({
-        data: {},
-        error: null,
-      });
+  it("displays a rejection and stays on sign-in when credentials are refused", async () => {
+    auth.signInWithPassword.mockResolvedValue({ data: null, error: { message: "Invalid login credentials" } });
+    renderAuth();
+    enterCredentials();
+    fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
 
-      await mockSupabaseAuth.resetPasswordForEmail("test@example.com");
-
-      expect(mockSupabaseAuth.resetPasswordForEmail).toHaveBeenCalledWith(
-        "test@example.com"
-      );
-    });
+    expect(await screen.findByText("Invalid login credentials", { selector: '[role="status"][data-state="open"] *' })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign In" })).toBeEnabled();
+    expect(auth.listFactors).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: "Dashboard" })).not.toBeInTheDocument();
   });
 
-  describe("OAuth Login", () => {
-    it("should initiate Google OAuth", async () => {
-      mockSupabaseAuth.signInWithOAuth.mockResolvedValue({
-        data: { url: "https://accounts.google.com/..." },
-        error: null,
-      });
+  it("switches to signup and prompts for email verification after submission", async () => {
+    auth.signUp.mockResolvedValue({ error: null });
+    auth.signOut.mockResolvedValue({ error: null });
+    renderAuth();
+    fireEvent.click(screen.getByRole("link", { name: "Sign up" }));
+    fireEvent.change(await screen.findByLabelText("Full Name"), { target: { value: "Fixture Person" } });
+    enterCredentials();
+    fireEvent.click(screen.getByRole("button", { name: "Create Account" }));
 
-      await mockSupabaseAuth.signInWithOAuth({
-        provider: "google",
-        options: { redirectTo: window.location.origin },
-      });
+    expect(await screen.findByText("We sent a verification link to", { exact: true })).toBeVisible();
+    expect(screen.getByText(email, { exact: true })).toBeVisible();
+    expect(auth.signUp).toHaveBeenCalledExactlyOnceWith(email, password, "Fixture Person");
+    expect(screen.queryByRole("heading", { name: "Dashboard" })).not.toBeInTheDocument();
+  });
 
-      expect(mockSupabaseAuth.signInWithOAuth).toHaveBeenCalled();
-    });
+  it("initiates Google sign-in from the Google button", async () => {
+    auth.signInWithGoogle.mockResolvedValue({ error: null });
+    renderAuth();
+    const button = screen.getByRole("button", { name: "Continue with Google" });
+    fireEvent.click(button);
+
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(auth.signInWithGoogle).toHaveBeenCalledTimes(1);
+    expect(auth.signInWithPassword).not.toHaveBeenCalled();
   });
 });

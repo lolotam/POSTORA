@@ -2400,6 +2400,24 @@ BEGIN
 END
 $fixture$;
 
+SELECT set_config('request.jwt.claims', '{"role":"anon"}', true);
+SELECT set_config('request.jwt.claim.sub', '', true);
+SET LOCAL ROLE anon;
+
+DO $anonymous_posts$
+DECLARE
+  p_browser uuid := 'd3000000-0000-4000-8000-000000000009';
+BEGIN
+  ASSERT auth.uid() IS NULL, 'the anonymous browser has no subject';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts WHERE id = p_browser),
+    'the anonymous browser cannot read the known owner post';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.posts),
+    'the anonymous browser cannot list any posts';
+END
+$anonymous_posts$;
+
+RESET ROLE;
+
 SELECT set_config('request.jwt.claims',
   '{"sub":"d1000000-0000-4000-8000-000000000002","role":"authenticated"}', true);
 SELECT set_config('request.jwt.claim.sub', 'd1000000-0000-4000-8000-000000000002', true);
@@ -2416,6 +2434,9 @@ DECLARE
   v_reservation timestamptz;
   v_rule_version smallint;
 BEGIN
+  ASSERT EXISTS (SELECT 1 FROM public.posts WHERE id = p_browser AND user_id = u_a),
+    'the authenticated owner can read the same known post';
+
   -- A forged marker is dropped: the attempt identity is the column, and the
   -- browser may not write it (test 39, Appendix A r4805463447).
   UPDATE public.posts

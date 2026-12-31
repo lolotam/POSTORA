@@ -10,6 +10,26 @@ const { handleGenerateCaptionRequest } = await import("./handler.ts");
 const { handleGenerateHashtagsRequest } = await import("../generate-hashtags/handler.ts");
 const tier = (model_id: string) => ({ provider_code: "google", model_id });
 
+Deno.test("caption POST without Authorization returns 401 before any outbound request", async () => {
+  const previousFetch = globalThis.fetch;
+  let outboundCalls = 0;
+  globalThis.fetch = () => {
+    outboundCalls++;
+    throw new Error("Unauthenticated request attempted outbound fetch");
+  };
+  try {
+    const response = await handleGenerateCaptionRequest(new Request("https://edge.invalid/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ context: "Synthetic fixture", platform: "instagram" }),
+    }));
+    assertEquals(response.status, 401);
+    assertEquals(outboundCalls, 0);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 for (const branch of ["caption", "brand_intelligence", "youtube_title", "youtube_description", "youtube_tags", "hashtags", "youtube_cap_refusal"]) {
   for (const enabled of [true, false]) {
     Deno.test(`${branch} uses ${enabled ? "its category" : "legacy Chat"} at the provider boundary`, async () => {
@@ -56,6 +76,7 @@ for (const branch of ["caption", "brand_intelligence", "youtube_title", "youtube
         }
         assertEquals(response.status, 200);
         assert(!body.error && !body.error_code, JSON.stringify(body));
+        if (branch === "caption") assertEquals(body.caption, "one");
         assertEquals(calls.map(call => call.model), [enabled ? category : "chat"]);
         if (branch.startsWith("youtube_")) assertEquals(calls[0].max_tokens, 4096);
       } finally { globalThis.fetch = previousFetch; }
