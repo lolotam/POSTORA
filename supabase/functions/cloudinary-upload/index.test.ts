@@ -5,6 +5,11 @@ const SUPABASE_ORIGIN = "https://cloudinary-upload-fixture.invalid";
 const SERVICE_KEY = "fixture-service-role-key";
 const USER_ID = "f1000000-0000-4000-8000-000000000001";
 const MEDIA_ID = "f2000000-0000-4000-8000-000000000001";
+const OWNED_ACCOUNT = "f3000000-0000-4000-8000-000000000001";
+const SECOND_OWNED_ACCOUNT = "f3000000-0000-4000-8000-000000000002";
+const FOREIGN_ACCOUNT = "f3000000-0000-4000-8000-000000000003";
+const FOREIGN_USER = "f1000000-0000-4000-8000-000000000002";
+const MISSING_ACCOUNT = "f3000000-0000-4000-8000-000000000004";
 
 import { getTodayFolder } from "./objectNaming.ts";
 
@@ -50,6 +55,8 @@ function createSupabaseFetchHandler(state: {
   writeProviders?: string[];
   recentCandidates?: Array<Record<string, unknown>>;
   mediaSelectUrls?: string[];
+  mediaPatches?: Array<Record<string, unknown>>;
+  socialAccountReads?: URLSearchParams[];
   /** When set, the media_files insert fails with this message (e.g. the quota trigger). */
   mediaInsertError?: string;
   /** Overrides `recentCandidates` per query string, so lookups and refetches can differ. */
@@ -57,8 +64,22 @@ function createSupabaseFetchHandler(state: {
 }) {
   return async (request: Request, url: URL): Promise<Response> => {
     const path = url.pathname;
+    if (path === "/auth/v1/user") {
+      return Response.json({ id: USER_ID, aud: "authenticated", role: "authenticated", email: "user@example.com" });
+    }
     if (path === "/rest/v1/profiles") {
       return Response.json({ id: USER_ID, email: "user@example.com" });
+    }
+    if (path === "/rest/v1/social_accounts" && request.method === "GET") {
+      const params = url.searchParams;
+      state.socialAccountReads?.push(params);
+      const owner = params.get("user_id");
+      const ids = params.get("id")?.match(/^in\.\((.*)\)$/)?.[1].split(",") ?? [];
+      return Response.json([
+        { id: OWNED_ACCOUNT, user_id: USER_ID },
+        { id: SECOND_OWNED_ACCOUNT, user_id: USER_ID },
+        { id: FOREIGN_ACCOUNT, user_id: FOREIGN_USER },
+      ].filter((row) => ids.includes(row.id) && (!owner || owner === `eq.${row.user_id}`)));
     }
     if (path === "/rest/v1/system_logs" && request.method === "POST") {
       state.systemLogs.push(await request.json());
@@ -97,6 +118,10 @@ function createSupabaseFetchHandler(state: {
         return Response.json(state.recentCandidates ?? []);
       }
       if (request.method === "PATCH") {
+        if (state.mediaPatches) {
+          state.mediaPatches.push(await request.json());
+          return Response.json([{ id: MEDIA_ID }]);
+        }
         return new Response(null, { status: 204 });
       }
       if (request.method === "POST") {
@@ -449,7 +474,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
           file_type: "video",
           mime_type: "video/mp4",
           platforms: ["facebook"],
-          social_account_ids: ["acc-1"],
+          social_account_ids: [OWNED_ACCOUNT],
           metadata: { content_sha256: "0".repeat(64) },
         },
       ],
@@ -491,7 +516,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
           file_type: "video",
           mime_type: "video/mp4",
           platforms: ["facebook"],
-          social_account_ids: ["acc-1"],
+          social_account_ids: [OWNED_ACCOUNT],
           metadata: { content_sha256: sameBytesHash },
         },
       ],
@@ -518,7 +543,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
           fileName: "same-size.mp4",
           fileType: "video",
           platforms: ["instagram"],
-          socialAccountIds: ["acc-2"],
+          socialAccountIds: [SECOND_OWNED_ACCOUNT],
         }),
       }),
     );
@@ -626,7 +651,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       file_type: "image",
       mime_type: "image/png",
       platforms: ["facebook"],
-      social_account_ids: ["acc-1"],
+      social_account_ids: [OWNED_ACCOUNT],
       current_object_version: 3,
       retention_state: null,
       metadata: {
@@ -664,7 +689,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
           fileType: "image",
           idempotencyKey: "retry-key-1",
           platforms: ["facebook"],
-          socialAccountIds: ["acc-1"],
+          socialAccountIds: [OWNED_ACCOUNT],
         }),
       }),
     );
@@ -741,7 +766,8 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       mediaGetResponder: (search: string) => {
         const params = new URLSearchParams(search);
         // The CAS refetch selects by row id; report a bumped version there.
-        return params.get("id") ? [{ ...keyedRow, current_object_version: 9 }] : [keyedRow];
+        if (params.get("id")) return [{ ...keyedRow, current_object_version: 9 }];
+        return params.has("metadata->>idempotency_key") ? [keyedRow] : [];
       },
     };
     const driftSupabase = createSupabaseFetchHandler(driftState);
@@ -767,7 +793,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
           fileType: "image",
           idempotencyKey: "retry-key-1",
           platforms: ["tiktok"],
-          socialAccountIds: ["acc-tt"],
+          socialAccountIds: [SECOND_OWNED_ACCOUNT],
         }),
       }),
     );
@@ -943,6 +969,229 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     Deno.serve = prevServe;
     Deno.resolveDns = prevDns;
     restoreEnv();
+  }
+});
+
+const fixturePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+const fixtureFile = { fileName: "asset.png", fileType: "image" };
+const fixtureFileData = btoa(String.fromCharCode(...fixturePng));
+const fixtureExternalUrl = "https://cdn.example.com/asset.png";
+const fixtureIdempotencyKey = "fixture-asset-key";
+
+async function uploaderFixture() {
+  const prevFetch = globalThis.fetch;
+  const prevServe = Deno.serve;
+  const restoreEnv = setFixtureEnv();
+  const state = {
+    systemLogs: [] as Array<Record<string, unknown>>,
+    insertedMedia: [] as Array<Record<string, unknown>>,
+    mediaPatches: [] as Array<Record<string, unknown>>,
+    socialAccountReads: [] as URLSearchParams[],
+    originOpens: 0,
+    providerFolders: [] as string[],
+    keyedRows: [] as Array<Record<string, unknown>>,
+    digestRows: [] as Array<Record<string, unknown>>,
+    mediaGetResponder: (search: string): Array<Record<string, unknown>> => {
+      const params = new URLSearchParams(search);
+      if (params.get("user_id") !== `eq.${USER_ID}`) return [];
+      if (params.has("metadata->>idempotency_key")) return state.keyedRows;
+      return state.digestRows;
+    },
+  };
+  const handleSupabase = createSupabaseFetchHandler(state);
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.origin === SUPABASE_ORIGIN) return handleSupabase(request, url);
+    if (url.hostname === "api.cloudinary.com" && request.method === "POST") {
+      state.providerFolders.push(String((await request.formData()).get("folder")));
+      return Response.json({
+        secure_url: "https://res.cloudinary.com/fixture-cloud/image/upload/v1/asset.png",
+        public_id: "fixture-public-id",
+        bytes: fixturePng.length,
+        format: "png",
+      });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${url.hostname}${url.pathname}`);
+  };
+  Deno.serve = (() => ({})) as unknown as typeof Deno.serve;
+  const close = () => {
+    Deno.serve = prevServe;
+    globalThis.fetch = prevFetch;
+    restoreEnv();
+  };
+  try {
+    const { handleCloudinaryUpload } = await import("./index.ts");
+    const send = (body: Record<string, unknown>, bearer = SERVICE_KEY) => handleCloudinaryUpload(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ userId: USER_ID, ...fixtureFile, ...body }),
+      }),
+      {
+        externalFetcher: () => {
+          state.originOpens++;
+          return Promise.resolve(new Response(fixturePng, { headers: { "content-type": "image/png" } }));
+        },
+        resolveDns: (_host, recordType) => Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []),
+      },
+    );
+    return { state, send, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+function fixtureMediaRow(metadata: Record<string, unknown> = {}) {
+  return {
+    id: MEDIA_ID,
+    file_path: "https://res.cloudinary.com/fixture-cloud/image/upload/v1/asset.png",
+    cloudinary_public_id: "fixture-public-id",
+    file_size: fixturePng.length,
+    file_type: "image",
+    mime_type: "image/png",
+    platforms: [],
+    social_account_ids: [],
+    current_object_version: 1,
+    retention_state: null,
+    metadata: { original_filename: fixtureFile.fileName, ...metadata },
+  };
+}
+
+Deno.test("#621 uploader legacy keyed rows require two nonempty matching content digests", async (t) => {
+  const digest = await sha256Hex(fixturePng);
+  const cases = [
+    { name: "base64, missing stored digest", source: { fileData: fixtureFileData }, stored: undefined, status: 409 },
+    { name: "base64, blank stored digest", source: { fileData: fixtureFileData }, stored: "", status: 409 },
+    { name: "base64, different digest", source: { fileData: fixtureFileData }, stored: "0".repeat(64), status: 409 },
+    { name: "base64, matching digest", source: { fileData: fixtureFileData }, stored: digest, status: 200 },
+    { name: "URL, neither digest available", source: { externalUrl: fixtureExternalUrl }, stored: undefined, status: 409 },
+    { name: "URL, only stored digest available", source: { externalUrl: fixtureExternalUrl }, stored: digest, status: 409 },
+  ];
+  for (const scenario of cases) {
+    await t.step(scenario.name, async () => {
+      const { state, send, close } = await uploaderFixture();
+      try {
+        state.keyedRows.push(fixtureMediaRow({
+          idempotency_key: fixtureIdempotencyKey,
+          content_sha256: scenario.stored,
+        }));
+        const response = await send({ ...scenario.source, idempotencyKey: fixtureIdempotencyKey });
+        assertEquals(state.originOpens, 0, "legacy conflict must not open the URL");
+        assertEquals(state.providerFolders, []);
+        assertEquals(state.insertedMedia, []);
+        assertEquals(response.status, scenario.status);
+        if (scenario.status === 200) assertEquals((await response.json()).isDuplicate, true);
+      } finally {
+        close();
+      }
+    });
+  }
+});
+
+Deno.test("#621 uploader binds normalized explicit folders to keyed identity and not the default date", async (t) => {
+  for (const scenario of [
+    { name: "equivalent folder spelling replays", subfolder: "  campaign/assets  ", retry: "campaign/assets", status: 200 },
+    { name: "different explicit folder conflicts", subfolder: "campaign/assets", retry: "campaign/other", status: 409 },
+  ]) {
+    await t.step(scenario.name, async () => {
+      const { state, send, close } = await uploaderFixture();
+      try {
+        const input = { fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey };
+        assertEquals((await send({ ...input, subfolder: scenario.subfolder })).status, 200);
+        assertEquals(state.insertedMedia.length, 1);
+        state.keyedRows.push(fixtureMediaRow(state.insertedMedia[0].metadata as Record<string, unknown>));
+        const retry = await send({ ...input, subfolder: scenario.retry });
+        assertEquals(retry.status, scenario.status);
+        if (scenario.status === 200) assertEquals((await retry.json()).isDuplicate, true);
+        assertEquals(state.providerFolders, ["media/user_at_example_com/campaign/assets"]);
+        assertEquals(state.insertedMedia.length, 1);
+      } finally {
+        close();
+      }
+    });
+  }
+  await t.step("default folder changes on a new day but the fingerprint does not", async () => {
+    const { state, send, close } = await uploaderFixture();
+    const RealDate = globalThis.Date;
+    let now = new RealDate(2026, 11, 30, 12).getTime();
+    globalThis.Date = new Proxy(RealDate, {
+      construct(target, args) {
+        return Reflect.construct(target, args.length ? args : [now]);
+      },
+      get(target, prop, receiver) {
+        return prop === "now" ? () => now : Reflect.get(target, prop, receiver);
+      },
+    });
+    try {
+      const input = { fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey };
+      assertEquals((await send(input)).status, 200);
+      now = new RealDate(2026, 11, 31, 12).getTime();
+      assertEquals((await send(input)).status, 200);
+      assertEquals(state.providerFolders, ["media/user_at_example_com/2026-12-30", "media/user_at_example_com/2026-12-31"]);
+      const fingerprints = state.insertedMedia.map((row) =>
+        (row.metadata as Record<string, unknown>).idempotency_fingerprint
+      );
+      assertEquals(fingerprints.length, 2);
+      assert(typeof fingerprints[0] === "string" && fingerprints[0].length > 0);
+      assertEquals(fingerprints[1], fingerprints[0]);
+    } finally {
+      globalThis.Date = RealDate;
+      close();
+    }
+  });
+});
+
+Deno.test("#621 uploader validates every social account against the effective owner before attaching it", async (t) => {
+  const encode = (value: unknown) => btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const ownerJwt = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+    sub: USER_ID,
+    role: "authenticated",
+    aud: "authenticated",
+    email: "user@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })}.fixture-signature-abcd`;
+  const digest = await sha256Hex(fixturePng);
+  const cases = [
+    { name: "service fresh upload rejects a partially resolved set", bearer: SERVICE_KEY, merge: false, ids: [OWNED_ACCOUNT, MISSING_ACCOUNT], accepted: false },
+    { name: "service digest merge rejects a foreign account", bearer: SERVICE_KEY, merge: true, ids: [OWNED_ACCOUNT, FOREIGN_ACCOUNT], accepted: false },
+    { name: "service fresh upload records both owned accounts", bearer: SERVICE_KEY, merge: false, ids: [OWNED_ACCOUNT, SECOND_OWNED_ACCOUNT], accepted: true },
+    { name: "browser cannot attach a foreign account by claiming its owner in the body", bearer: ownerJwt, merge: false, ids: [FOREIGN_ACCOUNT], accepted: false },
+    { name: "browser digest merge accepts an owned account", bearer: ownerJwt, merge: true, ids: [OWNED_ACCOUNT], accepted: true },
+  ];
+  for (const scenario of cases) {
+    await t.step(scenario.name, async () => {
+      const { state, send, close } = await uploaderFixture();
+      try {
+        if (scenario.merge) state.digestRows.push(fixtureMediaRow({ content_sha256: digest }));
+        const response = await send({
+          ...(scenario.merge || scenario.accepted ? { fileData: fixtureFileData } : { externalUrl: fixtureExternalUrl }),
+          userId: scenario.bearer === SERVICE_KEY ? USER_ID : FOREIGN_USER,
+          socialAccountIds: scenario.ids,
+        }, scenario.bearer);
+        if (scenario.accepted) {
+          assertEquals(response.status, 200);
+          assertEquals((await response.json()).isDuplicate === true, scenario.merge);
+          const rows = scenario.merge ? state.mediaPatches : state.insertedMedia;
+          assertEquals(rows.map((row) => row.social_account_ids), [scenario.ids]);
+          assertEquals(state.providerFolders.length, scenario.merge ? 0 : 1);
+          assertEquals((scenario.merge ? state.insertedMedia : state.mediaPatches).length, 0);
+        } else {
+          assertEquals(state.originOpens, 0);
+          assertEquals(state.providerFolders, []);
+          assertEquals(state.insertedMedia, []);
+          assertEquals(state.mediaPatches, []);
+          assert(response.status >= 400 && response.status < 500, `expected ownership refusal, got ${response.status}`);
+        }
+        assertEquals(state.socialAccountReads.map((params) => params.get("user_id")), [`eq.${USER_ID}`]);
+        const idFilter = state.socialAccountReads[0].get("id");
+        assert(idFilter?.startsWith("in.(") && idFilter.endsWith(")"));
+        assertEquals(idFilter!.slice(4, -1).split(",").sort(), [...scenario.ids].sort());
+      } finally {
+        close();
+      }
+    });
   }
 });
 
