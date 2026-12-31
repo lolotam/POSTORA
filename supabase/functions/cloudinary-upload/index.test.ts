@@ -48,6 +48,41 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const LEDGER_RPC = "/rest/v1/rpc/media_upload_key_621";
+const CLAIM_ID = "f4000000-0000-4000-8000-000000000001";
+
+type LedgerCall = {
+  p_user_id: string;
+  p_key: string;
+  p_fingerprint: string;
+  p_action: string;
+  p_payload: Record<string, unknown>;
+};
+type LedgerResponder = (call: LedgerCall) => Response;
+
+async function readLedgerCall(request: Request): Promise<LedgerCall> {
+  assertEquals(request.method, "POST");
+  assertEquals(request.headers.get("authorization"), `Bearer ${SERVICE_KEY}`);
+  return await request.json();
+}
+
+function replayReceipt(row: {
+  id: string;
+  current_object_version: number;
+  file_path: string;
+  cloudinary_public_id: string | null;
+}, storedIn: string[] = [], partial = false) {
+  return {
+    kind: "replay",
+    mediaFileId: row.id,
+    objectVersion: row.current_object_version,
+    url: row.file_path,
+    publicId: row.cloudinary_public_id,
+    storedIn,
+    partial,
+  };
+}
+
 function createSupabaseFetchHandler(state: {
   systemLogs: Array<Record<string, unknown>>;
   insertedMedia: Array<Record<string, unknown>>;
@@ -57,6 +92,8 @@ function createSupabaseFetchHandler(state: {
   mediaSelectUrls?: string[];
   mediaPatches?: Array<Record<string, unknown>>;
   socialAccountReads?: URLSearchParams[];
+  ledger?: LedgerResponder;
+  observeDbRequest?: (request: Request, url: URL) => void;
   /** When set, the media_files insert fails with this message (e.g. the quota trigger). */
   mediaInsertError?: string;
   /** Overrides `recentCandidates` per query string, so lookups and refetches can differ. */
@@ -64,6 +101,10 @@ function createSupabaseFetchHandler(state: {
 }) {
   return async (request: Request, url: URL): Promise<Response> => {
     const path = url.pathname;
+    state.observeDbRequest?.(request, url);
+    if (path === LEDGER_RPC && state.ledger) {
+      return state.ledger(await readLedgerCall(request));
+    }
     if (path === "/auth/v1/user") {
       return Response.json({ id: USER_ID, aud: "authenticated", role: "authenticated", email: "user@example.com" });
     }
@@ -644,7 +685,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       new TextEncoder().encode(`url:image\0single-use.png\0${keyedUrl}`),
     );
     const keyedRow = {
-      id: "keyed-retry-row",
+      id: MEDIA_ID,
       file_path: "https://openinary-fixture.invalid/t/kept.png",
       cloudinary_public_id: null,
       file_size: pngBytes.length,
@@ -660,11 +701,18 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
         idempotency_fingerprint: keyedFingerprint,
       },
     };
+    const keyedCalls: LedgerCall[] = [];
     const keyedState = {
       systemLogs: [] as Array<Record<string, unknown>>,
       insertedMedia: [] as Array<Record<string, unknown>>,
       mediaSelectUrls: [] as string[],
       recentCandidates: [keyedRow],
+      ledger: (call: LedgerCall) => {
+        keyedCalls.push(call);
+        if (call.p_action === "lookup") return Response.json({ kind: "miss" });
+        assertEquals(call.p_action, "bind");
+        return Response.json(replayReceipt(keyedRow));
+      },
     };
     const keyedSupabase = createSupabaseFetchHandler(keyedState);
     let keyedOriginFetches = 0;
@@ -696,9 +744,17 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(keyedRes.status, 200);
     const keyedBody = await keyedRes.json();
     assertEquals(keyedBody.isDuplicate, true);
-    assertEquals(keyedBody.mediaFileId, "keyed-retry-row");
+    assertEquals(keyedBody.mediaFileId, MEDIA_ID);
     assertEquals(keyedOriginFetches, 0, "a matching keyed retry must not re-fetch the origin URL");
     assertEquals(keyedState.insertedMedia.length, 0);
+    assertEquals(keyedCalls.map((call) => call.p_action), ["lookup", "bind"]);
+    assertEquals(keyedCalls[1].p_payload, {
+      mediaFileId: MEDIA_ID,
+      objectVersion: 3,
+      allowObjectChanged: true,
+      platforms: ["facebook"],
+      socialAccountIds: [OWNED_ACCOUNT],
+    });
 
     // The lookup must use a bound equality filter on the caller-controlled key, never .or(...).
     const keyedLookup = keyedState.mediaSelectUrls[0] ?? "";
@@ -715,6 +771,10 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       insertedMedia: [] as Array<Record<string, unknown>>,
       mediaSelectUrls: [] as string[],
       recentCandidates: [keyedRow],
+      ledger: (call: LedgerCall) => {
+        assertEquals(call.p_action, "lookup");
+        return Response.json({ kind: "miss" });
+      },
     };
     const conflictSupabase = createSupabaseFetchHandler(conflictState);
     let conflictOriginFetches = 0;
@@ -759,10 +819,30 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(longKeyRes.status, 400);
 
     // 12. A duplicate row whose object version drifted is not reused: upload fresh instead.
+    const driftCalls: LedgerCall[] = [];
+    const freshMediaId = "f2000000-0000-4000-8000-000000000002";
     const driftState = {
       systemLogs: [] as Array<Record<string, unknown>>,
       insertedMedia: [] as Array<Record<string, unknown>>,
       mediaSelectUrls: [] as string[],
+      ledger: (call: LedgerCall) => {
+        driftCalls.push(call);
+        switch (call.p_action) {
+          case "lookup": return Response.json({ kind: "miss" });
+          case "bind": return Response.json({
+            kind: call.p_payload.allowObjectChanged === true ? "object_changed" : "stale",
+          });
+          case "claim": return Response.json({ kind: "claimed", claimId: CLAIM_ID });
+          case "finish": {
+            const media = call.p_payload.media as { file_path: string; cloudinary_public_id: string };
+            return Response.json({
+              ...replayReceipt({ ...media, id: freshMediaId, current_object_version: 1 }, ["cloudinary"]),
+              kind: "completed",
+            });
+          }
+          default: throw new Error(`Unexpected ledger action: ${call.p_action}`);
+        }
+      },
       mediaGetResponder: (search: string) => {
         const params = new URLSearchParams(search);
         // The CAS refetch selects by row id; report a bumped version there.
@@ -800,8 +880,12 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(driftRes.status, 200);
     const driftBody = await driftRes.json();
     assertEquals(driftBody.isDuplicate === true, false);
+    assertEquals(driftBody.mediaFileId, freshMediaId);
     assertEquals(driftOriginFetches, 1, "an object_changed duplicate must fall through to a real upload");
-    assertEquals(driftState.insertedMedia.length, 1);
+    assertEquals(driftCalls.map((call) => call.p_action), ["lookup", "bind", "claim", "finish"]);
+    assertEquals(driftCalls[1].p_payload.objectVersion, keyedRow.current_object_version);
+    assertEquals(driftCalls[3].p_payload.claimId, CLAIM_ID);
+    assertEquals(driftState.insertedMedia.length, 0);
 
     // 13. An Openinary adoption stores nothing and never reads the stream, so the origin
     //     connection must still be aborted instead of being left open.
@@ -978,11 +1062,32 @@ const fixtureFileData = btoa(String.fromCharCode(...fixturePng));
 const fixtureExternalUrl = "https://cdn.example.com/asset.png";
 const fixtureIdempotencyKey = "fixture-asset-key";
 
-async function uploaderFixture() {
+async function uploaderFixture(options: { ledger?: LedgerResponder; failOpeninary?: boolean } = {}) {
   const prevFetch = globalThis.fetch;
   const prevServe = Deno.serve;
   const restoreEnv = setFixtureEnv();
+  const ledger = options.ledger;
+  if (options.failOpeninary) {
+    Deno.env.set("OPENINARY_SERVER_URL", "https://openinary-fixture.invalid");
+    Deno.env.set("OPENINARY_API_KEY", "fixture-openinary-key");
+  }
   const state = {
+    ledgerCalls: [] as LedgerCall[],
+    trace: [] as string[],
+    directWrites: [] as string[],
+    mediaSelectUrls: [] as string[],
+    writeProviders: options.failOpeninary ? ["cloudinary", "openinary"] : undefined,
+    ledger: ledger && ((call: LedgerCall): Response => {
+      state.ledgerCalls.push(call);
+      state.trace.push(call.p_action);
+      return ledger(call);
+    }),
+    observeDbRequest: (request: Request, url: URL) => {
+      if (url.pathname === "/rest/v1/rpc/media_upload_quota_remaining") state.trace.push("quota");
+      if (request.method !== "GET" && ["/rest/v1/media_files", "/rest/v1/media_file_providers"].includes(url.pathname)) {
+        state.directWrites.push(`${request.method} ${url.pathname}`);
+      }
+    },
     systemLogs: [] as Array<Record<string, unknown>>,
     insertedMedia: [] as Array<Record<string, unknown>>,
     mediaPatches: [] as Array<Record<string, unknown>>,
@@ -1003,7 +1108,15 @@ async function uploaderFixture() {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.origin === SUPABASE_ORIGIN) return handleSupabase(request, url);
+    if (url.hostname === "openinary-fixture.invalid" && options.failOpeninary) {
+      if (url.pathname === "/api/storage" && request.method === "GET") return Response.json({ files: [] });
+      if (url.pathname === "/api/upload" && request.method === "POST") {
+        state.trace.push("write:openinary");
+        return Response.json({ error: "synthetic-provider-error" }, { status: 500 });
+      }
+    }
     if (url.hostname === "api.cloudinary.com" && request.method === "POST") {
+      state.trace.push("write:cloudinary");
       state.providerFolders.push(String((await request.formData()).get("folder")));
       return Response.json({
         secure_url: "https://res.cloudinary.com/fixture-cloud/image/upload/v1/asset.png",
@@ -1030,6 +1143,7 @@ async function uploaderFixture() {
       }),
       {
         externalFetcher: () => {
+          state.trace.push("origin");
           state.originOpens++;
           return Promise.resolve(new Response(fixturePng, { headers: { "content-type": "image/png" } }));
         },
@@ -1071,18 +1185,28 @@ Deno.test("#621 uploader legacy keyed rows require two nonempty matching content
   ];
   for (const scenario of cases) {
     await t.step(scenario.name, async () => {
-      const { state, send, close } = await uploaderFixture();
+      const row = fixtureMediaRow({
+        idempotency_key: fixtureIdempotencyKey,
+        content_sha256: scenario.stored,
+      });
+      const { state, send, close } = await uploaderFixture({
+        ledger: (call) => {
+          if (call.p_action === "lookup") return Response.json({ kind: "miss" });
+          assertEquals(call.p_action, "bind");
+          return Response.json(replayReceipt(row));
+        },
+      });
       try {
-        state.keyedRows.push(fixtureMediaRow({
-          idempotency_key: fixtureIdempotencyKey,
-          content_sha256: scenario.stored,
-        }));
+        state.keyedRows.push(row);
         const response = await send({ ...scenario.source, idempotencyKey: fixtureIdempotencyKey });
         assertEquals(state.originOpens, 0, "legacy conflict must not open the URL");
         assertEquals(state.providerFolders, []);
         assertEquals(state.insertedMedia, []);
         assertEquals(response.status, scenario.status);
-        if (scenario.status === 200) assertEquals((await response.json()).isDuplicate, true);
+        const matched = scenario.status === 200;
+        assertEquals(state.ledgerCalls.map((call) => call.p_action), matched ? ["lookup", "bind"] : ["lookup"]);
+        assertEquals(state.directWrites, []);
+        if (matched) assertEquals((await response.json()).isDuplicate, true);
       } finally {
         close();
       }
@@ -1090,32 +1214,57 @@ Deno.test("#621 uploader legacy keyed rows require two nonempty matching content
   }
 });
 
+function completedKeyFixture(): LedgerResponder {
+  const receipt = replayReceipt(fixtureMediaRow(), ["cloudinary"]);
+  let pendingFingerprint: string | undefined;
+  let completed: { fingerprint: string; expiresAt: number } | undefined;
+  return (call) => {
+    if (completed && Date.now() >= completed.expiresAt) completed = undefined;
+    switch (call.p_action) {
+      case "lookup": return Response.json(completed
+        ? call.p_fingerprint === completed.fingerprint ? receipt : { kind: "conflict" }
+        : { kind: "miss" });
+      case "claim":
+        assertEquals(completed, undefined);
+        assertEquals(pendingFingerprint, undefined);
+        pendingFingerprint = call.p_fingerprint;
+        return Response.json({ kind: "claimed", claimId: CLAIM_ID });
+      case "finish":
+        assertEquals(call.p_payload.claimId, CLAIM_ID);
+        assertEquals(call.p_fingerprint, pendingFingerprint);
+        completed = { fingerprint: call.p_fingerprint, expiresAt: Date.now() + 5 * 60_000 };
+        pendingFingerprint = undefined;
+        return Response.json({ ...receipt, kind: "completed" });
+      default: throw new Error(`Unexpected ledger action: ${call.p_action}`);
+    }
+  };
+}
+
 Deno.test("#621 uploader binds normalized explicit folders to keyed identity and not the default date", async (t) => {
   for (const scenario of [
     { name: "equivalent folder spelling replays", subfolder: "  campaign/assets  ", retry: "campaign/assets", status: 200 },
     { name: "different explicit folder conflicts", subfolder: "campaign/assets", retry: "campaign/other", status: 409 },
   ]) {
     await t.step(scenario.name, async () => {
-      const { state, send, close } = await uploaderFixture();
+      const { state, send, close } = await uploaderFixture({ ledger: completedKeyFixture() });
       try {
         const input = { fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey };
         assertEquals((await send({ ...input, subfolder: scenario.subfolder })).status, 200);
-        assertEquals(state.insertedMedia.length, 1);
-        state.keyedRows.push(fixtureMediaRow(state.insertedMedia[0].metadata as Record<string, unknown>));
         const retry = await send({ ...input, subfolder: scenario.retry });
         assertEquals(retry.status, scenario.status);
         if (scenario.status === 200) assertEquals((await retry.json()).isDuplicate, true);
         assertEquals(state.providerFolders, ["media/user_at_example_com/campaign/assets"]);
-        assertEquals(state.insertedMedia.length, 1);
+        assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup", "claim", "finish", "lookup"]);
+        assertEquals(state.directWrites, []);
       } finally {
         close();
       }
     });
   }
   await t.step("default folder changes on a new day but the fingerprint does not", async () => {
-    const { state, send, close } = await uploaderFixture();
+    const { state, send, close } = await uploaderFixture({ ledger: completedKeyFixture() });
     const RealDate = globalThis.Date;
-    let now = new RealDate(2026, 11, 30, 12).getTime();
+    let now = new RealDate(2026, 11, 30, 23, 58).getTime();
     globalThis.Date = new Proxy(RealDate, {
       construct(target, args) {
         return Reflect.construct(target, args.length ? args : [now]);
@@ -1127,20 +1276,208 @@ Deno.test("#621 uploader binds normalized explicit folders to keyed identity and
     try {
       const input = { fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey };
       assertEquals((await send(input)).status, 200);
-      now = new RealDate(2026, 11, 31, 12).getTime();
+      now += 3 * 60_000;
+      const retry = await send(input);
+      assertEquals(retry.status, 200);
+      assertEquals((await retry.json()).isDuplicate, true);
+      assertEquals(state.providerFolders, ["media/user_at_example_com/2026-12-30"]);
+      now += 3 * 60_000;
       assertEquals((await send(input)).status, 200);
       assertEquals(state.providerFolders, ["media/user_at_example_com/2026-12-30", "media/user_at_example_com/2026-12-31"]);
-      const fingerprints = state.insertedMedia.map((row) =>
-        (row.metadata as Record<string, unknown>).idempotency_fingerprint
-      );
-      assertEquals(fingerprints.length, 2);
-      assert(typeof fingerprints[0] === "string" && fingerprints[0].length > 0);
-      assertEquals(fingerprints[1], fingerprints[0]);
+      assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup", "claim", "finish", "lookup", "lookup", "claim", "finish"]);
+      const fingerprints = state.ledgerCalls.map((call) => call.p_fingerprint);
+      assert(/^[a-f0-9]{64}$/.test(fingerprints[0]));
+      assertEquals([...new Set(fingerprints)], [fingerprints[0]]);
+      assertEquals(state.directWrites, []);
     } finally {
       globalThis.Date = RealDate;
       close();
     }
   });
+});
+
+Deno.test("#621 ledger lookup resolves keyed URL retries without opening the source", async (t) => {
+  const receipt = replayReceipt({ ...fixtureMediaRow(), current_object_version: 3 }, ["cloudinary"], true);
+  for (const [outcome, status] of [
+    [receipt, 200],
+    [{ kind: "busy" }, 503],
+    [{ kind: "conflict" }, 409],
+    [{ kind: "stale" }, 409],
+    [{ kind: "unexpected" }, 503],
+  ] as const) {
+    await t.step(outcome.kind, async () => {
+      const { state, send, close } = await uploaderFixture({ ledger: () => Response.json(outcome) });
+      try {
+        const response = await send({ externalUrl: fixtureExternalUrl, idempotencyKey: fixtureIdempotencyKey });
+        assertEquals(response.status, status);
+        const body = await response.json();
+        if (status === 200) {
+          assertEquals(body.success, true);
+          assertEquals(body.isDuplicate, true);
+          assertEquals(body.mediaFileId, receipt.mediaFileId);
+          assertEquals(body.url, receipt.url);
+          assertEquals(body.publicId, receipt.publicId);
+          assertEquals(body.storedIn, receipt.storedIn);
+          assertEquals(body.partial, receipt.partial);
+        } else {
+          assertEquals(body.success, false);
+          if (status === 503) assertEquals(body.retryable, true);
+        }
+        assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup"]);
+        assertEquals(state.originOpens, 0);
+        assertEquals(state.providerFolders, []);
+        assertEquals(state.directWrites, []);
+        assertEquals(state.mediaSelectUrls, [], "only a miss may fall back to the legacy lookup");
+      } finally {
+        close();
+      }
+    });
+  }
+});
+
+Deno.test("#621 keyed upload claims before transfer and replays an atomic finish after a lost reply", async () => {
+  const row = fixtureMediaRow();
+  const receipt = replayReceipt(row, ["cloudinary"], true);
+  const sourceUrl = `${fixtureExternalUrl}?ticket=synthetic-single-use`;
+  let committed = false;
+  const { state, send, close } = await uploaderFixture({
+    failOpeninary: true,
+    ledger: (call) => {
+      switch (call.p_action) {
+        case "lookup": return Response.json(committed ? receipt : { kind: "miss" });
+        case "claim": return Response.json({ kind: "claimed", claimId: CLAIM_ID });
+        case "finish":
+          committed = true;
+          throw new TypeError("synthetic connection loss after commit");
+        default: throw new Error(`Unexpected ledger action: ${call.p_action}`);
+      }
+    },
+  });
+  try {
+    const input = {
+      externalUrl: sourceUrl,
+      idempotencyKey: fixtureIdempotencyKey,
+      platforms: ["facebook"],
+      socialAccountIds: [OWNED_ACCOUNT],
+    };
+    const first = await send(input);
+    assertEquals(first.status, 503);
+    const refusal = await first.json();
+    assertEquals(refusal.success, false);
+    assertEquals(refusal.retryable, true);
+
+    const retry = await send(input);
+    assertEquals(retry.status, 200);
+    const replay = await retry.json();
+    assertEquals(replay.success, true);
+    assertEquals(replay.isDuplicate, true);
+    assertEquals(replay.mediaFileId, row.id);
+    assertEquals(replay.url, row.file_path);
+    assertEquals(replay.publicId, row.cloudinary_public_id);
+    assertEquals(replay.storedIn, ["cloudinary"]);
+    assertEquals(replay.partial, true);
+
+    assertEquals(state.originOpens, 1);
+    assertEquals(state.providerFolders.length, 1);
+    assertEquals(state.directWrites, []);
+    assertEquals(state.trace.filter((event) => event !== "quota" && !event.startsWith("write:")), [
+      "lookup", "origin", "claim", "finish", "lookup",
+    ]);
+    const claimAt = state.trace.indexOf("claim");
+    const finishAt = state.trace.indexOf("finish");
+    const quotaAt = state.trace.indexOf("quota");
+    assert(quotaAt >= 0 && quotaAt < claimAt, "quota preflight must precede the claim");
+    const writes = state.trace.filter((event) => event.startsWith("write:"));
+    assertEquals(writes.sort(), ["write:cloudinary", "write:openinary"]);
+    for (const write of writes) {
+      assert(claimAt < state.trace.indexOf(write) && state.trace.indexOf(write) < finishAt);
+    }
+
+    const expectedFingerprint = await sha256Hex(new TextEncoder().encode(`url:image\0asset.png\0${sourceUrl}`));
+    const [lookup, claim, finish, retryLookup] = state.ledgerCalls;
+    assertEquals(state.ledgerCalls.map((call) => [call.p_action, call.p_user_id, call.p_key, call.p_fingerprint]),
+      ["lookup", "claim", "finish", "lookup"].map((action) => [action, USER_ID, fixtureIdempotencyKey, expectedFingerprint]));
+    const associations = { platforms: ["facebook"], socialAccountIds: [OWNED_ACCOUNT] };
+    for (const call of [lookup, claim, retryLookup]) assertEquals(call.p_payload, associations);
+    assertEquals(finish.p_payload.claimId, CLAIM_ID);
+    assertEquals(finish.p_payload.platforms, associations.platforms);
+    assertEquals(finish.p_payload.socialAccountIds, associations.socialAccountIds);
+    assertEquals(finish.p_payload.partial, true);
+    const media = finish.p_payload.media as Record<string, unknown>;
+    assertEquals(media.file_path, row.file_path);
+    assertEquals(media.cloudinary_public_id, row.cloudinary_public_id);
+    assertEquals(media.file_size, fixturePng.length);
+    assertEquals(media.mime_type, "image/png");
+    for (const field of ["id", "user_id", "platforms", "social_account_ids"]) assert(!(field in media));
+    const providers = finish.p_payload.providers as Array<Record<string, unknown>>;
+    assertEquals(providers.map(({ provider, status }) => ({ provider, status })).sort((a, b) =>
+      String(a.provider).localeCompare(String(b.provider))
+    ), [
+      { provider: "cloudinary", status: "ready" },
+      { provider: "openinary", status: "failed" },
+    ]);
+    const ready = providers.find((provider) => provider.provider === "cloudinary");
+    assertEquals(ready?.object_key, row.cloudinary_public_id);
+    assertEquals(ready?.delivery_url, row.file_path);
+    assertEquals(ready?.bytes, fixturePng.length);
+    assertEquals(ready?.mime_type, "image/png");
+    assert(!JSON.stringify(state.ledgerCalls).includes("synthetic-single-use"));
+    assert(!JSON.stringify(state.ledgerCalls).includes("synthetic-provider-error"));
+  } finally {
+    close();
+  }
+});
+
+Deno.test("#621 a second key binds a matching digest without rewriting original metadata", async () => {
+  const digest = await sha256Hex(fixturePng);
+  const row = {
+    ...fixtureMediaRow({ idempotency_key: "original-key", content_sha256: digest }),
+    current_object_version: 3,
+  };
+  const receipt = replayReceipt(row, ["cloudinary"]);
+  let bound = false;
+  const { state, send, close } = await uploaderFixture({
+    ledger: (call) => {
+      if (call.p_action === "lookup") return Response.json(bound ? receipt : { kind: "miss" });
+      assertEquals(call.p_action, "bind");
+      bound = true;
+      return Response.json(receipt);
+    },
+  });
+  try {
+    state.digestRows.push(row);
+    const input = {
+      fileData: fixtureFileData,
+      idempotencyKey: "additional-key",
+      platforms: ["facebook"],
+      socialAccountIds: [OWNED_ACCOUNT],
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await send(input);
+      assertEquals(response.status, 200);
+      const body = await response.json();
+      assertEquals(body.isDuplicate, true);
+      assertEquals(body.mediaFileId, row.id);
+      assertEquals(body.url, row.file_path);
+    }
+    assertEquals(state.ledgerCalls.map((call) => [call.p_action, call.p_key]), [
+      ["lookup", "additional-key"], ["bind", "additional-key"], ["lookup", "additional-key"],
+    ]);
+    assertEquals(state.ledgerCalls[1].p_payload, {
+      mediaFileId: row.id,
+      objectVersion: row.current_object_version,
+      allowObjectChanged: true,
+      platforms: input.platforms,
+      socialAccountIds: input.socialAccountIds,
+    });
+    assert(state.mediaSelectUrls.some((query) =>
+      new URLSearchParams(query).get("metadata->>content_sha256") === `eq.${digest}`
+    ));
+    assertEquals(state.providerFolders, []);
+    assertEquals(state.directWrites, [], "the alias must neither patch metadata nor insert another media row");
+  } finally {
+    close();
+  }
 });
 
 Deno.test("#621 uploader validates every social account against the effective owner before attaching it", async (t) => {
@@ -1201,14 +1538,20 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
   const restoreEnv = setFixtureEnv();
 
   type Handler = (request: Request, url: URL) => Response | Promise<Response>;
-  let handler: ((req: Request) => Promise<Response>) | undefined;
 
   const makeSupabaseHandler = (state: {
     systemLogs: Array<Record<string, unknown>>;
     insertedMedia: Array<Record<string, unknown>>;
     lookup: () => Response | Promise<Response>;
+    lookupTrace: string[];
   }): Handler => async (request, url) => {
     const path = url.pathname;
+    if (path === LEDGER_RPC) {
+      const call = await readLedgerCall(request);
+      assertEquals(call.p_action, "lookup");
+      state.lookupTrace.push("ledger");
+      return Response.json({ kind: "miss" });
+    }
     if (path === "/rest/v1/profiles") {
       return Response.json({ id: USER_ID, email: "user@example.com", full_name: "Fixture" });
     }
@@ -1224,7 +1567,10 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
     if (path === "/rest/v1/rpc/effective_user_quotas") return Response.json({ max_media_uploads_per_day: 5 });
     if (path === "/rest/v1/rpc/next_media_seq") return Response.json(1);
     if (path === "/rest/v1/media_files") {
-      if (request.method === "GET") return state.lookup();
+      if (request.method === "GET") {
+        state.lookupTrace.push("legacy");
+        return state.lookup();
+      }
       if (request.method === "POST") {
         state.insertedMedia.push(await request.json());
         return Response.json({ id: MEDIA_ID });
@@ -1240,13 +1586,9 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
   const base64Png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
   try {
-    Deno.serve = ((registered: (req: Request) => Response | Promise<Response>) => {
-      handler = registered as unknown as (req: Request) => Promise<Response>;
-      return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
-    }) as typeof Deno.serve;
-    const mod = await import("./index.ts?cloudinary-upload-idempotency-lookup-test");
+    Deno.serve = (() => ({})) as unknown as typeof Deno.serve;
+    const { handleCloudinaryUpload } = await import("./index.ts?cloudinary-upload-idempotency-lookup-test");
     Deno.serve = prevServe;
-    if (!handler) throw new Error("handler was not registered");
 
     const scenarios: Array<{
       name: string;
@@ -1385,6 +1727,7 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
           systemLogs: [] as Array<Record<string, unknown>>,
           insertedMedia: [] as Array<Record<string, unknown>>,
           lookup: scenario.lookup,
+          lookupTrace: [] as string[],
         };
         const handleSupabase = makeSupabaseHandler(state);
         let originFetches = 0;
@@ -1419,13 +1762,18 @@ Deno.test("an unreadable or malformed idempotency lookup returns a retryable 503
             fileType: "image",
             idempotencyKey: "lookup-key-1",
           };
-        const response = await handler!(
+        const response = await handleCloudinaryUpload(
           new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
             body: JSON.stringify(body),
           }),
+          {
+            externalFetcher: (input, init) => globalThis.fetch(input, init),
+            resolveDns: (_host, recordType) => Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []),
+          },
         );
+        assertEquals(state.lookupTrace, ["ledger", "legacy"], scenario.name);
         assertEquals(response.status, 503, scenario.name);
         const payload = await response.json();
         assertEquals(payload.success, false, scenario.name);
