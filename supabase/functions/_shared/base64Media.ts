@@ -241,7 +241,7 @@ interface EbmlInspectState {
   sawVideo: boolean;
   /** Some Segment's complete track table was read before any Cluster of that Segment. */
   sawCompleteTracks: boolean;
-  /** Every Segment reached its own clean end or a Cluster, so no Tracks table is pending. */
+  /** Every Segment read its own complete Tracks table and reached its own clean end or a Cluster. */
   allSegmentsSettled: boolean;
   incomplete: boolean;
   budget: number;
@@ -343,7 +343,9 @@ function walkEbmlTracks(
       if (seg.sawCompleteTracks) state.sawCompleteTracks = true;
       const segmentSettled = seg.sawCluster ||
         (!isPrefix && segDeclaredEnd !== null && segDeclaredEnd <= end && state.incomplete === before);
-      if (!segmentSettled) state.allSegmentsSettled = false;
+      // Each Segment must prove its own complete Tracks table and its own settlement;
+      // a Tracks-less or unsettled Segment keeps the whole file from answering no_video.
+      if (!seg.sawCompleteTracks || !segmentSettled) state.allSegmentsSettled = false;
       if (segDeclaredEnd === null || !complete) return;
     } else if (parent === "segment" && id.id === 0x1654ae6b && segment !== null) {
       const before = state.incomplete;
