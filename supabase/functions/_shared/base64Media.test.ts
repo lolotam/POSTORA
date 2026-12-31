@@ -406,6 +406,43 @@ Deno.test("EBML settles the track table on a clean Segment end or a following Cl
   assertEquals(inspectVideoContainerTrack(buildWebmWithCluster("webm", [1])), "video");
 });
 
+Deno.test("EBML Segment completion cannot settle Tracks from another Segment", () => {
+  const audioOnly = buildWebmWithTracks("webm", [2]);
+  const segmentOffset = 5 + (audioOnly[4] & 0x7f);
+  const segmentId = audioOnly.subarray(segmentOffset, segmentOffset + 4);
+  const tracks = audioOnly.subarray(segmentOffset + 5);
+  assertEquals(
+    inspectVideoContainerTrack(concatBytes(
+      audioOnly.subarray(0, segmentOffset),
+      segmentId,
+      Uint8Array.of(0x80),
+      segmentId,
+      Uint8Array.of(0xff),
+      tracks,
+    )),
+    "unknown",
+  );
+});
+
+Deno.test("EBML Segment Cluster evidence cannot settle Tracks from another Segment", () => {
+  const audioOnly = buildWebmWithTracks("webm", [2]);
+  const segmentOffset = 5 + (audioOnly[4] & 0x7f);
+  const segmentId = audioOnly.subarray(segmentOffset, segmentOffset + 4);
+  const clusterOnly = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00);
+  const prefix = concatBytes(audioOnly, segmentId, Uint8Array.of(0xff), clusterOnly);
+  assertEquals(inspectVideoContainerTrack(prefix, { isPrefix: true }), "unknown");
+  assertEquals(inspectVideoContainerTrack(prefix, { isPrefix: false }), "unknown");
+});
+
+for (const isPrefix of [false, true]) {
+  Deno.test(`EBML Segment rejects a Cluster beyond its declared end (isPrefix=${isPrefix})`, () => {
+    const bytes = buildWebmWithCluster("webm", [2]);
+    bytes[bytes.length - 2] = 0x82;
+    const input = isPrefix ? bytes.subarray(0, bytes.length - 1) : bytes;
+    assertEquals(inspectVideoContainerTrack(input, { isPrefix }), "unknown");
+  });
+}
+
 Deno.test("the EBML unknown-size sentinel is recognised instead of aborting the walk", () => {
   const docBytes = asciiBytes("webm");
   const docTypeElem = new Uint8Array([0x42, 0x82, 0x80 | docBytes.length, ...docBytes]);
@@ -506,7 +543,7 @@ Deno.test("EBML unknown-size Segment and prefix-truncated Cluster still settle a
 
   // 4096-byte prefix of finite Segment truncated inside Cluster after complete Tracks -> no_video
   const largeClusterHeader = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x4f, 0xff]);
-  const largeSegmentHeader = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x4f, 0xff]);
+  const largeSegmentHeader = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x50, 0x0f]);
   const prefix4k = new Uint8Array(4096);
   const head = concatBytes(ebml, largeSegmentHeader, tracks, largeClusterHeader);
   prefix4k.set(head, 0);

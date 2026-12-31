@@ -239,12 +239,18 @@ function readEbmlDocType(bytes: Uint8Array): string | null {
 
 interface EbmlInspectState {
   sawVideo: boolean;
+  /** Some Segment's complete track table was read before any Cluster of that Segment. */
   sawCompleteTracks: boolean;
-  /** A `Cluster` after `Tracks`: WebM forbids a later `Tracks`, so the table is settled. */
-  sawCluster: boolean;
-  segmentComplete: boolean;
+  /** Every Segment read its own complete Tracks table and reached its own clean end or a Cluster. */
+  allSegmentsSettled: boolean;
   incomplete: boolean;
   budget: number;
+}
+
+/** Evidence gathered inside one root Segment; never shared with another Segment. */
+interface EbmlSegmentState {
+  sawCompleteTracks: boolean;
+  sawCluster: boolean;
 }
 
 type EbmlParent = "root" | "segment" | "tracks" | "trackEntry";
@@ -257,6 +263,8 @@ function walkEbmlTracks(
   state: EbmlInspectState,
   depth: number,
   isPrefix: boolean,
+  segment: EbmlSegmentState | null,
+  segmentDeclaredEnd: number | null,
 ): void {
   if (state.sawVideo) return;
   if (depth > MAX_CONTAINER_DEPTH) {
@@ -292,12 +300,18 @@ function walkEbmlTracks(
     }
 
     const isRootSegment = parent === "root" && id.id === 0x18538067;
-    const isSegmentCluster = parent === "segment" && id.id === 0x1f43b675;
-    if (isSegmentCluster) {
-      state.sawCluster = true;
+    const isSegmentCluster = parent === "segment" && id.id === 0x1f43b675 && segment !== null;
+    if (isSegmentCluster && segment !== null) {
+      // The finite Segment's declared end is known even when the buffer is only a
+      // prefix; a Cluster running past it overflows the Segment and is not a prefix cut.
+      if (declaredEnd !== null && segmentDeclaredEnd !== null && declaredEnd > segmentDeclaredEnd) {
+        state.incomplete = true;
+        return;
+      }
+      segment.sawCluster = true;
       // WebM track declarations precede Cluster, so an unknown-length or prefix-cut
-      // Cluster does not invalidate an already-complete Tracks table.
-      if (state.sawCompleteTracks && !state.incomplete) return;
+      // Cluster does not invalidate an already-complete Tracks table of this Segment.
+      if (segment.sawCompleteTracks && !state.incomplete) return;
       if (!complete) {
         state.incomplete = true;
         return;
@@ -311,18 +325,55 @@ function walkEbmlTracks(
     if (!isRootSegment && !complete) state.incomplete = true;
 
     if (isRootSegment) {
+      const segDeclaredEnd = declaredEnd;
+      const segChildrenEnd = segDeclaredEnd === null ? end : Math.min(end, segDeclaredEnd);
+      const seg: EbmlSegmentState = { sawCompleteTracks: false, sawCluster: false };
       const before = state.incomplete;
-      const segmentBoundedAndComplete = !isPrefix && complete;
-      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "segment", state, depth + 1, isPrefix);
-      if (segmentBoundedAndComplete && state.incomplete === before) state.segmentComplete = true;
-      if (declaredEnd === null || !complete) return;
-    } else if (parent === "segment" && id.id === 0x1654ae6b) {
+      walkEbmlTracks(
+        bytes,
+        sz.nextOffset,
+        segChildrenEnd,
+        "segment",
+        state,
+        depth + 1,
+        isPrefix,
+        seg,
+        segDeclaredEnd,
+      );
+      if (seg.sawCompleteTracks) state.sawCompleteTracks = true;
+      const segmentSettled = seg.sawCluster ||
+        (!isPrefix && segDeclaredEnd !== null && segDeclaredEnd <= end && state.incomplete === before);
+      // Each Segment must prove its own complete Tracks table and its own settlement;
+      // a Tracks-less or unsettled Segment keeps the whole file from answering no_video.
+      if (!seg.sawCompleteTracks || !segmentSettled) state.allSegmentsSettled = false;
+      if (segDeclaredEnd === null || !complete) return;
+    } else if (parent === "segment" && id.id === 0x1654ae6b && segment !== null) {
       const before = state.incomplete;
-      const settled = !state.sawCluster;
-      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "tracks", state, depth + 1, isPrefix);
-      if (settled && complete && state.incomplete === before) state.sawCompleteTracks = true;
+      const settled = !segment.sawCluster;
+      walkEbmlTracks(
+        bytes,
+        sz.nextOffset,
+        elemEnd,
+        "tracks",
+        state,
+        depth + 1,
+        isPrefix,
+        segment,
+        segmentDeclaredEnd,
+      );
+      if (settled && complete && state.incomplete === before) segment.sawCompleteTracks = true;
     } else if (parent === "tracks" && id.id === 0xae) {
-      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "trackEntry", state, depth + 1, isPrefix);
+      walkEbmlTracks(
+        bytes,
+        sz.nextOffset,
+        elemEnd,
+        "trackEntry",
+        state,
+        depth + 1,
+        isPrefix,
+        segment,
+        segmentDeclaredEnd,
+      );
     } else if (parent === "trackEntry" && id.id === 0x83) {
       if (sz.size === null || sz.size < 1 || sz.size > 8 || sz.nextOffset + sz.size > end) {
         state.incomplete = true;
@@ -584,15 +635,15 @@ export function inspectVideoContainerTrack(
     const state: EbmlInspectState = {
       sawVideo: false,
       sawCompleteTracks: false,
-      sawCluster: false,
-      segmentComplete: false,
+      allSegmentsSettled: true,
       incomplete: false,
       budget: MAX_CONTAINER_ELEMENTS,
     };
-    walkEbmlTracks(bytes, 0, bytes.length, "root", state, 0, isPrefix);
+    walkEbmlTracks(bytes, 0, bytes.length, "root", state, 0, isPrefix, null, null);
     if (state.sawVideo) return "video";
-    const settled = state.segmentComplete || state.sawCluster;
-    return state.sawCompleteTracks && !state.incomplete && settled ? "no_video" : "unknown";
+    return state.sawCompleteTracks && state.allSegmentsSettled && !state.incomplete
+      ? "no_video"
+      : "unknown";
   }
 
   if (sniffed.mimeType === "video/x-msvideo") {

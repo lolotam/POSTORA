@@ -91,12 +91,14 @@ class MockSocket implements PinnedSocket {
 /** Socket whose reads never settle until `close()` rejects them. */
 class StalledSocket implements PinnedSocket {
   readonly written: Uint8Array[] = [];
+  readonly readEntered = Promise.withResolvers<void>();
   closed = false;
   private rejectRead: ((err: Error) => void) | null = null;
 
   read(_p: Uint8Array): Promise<number | null> {
     return new Promise<number | null>((_resolve, reject) => {
       this.rejectRead = reject;
+      this.readEntered.resolve();
     });
   }
 
@@ -749,6 +751,66 @@ Deno.test("pinned transport errors the body on premature EOF and rejects conflic
   }
 });
 
+Deno.test("pinned HTTP framing accepts SP and HTAB around Content-Length", async () => {
+  const socket = new MockSocket([enc("HTTP/1.1 200 OK\r\nContent-Length:\t 4 \t\r\n\r\nbody")]);
+  const { response } = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([socket], [], []),
+  }));
+  assertEquals(await response.text(), "body");
+  assertEquals(socket.closed, true);
+});
+
+for (const [header, value, body] of [
+  ["Content-Length", "4", "body"],
+  ["Transfer-Encoding", "chunked", "4\r\nbody\r\n0\r\n\r\n"],
+]) {
+  Deno.test(`pinned HTTP framing rejects non-OWS around ${header}`, async () => {
+    const socket = new MockSocket([concatBytes([
+      enc(`HTTP/1.1 200 OK\r\n${header}: `),
+      Uint8Array.of(0xa0),
+      enc(`${value}\r\n\r\n${body}`),
+    ])]);
+    const err = await assertRejects(async () => {
+      const { response } = await fetchWithPinnedDestination(pinnedRequest({
+        dialer: recordingDialer([socket], [], []),
+      }));
+      await response.arrayBuffer();
+    }, MediaUrlSecurityError);
+    assertEquals(err.code, MEDIA_URL_NOT_ALLOWED);
+    assertEquals(socket.closed, true);
+  });
+}
+
+Deno.test("pinned HTTP framing rejects non-OWS in a chunk size", async () => {
+  const socket = new MockSocket([concatBytes([
+    enc("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4"),
+    Uint8Array.of(0xa0),
+    enc("\r\nbody\r\n0\r\n\r\n"),
+  ])]);
+  const { response } = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([socket], [], []),
+  }));
+  const err = await assertRejects(() => response.arrayBuffer(), MediaUrlSecurityError);
+  assertEquals(err.code, MEDIA_URL_NOT_ALLOWED);
+  assertEquals(socket.closed, true);
+});
+
+Deno.test("pinned HEAD enforces the byte cap on repeated identical Content-Length", async () => {
+  const socket = new MockSocket([enc(
+    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 101\r\nContent-Length: 101\r\n\r\n",
+  )]);
+  const connects: Array<{ hostname: string; port: number }> = [];
+  const err = await assertRejects(() => probeMediaUrl("https://cdn.example.com/clip.mp4", {
+    resolveDns: publicDns,
+    dialer: recordingDialer([socket], connects, []),
+    maxBytes: 100,
+  }), MediaUrlSecurityError);
+  assertEquals(err.code, MEDIA_URL_TOO_LARGE);
+  assertEquals(connects.length, 1);
+  assertEquals(requestOf(socket).startsWith("HEAD /clip.mp4 HTTP/1.1\r\n"), true);
+  assertEquals(socket.closed, true);
+});
+
 Deno.test("pinned transport rejects a response header block over 64 KiB", async () => {
   const padding = "x".repeat(70 * 1024);
   const socket = new MockSocket([
@@ -832,6 +894,10 @@ Deno.test("aborting a pinned request closes the socket while it is still reading
     signal: controller.signal,
     dialer: recordingDialer([socket], [], []),
   }));
+  await Promise.race([
+    socket.readEntered.promise,
+    pending.then(() => { throw new Error("request completed before entering socket.read"); }),
+  ]);
   controller.abort(new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Media URL probe timed out"));
 
   const err = await assertRejects(() => pending, MediaUrlSecurityError);

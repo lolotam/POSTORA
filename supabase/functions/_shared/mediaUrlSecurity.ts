@@ -328,6 +328,11 @@ const LATIN1_DECODE_CHUNK_BYTES = 4096;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
 const HTTP_OWS_EDGE_RE = /^[ \t]+|[ \t]+$/g;
 
+/** Trims only SP/HTAB (HTTP OWS); JS `trim()` also strips NBSP and other non-OWS. */
+function trimHttpOws(value: string): string {
+  return value.replace(HTTP_OWS_EDGE_RE, "");
+}
+
 /**
  * Decodes HTTP wire bytes 1-to-1 as ISO-8859-1 code units (`0x00..0xFF`).
  * `TextDecoder("latin1")` maps via windows-1252 (`0x80` -> `U+20AC`), which crashes
@@ -524,7 +529,7 @@ async function readResponseHead(
     if (!HTTP_TOKEN_RE.test(name) || rawValue.includes("\0")) {
       throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
     }
-    const value = rawValue.replace(HTTP_OWS_EDGE_RE, "");
+    const value = trimHttpOws(rawValue);
     if (name === "content-length") contentLengthValues.push(value);
     if (name === "transfer-encoding") transferEncodingValues.push(value);
     try {
@@ -532,6 +537,11 @@ async function readResponseHead(
     } catch {
       throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
     }
+  }
+
+  // Identical repeated Content-Length values are one length, not a comma-joined header.
+  if (contentLengthValues.length > 1 && new Set(contentLengthValues).size === 1) {
+    headers.set("content-length", contentLengthValues[0]);
   }
 
   return {
@@ -549,20 +559,44 @@ type ResponseFraming =
   | { kind: "chunked" }
   | { kind: "length"; length: number };
 
+function parseTransferEncodingTokens(transferEncodingValues: string[]): string[] {
+  const tokens: string[] = [];
+  for (const value of transferEncodingValues) {
+    for (const rawToken of value.split(",")) {
+      const token = trimHttpOws(rawToken).toLowerCase();
+      if (!HTTP_TOKEN_RE.test(token)) {
+        throw new MediaUrlSecurityError(
+          MEDIA_URL_NOT_ALLOWED,
+          "Media URL returned an invalid Transfer-Encoding",
+        );
+      }
+      tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
 function resolveResponseFraming(
   method: "HEAD" | "GET",
   status: number,
   contentLengthValues: string[],
   transferEncodingValues: string[],
 ): ResponseFraming {
-  if (method === "HEAD" || status === 204 || status === 304) return { kind: "none" };
-
-  const teTokens = transferEncodingValues
-    .flatMap((value) => value.split(","))
-    .map((token) => token.trim().toLowerCase())
-    .filter((token) => token.length > 0);
-  const clValues = contentLengthValues.map((value) => value.trim());
-
+  // Framing syntax is validated even for HEAD/204/304: probeMediaUrl relies on the
+  // Content-Length header, so a malformed or conflicting one must never pass through.
+  const teTokens = parseTransferEncodingTokens(transferEncodingValues);
+  const clValues = contentLengthValues.map(trimHttpOws);
+  for (const declared of clValues) {
+    if (!/^\d+$/.test(declared) || !Number.isSafeInteger(Number(declared))) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned an invalid Content-Length");
+    }
+  }
+  if (new Set(clValues).size > 1) {
+    throw new MediaUrlSecurityError(
+      MEDIA_URL_NOT_ALLOWED,
+      "Media URL returned conflicting Content-Length headers",
+    );
+  }
   if (teTokens.length > 0) {
     if (teTokens.length > 1 || teTokens[0] !== "chunked") {
       throw new MediaUrlSecurityError(
@@ -576,23 +610,11 @@ function resolveResponseFraming(
         "Media URL returned conflicting framing headers",
       );
     }
-    return { kind: "chunked" };
   }
 
-  if (clValues.length > 0) {
-    if (new Set(clValues).size > 1) {
-      throw new MediaUrlSecurityError(
-        MEDIA_URL_NOT_ALLOWED,
-        "Media URL returned conflicting Content-Length headers",
-      );
-    }
-    const declared = clValues[0];
-    if (!/^\d+$/.test(declared) || !Number.isSafeInteger(Number(declared))) {
-      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned an invalid Content-Length");
-    }
-    return { kind: "length", length: Number(declared) };
-  }
-
+  if (method === "HEAD" || status === 204 || status === 304) return { kind: "none" };
+  if (teTokens.length > 0) return { kind: "chunked" };
+  if (clValues.length > 0) return { kind: "length", length: Number(clValues[0]) };
   return { kind: "eof" };
 }
 
@@ -626,7 +648,7 @@ class ChunkedBodyDecoder {
       );
     }
     const semicolon = line.indexOf(";");
-    const hex = (semicolon >= 0 ? line.slice(0, semicolon) : line).trim();
+    const hex = trimHttpOws(semicolon >= 0 ? line.slice(0, semicolon) : line);
     if (!/^[0-9a-fA-F]{1,15}$/.test(hex)) {
       throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned an invalid chunk size");
     }
@@ -1055,8 +1077,10 @@ function isDeclaredContentLengthWithinLimit(
   contentLengthHeader: string | null,
   maxBytes: number,
 ): boolean {
-  if (contentLengthHeader === null || contentLengthHeader.trim() === "") return true;
-  const declared = Number(contentLengthHeader);
+  if (contentLengthHeader === null) return true;
+  const normalized = trimHttpOws(contentLengthHeader);
+  if (normalized === "") return true;
+  const declared = Number(normalized);
   return !Number.isFinite(declared) || declared <= maxBytes;
 }
 
