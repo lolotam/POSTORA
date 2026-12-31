@@ -62,7 +62,14 @@
 -- socialAccountIds by set union, keeping existing order, and validate
 -- ownership first. Invalid input or ownership raises a fixed sanitized
 -- exception (SQLSTATE P0001); results use 'kind' as the discriminator and
--- never include raw database details.
+-- never include raw database details. Every busy, conflict, stale or
+-- object_changed refusal writes exactly one sanitized system_logs row
+-- (source media_upload_key_621, category media, level warn, owner p_user_id,
+-- fixed message, metadata {reason, action} only; no key, URL, claim id or
+-- payload); successful outcomes never log. A completed receipt verifies the
+-- exact claim id on every finish before any replay or association write, and
+-- completion timestamps are taken from clock_timestamp() at the moment the
+-- receipt is completed, not from transaction start.
 --
 -- SERVICE ROLE ONLY. RLS is on with no policy at all. Every privilege is
 -- revoked from PUBLIC, anon, authenticated and service_role (including the
@@ -210,6 +217,8 @@ DECLARE
   v_merged_platforms text[];
   v_merged_accounts text[];
   v_media_id uuid;
+  v_refusal text;
+  v_completed_at timestamptz;
 BEGIN
   -- 1. Shape validation (no table access yet).
   IF p_user_id IS NULL THEN
@@ -344,6 +353,10 @@ BEGIN
   WHERE r.user_id = p_user_id AND r.idempotency_key = p_key
   FOR UPDATE;
 
+  -- 5-7. Decide and act. Every busy/conflict/stale/object_changed refusal
+  --    returns through v_refusal; the labeled block logs it once and returns.
+  <<outing_621>>
+  BEGIN
   -- 5. No receipt for this owner/key.
   IF NOT FOUND THEN
     IF p_action = 'lookup' THEN
@@ -367,16 +380,20 @@ BEGIN
       WHERE m.id = v_target_media AND m.user_id = p_user_id
       FOR UPDATE;
       IF NOT FOUND THEN
-        RETURN jsonb_build_object('kind', 'stale');
+        v_refusal := 'stale';
+        EXIT outing_621;
       END IF;
       IF v_media.retention_state IS NOT DISTINCT FROM 'deleting' THEN
-        RETURN jsonb_build_object('kind', 'stale');
+        v_refusal := 'stale';
+        EXIT outing_621;
       END IF;
       IF v_media.current_object_version IS DISTINCT FROM v_target_version THEN
         IF v_allow_changed THEN
-          RETURN jsonb_build_object('kind', 'object_changed');
+          v_refusal := 'object_changed';
+          EXIT outing_621;
         END IF;
-        RETURN jsonb_build_object('kind', 'stale');
+        v_refusal := 'stale';
+        EXIT outing_621;
       END IF;
 
       -- Merge supplied associations by set union, keeping existing order.
@@ -403,7 +420,8 @@ BEGIN
           AND retention_state IS DISTINCT FROM 'deleting';
         GET DIAGNOSTICS v_updated = ROW_COUNT;
         IF v_updated <> 1 THEN
-          RETURN jsonb_build_object('kind', 'stale');
+          v_refusal := 'stale';
+          EXIT outing_621;
         END IF;
       END IF;
 
@@ -418,6 +436,7 @@ BEGIN
         AND p.deleted_at IS NULL;
 
       v_claim_id := gen_random_uuid();
+      v_completed_at := clock_timestamp();
       INSERT INTO public.media_upload_idempotency_keys
         (user_id, idempotency_key, fingerprint, claim_id, status,
          media_file_id, object_version, stored_in, partial,
@@ -425,7 +444,7 @@ BEGIN
       VALUES
         (p_user_id, p_key, p_fingerprint, v_claim_id, 'completed',
          v_media.id, v_target_version, v_stored_in, false,
-         now(), now(), now(), now() + interval '5 minutes');
+         v_completed_at, v_completed_at, v_completed_at, v_completed_at + interval '5 minutes');
 
       RETURN jsonb_build_object(
         'kind', 'replay',
@@ -439,20 +458,21 @@ BEGIN
     END IF;
 
     -- finish without a receipt: missing claim, never an insert.
-    RETURN jsonb_build_object('kind', 'conflict');
+    v_refusal := 'conflict';
+    EXIT outing_621;
   END IF;
 
   -- 6. A receipt exists. A different fingerprint always conflicts.
   IF v_receipt.fingerprint IS DISTINCT FROM p_fingerprint THEN
-    RETURN jsonb_build_object('kind', 'conflict');
+    v_refusal := 'conflict';
+    EXIT outing_621;
   END IF;
 
-  -- 7. Pending receipt: only finish with its exact claim may proceed.
-  IF v_receipt.status = 'pending' THEN
-    IF p_action <> 'finish' THEN
-      RETURN jsonb_build_object('kind', 'busy');
-    END IF;
-
+  -- 7. A completed receipt must verify the exact claim id on every finish
+  --    (wrong or missing claim is a refusal with no replay or association
+  --    write); a correct claim or any non-finish action falls through to
+  --    the replay path below.
+  IF p_action = 'finish' THEN
     v_given_claim := NULL;
     IF p_payload ? 'claimId' AND jsonb_typeof(p_payload->'claimId') = 'string' THEN
       BEGIN
@@ -462,7 +482,16 @@ BEGIN
       END;
     END IF;
     IF v_given_claim IS NULL OR v_given_claim IS DISTINCT FROM v_receipt.claim_id THEN
-      RETURN jsonb_build_object('kind', 'conflict');
+      v_refusal := 'conflict';
+      EXIT outing_621;
+    END IF;
+  END IF;
+
+  -- 7b. Pending receipt: only finish with its exact claim may proceed.
+  IF v_receipt.status = 'pending' THEN
+    IF p_action <> 'finish' THEN
+      v_refusal := 'busy';
+      EXIT outing_621;
     END IF;
 
     -- Validate partial.
@@ -625,15 +654,16 @@ BEGIN
       );
     END LOOP;
 
+    v_completed_at := clock_timestamp();
     UPDATE public.media_upload_idempotency_keys
     SET status = 'completed',
         media_file_id = v_media_id,
         object_version = 1,
         stored_in = v_ready,
         partial = v_partial,
-        completed_at = now(),
-        expires_at = now() + interval '5 minutes',
-        updated_at = now()
+        completed_at = v_completed_at,
+        expires_at = v_completed_at + interval '5 minutes',
+        updated_at = v_completed_at
     WHERE user_id = p_user_id
       AND idempotency_key = p_key
       AND status = 'pending'
@@ -662,11 +692,13 @@ BEGIN
   WHERE m.id = v_receipt.media_file_id AND m.user_id = p_user_id
   FOR UPDATE;
   IF NOT FOUND THEN
-    RETURN jsonb_build_object('kind', 'stale');
+    v_refusal := 'stale';
+    EXIT outing_621;
   END IF;
   IF v_media.retention_state IS NOT DISTINCT FROM 'deleting'
      OR v_media.current_object_version IS DISTINCT FROM v_receipt.object_version THEN
-    RETURN jsonb_build_object('kind', 'stale');
+    v_refusal := 'stale';
+    EXIT outing_621;
   END IF;
 
   v_merged_platforms := COALESCE(v_media.platforms, '{}'::text[]);
@@ -692,7 +724,8 @@ BEGIN
       AND retention_state IS DISTINCT FROM 'deleting';
     GET DIAGNOSTICS v_updated = ROW_COUNT;
     IF v_updated <> 1 THEN
-      RETURN jsonb_build_object('kind', 'stale');
+      v_refusal := 'stale';
+      EXIT outing_621;
     END IF;
   END IF;
 
@@ -705,6 +738,19 @@ BEGIN
     'storedIn', to_jsonb(v_receipt.stored_in),
     'partial', v_receipt.partial
   );
+  END outing_621;
+
+  -- 9. One sanitized refusal log per refused call: fixed message, fixed
+  --    metadata (reason and action only), no key, fingerprint, claim id, URL
+  --    or payload. Successful outcomes return earlier and never log.
+  INSERT INTO public.system_logs
+    (level, category, source, message, user_id, metadata)
+  VALUES
+    ('warn', 'media', 'media_upload_key_621',
+     'Media upload key request refused',
+     p_user_id,
+     jsonb_build_object('reason', v_refusal, 'action', p_action));
+  RETURN jsonb_build_object('kind', v_refusal);
 END;
 $$;
 
