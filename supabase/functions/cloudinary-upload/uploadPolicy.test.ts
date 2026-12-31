@@ -43,7 +43,7 @@ Deno.test("a URL query is stripped before the file is classified", () => {
   }
 });
 
-Deno.test("two same-size documents are not treated as one upload, and duplicates require matching digest or idempotency key", () => {
+Deno.test("two same-size documents are not treated as one upload, and duplicates require matching digests", () => {
   const candidates = [
     {
       id: "a",
@@ -75,9 +75,28 @@ Deno.test("two same-size documents are not treated as one upload, and duplicates
   assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/png" }, candidates), null);
   assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/jpeg", contentSha256: "hash-a" }, candidates), null);
   assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", contentSha256: "hash-b" }, candidates), "b");
-  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", idempotencyKey: "idem-b" }, candidates), "b");
+  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", contentSha256: "hash-b", idempotencyKey: "idem-b" }, candidates), "b");
   assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", contentSha256: "wrong", idempotencyKey: "idem-b" }, candidates), null);
   assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/quicktime", contentSha256: "hash-b" }, candidates), null);
+});
+
+Deno.test("#621 uploader later duplicate matching does not substitute a legacy key for either digest", async (t) => {
+  const target = { kind: "video" as const, size: 100, mimeType: "video/mp4", idempotencyKey: "idem" };
+  const candidate = { id: "legacy", file_size: 100, file_type: "video", mime_type: "video/mp4" };
+  for (const [incoming, stored, expected] of [
+    [undefined, "hash", null],
+    ["hash", undefined, null],
+    ["hash", "  ", null],
+    ["hash", "other", null],
+    ["hash", "hash", "legacy"],
+  ] as const) {
+    await t.step(`incoming=${JSON.stringify(incoming)} stored=${JSON.stringify(stored)}`, () => {
+      assertEquals(matchingDuplicateId({ ...target, contentSha256: incoming }, [{
+        ...candidate,
+        metadata: { idempotency_key: "idem", content_sha256: stored },
+      }]), expected);
+    });
+  }
 });
 
 Deno.test("documents are sent only to Openinary", () => {

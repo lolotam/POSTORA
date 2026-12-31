@@ -10,6 +10,7 @@ export interface DuplicateMediaRow {
 export interface DuplicateUpdateFilterChain {
   eq(column: string, value: unknown): DuplicateUpdateFilterChain;
   is(column: string, value: null): DuplicateUpdateFilterChain;
+  or(expression: string): DuplicateUpdateFilterChain;
   select(columns: string): Promise<{
     data: Array<{ id: string }> | null;
     error: { message?: string } | null;
@@ -146,7 +147,9 @@ export async function mergeDuplicateAssociations(
         : updateQuery.eq("current_object_version", observedVersion);
     }
 
-    const { data: updatedRows, error: updateError } = await updateQuery.select("id");
+    const { data: updatedRows, error: updateError } = await updateQuery
+      .or("retention_state.is.null,retention_state.neq.deleting")
+      .select("id, retention_state");
     if (updateError) {
       return {
         ok: false,

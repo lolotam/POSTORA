@@ -1,6 +1,16 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { type DuplicateMergeClient, formatPgTextArray, mergeDuplicateAssociations } from "./dedupeMerge.ts";
 
+function retentionMatches(filters: Record<string, unknown>, retention: string | null): boolean {
+  const direct = filters.retention_state;
+  if (direct !== undefined && direct !== retention) return false;
+  if (typeof filters.or !== "string") return true;
+  return filters.or.split(",").some((predicate) =>
+    (predicate === "retention_state.is.null" && retention === null) ||
+    (predicate === "retention_state.neq.deleting" && retention !== null && retention !== "deleting")
+  );
+}
+
 Deno.test("mergeDuplicateAssociations retries CAS conflict and preserves concurrent platform/account additions", async () => {
   let dbPlatforms = ["facebook"];
   let dbAccounts = ["acc-fb"];
@@ -21,6 +31,10 @@ Deno.test("mergeDuplicateAssociations retries CAS conflict and preserves concurr
               filters[col] = val;
               return chain;
             },
+            or(expression: string) {
+              filters.or = expression;
+              return chain;
+            },
             select() {
               patchCount++;
               // Simulate a concurrent writer updating the row right before the first PATCH executes.
@@ -31,7 +45,7 @@ Deno.test("mergeDuplicateAssociations retries CAS conflict and preserves concurr
               }
               const platformsMatch = filters.platforms === formatPgTextArray(dbPlatforms);
               const accountsMatch = filters.social_account_ids === formatPgTextArray(dbAccounts);
-              if (platformsMatch && accountsMatch) {
+              if (platformsMatch && accountsMatch && retentionMatches(filters, null)) {
                 dbPlatforms = payload.platforms;
                 dbAccounts = payload.social_account_ids;
                 return Promise.resolve({ data: [{ id: "m-1" }], error: null });
@@ -143,11 +157,17 @@ function versionedDb(row: {
               filters[col] = val;
               return chain;
             },
+            or(expression: string) {
+              filters.or = expression;
+              return chain;
+            },
             select() {
               state.patchAttempts++;
               state.versionFilters.push(filters.current_object_version);
               const versionMatches = filters.current_object_version === state.current_object_version;
-              if (!versionMatches) return Promise.resolve({ data: [], error: null });
+              if (!versionMatches || !retentionMatches(filters, state.retention_state)) {
+                return Promise.resolve({ data: [], error: null });
+              }
               state.platforms = payload.platforms;
               state.social_account_ids = payload.social_account_ids;
               return Promise.resolve({ data: [{ id: state.id }], error: null });
@@ -199,6 +219,34 @@ Deno.test("mergeDuplicateAssociations fences the CAS on the observed current_obj
   assertEquals(result, { ok: true });
   assertEquals(state.versionFilters, [4]);
   assertEquals(state.platforms, ["facebook", "tiktok"]);
+});
+
+Deno.test("#621 uploader association CAS excludes a newly deleting row but still accepts NULL", async (t) => {
+  const observed = {
+    id: "m-1",
+    platforms: ["facebook"],
+    social_account_ids: ["acc-1"],
+    current_object_version: 4,
+    retention_state: null,
+  };
+  for (const retention of ["deleting", null] as const) {
+    await t.step(`retention at PATCH: ${retention}`, async () => {
+      const { db, state } = versionedDb({ ...observed, retention_state: retention });
+      const result = await mergeDuplicateAssociations(db, "user-1", observed, ["tiktok"], ["acc-2"]);
+      assertEquals(state.patchAttempts, 1);
+      assertEquals(state.versionFilters, [4]);
+      if (retention === "deleting") {
+        assertEquals(state.platforms, ["facebook"]);
+        assertEquals(state.social_account_ids, ["acc-1"]);
+        assertEquals(result.ok, false);
+        if (!result.ok) assertEquals(result.reason, "object_changed");
+      } else {
+        assertEquals(result, { ok: true });
+        assertEquals(state.platforms, ["facebook", "tiktok"]);
+        assertEquals(state.social_account_ids, ["acc-1", "acc-2"]);
+      }
+    });
+  }
 });
 
 Deno.test("mergeDuplicateAssociations reports object_changed when the row version drifted or the row is deleting", async () => {

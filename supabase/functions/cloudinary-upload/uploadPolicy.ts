@@ -316,7 +316,7 @@ export function matchingDuplicateId(
     const candidateHash = normalizedNonEmptyString(candidate.metadata?.content_sha256, true);
     const candidateKey = normalizedNonEmptyString(candidate.metadata?.idempotency_key);
     if (targetKey && candidateKey === targetKey) {
-      return !targetHash || !candidateHash || candidateHash === targetHash;
+      return !!targetHash && !!candidateHash && candidateHash === targetHash;
     }
     if (targetHash && candidateHash === targetHash) {
       return true;
