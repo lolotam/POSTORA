@@ -1335,6 +1335,59 @@ Deno.test("#621 ledger lookup resolves keyed URL retries without opening the sou
   }
 });
 
+Deno.test("#845 ledger lookup exceptions await one sanitized owner refusal log", async (t) => {
+  const sqlDetail = "SELECT synthetic_private_ledger_detail";
+  const providerDetail = "synthetic-private-provider-detail";
+  for (const [message, reason, status] of [
+    ["MEDIA_UPLOAD_KEY_INVALID_INPUT", "invalid_input", 400],
+    ["MEDIA_UPLOAD_KEY_INVALID_ASSOCIATION", "invalid_association", 403],
+  ] as const) {
+    await t.step(reason, async () => {
+      const { state, send, close } = await uploaderFixture({
+        ledger: () => Response.json({ code: "P0001", message, details: sqlDetail, hint: providerDetail }, { status: 400 }),
+      });
+      const fixtureFetch = globalThis.fetch;
+      let logWrite: Promise<Response> | undefined;
+      let logAcknowledged = false;
+      globalThis.fetch = (input, init) => {
+        const request = new Request(input, init);
+        if (request.method !== "POST" || request.url !== `${SUPABASE_ORIGIN}/rest/v1/system_logs`) {
+          return fixtureFetch(request);
+        }
+        logWrite = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+          const response = await fixtureFetch(request);
+          logAcknowledged = true;
+          return response;
+        });
+        return logWrite;
+      };
+      try {
+        const response = await send({
+          externalUrl: fixtureExternalUrl,
+          idempotencyKey: fixtureIdempotencyKey,
+          platforms: ["instagram"],
+          socialAccountIds: [OWNED_ACCOUNT],
+        });
+        assertEquals(response.status, status);
+        assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup"]);
+        assertEquals(state.systemLogs.length, 1);
+        assert(logAcknowledged, "the refusal response must wait for the log insert");
+        const [log] = state.systemLogs;
+        assertEquals(log.user_id, USER_ID);
+        const { user: _user, ...metadata } = log.metadata as Record<string, unknown>;
+        assertEquals(metadata, { reason, action: "lookup" });
+        const serialized = JSON.stringify(log);
+        for (const value of [fixtureIdempotencyKey, fixtureExternalUrl, "instagram", OWNED_ACCOUNT, sqlDetail, providerDetail]) {
+          assert(!serialized.includes(value), "refusal log exposed raw request or gateway detail");
+        }
+      } finally {
+        await logWrite;
+        close();
+      }
+    });
+  }
+});
+
 Deno.test("#621 ledger race: claim replays a peer completion after lookup misses", async () => {
   const receipt = replayReceipt({
     ...fixtureMediaRow(),
