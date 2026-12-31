@@ -32,6 +32,7 @@ type Scenario = {
   name: string;
   mediaRow: "positive" | "keyless" | "version_mismatch" | "missing" | "failed_read";
   adopt: boolean;
+  retryConflict?: "failed" | "competing_ready";
 };
 
 function mediaRowFor(kind: Scenario["mediaRow"]): Record<string, unknown> | null {
@@ -83,6 +84,73 @@ function respondRows(rows: Array<Record<string, unknown>>, request: Request): Re
   return Response.json(rows);
 }
 
+function retryProviderFixture(competingReady: boolean) {
+  const key = ["media_file_id", "provider", "object_version"];
+  const failed = {
+    media_file_id: MEDIA_FILE_ID,
+    provider: "openinary",
+    object_version: OBJECT_VERSION,
+    object_key: "postora.cloud/media/old-reel",
+    status: "failed",
+    error: "Previous upload failed",
+  };
+  const ready = {
+    ...failed,
+    status: "ready",
+    error: null,
+    object_key: OPENINARY_PATH,
+    delivery_url: `https://openinary-fixture.invalid/${OPENINARY_PATH}`,
+  };
+  const untouched = [
+    { ...failed, object_version: OBJECT_VERSION - 1 },
+    { ...failed, media_file_id: "c4000000-0000-4000-8000-000000000002" },
+    { ...failed, provider: "cloudinary", status: "ready", object_key: OBJECT_KEY, delivery_url: DELIVERY_URL, error: null },
+  ];
+  const rows: Array<Record<string, unknown>> = structuredClone([failed, ...untouched]);
+  let raced = false;
+
+  function finishCompetingWrite() {
+    if (!competingReady || raced) return;
+    raced = true;
+    rows[0] = { ...ready };
+  }
+
+  function requestRows(request: Request, url: URL, body: Record<string, unknown> | null): Response {
+    const prefer = request.headers.get("prefer")?.split(",") ?? [];
+    const ignore = prefer.includes("resolution=ignore-duplicates");
+    const returnRows = prefer.includes("return=representation");
+    if (request.method === "POST") {
+      assert(body);
+      if (!ignore) finishCompetingWrite();
+      const existing = rows.find((row) => key.every((column) => row[column] === body[column]));
+      if (!existing) rows.push({ ...body });
+      else {
+        const conflict = url.searchParams.get("on_conflict")?.split(",") ?? [];
+        assertEquals([...conflict].sort(), [...key].sort());
+        if (!ignore) Object.assign(existing, body);
+      }
+      if (returnRows) return respondRows(existing && ignore ? [] : [existing ?? body], request);
+      return new Response(null, { status: 201 });
+    }
+
+    if (request.method === "PATCH") finishCompetingWrite();
+    const matching = rows.filter((row) => [...url.searchParams].every(([column, filter]) => {
+      if (column === "select") return true;
+      const [operator, ...value] = filter.split(".");
+      assert(operator === "eq" || operator === "neq", `Unsupported PostgREST filter: ${filter}`);
+      const equal = String(row[column]) === value.join(".");
+      return operator === "eq" ? equal : !equal;
+    }));
+    if (request.method === "GET") return respondRows(matching, request);
+    assertEquals(request.method, "PATCH");
+    assert(body);
+    for (const row of matching) Object.assign(row, body);
+    return returnRows ? respondRows(matching, request) : new Response(null, { status: 204 });
+  }
+
+  return { rows, untouched, ready, finishCompetingWrite, requestRows };
+}
+
 async function runScenario(scenario: Scenario) {
   const prevFetch = globalThis.fetch;
   const prevServe = Deno.serve;
@@ -108,6 +176,7 @@ async function runScenario(scenario: Scenario) {
   const mediaFileWrites: Array<{ method: string; url: URL }> = [];
   const providerWrites: Array<{ method: string; url: URL; body: Record<string, unknown> | null }> = [];
   const systemLogs: Array<Record<string, unknown>> = [];
+  const retry = scenario.retryConflict && retryProviderFixture(scenario.retryConflict === "competing_ready");
   const openinary = { lists: 0, uploads: 0, deletes: 0 };
   let cloudinaryFetches = 0;
   let cloudinaryMutations = 0;
@@ -122,6 +191,7 @@ async function runScenario(scenario: Scenario) {
         return Response.json({ id: OWNER, aud: "authenticated", role: "authenticated", email: OWNER_EMAIL });
       }
       if (url.pathname === "/rest/v1/rpc/get_openinary_backfill_batch") {
+        if (retry && (await request.json()).p_retry_failed !== true) return Response.json([]);
         return Response.json([{
           media_file_id: MEDIA_FILE_ID,
           object_version: OBJECT_VERSION,
@@ -130,6 +200,10 @@ async function runScenario(scenario: Scenario) {
         }]);
       }
       if (url.pathname === "/rest/v1/rpc/count_openinary_backfill_remaining") {
+        if (retry) {
+          retry.finishCompetingWrite();
+          return Response.json(retry.rows[0].status === "ready" ? 0 : 1);
+        }
         return Response.json(1);
       }
       const table = url.pathname.replace("/rest/v1/", "");
@@ -154,6 +228,12 @@ async function runScenario(scenario: Scenario) {
         return new Response(null, { status: 204 });
       }
       if (table === "media_file_providers") {
+        if (retry) {
+          assert(request.method !== "DELETE", "provider rows must not be deleted");
+          const body = request.method === "GET" ? null : await request.json();
+          if (request.method !== "GET") providerWrites.push({ method: request.method, url, body });
+          return retry.requestRows(request, url, body);
+        }
         if (request.method === "POST") {
           const body = await request.json().catch(() => null) as Record<string, unknown> | null;
           providerWrites.push({ method: request.method, url, body });
@@ -223,7 +303,7 @@ async function runScenario(scenario: Scenario) {
     const response = await invoke(new Request(`${ORIGIN}/functions/v1/openinary-backfill`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${OWNER_JWT}`, apikey: ANON_KEY },
-      body: JSON.stringify({ limit: 15 }),
+      body: JSON.stringify({ limit: 15, ...(retry ? { retry_failed: true } : {}) }),
     }));
     const body = await response.json();
 
@@ -231,8 +311,10 @@ async function runScenario(scenario: Scenario) {
     assertEquals(openinary.deletes, 0, "no Openinary DELETE");
     assertEquals(cloudinaryMutations, 0, "no Cloudinary mutation");
     assertEquals(mediaFileWrites, [], "media_files must not be modified");
-    assertEquals(providerWrites.filter((w) => w.method === "PATCH" || w.method === "DELETE"), [], "provider rows must not be patched or deleted");
-    assertEquals(providerWrites.filter((w) => w.body && w.body.provider !== "openinary"), [], "only Openinary provider rows may be written");
+    if (!retry) {
+      assertEquals(providerWrites.filter((w) => w.method === "PATCH" || w.method === "DELETE"), [], "provider rows must not be patched or deleted");
+      assertEquals(providerWrites.filter((w) => w.body && w.body.provider !== "openinary"), [], "only Openinary provider rows may be written");
+    }
     assertEquals(cloudinaryFetches, 1, "source is fetched once, no extra content download");
     assertEquals(openinary.lists, 1, "one adopt-check listing");
     assertEquals(providerWrites.filter((w) => w.method === "POST" && w.body?.status === "ready"), [], "no ready row may be created");
@@ -254,7 +336,23 @@ async function runScenario(scenario: Scenario) {
       return serialized.includes(MEDIA_FILE_ID) &&
         (serialized.includes(`"object_version":${OBJECT_VERSION}`) || serialized.includes(`"object_version":"${OBJECT_VERSION}"`));
     });
-    assert(failedRow || refusalLog, "refusal for the Openinary version must be recorded");
+    if (retry) {
+      const reason = "Openinary adoption cannot verify the confirmed video track";
+      assertEquals(body.errors, [{ media_file_id: MEDIA_FILE_ID, error: reason }]);
+      assertEquals(openinary.uploads, 0, "refusal must not upload another copy");
+      assertEquals(retry.rows.slice(1), retry.untouched, "other versions, other media and Cloudinary evidence must be unchanged");
+      if (scenario.retryConflict === "competing_ready") {
+        assertEquals(retry.rows[0], retry.ready, "a competing ready result must remain unchanged");
+      } else {
+        assertEquals(retry.rows[0].media_file_id, MEDIA_FILE_ID);
+        assertEquals(retry.rows[0].provider, "openinary");
+        assertEquals(retry.rows[0].object_version, OBJECT_VERSION);
+        assertEquals(retry.rows[0].status, "failed");
+        assertEquals(retry.rows[0].error, reason, "retry must replace the stale refusal in the stored row");
+      }
+    } else {
+      assert(failedRow || refusalLog, "refusal for the Openinary version must be recorded");
+    }
 
     // Sanitized refusal: no URLs, secrets, tokens, emails or raw DB failure detail.
     const serializedRefusal = JSON.stringify([body.errors, failedRow?.body ?? null, systemLogs]);
@@ -452,6 +550,11 @@ async function runControl(scenario: Scenario) {
     }
   }
 }
+
+Deno.test("#815 retries persist the adoption refusal without overwriting a competing ready version", async () => {
+  await runScenario({ name: "retry-competing-ready", mediaRow: "positive", adopt: true, retryConflict: "competing_ready" });
+  await runScenario({ name: "retry-stale-failure", mediaRow: "positive", adopt: true, retryConflict: "failed" });
+});
 
 Deno.test("adopted Openinary copy with matching positive video evidence is refused as a failed version", async () => {
   await runScenario({ name: "adopted-positive-evidence", mediaRow: "positive", adopt: true });
