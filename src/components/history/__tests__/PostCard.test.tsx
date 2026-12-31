@@ -1,97 +1,76 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { PostCard } from "../PostCard";
-import { BrowserRouter } from "react-router-dom";
 
-// Mock child components
-vi.mock("@/components/PlatformIcon", () => ({
-    PlatformIcon: ({ platform }: any) => <span data-testid={`icon-${platform}`}>{platform}</span>,
-    getPlatformName: (p: string) => p,
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (_key: string, fallback: string) => fallback }),
 }));
 
-vi.mock("@/components/ui/badge", () => ({
-    Badge: ({ children, className }: any) => <span className={className} data-testid="badge">{children}</span>,
-}));
-
-// Mock date-fns
-vi.mock("date-fns", () => ({
-    formatDistanceToNow: () => "1 hour ago",
-}));
-
-// Mock DropdownMenu
-vi.mock("@/components/ui/dropdown-menu", () => ({
-    DropdownMenu: ({ children }: any) => <div>{children}</div>,
-    DropdownMenuTrigger: ({ children }: any) => <button data-testid="menu-trigger">{children}</button>,
-    DropdownMenuContent: ({ children }: any) => <div data-testid="menu-content">{children}</div>,
-    DropdownMenuItem: ({ children, onClick }: any) => <div onClick={onClick}>{children}</div>,
-    DropdownMenuSeparator: () => <hr />,
-}));
-
-vi.mock("@/components/ui/button", () => ({
-    Button: ({ children, onClick, variant, className, "data-testid": testId }: any) => (
-        <button onClick={onClick} data-variant={variant} className={className} data-testid={testId}>{children}</button>
-    ),
-}));
-
-// Mock props
-const defaultProps = {
-    post: {
-        id: "post-1",
-        user_id: "user-1",
-        caption: "Test Caption",
-        platforms: ["instagram", "facebook"],
-        media_file_ids: [],
-        status: "completed",
-        scheduled_at: null,
-        posted_at: "2023-01-01T12:00:00Z",
-        created_at: "2023-01-01T10:00:00Z",
-        platformResults: [
-            { id: "pr-1", platform: "instagram", status: "success", platform_post_url: "http://insta.com/1" },
-            { id: "pr-2", platform: "facebook", status: "success", platform_post_url: "http://fb.com/1" },
-        ],
-    },
-    onDelete: vi.fn(),
-    isSelected: false,
-    isRetrying: false,
-    accountsCache: {},
-    onToggleSelection: vi.fn(),
-    onViewDetails: vi.fn(),
-    onRetryFailed: vi.fn(),
-    onRetryWithMedia: vi.fn(),
-    hasTikTokMediaError: false,
+const instagramUrl = "https://instagram.example.invalid/p/history-fixture/";
+const facebookUrl = "https://facebook.example.invalid/posts/history-fixture/";
+const post: ComponentProps<typeof PostCard>["post"] = {
+  id: "post-1",
+  caption: "History fixture caption",
+  platforms: ["instagram", "facebook"],
+  status: "completed",
+  created_at: "2023-01-01T10:00:00Z",
+  platformResults: [
+    { id: "pr-1", platform: "instagram", status: "success", platform_post_url: instagramUrl },
+    { id: "pr-2", platform: "facebook", status: "success", platform_post_url: facebookUrl },
+  ],
 };
 
-const renderWithRouter = (ui: React.ReactElement) => {
-    return render(<BrowserRouter>{ui}</BrowserRouter>);
-};
+function renderCard(overrides: Partial<ComponentProps<typeof PostCard>> = {}) {
+  render(
+    <PostCard
+      post={post}
+      isSelected={false}
+      isRetrying={false}
+      accountsCache={{}}
+      onToggleSelection={vi.fn()}
+      onViewDetails={vi.fn()}
+      onRetryFailed={vi.fn()}
+      onRetryWithMedia={vi.fn()}
+      onDelete={vi.fn()}
+      hasTikTokMediaError={false}
+      {...overrides}
+    />,
+  );
+  return within(screen.getByTestId("post-card"));
+}
 
-describe.skip("PostCard Component", () => {
-    it("renders post card container", () => {
-        renderWithRouter(<PostCard {...defaultProps} />);
-        screen.debug();
-        expect(screen.getByTestId("post-card")).toBeInTheDocument();
-        // Validating date rendering might depend on locale/timezone, just checking partial or existence
-        expect(screen.getByText(/Successful/)).toBeInTheDocument(); // Badge text if status is completed?
-        // Wait, let's check what badge says. status="completed" -> "Successful" usually.
-    });
+describe("PostCard", () => {
+  it("renders the post caption and completion status", () => {
+    const card = renderCard();
+    expect(card.getByText(post.caption!)).toBeVisible();
+    expect(card.getByText("Success")).toBeVisible();
+  });
 
-    it("renders platform icons", () => {
-        renderWithRouter(<PostCard {...defaultProps} />);
-        expect(screen.getByTestId("icon-instagram")).toBeInTheDocument();
-        expect(screen.getByTestId("icon-facebook")).toBeInTheDocument();
-    });
+  it("shows both platform names and their icons", () => {
+    const card = renderCard();
+    for (const [platform, colorClass] of [["Instagram", "text-[#E4405F]"], ["Facebook", "text-[#1877F2]"]]) {
+      const label = card.getByText(platform);
+      expect(label).toBeVisible();
+      expect(label.parentElement?.querySelector("svg")).toHaveClass(colorClass);
+    }
+  });
 
-    it("renders external links for successful posts", () => {
-        renderWithRouter(<PostCard {...defaultProps} />);
-        // Just check if links exist or icon button is present
-        // Assuming implementation details.
-    });
+  it("links to a successful result but not a failed result with a stored URL", () => {
+    const [instagram, facebook] = post.platformResults;
+    const card = renderCard({ post: { ...post, platformResults: [instagram, { ...facebook, status: "failed" }] } });
+    const link = card.getByRole("link");
+    expect(link).toHaveAttribute("href", instagramUrl);
+    expect(link).toHaveAttribute("target", "_blank");
+  });
 
-    it("calls onDelete when delete button is clicked", () => {
-        // We need to mock the dropdown menu since Delete is likely inside a menu
-        // PostCard uses dropdown menu?
-        // Let's assume standard buttons for now or inspect source.
-        // Given I haven't read PostCard source, I should be careful.
-        // I'll stick to render test first.
-    });
+  it("calls onDelete with the post when Delete is selected from the menu", async () => {
+    const onDelete = vi.fn();
+    const card = renderCard({ onDelete });
+
+    fireEvent.keyDown(card.getByTestId("post-menu"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith(post);
+  });
 });

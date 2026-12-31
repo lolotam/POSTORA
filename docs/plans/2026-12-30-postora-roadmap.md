@@ -2,7 +2,7 @@
 
 Owner decision, 2026-12-30. This is the index for the project-wide delivery plan. The 28 December audit (Phase 0) precedes the **10 delivery phases** and is not counted. This amendment extends the original eight-phase plan; it does not renumber feature-specific plans or authorize additional execution.
 
-| Phase | Delivery scope | Status at this decision |
+| Phase | Delivery scope | Delivery record |
 | --- | --- | --- |
 | 1 | Background-job cleanup without losing Story links | Delivered, #804 |
 | 2 | Webhook receipt accuracy and operational diagnosis | Delivered, #805 |
@@ -11,7 +11,7 @@ Owner decision, 2026-12-30. This is the index for the project-wide delivery plan
 | 5 | [Retry refusal and quota behavior](../specs/2026-12-29-phase5-retry-lock-787.md) | Permitted scope delivered, #817; PR 3a held |
 | 6 | [Publishing integrations](../specs/2026-12-29-phase6-publishing.md) | Permitted scope delivered, #818–#825 |
 | 7 | [WhatsApp, analytics and AI providers](../specs/2026-12-30-phase7-integrations.md) | Permitted scope delivered, #826, #828, #829 |
-| 8 | [Release reliability and integrations](../specs/2026-12-30-phase8-release-integrations.md) | In progress; scope and exit criteria unchanged |
+| 8 | [Release reliability and integrations](../specs/2026-12-30-phase8-release-integrations.md) | #830–#832, #834, #835; [local coverage](../specs/2026-12-30-phase8-local-coverage.md) is the final permitted gate. Production rollback controls #791 and #792 remain held for Phase 10. |
 | 9 | Operational deferrals | **Not started.** Requires Phase 8 closure and a new explicit start decision from Walid at that time. |
 | 10 | Commercial launch | **Not started. All items on HOLD.** Separate decisions and approvals from Walid for each item. |
 

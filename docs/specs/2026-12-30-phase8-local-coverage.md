@@ -1,0 +1,8 @@
+# Phase 8.4 — local coverage
+
+[Test-only closure](2026-12-30-phase8-release-integrations.md) from `2c3bbd74`. Medium test maintenance, manual fallback, 20 minutes per assignment, one attempt plus one correction. No runtime, authentication, permission, schema or CI changes. The independent test author owns all test files. The owner authorized one additional Auth-only run with a static Logo after the shared clipboard mock and then the logo's missing QueryClient prevented rendering. No assertions were relaxed.
+
+1. Replace the skipped History suite's stale selectors and empty cases with real PostCard rendering, platform, successful-link and delete-callback assertions.
+2. Exercise Auth using the current UI with synthetic dependencies. Cover invalid, successful and refused sign-in, signup and Google initiation. Use current OTP reset and sign-out tests instead of testing mock calls against themselves. No real OAuth exchange.
+3. Replace the environment-dependent integration suite, including its silent early returns. In the actual caption handler suite prove missing Authorization returns 401 without a provider call; keep the authenticated synthetic success case. In the transaction-scoped posts test prove the same existing row is invisible to anon with no subject and visible to its authenticated owner. No mocked RLS decision, grant changes or live keys.
+4. Verify the four original skip sites are gone or superseded, targeted local tests pass, and the unchanged required CI runs the replacements. The isolated SQL check uses synthetic rows only; the full migrated schema is tested in disposable CI. Roll back by scoped revert of tests and documentation only. No manual release or migration.
