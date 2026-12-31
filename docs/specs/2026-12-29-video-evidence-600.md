@@ -25,6 +25,21 @@ Astra and Codex (`PRRT_kwDOTBx00c7J2a5c`) identified the same missing invariant:
 
 Test legitimate deletion, persistence of the UUID-only reservation, refusal of reuse, and ordinary new upload. CI on `578fbbca` exposed a fixture ordering bug: compare the full row in V7 immediately after the cross-owner attempt, before the posts insert fires `media_retention_touch_posts` and updates last_used_at. Do not remove the comparison or disable bookkeeping.
 
+## Mandatory precheck before reapplication (#813)
+
+For an **existing installation only**, the operator must run [the complete column check](../../supabase/manual-sql/check_media_video_registry_813.sql) on the intended database before any reapplication. The shipped migration counts only columns named `media_file_id`. This separate gate checks all live columns, retaining the original UUID, ordinal and primary-key requirements. It is not automatically executed by the historical migration. Keep schema changes paused throughout the approved maintenance window; any intervening DDL invalidates the result.
+
+From the repository root in the approved `psql` session:
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN READ ONLY;
+\i supabase/manual-sql/check_media_video_registry_813.sql
+ROLLBACK;
+```
+
+Stop on any error or missing result. Roll back the read-only transaction if still open; do not remove columns or reservations. A pass neither authorizes reapplication nor replaces the other gates below. [Isolated test](../../scripts/test-media-registry-preflight.mjs): a valid registry retains its reservation; an additional live column causes `P0001` and both the column and the reservation survive.
+
 ## Ordered gates and recovery
 
 Challenge plan once, resolve objections, independent test author, separate SQL implementer, isolated checks, independent review and Codex plus exact-head CI. Merge prerequisite separately without closing #600. Before live application require separate authorization, fresh restricted same-host backup, isolated restore, forward/rollback proof, zero pre-existing evidence, catalog and resource checks. Use bounded locks/timeouts and atomic DDL. Roll back before dependent writers by dropping only this migration's trigger then its function in a transaction after confirming ownership and baseline. Never remove protection while consumers depend on it. If evidence exists after release, first revert dependent consumers and stop for an approved reconciliation plan; never erase or promote evidence automatically.
