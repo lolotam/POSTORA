@@ -1335,6 +1335,61 @@ Deno.test("#621 ledger lookup resolves keyed URL retries without opening the sou
   }
 });
 
+Deno.test("#621 ledger race: claim replays a peer completion after lookup misses", async () => {
+  const receipt = replayReceipt({
+    ...fixtureMediaRow(),
+    file_path: "https://res.cloudinary.com/fixture-cloud/image/upload/v1/peer.png",
+    cloudinary_public_id: "fixture-peer-id",
+  }, ["cloudinary"]);
+  const { state, send, close } = await uploaderFixture({
+    ledger: (call) => {
+      if (call.p_action === "lookup") return Response.json({ kind: "miss" });
+      assertEquals(call.p_action, "claim");
+      return Response.json(receipt);
+    },
+  });
+  try {
+    const response = await send({ fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey });
+    assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup", "claim"]);
+    assertEquals(state.trace.filter((event) => event.startsWith("write:")), []);
+    assertEquals(state.directWrites, []);
+    assertEquals(response.status, 200);
+    const body = await response.json();
+    assertEquals(body.success, true);
+    assertEquals(body.isDuplicate, true);
+    assertEquals(body.mediaFileId, receipt.mediaFileId);
+    assertEquals(body.url, receipt.url);
+    assertEquals(body.publicId, receipt.publicId);
+  } finally {
+    close();
+  }
+});
+
+Deno.test("#621 ledger race: finish preserves the confirmed daily quota refusal", async () => {
+  const { state, send, close } = await uploaderFixture({
+    ledger: (call) => {
+      if (call.p_action === "lookup") return Response.json({ kind: "miss" });
+      if (call.p_action === "claim") return Response.json({ kind: "claimed", claimId: CLAIM_ID });
+      assertEquals(call.p_action, "finish");
+      return Response.json({
+        code: "23514",
+        details: null,
+        hint: null,
+        message: "MEDIA_QUOTA_DAILY_EXCEEDED: Daily upload limit of 5 reached. Upgrade your plan or try again tomorrow.",
+      }, { status: 400 });
+    },
+  });
+  try {
+    const response = await send({ fileData: fixtureFileData, idempotencyKey: fixtureIdempotencyKey });
+    assertEquals(state.ledgerCalls.map((call) => call.p_action), ["lookup", "claim", "finish"]);
+    assertEquals(state.directWrites, []);
+    assertEquals(response.status, 429);
+    assertEquals((await response.json()).code, "MEDIA_QUOTA_DAILY_EXCEEDED");
+  } finally {
+    close();
+  }
+});
+
 Deno.test("#621 keyed upload claims before transfer and replays an atomic finish after a lost reply", async () => {
   const row = fixtureMediaRow();
   const receipt = replayReceipt(row, ["cloudinary"], true);
