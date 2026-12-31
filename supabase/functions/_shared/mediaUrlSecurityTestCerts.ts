@@ -171,11 +171,8 @@ async function buildSignedCertificate(options: {
   return derSequence([tbs, sigAlg, derBitString(rawEcdsaSignatureToDer(rawSig))]);
 }
 
-function buildSanExtension(dnsNames: string[], ipv4Addresses: number[][] = []): Uint8Array {
-  const entries: Uint8Array[] = [
-    ...dnsNames.map((dns) => derTlv(0x82, textEncoder.encode(dns))),
-    ...ipv4Addresses.map((ip) => derTlv(0x87, new Uint8Array(ip))),
-  ];
+function buildSanExtension(dnsNames: string[]): Uint8Array {
+  const entries = dnsNames.map((dns) => derTlv(0x82, textEncoder.encode(dns)));
   return derExtension(SUBJECT_ALT_NAME_OID, false, derSequence(entries));
 }
 
@@ -211,7 +208,7 @@ async function createLoopbackTlsFixtures(): Promise<LoopbackTlsFixtures> {
     signingKey: caKeys.privateKey,
     extensions: [
       ...leafBaseExtensions,
-      buildSanExtension(["localhost"], [[127, 0, 0, 1]]),
+      buildSanExtension(["localhost"]),
     ],
   });
 
