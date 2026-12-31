@@ -693,11 +693,24 @@ export async function handleCloudinaryUpload(
           // Keyed uploads refer to the durable ledger. Any non-miss outcome is final:
           // only a miss falls through to the legacy scalar-key lookup and fresh upload.
           const keyedAssociations = { platforms, socialAccountIds };
-          const ledgerCall = ((action: LedgerAction, payload: Record<string, unknown>) =>
-            callMediaUploadKeyLedger(
+          // The RPC raises the invalid-input and invalid-association refusals before
+          // its own log, so the boundary records them once here; the outcome is
+          // returned unchanged for the existing status mapping.
+          const ledgerCall = async (
+            action: LedgerAction,
+            payload: Record<string, unknown>,
+          ): Promise<LedgerOutcome> => {
+            const outcome = await callMediaUploadKeyLedger(
               { supabaseUrl, serviceRoleKey },
               { userId, key: idempotencyKey, fingerprint: idempotencyFingerprint!, action, payload },
-            ));
+            );
+            if (outcome.kind === "invalid_input") {
+              await logUploadRefusal(userId, "Rejected invalid keyed upload request", { reason: outcome.kind, action });
+            } else if (outcome.kind === "invalid_association") {
+              await logUploadRefusal(userId, "Rejected keyed upload with an invalid association", { reason: outcome.kind, action });
+            }
+            return outcome;
+          };
           keyedLedgerCall = ledgerCall;
           const lookupOutcome = await ledgerCall("lookup", keyedAssociations);
           if (lookupOutcome.kind === "replay") return keyedReplayResponse(lookupOutcome.receipt, cloudName);
