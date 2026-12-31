@@ -157,11 +157,81 @@ function idempotencyRowMatches(
   ) {
     return false;
   }
-  const rowHash = typeof meta.content_sha256 === "string" ? meta.content_sha256.toLowerCase() : null;
-  if (requested.contentSha256 && rowHash && rowHash !== requested.contentSha256.toLowerCase()) {
-    return false;
+  // Legacy rows record no fingerprint, so identity rests on both content digests being
+  // present and equal. A missing digest on either side cannot prove the bytes match.
+  const rowHash = normalizeContentDigest(meta.content_sha256);
+  const requestedHash = normalizeContentDigest(requested.contentSha256);
+  return !!rowHash && !!requestedHash && rowHash === requestedHash;
+}
+
+function normalizeContentDigest(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed || null;
+}
+
+/** An explicit custom subfolder, normalized once for both the upload and the fingerprint. */
+function normalizeSubfolder(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+interface SocialAccountScopeQuery {
+  select(columns: string): SocialAccountScopeQuery;
+  eq(column: string, value: unknown): SocialAccountScopeQuery;
+  in(column: string, values: unknown[]): Promise<{ data: unknown; error: unknown }>;
+}
+
+const SOCIAL_ACCOUNT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type SocialAccountOwnership =
+  | { ok: true }
+  | { ok: false; kind: "refused" | "unavailable"; reason: string };
+
+/**
+ * Every social account attached to a media row must belong to the effective media owner.
+ * The service-key path bypasses row policies, so ownership is checked with a server-scoped
+ * read; a failed lookup is a refusal, never an empty result.
+ */
+async function checkSocialAccountOwnership(
+  dbClient: unknown,
+  ownerId: string,
+  accountIds: readonly unknown[],
+): Promise<SocialAccountOwnership> {
+  const uniqueIds = [...new Set(accountIds)];
+  if (uniqueIds.some((id) => typeof id !== "string" || !SOCIAL_ACCOUNT_ID_RE.test(id))) {
+    return { ok: false, kind: "refused", reason: "social_account_invalid_id" };
   }
-  return true;
+  let data: unknown;
+  try {
+    const result = await (dbClient as { from(table: string): SocialAccountScopeQuery })
+      .from("social_accounts")
+      .select("id, user_id")
+      .eq("user_id", ownerId)
+      .in("id", uniqueIds);
+    if (result.error) {
+      return { ok: false, kind: "unavailable", reason: "social_account_lookup_failed" };
+    }
+    data = result.data;
+  } catch {
+    return { ok: false, kind: "unavailable", reason: "social_account_lookup_failed" };
+  }
+  if (!Array.isArray(data)) {
+    return { ok: false, kind: "unavailable", reason: "social_account_lookup_malformed" };
+  }
+  const owned = new Set<string>();
+  for (const row of data) {
+    if (!row || typeof row !== "object") {
+      return { ok: false, kind: "unavailable", reason: "social_account_lookup_malformed" };
+    }
+    const record = row as { id?: unknown; user_id?: unknown };
+    if (typeof record.id === "string" && record.user_id === ownerId) owned.add(record.id);
+  }
+  if (uniqueIds.some((id) => !owned.has(id as string))) {
+    return { ok: false, kind: "refused", reason: "social_account_not_owned" };
+  }
+  return { ok: true };
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -440,11 +510,31 @@ export async function handleCloudinaryUpload(
       );
     }
 
+    if (socialAccountIds.length > 0) {
+      const ownership = await checkSocialAccountOwnership(dbClient, userId, socialAccountIds);
+      if (!ownership.ok) {
+        await logUploadRefusal(userId, "Rejected upload with an unavailable social account", {
+          reason: ownership.reason,
+        });
+        if (ownership.kind === "unavailable") {
+          return new Response(
+            JSON.stringify({ success: false, error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
+            { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ success: false, error: "One or more social accounts do not belong to this user" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+    }
+
     // External URL validation and DNS resolution run once inside openExternalFetch below
     // so every hop shares one DNS lookup, connection-bound IP pin, and timeout budget.
 
-    const folder = subfolder
-      ? `media/${userFolder}/${subfolder}`
+    const explicitSubfolder = normalizeSubfolder(subfolder);
+    const folder = explicitSubfolder
+      ? `media/${userFolder}/${explicitSubfolder}`
       : `media/${userFolder}/${dailyFolder}`;
     const timestamp = Math.floor(Date.now() / 1000);
 
@@ -529,10 +619,13 @@ export async function handleCloudinaryUpload(
       // Pre-fetch keyed lookup. A retry carrying the same idempotencyKey must be answered
       // from storage, never by re-opening a single-use or expiring source URL.
       if (idempotencyKey && !replaceRequest.id && !skipMediaFiles) {
+        // An explicit subfolder is part of the request's identity; the default daily
+        // folder is not, so a retry after midnight still replays the same upload.
+        const subfolderBinding = explicitSubfolder ? `\0sub:${explicitSubfolder}` : "";
         const fingerprintSource = hasExternalUrl
-          ? `url:${fileType}\0${originalBasename(fileName)}\0${trimmedExternalUrl}`
+          ? `url:${fileType}\0${originalBasename(fileName)}\0${trimmedExternalUrl}${subfolderBinding}`
           : hasFileData && contentSha256
-            ? `b64:${fileType}\0${originalBasename(fileName)}\0${contentSha256}`
+            ? `b64:${fileType}\0${originalBasename(fileName)}\0${contentSha256}${subfolderBinding}`
             : null;
         if (fingerprintSource) {
           idempotencyFingerprint = await sha256Hex(new TextEncoder().encode(fingerprintSource));
