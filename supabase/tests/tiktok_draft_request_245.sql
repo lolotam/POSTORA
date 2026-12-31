@@ -162,6 +162,11 @@ BEGIN
       AND NOT has_table_privilege(v_role, 'public.tiktok_review_draft_requests', 'DELETE,TRUNCATE,TRIGGER'),
       format('%s must not access the receipt table', v_role);
   END LOOP;
+  ASSERT has_table_privilege('service_role', 'public.tiktok_review_draft_requests', 'SELECT')
+    AND has_table_privilege('service_role', 'public.tiktok_review_draft_requests', 'INSERT')
+    AND NOT has_any_column_privilege('service_role', 'public.tiktok_review_draft_requests', 'UPDATE,REFERENCES')
+    AND NOT has_table_privilege('service_role', 'public.tiktok_review_draft_requests', 'DELETE,TRUNCATE,TRIGGER,MAINTAIN'),
+    'service_role must have only SELECT and INSERT on the receipt table';
 
   DELETE FROM public.social_accounts WHERE id = f.account_a;
   ASSERT NOT EXISTS (SELECT 1 FROM public.tiktok_review_drafts WHERE user_id = f.owner_a)
