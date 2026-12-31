@@ -146,7 +146,7 @@ Deno.serve(async (req) => {
 
           if (reason) {
             // A concurrent backfill may already have registered a ready copy.
-            const { error: writeError } = await db.from("media_file_providers").upsert({
+            const { error: insertError } = await db.from("media_file_providers").upsert({
               media_file_id: row.media_file_id,
               provider: "openinary",
               object_version: row.object_version,
@@ -155,6 +155,19 @@ Deno.serve(async (req) => {
               error: reason,
             }, { onConflict: "media_file_id,provider,object_version", ignoreDuplicates: true })
               .abortSignal(AbortSignal.timeout(10_000));
+            let writeError = insertError;
+            if (!writeError && retryFailed) {
+              // Conflict-ignore may have preserved a stale failure. A competing
+              // ready row must remain untouched even if it won after the insert.
+              const { error: updateError } = await db.from("media_file_providers")
+                .update({ error: reason })
+                .eq("media_file_id", row.media_file_id)
+                .eq("provider", "openinary")
+                .eq("object_version", row.object_version)
+                .eq("status", "failed")
+                .abortSignal(AbortSignal.timeout(10_000));
+              writeError = updateError;
+            }
             if (writeError) {
               console.warn("Openinary adoption refusal could not be recorded", {
                 media_file_id: row.media_file_id,
