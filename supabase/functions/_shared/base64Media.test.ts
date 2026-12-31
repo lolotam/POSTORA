@@ -431,6 +431,7 @@ Deno.test("EBML Segment Cluster evidence cannot settle Tracks from another Segme
   const clusterOnly = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00);
   const prefix = concatBytes(audioOnly, segmentId, Uint8Array.of(0xff), clusterOnly);
   assertEquals(inspectVideoContainerTrack(prefix, { isPrefix: true }), "unknown");
+  assertEquals(inspectVideoContainerTrack(prefix, { isPrefix: false }), "unknown");
 });
 
 for (const isPrefix of [false, true]) {
