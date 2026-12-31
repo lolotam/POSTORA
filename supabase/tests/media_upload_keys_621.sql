@@ -47,6 +47,54 @@ BEGIN
   RETURN NEW;
 END $$;
 
+CREATE FUNCTION pg_temp.upload621_log_ids(p_owner uuid) RETURNS uuid[] LANGUAGE sql AS $$
+  SELECT ARRAY(SELECT id FROM public.system_logs
+               WHERE user_id = p_owner AND source = 'media_upload_key_621');
+$$;
+
+CREATE FUNCTION pg_temp.upload621_assert_refusal_log(
+  p_owner uuid, p_action text, p_kind text, p_prior_ids uuid[], p_private_values text[]
+) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+  v_count bigint;
+  v_sanitized_count bigint;
+BEGIN
+  SELECT count(*), count(*) FILTER (WHERE l.category = 'media' AND l.level = 'warn'
+    AND l.metadata = jsonb_build_object('reason', p_kind, 'action', p_action)
+    AND l.message !~* '(https?://|[{}])'
+    AND NOT EXISTS (
+      SELECT 1 FROM unnest(p_private_values) AS private(value)
+      WHERE private.value <> '' AND strpos(lower(l.message), lower(private.value)) > 0
+    ))
+  INTO v_count, v_sanitized_count
+  FROM public.system_logs l
+  WHERE l.user_id = p_owner AND l.source = 'media_upload_key_621' AND l.id <> ALL(p_prior_ids);
+  ASSERT v_count = 1 AND v_sanitized_count = 1,
+    format('%s %s must add exactly one sanitized refusal log for the owner (found %s, sanitized %s)',
+      p_action, p_kind, v_count, v_sanitized_count);
+END $$;
+
+CREATE FUNCTION pg_temp.upload621_call_refusal(
+  p_owner uuid, p_key text, p_fingerprint text, p_action text, p_payload jsonb, p_kind text
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  v_prior_ids uuid[] := pg_temp.upload621_log_ids(p_owner);
+  v_receipt_claim uuid;
+  v_receipt_fingerprint text;
+  v_result jsonb;
+BEGIN
+  SELECT claim_id, fingerprint INTO v_receipt_claim, v_receipt_fingerprint
+  FROM public.media_upload_idempotency_keys WHERE user_id = p_owner AND idempotency_key = p_key;
+  SET LOCAL ROLE service_role;
+  v_result := public.media_upload_key_621(p_owner, p_key, p_fingerprint, p_action, p_payload);
+  RESET ROLE;
+  ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM p_kind,
+    format('%s must return %s', p_action, p_kind);
+  PERFORM pg_temp.upload621_assert_refusal_log(p_owner, p_action, p_kind, v_prior_ids,
+    ARRAY[p_key, p_fingerprint, v_receipt_fingerprint, v_receipt_claim::text, p_payload ->> 'claimId']);
+  RETURN v_result;
+END $$;
+
 BEGIN ISOLATION LEVEL READ COMMITTED;
 DO $$
 DECLARE
@@ -68,6 +116,13 @@ DECLARE
   v_public_id text;
   v_url text;
   v_media_id uuid;
+  v_prior_log_ids uuid[];
+  v_before_finish timestamptz;
+  v_completed_result jsonb;
+  v_receipt_before jsonb;
+  v_platforms_before text[];
+  v_accounts_before text[];
+  v_bad_payload jsonb;
 BEGIN
   SELECT * INTO STRICT f FROM pg_temp.upload621_fixture;
   ASSERT v_socket <> '', 'The isolated harness requires a local Unix socket for dblink';
@@ -88,6 +143,7 @@ BEGIN
   SELECT result INTO STRICT v_claim FROM extensions.dblink('upload621_a', v_call) AS t(result jsonb);
   ASSERT v_claim ->> 'kind' IS NOT DISTINCT FROM 'claimed' AND (v_claim ->> 'claimId')::uuid IS NOT NULL,
     'First claim must reserve the key';
+  v_prior_log_ids := pg_temp.upload621_log_ids(f.owner_a);
   v_sent := extensions.dblink_send_query('upload621_b', v_call);
   ASSERT v_sent = 1, 'Could not start the concurrent claim';
   v_deadline := clock_timestamp() + interval '10 seconds';
@@ -106,6 +162,8 @@ BEGIN
   PERFORM extensions.dblink_disconnect('upload621_b');
   PERFORM extensions.dblink_disconnect('upload621_a');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'busy', 'The second claim must not win';
+  PERFORM pg_temp.upload621_assert_refusal_log(f.owner_a, 'claim', 'busy', v_prior_log_ids,
+    ARRAY[f.upload_key, f.fingerprint, v_claim ->> 'claimId']);
   ASSERT (SELECT count(*) FROM public.media_upload_idempotency_keys WHERE user_id = f.owner_a) = 1
     AND EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys
                 WHERE user_id = f.owner_a AND idempotency_key = f.upload_key AND status = 'pending'
@@ -126,11 +184,9 @@ BEGIN
       jsonb_build_object('provider', 'openinary', 'object_key', v_public_id || '.jpg', 'status', 'failed',
         'delivery_url', NULL::text, 'bytes', 128, 'mime_type', 'image/jpeg')));
 
-  SET LOCAL ROLE service_role;
-  v_result := public.media_upload_key_621(f.owner_a, f.upload_key, f.fingerprint, 'finish',
-    v_payload || jsonb_build_object('claimId', gen_random_uuid()));
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, f.upload_key, f.fingerprint, 'finish',
+    v_payload || jsonb_build_object('claimId', gen_random_uuid()), 'conflict');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'conflict', 'A different claim cannot finish';
-  RESET ROLE;
   ASSERT NOT EXISTS (SELECT 1 FROM public.media_files WHERE user_id = f.owner_a),
     'A refused finish cannot write media';
 
@@ -155,8 +211,10 @@ BEGIN
   DROP TRIGGER upload621_refuse_provider ON public.media_file_providers;
 
   SET LOCAL ROLE service_role;
+  v_before_finish := clock_timestamp();
   v_result := public.media_upload_key_621(f.owner_a, f.upload_key, f.fingerprint, 'finish', v_payload);
   RESET ROLE;
+  v_completed_result := v_result;
   v_media_id := (v_result ->> 'mediaFileId')::uuid;
   ASSERT v_result @> jsonb_build_object('kind', 'completed', 'objectVersion', 1,
     'url', v_url, 'publicId', v_public_id, 'partial', true)
@@ -173,8 +231,32 @@ BEGIN
     AND EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys
                 WHERE user_id = f.owner_a AND idempotency_key = f.upload_key AND status = 'completed'
                   AND media_file_id = v_media_id AND object_version = 1 AND stored_in = ARRAY['cloudinary'] AND partial
-                  AND expires_at = completed_at + interval '5 minutes'),
+                  AND completed_at >= v_before_finish AND expires_at = completed_at + interval '5 minutes'),
     'One versioned media row, its two final provider rows and a five-minute receipt must persist together';
+
+  SELECT to_jsonb(r) INTO STRICT v_receipt_before FROM public.media_upload_idempotency_keys r
+  WHERE r.user_id = f.owner_a AND r.idempotency_key = f.upload_key;
+  SELECT platforms, social_account_ids INTO STRICT v_platforms_before, v_accounts_before
+  FROM public.media_files WHERE id = v_media_id;
+  FOREACH v_bad_payload IN ARRAY ARRAY[
+    v_payload || jsonb_build_object('claimId', gen_random_uuid()), v_payload - 'claimId'
+  ] LOOP
+    v_bad_payload := v_bad_payload || jsonb_build_object(
+      'platforms', ARRAY['tiktok'], 'socialAccountIds', ARRAY[f.account_a::text]);
+    PERFORM pg_temp.upload621_call_refusal(f.owner_a, f.upload_key, f.fingerprint, 'finish', v_bad_payload, 'conflict');
+    ASSERT EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys r
+                   WHERE r.user_id = f.owner_a AND r.idempotency_key = f.upload_key
+                     AND to_jsonb(r) = v_receipt_before)
+      AND EXISTS (SELECT 1 FROM public.media_files WHERE id = v_media_id
+                  AND platforms IS NOT DISTINCT FROM v_platforms_before
+                  AND social_account_ids IS NOT DISTINCT FROM v_accounts_before),
+      'A refused finish after completion must not change its receipt or media associations';
+  END LOOP;
+  SET LOCAL ROLE service_role;
+  v_result := public.media_upload_key_621(f.owner_a, f.upload_key, f.fingerprint, 'finish', v_payload);
+  RESET ROLE;
+  ASSERT v_result IS NOT DISTINCT FROM (v_completed_result || jsonb_build_object('kind', 'replay')),
+    'Finish after completion with the original claim must replay the original result';
 END $$;
 COMMIT;
 
@@ -191,6 +273,7 @@ DECLARE
   v_bind jsonb;
   v_role text;
   v_timestamp text;
+  v_before_bind timestamptz;
   v_age text := 'completed_at = completed_at - interval ''10 minutes'', expires_at = expires_at - interval ''10 minutes''';
   v_refused boolean := false;
 BEGIN
@@ -204,12 +287,16 @@ BEGIN
     'url', v_media.file_path, 'publicId', v_media.cloudinary_public_id, 'partial', true)
     AND v_result -> 'storedIn' = '["cloudinary"]'::jsonb,
     'Lookup after a lost finish response must replay the committed result';
-  v_result := public.media_upload_key_621(f.owner_a, f.upload_key, repeat('b', 64), 'claim', v_empty);
+  RESET ROLE;
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, f.upload_key, repeat('b', 64), 'claim', v_empty, 'conflict');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'conflict', 'A changed fingerprint must conflict';
+  SET LOCAL ROLE service_role;
   v_result := public.media_upload_key_621(f.owner_b, f.upload_key, f.fingerprint, 'lookup', v_empty);
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'miss', 'The same key must not expose another owner receipt';
-  v_result := public.media_upload_key_621(f.owner_b, f.upload_key, f.fingerprint, 'bind', v_bind);
+  RESET ROLE;
+  v_result := pg_temp.upload621_call_refusal(f.owner_b, f.upload_key, f.fingerprint, 'bind', v_bind, 'stale');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'stale', 'Bind must refuse a different owner even without associations';
+  SET LOCAL ROLE service_role;
   v_result := public.media_upload_key_621(f.owner_b, f.upload_key, f.fingerprint, 'claim', v_empty);
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'claimed', 'The same key must be claimable by another owner';
 
@@ -221,6 +308,7 @@ BEGIN
   END;
   ASSERT v_refused, 'Replay must reject a foreign social account';
 
+  v_before_bind := clock_timestamp();
   v_result := public.media_upload_key_621(f.owner_a, v_alias, f.fingerprint, 'bind',
     v_bind || jsonb_build_object('platforms', ARRAY['facebook', 'tiktok'], 'socialAccountIds', ARRAY[f.account_a::text]));
   ASSERT v_result @> jsonb_build_object('kind', 'replay', 'mediaFileId', v_media.id, 'objectVersion', 1),
@@ -229,6 +317,10 @@ BEGIN
   ASSERT v_result @> jsonb_build_object('kind', 'replay', 'mediaFileId', v_media.id, 'objectVersion', 1),
     'The alias must be durable and independently replayable';
   RESET ROLE;
+  ASSERT EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys
+                 WHERE user_id = f.owner_a AND idempotency_key = v_alias AND status = 'completed'
+                   AND completed_at >= v_before_bind AND expires_at = completed_at + interval '5 minutes'),
+    'Bind must anchor the five-minute receipt to completion, not the transaction start';
   ASSERT (SELECT count(*) FROM public.media_upload_idempotency_keys
           WHERE user_id = f.owner_a AND media_file_id = v_media.id AND status = 'completed') = 2
     AND (SELECT count(*) FROM public.media_files WHERE user_id = f.owner_a) = 1
@@ -242,20 +334,18 @@ BEGIN
     'Replay and alias must keep the original scalar key, merge associations and avoid another quota charge';
 
   UPDATE public.media_files SET retention_state = 'deleting', retention_claimed_at = now() WHERE id = v_media.id;
-  SET LOCAL ROLE service_role;
-  v_result := public.media_upload_key_621(f.owner_a, f.upload_key, f.fingerprint, 'lookup', v_empty);
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, f.upload_key, f.fingerprint, 'lookup', v_empty, 'stale');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'stale', 'Replay must refuse a deleting object';
-  v_result := public.media_upload_key_621(f.owner_a, 'deleting-621', f.fingerprint, 'bind', v_bind);
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, 'deleting-621', f.fingerprint, 'bind', v_bind, 'stale');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'stale', 'Bind must refuse a deleting object without associations';
-  RESET ROLE;
 
   UPDATE public.media_files SET current_object_version = 2, retention_state = NULL, retention_claimed_at = NULL,
     file_path = 'https://media.example.invalid/replaced-621/' || f.upload_key WHERE id = v_media.id;
-  SET LOCAL ROLE service_role;
-  v_result := public.media_upload_key_621(f.owner_a, v_alias, f.fingerprint, 'lookup', v_empty);
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, v_alias, f.fingerprint, 'lookup', v_empty, 'stale');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'stale', 'A receipt must never replay replacement bytes';
-  v_result := public.media_upload_key_621(f.owner_a, 'replaced-621', f.fingerprint, 'bind', v_bind);
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, 'replaced-621', f.fingerprint, 'bind', v_bind, 'stale');
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'stale', 'Bind must refuse an obsolete version without associations';
+  SET LOCAL ROLE service_role;
   v_result := public.media_upload_key_621(f.owner_a, v_pending, f.fingerprint, 'claim', v_empty);
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'claimed', 'TTL fixture requires a separate pending key';
   RESET ROLE;
@@ -282,9 +372,9 @@ BEGIN
   SET LOCAL ROLE service_role;
   v_result := public.media_upload_key_621(f.owner_a, f.upload_key, f.fingerprint, 'lookup', v_empty);
   ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'miss', 'An expired completed key must miss even when the version changed';
-  v_result := public.media_upload_key_621(f.owner_a, v_pending, f.fingerprint, 'claim', v_empty);
-  ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'busy', 'TTL cleanup must not reclaim a pending request';
   RESET ROLE;
+  v_result := pg_temp.upload621_call_refusal(f.owner_a, v_pending, f.fingerprint, 'claim', v_empty, 'busy');
+  ASSERT v_result ->> 'kind' IS NOT DISTINCT FROM 'busy', 'TTL cleanup must not reclaim a pending request';
   ASSERT NOT EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys
                      WHERE user_id = f.owner_a AND idempotency_key = f.upload_key)
     AND EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys
@@ -341,6 +431,7 @@ BEGIN
     END LOOP;
   END;
 
+  DELETE FROM public.system_logs WHERE user_id IN (f.owner_a, f.owner_b) AND source = 'media_upload_key_621';
   DELETE FROM public.social_accounts WHERE id IN (f.account_a, f.account_b);
   DELETE FROM auth.users WHERE id IN (f.owner_a, f.owner_b);
   ASSERT NOT EXISTS (SELECT 1 FROM public.media_upload_idempotency_keys WHERE user_id IN (f.owner_a, f.owner_b)),
