@@ -1,4 +1,4 @@
-import { isMediaQuotaMessage } from "../_shared/mediaQuotaError.ts";
+import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
 
 /**
  * Thin client for the durable keyed-upload ledger (#621 item 4):
@@ -106,10 +106,14 @@ export function parseLedgerOutcome(action: LedgerAction, data: unknown): LedgerO
   return { kind: "unavailable" };
 }
 
-function mapErrorBody(status: number, body: unknown): LedgerOutcome {
+function mapErrorBody(status: number, body: unknown, action: LedgerAction): LedgerOutcome {
   const raw = asRecord(body);
   const message = typeof raw?.message === "string" ? raw.message : "";
-  if (isMediaQuotaMessage(message)) return { kind: "quota", message };
+  // A quota refusal is recognised only from the explicit 23514 trigger code with the
+  // stable prefix, and only for finish, where the insert (and its quota trigger) runs.
+  if (action === "finish" && raw?.code === "23514" && message.startsWith(MEDIA_QUOTA_CODE)) {
+    return { kind: "quota", message };
+  }
   if (message.includes("MEDIA_UPLOAD_KEY_INVALID_ASSOCIATION")) return { kind: "invalid_association" };
   if (message.includes("MEDIA_UPLOAD_KEY_INVALID_INPUT")) return { kind: "invalid_input" };
   if (status === 409) return { kind: "conflict" };
@@ -160,6 +164,6 @@ export async function callMediaUploadKeyLedger(
   } catch {
     return { kind: "unavailable" };
   }
-  if (!response.ok) return mapErrorBody(response.status, parsed);
+  if (!response.ok) return mapErrorBody(response.status, parsed, args.action);
   return parseLedgerOutcome(args.action, parsed);
 }

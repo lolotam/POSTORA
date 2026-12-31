@@ -23,7 +23,7 @@ import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./m
 import { type ExternalFetchSession, openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
 import { cancelStreamBestEffort, type DnsResolver, type MediaFetcher, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
 import { mergeDuplicateAssociations } from "./dedupeMerge.ts";
-import { callMediaUploadKeyLedger, type LedgerAction, type LedgerOutcome } from "./uploadLedger.ts";
+import { callMediaUploadKeyLedger, type LedgerAction, type LedgerOutcome, type LedgerReceipt } from "./uploadLedger.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -291,6 +291,35 @@ function ledgerRefusalResponse(outcome: LedgerOutcome): Response {
         retryable: true,
       }, 503);
   }
+}
+
+/** One replay response for every replay outcome: lookup, bind, claim and finish. */
+function keyedReplayResponse(receipt: LedgerReceipt, cloudName: string | undefined): Response {
+  const keyedResponse: UploadResponse = {
+    success: true,
+    url: receipt.url,
+    publicId: receipt.publicId ?? undefined,
+    cloudName,
+    mediaFileId: receipt.mediaFileId,
+    storedIn: receipt.storedIn,
+    partial: receipt.partial,
+    isDuplicate: true,
+  };
+  return new Response(JSON.stringify(keyedResponse), {
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+/** Fixed refusal labels for transport or malformed ledger unavailability only. */
+const LEDGER_UNAVAILABLE_REASONS: Record<LedgerAction, string> = {
+  lookup: "idempotency_lookup_unavailable",
+  bind: "idempotency_bind_unavailable",
+  claim: "idempotency_claim_unavailable",
+  finish: "idempotency_finish_unavailable",
+};
+
+function logLedgerUnavailable(userId: string, action: LedgerAction): Promise<void> {
+  return logUploadRefusal(userId, "Keyed upload ledger unavailable", { reason: LEDGER_UNAVAILABLE_REASONS[action] });
 }
 
 async function logUploadRefusal(userId: string | undefined, message: string, metadata: Record<string, unknown>) {
@@ -671,24 +700,8 @@ export async function handleCloudinaryUpload(
             ));
           keyedLedgerCall = ledgerCall;
           const lookupOutcome = await ledgerCall("lookup", keyedAssociations);
-          if (lookupOutcome.kind === "replay") {
-            const keyedResponse: UploadResponse = {
-              success: true,
-              url: lookupOutcome.receipt.url,
-              publicId: lookupOutcome.receipt.publicId ?? undefined,
-              cloudName: cloudName,
-              mediaFileId: lookupOutcome.receipt.mediaFileId,
-              storedIn: lookupOutcome.receipt.storedIn,
-              partial: lookupOutcome.receipt.partial,
-              isDuplicate: true,
-            };
-            return new Response(JSON.stringify(keyedResponse), {
-              headers: { ...corsHeaders, "Content-Type": "application/json" },
-            });
-          }
-          if (lookupOutcome.kind === "conflict") {
-            await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_key_conflict" });
-          }
+          if (lookupOutcome.kind === "replay") return keyedReplayResponse(lookupOutcome.receipt, cloudName);
+          if (lookupOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "lookup");
           if (lookupOutcome.kind !== "miss") return ledgerRefusalResponse(lookupOutcome);
           const lookup = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart)
             .catch(() => ({ ok: false } as const));
@@ -724,25 +737,9 @@ export async function handleCloudinaryUpload(
               allowObjectChanged: true,
               ...keyedAssociations,
             });
-            if (bindOutcome.kind === "replay") {
-              const keyedResponse: UploadResponse = {
-                success: true,
-                url: bindOutcome.receipt.url,
-                publicId: bindOutcome.receipt.publicId ?? undefined,
-                cloudName: cloudName,
-                mediaFileId: bindOutcome.receipt.mediaFileId,
-                storedIn: bindOutcome.receipt.storedIn,
-                partial: bindOutcome.receipt.partial,
-                isDuplicate: true,
-              };
-              return new Response(JSON.stringify(keyedResponse), {
-                headers: { ...corsHeaders, "Content-Type": "application/json" },
-              });
-            }
+            if (bindOutcome.kind === "replay") return keyedReplayResponse(bindOutcome.receipt, cloudName);
             if (bindOutcome.kind !== "object_changed") {
-              if (bindOutcome.kind === "conflict") {
-                await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_key_conflict" });
-              }
+              if (bindOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "bind");
               return ledgerRefusalResponse(bindOutcome);
             }
             // The row was replaced or deleted concurrently on a never-bound key:
@@ -942,25 +939,9 @@ export async function handleCloudinaryUpload(
             platforms,
             socialAccountIds,
           });
-          if (bindOutcome.kind === "replay") {
-            const boundResponse: UploadResponse = {
-              success: true,
-              url: bindOutcome.receipt.url,
-              publicId: bindOutcome.receipt.publicId ?? undefined,
-              cloudName: cloudName,
-              mediaFileId: bindOutcome.receipt.mediaFileId,
-              storedIn: bindOutcome.receipt.storedIn,
-              partial: bindOutcome.receipt.partial,
-              isDuplicate: true,
-            };
-            return new Response(JSON.stringify(boundResponse), {
-              headers: { ...corsHeaders, "Content-Type": "application/json" },
-            });
-          }
+          if (bindOutcome.kind === "replay") return keyedReplayResponse(bindOutcome.receipt, cloudName);
           if (bindOutcome.kind !== "object_changed") {
-            if (bindOutcome.kind === "conflict") {
-              await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_key_conflict" });
-            }
+            if (bindOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "bind");
             return ledgerRefusalResponse(bindOutcome);
           }
           // The row was replaced concurrently on a never-bound key: upload fresh below.
@@ -1063,10 +1044,9 @@ export async function handleCloudinaryUpload(
       // never reaches a provider.
       if (keyedLedgerCall) {
         const claimOutcome = await keyedLedgerCall("claim", { platforms, socialAccountIds });
+        if (claimOutcome.kind === "replay") return keyedReplayResponse(claimOutcome.receipt, cloudName);
         if (claimOutcome.kind !== "claimed") {
-          if (claimOutcome.kind === "conflict") {
-            await logUploadRefusal(userId, "Rejected idempotent retry", { reason: "idempotency_key_conflict" });
-          }
+          if (claimOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "claim");
           return ledgerRefusalResponse(claimOutcome);
         }
         keyedClaimId = claimOutcome.claimId;
@@ -1239,7 +1219,6 @@ export async function handleCloudinaryUpload(
         video_track_version: 1,
         video_track_confirmed: videoTrackConfirmed,
       } : {};
-      const readyProviders = effectiveProviders.filter((provider) => storedIn.includes(provider));
       const finishProviders = effectiveProviders.map((provider) => {
         const ready = storedIn.includes(provider);
         return {
@@ -1306,15 +1285,25 @@ export async function handleCloudinaryUpload(
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (finishOutcome.kind === "replay") return keyedReplayResponse(finishOutcome.receipt, cloudName);
       const headerObject = { ...corsHeaders, "Content-Type": "application/json" };
-      if (finishOutcome.kind === "conflict") {
-        await logUploadRefusal(userId, "Rejected keyed upload completion", { reason: "idempotency_claim_conflict" });
-        return new Response(
-          JSON.stringify({ success: false, error: "This idempotencyKey was already used for a different upload" }),
-          { status: 409, headers: headerObject },
-        );
+      if (finishOutcome.kind === "quota") {
+        // Only an explicit 23514 quota refusal from finish reaches here. The RPC rolled
+        // back, so remove the bytes this request stored with the original cleanup guard
+        // (an adopted Openinary object is never removed).
+        const quotaRefusal = await quotaInsertRefusal(finishOutcome.message, () => deleteJustUploaded({
+          storedIn,
+          openinaryPath: openinaryAdopted ? null : openinaryPath,
+          cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
+          kind: resolved.upload.entry.kind,
+        }));
+        if (quotaRefusal) {
+          await logUploadRefusal(userId, "Daily upload limit reached", { reason: "media_quota" });
+          return new Response(JSON.stringify(quotaRefusal.body), { status: quotaRefusal.status, headers: headerObject });
+        }
       }
       if (finishOutcome.kind === "unavailable") {
+        await logLedgerUnavailable(userId, "finish");
         return new Response(
           JSON.stringify({ success: false, code: "idempotency_lookup_unavailable", error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
           { status: 503, headers: headerObject },
