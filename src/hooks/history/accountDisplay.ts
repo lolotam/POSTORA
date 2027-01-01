@@ -8,6 +8,7 @@
  */
 
 export interface AccountInfo {
+  threadsDeleteBlocked?: boolean;
   username: string | null;
   avatarUrl: string | null;
   profileName: string | null;
@@ -18,6 +19,7 @@ export interface AccountInfo {
 export interface HistoryAccountRow {
   id: string;
   platform: string;
+  is_active?: boolean;
   platform_username: string | null;
   avatar_url: string | null;
   account_metadata: Record<string, unknown> | null;
@@ -38,7 +40,10 @@ export function toHistoryAccountInfo(row: HistoryAccountRow): AccountInfo {
 
   const profileName = row.social_profiles?.name;
 
+  const capabilities = row.account_metadata?.capabilities as { canDeleteThreadsPosts?: boolean } | undefined;
+  const blocked = row.platform === "threads" && (row.is_active === false || capabilities?.canDeleteThreadsPosts === false);
   return {
+    ...(blocked ? { threadsDeleteBlocked: true } : {}),
     username: row.platform_username ?? null,
     avatarUrl: row.avatar_url ?? null,
     profileName: typeof profileName === "string" ? profileName : null,

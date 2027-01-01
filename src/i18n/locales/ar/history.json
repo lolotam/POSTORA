@@ -62,8 +62,6 @@
     "captionHeader": "الوصف",
     "created": "تاريخ الإنشاء",
     "deleteFromThreads": "حذف من Threads",
-    "deleteThreadsDialogDesc": "المنشور هيتحذف من Meta. السجل المحلي هيفضل موجود عشان تشوفه هنا.",
-    "deleteThreadsDialogTitle": "حذف المنشور ده من Threads؟",
     "downloadAll": "تحميل الكل",
     "downloadComplete": "اكتمل التحميل",
     "downloadFailed": "فشل التحميل",
@@ -89,19 +87,24 @@
     "showTechnicalDetails": "عرض التفاصيل التقنية",
     "source": "المصدر",
     "subtitle": "عرض معلومات تفصيلية عن المنشور ده",
-    "threadsDeleteTooltipNoPerm": "أعد ربط Threads — التوكن بتاعك مش بيتضمن صلاحية threads_delete",
-    "threadsDeleteTooltipUnverified": "لسه ماتأكدش — هيتأكد وقت المحاولة",
-    "threadsDeleteTooltipVerified": "حذف المنشور ده من Threads (Meta)",
     "tiktokProcessing": "ممكن فيديو TikTok يكون لسه بيتعالج",
     "title": "تفاصيل المنشور",
     "viewPost": "عرض المنشور"
   },
-  "dialogs": {
-    "bulkDeleteDesc": "متأكد إنك عايز تحذف {{count}} منشور محدد؟ الإجراء ده مش هينفع ترجع فيه.",
-    "bulkDeleteTitle": "حذف {{count}} منشور",
-    "deleteAll": "حذف الكل",
-    "deletePostDesc": "متأكد إنك عايز تحذف المنشور ده؟ الإجراء ده مش هينفع ترجع فيه.",
-    "deletePostTitle": "حذف المنشور"
+  "deletion": {
+    "title": "إزالة من السجل؟ عدد السجلات المحددة: {{total}}",
+    "local": "ستُحذف السجلات نهائيًا فقط. لن تتأثر المنشورات على المنصات أو ملفات المكتبة. إزالة منشور مجدول تمنع نشره لاحقًا، لكنها لا توقف عملية نشر بدأت بالفعل.",
+    "localButton": "حذف من السجل فقط",
+    "liveTitle": "حذف من Threads؟ عدد المنشورات المنشورة: {{total}}",
+    "live": "ستُحذف المنشورات التالية نهائيًا من Threads فقط. ستبقى سجلاتها وملفات المكتبة كما هي.",
+    "changed": "تغيّر التحديد. راجع المنشورات وحاول مجددًا.",
+    "summary": "Threads: تم حذف {{deleted}}، فشل {{failed}}، غير مؤكد {{unconfirmed}}، لم يبدأ {{notStarted}}.",
+    "kept": "السجل محفوظ. تحقق من Threads قبل إعادة محاولة حذف غير مؤكدة.",
+    "localResult": "حُذف {{removed}} من السجل. تم تخطي {{skipped}} بسبب المعالجة أو غياب السجل أو عدم توفر الصلاحية.",
+    "failed": "تعذّر تأكيد الحذف. حدّث الصفحة قبل إعادة المحاولة.",
+    "progress": "تم حذف {{deleted}} · فشل {{failed}} · غير مؤكد {{unconfirmed}}",
+    "busy": "جارٍ الحذف…",
+    "wait": "بلغت حد طلبات Threads. إعادة المحاولة بعد {{seconds}} ثوانٍ…"
   },
   "empty": {
     "failedToLoad": "فشلنا في تحميل المنشورات",

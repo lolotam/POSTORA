@@ -1,12 +1,16 @@
+import { useAuth } from "./useAuth";
+import type { HistoryAccountsCache } from "./history/useHistoryAccounts";
+import type { HistoryPost } from "./history/historyDeletion";
 import { usePostRetry } from "./history/usePostRetry";
 import { usePostDelete } from "./history/usePostDelete";
 
 // Re-export types for backward compatibility
 export type { PostWithResults, PlatformResult } from "./history/historyUtils";
 
-export function useHistoryActions() {
+export function useHistoryActions(posts: HistoryPost[], accounts: HistoryAccountsCache) {
   const retry = usePostRetry();
-  const del = usePostDelete();
+  const { user } = useAuth();
+  const del = usePostDelete(user?.id, posts, accounts);
 
   return {
     // Retry state
@@ -14,16 +18,7 @@ export function useHistoryActions() {
     bulkRetrying: retry.bulkRetrying,
     bulkRetryProgress: retry.bulkRetryProgress,
 
-    // Delete state
-    deletePost: del.deletePost,
-    setDeletePost: del.setDeletePost,
-    isDeleting: del.isDeleting,
-
-    // Bulk selection
-    selectedPosts: del.selectedPosts,
-    bulkDeleteDialogOpen: del.bulkDeleteDialogOpen,
-    setBulkDeleteDialogOpen: del.setBulkDeleteDialogOpen,
-    isBulkDeleting: del.isBulkDeleting,
+    ...del,
 
     // Retry dialog
     retryDialogPost: retry.retryDialogPost,
@@ -44,13 +39,7 @@ export function useHistoryActions() {
     handleRetrySinglePlatform: retry.handleRetrySinglePlatform,
     handleRetryWithAccounts: retry.handleRetryWithAccounts,
     handleRetryWithNewMedia: retry.handleRetryWithNewMedia,
-    handleDeletePost: del.handleDeletePost,
-    handleDeletePlatformPost: del.handleDeletePlatformPost,
     handleBulkRetry: retry.handleBulkRetry,
-    handleBulkDelete: del.handleBulkDelete,
-    togglePostSelection: del.togglePostSelection,
-    selectAllPosts: del.selectAllPosts,
-    deselectAllPosts: del.deselectAllPosts,
     openRetryMediaDialog: retry.openRetryMediaDialog,
     isTikTokMediaError: retry.isTikTokMediaError,
     toggleRetryAccountSelection: retry.toggleRetryAccountSelection,

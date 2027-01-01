@@ -1,6 +1,4 @@
-import { supabase } from "@/integrations/supabase/client";
 import { useQueryClient } from "@tanstack/react-query";
-import { deleteLibraryFiles } from "@/lib/mediaDelete";
 
 export interface PlatformResult {
   id: string;
@@ -24,39 +22,4 @@ export const invalidatePostQueries = (queryClient: ReturnType<typeof useQueryCli
   queryClient.invalidateQueries({ queryKey: ["posts"] });
   queryClient.invalidateQueries({ queryKey: ["post_stats"] });
   queryClient.invalidateQueries({ queryKey: ["media-files"] });
-};
-
-export const deleteMediaFiles = async (mediaFileIds: string[]) => {
-  if (!mediaFileIds || mediaFileIds.length === 0) return;
-
-  const { data: mediaFiles, error: fetchError } = await supabase
-    .from("media_files")
-    .select("id, file_path, storage_bucket")
-    .in("id", mediaFileIds);
-
-  if (fetchError) throw fetchError;
-  if (!mediaFiles || mediaFiles.length === 0) return;
-
-  const outcome = await deleteLibraryFiles(mediaFiles, {
-    removeStorage: async (paths) => {
-      const { error } = await supabase.storage.from("media").remove(paths);
-      return error;
-    },
-    invokeDelete: async (ids) => {
-      const { data, error } = await supabase.functions.invoke("cloudinary-delete", { body: { mediaFileIds: ids } });
-      return { data, error };
-    },
-    deleteRows: async (ids) => {
-      const { error } = await supabase.from("media_files").delete().in("id", ids);
-      if (error) throw error;
-    },
-  });
-  if (outcome.failedIds.length > 0) throw new Error("Some media files could not be deleted");
-};
-
-export const deletePostById = async (postId: string, mediaFileIds?: string[] | null) => {
-  await supabase.from("platform_posts").delete().eq("post_id", postId);
-  const { error } = await supabase.from("posts").delete().eq("id", postId);
-  if (error) throw error;
-  if (mediaFileIds && mediaFileIds.length > 0) await deleteMediaFiles(mediaFileIds);
 };

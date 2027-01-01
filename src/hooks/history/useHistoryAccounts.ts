@@ -62,6 +62,7 @@ export function useHistoryAccounts(accountIds: ReadonlyArray<string | null | und
           `
           id,
           platform,
+          is_active,
           platform_username,
           avatar_url,
           account_metadata,

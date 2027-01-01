@@ -195,8 +195,8 @@ export const HistoryTable = memo(function HistoryTable({
   isTikTokMediaError,
 }: HistoryTableProps) {
   const { t } = useTranslation("history");
-  const allSelected = posts.length > 0 && selectedPosts.size === posts.length;
-  const someSelected = selectedPosts.size > 0 && selectedPosts.size < posts.length;
+  const allSelected = posts.length > 0 && posts.every(post => selectedPosts.has(post.id));
+  const someSelected = !allSelected && posts.some(post => selectedPosts.has(post.id));
 
   const getStatusLabel = (s: string) => {
     switch (s) {
@@ -226,12 +226,7 @@ export const HistoryTable = memo(function HistoryTable({
           <TableRow className="bg-muted/50 hover:bg-muted/50">
             <TableHead className="w-12">
               <Checkbox
-                checked={allSelected}
-                ref={(ref) => {
-                  if (ref) {
-                    (ref as any).indeterminate = someSelected;
-                  }
-                }}
+                checked={someSelected ? "indeterminate" : allSelected}
                 onCheckedChange={(checked) => {
                   if (checked) {
                     onSelectAll();

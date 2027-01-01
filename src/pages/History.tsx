@@ -24,7 +24,6 @@ import {
   HistoryTable,
   PostDetailsDialog,
   DeletePostDialog,
-  BulkDeleteDialog,
   RetryAccountDialog,
   RetryMediaDialog,
 } from "@/components/history";
@@ -74,17 +73,6 @@ export default function History() {
   const { toast } = useToast();
   const { t } = useTranslation("history");
 
-  const actions = useHistoryActions();
-  const {
-    selectAllPosts,
-    handleRetryFailed: retryFailedPost,
-    openRetryMediaDialog,
-    setDeletePost,
-    isTikTokMediaError,
-    handleBulkRetry: bulkRetryFailed,
-    handleBulkDelete: bulkDeletePosts,
-  } = actions;
-
   // Account info for avatars/handles, cached server-state via React Query so
   // remounts reuse one fetch instead of refetching every account per visit.
   const allSocialAccountIds = useMemo(() => {
@@ -105,6 +93,16 @@ export default function History() {
     isFetching: accountsIsFetching,
     refetch: refetchAccounts,
   } = useHistoryAccounts(allSocialAccountIds);
+
+  const actions = useHistoryActions(posts, accountsCache);
+  const {
+    selectAllPosts,
+    handleRetryFailed: retryFailedPost,
+    openRetryMediaDialog,
+    setDeletePost,
+    isTikTokMediaError,
+    handleBulkRetry: bulkRetryFailed,
+  } = actions;
 
   // Load media for details dialog using signed URLs (bucket is private)
   useEffect(() => {
@@ -306,11 +304,6 @@ export default function History() {
     [bulkRetryFailed, failedPosts],
   );
 
-  const handleBulkDeleteSelected = useCallback(
-    () => bulkDeletePosts(posts as PostWithResults[]),
-    [bulkDeletePosts, posts],
-  );
-
   return (
     <>
       <div className="space-y-10">
@@ -351,12 +344,12 @@ export default function History() {
               paginatedCount={paginatedHistory.length}
               selectedCount={actions.selectedPosts.size}
               failedCount={failedPosts.length}
-              isAllSelected={actions.selectedPosts.size === paginatedHistory.length && paginatedHistory.length > 0}
+              isAllSelected={paginatedHistory.length > 0 && paginatedHistory.every(post => actions.selectedPosts.has(post.id))}
               bulkRetrying={actions.bulkRetrying}
               bulkRetryProgress={actions.bulkRetryProgress}
               onSelectAll={handleSelectAll}
               onDeselectAll={actions.deselectAllPosts}
-              onBulkDelete={() => actions.setBulkDeleteDialogOpen(true)}
+              onBulkDelete={actions.openBulkDelete}
               onBulkRetry={handleBulkRetry}
               onExport={exportHistory}
               onRefresh={handleRefresh}
@@ -533,27 +526,12 @@ export default function History() {
           accountsCache={accountsCache}
           onRetrySinglePlatform={actions.handleRetrySinglePlatform}
           retryingPostId={actions.retryingPostId}
-          onDeletePlatformPost={actions.handleDeletePlatformPost}
+          onDeletePlatformPost={(row) => actions.openThreadsDelete(detailsPost, row)}
         />
       )}
 
-      {actions.deletePost && (
-        <DeletePostDialog
-          open
-          onClose={() => actions.setDeletePost(null)}
-          onConfirm={actions.handleDeletePost}
-          isDeleting={actions.isDeleting}
-        />
-      )}
-
-      {actions.bulkDeleteDialogOpen && (
-        <BulkDeleteDialog
-          open
-          onClose={() => actions.setBulkDeleteDialogOpen(false)}
-          onConfirm={handleBulkDeleteSelected}
-          isDeleting={actions.isBulkDeleting}
-          count={actions.selectedPosts.size}
-        />
+      {actions.deletion && (
+        <DeletePostDialog key={actions.deletion.remote ? "threads" : "history"} {...actions.deletion} />
       )}
 
       {actions.retryDialogPost && (

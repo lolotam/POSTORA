@@ -7,7 +7,6 @@ export { statusConfig, buildPostUrl } from "./historyUtils";
 export {
   PostDetailsDialog,
   DeletePostDialog,
-  BulkDeleteDialog,
   RetryAccountDialog,
   RetryMediaDialog,
 } from "./dialogs";
