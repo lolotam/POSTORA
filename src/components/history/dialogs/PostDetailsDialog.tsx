@@ -23,6 +23,7 @@ import { useTranslation } from "react-i18next";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useThreadsCapabilities } from "@/hooks/useThreadsCapabilities";
+import type { AccountInfo } from "@/hooks/history/accountDisplay";
 import { useErrorExplanation } from "@/components/history/errorExplanations";
 import { LocationDebugView } from "@/components/history/LocationDebugView";
 import { TopicTagDebugView } from "@/components/history/TopicTagDebugView";
@@ -33,29 +34,6 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-
-interface AccountInfo {
-  username: string | null;
-  avatarUrl: string | null;
-  profileName: string | null;
-  tiktokUsername?: string | null;
-}
 
 interface PostData {
   id: string;
@@ -86,7 +64,7 @@ interface PostDetailsDialogProps {
     accountId?: string | null
   ) => Promise<void>;
   retryingPostId?: string | null;
-  onDeletePlatformPost?: (platformPostRowId: string, platform: string) => Promise<void>;
+  onDeletePlatformPost?: (result: PlatformPost) => void;
 }
 
 export function PostDetailsDialog({
@@ -114,12 +92,10 @@ export function PostDetailsDialog({
   const { toast } = useToast();
   const navigate = useNavigate();
   const { flags } = useFeatureFlags();
-  const { data: threadsCaps } = useThreadsCapabilities(undefined, { enabled: !!post });
-  const canDeleteThreadsPosts = threadsCaps?.canDeleteThreadsPosts ?? null;
+  const threadsAccount = post?.platformResults?.find(row => row.platform === "threads" && row.social_account_id)?.social_account_id;
+  const { data: threadsCaps } = useThreadsCapabilities(threadsAccount ?? undefined, { enabled: !!post });
   const [downloading, setDownloading] = useState(false);
   const [retryingPlatformId, setRetryingPlatformId] = useState<string | null>(null);
-  const [pendingThreadsDeleteRowId, setPendingThreadsDeleteRowId] = useState<string | null>(null);
-  const [deletingThreadsRowId, setDeletingThreadsRowId] = useState<string | null>(null);
 
   const handleReusePost = (mode: "caption" | "media" | "full") => {
     if (!post) return;
@@ -468,40 +444,15 @@ export function PostDetailsDialog({
 
                               {/* Delete from Threads — only for Threads rows with a live platform_post_id */}
                               {result.platform === "threads" &&
-                                result.platform_post_id &&
+                                result.status === "success" && result.platform_post_id && result.social_account_id &&
+                                !accountsCache[result.social_account_id]?.threadsDeleteBlocked &&
+                                !(threadsAccount === result.social_account_id && threadsCaps?.canDeleteThreadsPosts === false) &&
                                 onDeletePlatformPost && (
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <span>
-                                          <Button
-                                            size="sm"
-                                            variant="outline"
-                                            className="h-7 text-xs gap-1.5 text-destructive hover:text-destructive"
-                                            disabled={
-                                              canDeleteThreadsPosts === false ||
-                                              deletingThreadsRowId === result.id
-                                            }
-                                            onClick={() => setPendingThreadsDeleteRowId(result.id)}
-                                          >
-                                            {deletingThreadsRowId === result.id ? (
-                                              <Loader2 className="w-3 h-3 animate-spin" />
-                                            ) : (
-                                              <Trash2 className="w-3 h-3" />
-                                            )}
-                                            {t("details.deleteFromThreads", "Delete from Threads")}
-                                          </Button>
-                                        </span>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        {canDeleteThreadsPosts === false
-                                          ? t("details.threadsDeleteTooltipNoPerm", "Reconnect Threads — your token doesn't include threads_delete")
-                                          : canDeleteThreadsPosts === null
-                                            ? t("details.threadsDeleteTooltipUnverified", "Not yet verified — will confirm on attempt")
-                                            : t("details.threadsDeleteTooltipVerified", "Delete this post from Threads (Meta)")}
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
+                                  <Button size="sm" variant="outline" className="h-7 text-xs gap-1.5 text-destructive"
+                                    onClick={() => onDeletePlatformPost(result)}>
+                                    <Trash2 className="w-3 h-3" />
+                                    {t("details.deleteFromThreads", "Delete from Threads")}
+                                  </Button>
                                 )}
                             </div>
                           </div>
@@ -628,40 +579,6 @@ export function PostDetailsDialog({
           </div>
         )}
       </DialogContent>
-
-      {/* Confirm dialog for per-row Delete from Threads */}
-      <AlertDialog
-        open={!!pendingThreadsDeleteRowId}
-        onOpenChange={(open) => !open && setPendingThreadsDeleteRowId(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("details.deleteThreadsDialogTitle", "Delete this post from Threads?")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("details.deleteThreadsDialogDesc", "This removes the post from Meta. Your local history record stays so you can still see it here.")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={async () => {
-                const rowId = pendingThreadsDeleteRowId;
-                setPendingThreadsDeleteRowId(null);
-                if (!rowId || !onDeletePlatformPost) return;
-                setDeletingThreadsRowId(rowId);
-                try {
-                  await onDeletePlatformPost(rowId, "threads");
-                } finally {
-                  setDeletingThreadsRowId(null);
-                }
-              }}
-            >
-              {t("details.deleteFromThreads", "Delete from Threads")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Dialog>
   );
 }

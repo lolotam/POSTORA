@@ -1,92 +1,43 @@
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Loader2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { useTranslation } from "react-i18next";
+import type { usePostDelete } from "@/hooks/history/usePostDelete";
 
-interface DeletePostDialogProps {
-  open: boolean;
-  onClose: () => void;
-  onConfirm: () => void;
-  isDeleting: boolean;
-}
+type Props = NonNullable<ReturnType<typeof usePostDelete>["deletion"]>;
 
-export function DeletePostDialog({
-  open,
-  onClose,
-  onConfirm,
-  isDeleting,
-}: DeletePostDialogProps) {
+export function DeletePostDialog({ remote, count, targets, busy, progress, onClose, onThreads, onConfirm }: Props) {
   const { t } = useTranslation("history");
-
+  const threads = t("details.deleteFromThreads", "Delete from Threads");
   return (
-    <AlertDialog open={open} onOpenChange={(o) => !o && onClose()}>
+    <AlertDialog open onOpenChange={open => { if (!open) onClose(); }}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{t("dialogs.deletePostTitle", "Delete Post")}</AlertDialogTitle>
+          <AlertDialogTitle>
+            {remote ? t("deletion.liveTitle", "Delete from Threads? Live posts: {{total}}.", { total: targets.length })
+              : t("deletion.title", "Remove from History? Selected records: {{total}}", { total: count })}
+          </AlertDialogTitle>
           <AlertDialogDescription>
-            {t("dialogs.deletePostDesc", "Are you sure you want to delete this post? This action cannot be undone.")}
+            {remote ? t("deletion.live", "This permanently deletes the listed posts on Threads only. History and library files stay intact.")
+              : t("deletion.local", "Permanently remove History records only. Published posts and library files stay intact. Removing a scheduled post prevents future dispatch, but cannot stop publishing already underway.")}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {remote && <ul className="max-h-36 overflow-auto text-sm text-muted-foreground">
+          {targets.map(target => <li key={target.thread_id}>Threads · <bdi>{target.thread_id}</bdi></li>)}
+        </ul>}
+        {busy && <div role="status" className="text-sm">
+          {progress ? t("deletion.progress", "Deleted: {{deleted}} · Failed: {{failed}} · Unconfirmed: {{unconfirmed}}", { ...progress })
+            : t("deletion.busy", "Deleting…")}
+          {!!progress?.waiting && <p>{t("deletion.wait", "Threads rate limit. Retrying in {{seconds}} seconds…", { seconds: progress.waiting })}</p>}
+        </div>}
+        {!remote && targets.length > 0 && <Button variant="outline" disabled={busy} onClick={onThreads}>{threads}</Button>}
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={isDeleting}>{t("common:cancel", "Cancel")}</AlertDialogCancel>
-          <AlertDialogAction
-            onClick={onConfirm}
-            disabled={isDeleting}
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-          >
-            {isDeleting ? <Loader2 className="w-4 h-4 animate-spin me-2" /> : null}
-            {t("common:delete", "Delete")}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
-}
-
-interface BulkDeleteDialogProps {
-  open: boolean;
-  onClose: () => void;
-  onConfirm: () => void;
-  isDeleting: boolean;
-  count: number;
-}
-
-export function BulkDeleteDialog({
-  open,
-  onClose,
-  onConfirm,
-  isDeleting,
-  count,
-}: BulkDeleteDialogProps) {
-  const { t } = useTranslation("history");
-
-  return (
-    <AlertDialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t("dialogs.bulkDeleteTitle", "Delete {{count}} Posts", { count })}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {t("dialogs.bulkDeleteDesc", "Are you sure you want to delete {{count}} selected posts? This action cannot be undone.", { count })}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={isDeleting}>{t("common:cancel", "Cancel")}</AlertDialogCancel>
-          <AlertDialogAction
-            onClick={onConfirm}
-            disabled={isDeleting}
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-          >
-            {isDeleting ? <Loader2 className="w-4 h-4 animate-spin me-2" /> : null}
-            {t("dialogs.deleteAll", "Delete All")}
-          </AlertDialogAction>
+          <AlertDialogCancel disabled={busy}>{t("common:cancel", "Cancel")}</AlertDialogCancel>
+          <Button variant="destructive" disabled={busy} onClick={onConfirm}>
+            {remote ? threads : t("deletion.localButton", "Delete from History only")}
+          </Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
