@@ -51,6 +51,64 @@ Deno.serve(async (req) => {
     userId = claimsData.claims.sub as string;
 
     const body = await req.json();
+    if (body && Object.hasOwn(body, "history_target")) {
+      const refuse = async (reason: string, stage?: string) => {
+        await logger.warn("History Threads deletion refused", { reason, stage }, userId);
+        return structured({ reason });
+      };
+      const target = body.history_target;
+      const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+      if (req.method !== "POST" || !userId || Object.keys(body).length !== 1 ||
+          !target || Object.keys(target).length !== 4 ||
+          ![target.post_id, target.platform_post_row_id, target.social_account_id]
+            .every(id => typeof id === "string" && uuid.test(id)) ||
+          typeof target.thread_id !== "string" || !/^\d+$/.test(target.thread_id)) {
+        return refuse("invalid_target");
+      }
+
+      try {
+        const signal = AbortSignal.any([req.signal, AbortSignal.timeout(12_000)]);
+        const { data: parent, error: parentError } = await supabase.from("posts").select("id")
+          .eq("id", target.post_id).eq("user_id", userId).abortSignal(signal).maybeSingle();
+        if (parentError) return refuse("lookup_failed", "parent");
+        if (!parent) return refuse("unavailable");
+        const { data: row, error: rowError } = await supabase.from("platform_posts").select("id")
+          .eq("id", target.platform_post_row_id).eq("post_id", target.post_id)
+          .eq("platform", "threads").eq("status", "success")
+          .eq("platform_post_id", target.thread_id).eq("social_account_id", target.social_account_id)
+          .abortSignal(signal).maybeSingle();
+        if (rowError) return refuse("lookup_failed", "result");
+        if (!row) return refuse("unavailable");
+        const { data: account, error: accountError } = await supabase.from("social_accounts")
+          .select("platform_user_id,access_token,account_metadata")
+          .eq("id", target.social_account_id).eq("user_id", userId)
+          .eq("platform", "threads").eq("is_active", true).abortSignal(signal).maybeSingle();
+        if (accountError) return refuse("lookup_failed", "account");
+        if (!account?.access_token || !account.platform_user_id ||
+            account.account_metadata?.capabilities?.canDeleteThreadsPosts === false) {
+          return refuse("unavailable");
+        }
+
+        const options = { signal, headers: { Authorization: `Bearer ${account.access_token}` } };
+        const graph = "https://graph.threads.net/v1.0";
+        const identity = await fetch(`${graph}/me?fields=id`, options);
+        const profile = await identity.json();
+        if (!identity.ok || profile?.error || profile?.id !== account.platform_user_id) {
+          return refuse(profile?.error ? classifyMetaError(profile.error).reason : "wrong_account");
+        }
+        const response = await fetch(`${graph}/${target.thread_id}`, { ...options, method: "DELETE" });
+        const receipt = await response.json();
+        if (receipt?.error && !receipt.success && !receipt.deleted_id) {
+          return refuse(classifyMetaError(receipt.error).reason);
+        }
+        if (!response.ok || receipt?.error || receipt?.success !== true || receipt.deleted_id !== target.thread_id) {
+          return refuse("unconfirmed");
+        }
+        return ok({ deleted: true, thread_id: target.thread_id });
+      } catch {
+        return refuse("unconfirmed");
+      }
+    }
     // Accept either { platform_post_row_id } (UUID of platform_posts row) OR { thread_id, social_account_id }
     const platformPostRowId: string | undefined = body?.platform_post_row_id;
     const directThreadId: string | undefined = body?.thread_id;
