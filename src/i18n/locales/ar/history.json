@@ -62,8 +62,6 @@
     "captionHeader": "الوصف",
     "created": "تاريخ الإنشاء",
     "deleteFromThreads": "حذف من Threads",
-    "deleteThreadsDialogDesc": "المنشور هيتحذف من Meta. السجل المحلي هيفضل موجود عشان تشوفه هنا.",
-    "deleteThreadsDialogTitle": "حذف المنشور ده من Threads؟",
     "downloadAll": "تحميل الكل",
     "downloadComplete": "اكتمل التحميل",
     "downloadFailed": "فشل التحميل",
@@ -89,9 +87,6 @@
     "showTechnicalDetails": "عرض التفاصيل التقنية",
     "source": "المصدر",
     "subtitle": "عرض معلومات تفصيلية عن المنشور ده",
-    "threadsDeleteTooltipNoPerm": "أعد ربط Threads — التوكن بتاعك مش بيتضمن صلاحية threads_delete",
-    "threadsDeleteTooltipUnverified": "لسه ماتأكدش — هيتأكد وقت المحاولة",
-    "threadsDeleteTooltipVerified": "حذف المنشور ده من Threads (Meta)",
     "tiktokProcessing": "ممكن فيديو TikTok يكون لسه بيتعالج",
     "title": "تفاصيل المنشور",
     "viewPost": "عرض المنشور"
@@ -110,13 +105,6 @@
     "progress": "تم حذف {{deleted}} · فشل {{failed}} · غير مؤكد {{unconfirmed}}",
     "busy": "جارٍ الحذف…",
     "wait": "بلغت حد طلبات Threads. إعادة المحاولة بعد {{seconds}} ثوانٍ…"
-  },
-  "dialogs": {
-    "bulkDeleteDesc": "متأكد إنك عايز تحذف {{count}} منشور محدد؟ الإجراء ده مش هينفع ترجع فيه.",
-    "bulkDeleteTitle": "حذف {{count}} منشور",
-    "deleteAll": "حذف الكل",
-    "deletePostDesc": "متأكد إنك عايز تحذف المنشور ده؟ الإجراء ده مش هينفع ترجع فيه.",
-    "deletePostTitle": "حذف المنشور"
   },
   "empty": {
     "failedToLoad": "فشلنا في تحميل المنشورات",
