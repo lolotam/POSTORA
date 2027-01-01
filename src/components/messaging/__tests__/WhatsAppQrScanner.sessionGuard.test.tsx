@@ -482,6 +482,34 @@ describe("WhatsAppQrScanner session guard", () => {
     expect(screen.getByRole("button", { name: "Scan the right phone" })).toBeEnabled();
   });
 
+  it("cancels the initial QR wait when the same owner signs in with a new session", async () => {
+    vi.useFakeTimers();
+    invoke.mockResolvedValue({ data: { qr: null, state: "connecting" }, error: null });
+    const onReconnectQr = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={vi.fn()} onReconnectQr={onReconnectQr} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+      body: { action: "get_qr_status", social_account_id: "acc-qr-1", refresh_qr: false },
+    });
+
+    await act(async () => {
+      emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+    });
+    const callsAtSessionChange = invoke.mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(invoke).toHaveBeenCalledTimes(callsAtSessionChange);
+    expect(onReconnectQr).not.toHaveBeenCalled();
+  });
+
   it("drops an in-flight status poll that lands after the owner signed out", async () => {
     vi.useFakeTimers();
 
