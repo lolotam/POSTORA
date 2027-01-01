@@ -1,6 +1,7 @@
 import { forwardRef } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { InboxMessage } from "@/hooks/useAdminInbox";
 import { AdminInbox } from "../AdminInbox";
@@ -28,6 +29,7 @@ vi.mock("@/hooks/useAdminInbox", () => ({
   }),
 }));
 
+vi.mock("sonner", () => ({ toast: { warning: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 vi.mock("../ComposeEmail", () => ({ ComposeEmail: forwardRef(() => null) }));
 vi.mock("../DraftsManager", () => ({ DraftsManager: () => null }));
 vi.mock("../ScheduledEmailsManager", () => ({ ScheduledEmailsManager: () => null }));
@@ -155,6 +157,64 @@ describe("AdminInbox message content", () => {
 
     updateMessages([]);
     expect(screen.queryByRole("heading", { name: "Recovery conversation" })).not.toBeInTheDocument();
+  });
+
+  it("selects a filtered outbound reply separately from the standalone inbound original", () => {
+    const original = email(1, { subject: "Inbound original", body: "Original inbound body" });
+    const reply = email(2, {
+      subject: "Outbound follow-up",
+      body: "Outbound reply body",
+      direction: "outbound",
+      status: "sent",
+      thread_id: original.id,
+      reply_to_id: original.id,
+    });
+    renderInbox([original, reply]);
+
+    const search = screen.getByPlaceholderText("Search by sender, subject, or content...");
+    fireEvent.change(search, { target: { value: reply.subject } });
+    expect(screen.queryByRole("button", { name: /Inbound original/ })).not.toBeInTheDocument();
+    fireEvent.click(conversation(/Outbound follow-up/));
+
+    expect(screen.getByRole("heading", { name: reply.subject })).toBeVisible();
+    expect(screen.getByText("Outbound reply body", { selector: "pre" })).toBeVisible();
+    expect(screen.queryByText("Original inbound body")).not.toBeInTheDocument();
+    expect(screen.getByText("1 message", { exact: true })).toBeVisible();
+
+    fireEvent.change(search, { target: { value: original.subject } });
+    fireEvent.click(conversation(/Inbound original/));
+
+    expect(screen.getByRole("heading", { name: original.subject })).toBeVisible();
+    expect(screen.getByText("Original inbound body", { selector: "pre" })).toBeVisible();
+    expect(screen.queryByText("Outbound reply body")).not.toBeInTheDocument();
+  });
+
+  it("warns when only some attachments are recovered and the message still has no body", async () => {
+    const missing = email(1);
+    renderInbox([missing]);
+    invoke.mockResolvedValueOnce({
+      data: {
+        success: true,
+        fetched: { body: false, bodyLength: 0, hasHtml: false, attachments: 1, attachments_failed: 1 },
+      },
+      error: null,
+    });
+    refetch.mockResolvedValueOnce({
+      data: [{ ...missing, attachments: [{ id: "recovered", filename: "recovered.pdf" }] }],
+      error: null,
+    });
+    vi.mocked(toast.warning).mockClear();
+
+    fireEvent.click(conversation(/Conversation 1/));
+    fireEvent.click(recoveryButton());
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+        "Some attachments were recovered. Others failed, and no message body was available.",
+      );
+    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("fetch-email-content", { body: { messageId: missing.id } });
+    expect(refetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([

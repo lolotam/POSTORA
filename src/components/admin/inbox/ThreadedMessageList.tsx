@@ -72,7 +72,8 @@ function groupMessagesIntoThreads(messages: InboxMessage[]): MessageThread[] {
   // Add standalone messages as single-message threads
   standaloneMessages.forEach((message) => {
     threads.push({
-      id: message.id,
+      // A sent reply can have thread_id equal to this standalone message ID.
+      id: `standalone-${message.id}`,
       subject: message.subject || "(No subject)",
       messages: [message],
       latestMessage: message,

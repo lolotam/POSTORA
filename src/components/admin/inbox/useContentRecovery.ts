@@ -15,12 +15,15 @@ export function useContentRecovery(refetch: ReturnType<typeof useAdminInbox>["re
       const message = fresh.data?.find(row => row.id === messageId);
       if (fresh.error || !message) throw new Error("refresh_failed");
       if (!message.body?.trim() && !message.html_body?.trim()) {
+        if (data.fetched.attachments_failed > 0) return data.fetched.attachments > 0 ? "someAttachments" : "noneRecovered";
         return data.fetched.attachments > 0 ? "attachmentsOnly" : "empty";
       }
       return data.fetched.attachments_failed > 0 ? "partial" : "complete";
     },
     onSuccess: outcome => {
       if (outcome === "empty") toast.warning(t("recovery.empty", "No message body was recovered."));
+      else if (outcome === "someAttachments") toast.warning(t("recovery.someAttachments", "Some attachments were recovered. Others failed, and no message body was available."));
+      else if (outcome === "noneRecovered") toast.warning(t("recovery.noneRecovered", "No message body was available and attachment recovery failed."));
       else if (outcome === "attachmentsOnly") toast.warning(t("recovery.attachmentsOnly", "Attachments retrieved, but no message body was available."));
       else if (outcome === "partial") toast.warning(t("recovery.partial", "Message recovered. Some attachments could not be retrieved."));
       else toast.success(t("recovery.complete", "Message content recovered."));
