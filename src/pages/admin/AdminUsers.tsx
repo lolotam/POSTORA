@@ -1,3 +1,4 @@
+import { UserUsagePopover } from "./UserUsagePopover";
 import { useState, useEffect, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -51,7 +52,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Label } from "@/components/ui/label";
-import { Loader2, Search, MoreHorizontal, Shield, User, Crown, Trash2, Filter, X, Settings2, FileText, Users, RefreshCw, Calendar, ImagePlus, Zap, Eye, Sparkles, ChevronUp, ChevronDown, ChevronsUpDown } from "lucide-react";
+import { Loader2, Search, MoreHorizontal, Shield, User, Crown, Trash2, Filter, X, Settings2, Users, RefreshCw, Zap, Eye, Sparkles, ChevronUp, ChevronDown, ChevronsUpDown } from "lucide-react";
 import {
   Select,
   SelectContent,
@@ -1265,24 +1266,13 @@ export default function AdminUsers() {
                             Unlimited (Admin)
                           </div>
                         ) : (
-                          <div className="text-xs space-y-1">
-                            <div className="flex items-center gap-1">
-                              <span className="w-3 h-3 text-muted-foreground text-center">📱</span>
-                              <span>{user.social_accounts?.length || 0}/{formatQuotaValue(user.quota?.max_social_accounts)} accounts</span>
-                            </div>
-                            <div className="flex items-center gap-1">
-                              <FileText className="w-3 h-3 text-muted-foreground" />
-                              <span>{user.quota_usage ? (user.quota_usage.monthlyUsed ?? 0) : "—"}/{formatQuotaValue(user.quota?.max_posts_per_month)} posts/mo</span>
-                            </div>
-                            <div className="flex items-center gap-1">
-                              <Calendar className="w-3 h-3 text-muted-foreground" />
-                              <span>{user.quota_usage ? (user.quota_usage.dailyUsed ?? 0) : "—"}/{formatQuotaValue(user.quota?.max_posts_per_day)} posts/day</span>
-                            </div>
-                            <div className="flex items-center gap-1">
-                              <ImagePlus className="w-3 h-3 text-muted-foreground" />
-                              <span>{user.quota?.media_uploads_today ?? 0}/{formatQuotaValue(user.quota?.max_media_uploads_per_day)} uploads/day</span>
-                            </div>
-                          </div>
+                          <UserUsagePopover
+                            email={user.email}
+                            accounts={`${user.social_accounts?.length || 0}/${formatQuotaValue(user.quota?.max_social_accounts)}`}
+                            monthlyPosts={`${user.quota_usage ? (user.quota_usage.monthlyUsed ?? 0) : "—"}/${formatQuotaValue(user.quota?.max_posts_per_month)}`}
+                            dailyPosts={`${user.quota_usage ? (user.quota_usage.dailyUsed ?? 0) : "—"}/${formatQuotaValue(user.quota?.max_posts_per_day)}`}
+                            dailyUploads={`${user.quota?.media_uploads_today ?? 0}/${formatQuotaValue(user.quota?.max_media_uploads_per_day)}`}
+                          />
                         )}
                       </TableCell>
                       <TableCell>
