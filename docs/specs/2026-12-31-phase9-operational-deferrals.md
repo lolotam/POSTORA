@@ -4,7 +4,7 @@
 
 ## Phase End Goal
 
-Complete the authorized quota rollout and durable TikTok review draft replay, resolve the media items, and verify store and Meta dispositions without inferring identity or replaying customer actions. Missing evidence is a blocker for its item only.
+Complete 9.1 and 9.2 through verified deployment, including quota qualification, durable TikTok review draft and upload replay, and media fixes. Track 9.3 and 9.4 separately under the [operational follow-ups](../plans/2026-12-30-postora-roadmap.md#separate-operational-follow-ups); neither is a condition for engineering closure.
 
 - **9.1 Heavy:** PR 3a requires restored isolation, I1–I5 including a maximum five-second interruption in both directions, C1–C4, the two restricted previews and separate approval and live verification per T242–T246. `ac93f60d` contains synthetic work, not qualification. #245 covers the same accepted draft request returning the original draft with one durable effect. No derivative lead-flow changes. Heavy design challenge required before implementation.
 - **9.2:** #621 covers the eleven recorded lookup, retention, destination, atomic key ledger, ownership, parser and transport findings. #813 must reject extra live columns and preserve valid UUID reservations without editing migration history. #814 already closed by #810: the trusted evidence writers and reader helper remain unchanged; the subsequent process-post edit concerned lock diagnostics only. No reapplication or schema change authorized by this record.

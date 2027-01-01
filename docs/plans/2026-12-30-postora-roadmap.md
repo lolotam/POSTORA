@@ -23,7 +23,7 @@ Once explicitly started, work sequentially toward that phase's full goal through
 
 ## Phase 9 — close operational deferrals
 
-**Phase End Goal:** Resolve the authorized quota and duplicate-prevention work, account for the outstanding media findings, and establish the actual disposition of the store webhook and Meta accounts without guessing or duplicating customer actions.
+**Phase End Goal:** Complete the authorized quota rollout, durable draft and upload replay, and media fixes through verified deployment. Engineering closure requires 9.1 and 9.2, including their release and recovery gates.
 
 **Start gate:** Phase 8 is closed **and** Walid explicitly starts Phase 9 at that time. Both must be true. PR 3a, server-side durable deduplication and #621 remain on hold or deferred until specifically authorized. No work starts from this document.
 
@@ -31,8 +31,15 @@ Once explicitly started, work sequentially toward that phase's full goal through
 | --- | --- |
 | 9.1 PR 3a and server-side durable deduplication | PR 3a meets its approved rollout and rollback checks; replay of the same accepted operation returns the original result with one durable effect. A client-side button lock is not evidence. |
 | 9.2 #621 and review notes #813, #814, #815 | Each item has linked verification and a recorded disposition. #621 meets its approved acceptance checks. Reconcile #814 against its existing closure in #810; do not reopen or duplicate completed work without contrary evidence. |
-| 9.3 xsellpoint store webhook | Obtain the WooCommerce delivery log from the store administrator through Walid. Correlate deliveries with receiver evidence and document the cause and verified recovery or an explicit owner disposition. Missing log: escalate to Walid, not a pass. |
-| 9.4 Meta unmatched and `needs_reauth` accounts | Record Walid's link/ignore decision per unmatched account. Verify authorized links or intentional exclusions and the resulting state of each account requiring reauthorization. Missing decisions or reconnect evidence: escalate, do not infer. |
+
+### Separate operational follow-ups
+
+Owner decision, 2027-01-01: 9.3 and 9.4 remain open independently of engineering closure. Neither is resolved by this decision. It does not resume a rehearsal, approve a release or authorize Phase 10.
+
+| Follow-up | Evidence required to close the operational item |
+| --- | --- |
+| 9.3 xsellpoint store webhook ([#848](https://github.com/lolotam/POSTORA/issues/848)) | Obtain the WooCommerce delivery log from the store administrator through Walid. Correlate deliveries with receiver evidence and document the cause and verified recovery or an explicit owner disposition. Missing log: escalate to Walid, not a pass. |
+| 9.4 Meta unmatched and `needs_reauth` accounts ([#849](https://github.com/lolotam/POSTORA/issues/849)) | Record Walid's link/ignore decision per unmatched account. Verify authorized links or intentional exclusions and the resulting state of each account requiring reauthorization. Missing decisions or reconnect evidence: escalate, do not infer. |
 
 ## Phase 10 — commercial launch
 
