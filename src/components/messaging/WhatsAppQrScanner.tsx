@@ -694,8 +694,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       expectedLast4: data.expected_last4 || statusRef.current.expectedLast4,
     };
     // A first code arriving via a poll supersedes any retry for an empty answer.
-    if (!refreshQr && nextStatus.qr && !hasReceivedCode.current && (firstCodeRefreshTimer.current !== null || skippedRetryTimer.current !== null)) {
+    if (!refreshQr && nextStatus.qr && !hasReceivedCode.current && (firstCodeRefreshTimer.current !== null || skippedRetryCount.current > 0)) {
       clearSkippedRefreshRetry();
+      setBusyNotice(null);
       restartQrClock();
     }
     if (nextStatus.qr) hasReceivedCode.current = true;
@@ -888,7 +889,8 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // the expiry edge alone. refreshQr guards itself against overlapping a manual renewal.
   refreshQrRef.current = refreshQr;
   useEffect(() => {
-    if (!expired || !awaitingScan || skippedRetryTimer.current !== null) return;
+    // The last retry can finish before React commits the expiry tick.
+    if (!expired || !awaitingScan || skippedRetryCount.current > 0) return;
     // The session may have been reported gone between the render that zeroed the
     // countdown and this effect: a terminal session is never renewed.
     if (statusRef.current.state === "instance_not_found") return;
