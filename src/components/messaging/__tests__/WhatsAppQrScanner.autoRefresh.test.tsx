@@ -52,7 +52,11 @@ describe("WhatsAppQrScanner expiry", () => {
   });
 
   it.each(["connecting", "close"])("renews the initial QR early and backs off on empty answers in %s", async (state) => {
-    invoke.mockResolvedValue({ data: { qr: null, state }, error: null });
+    let pollState: string | null = state;
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => ({
+      data: { qr: null, state: options.body.refresh_qr ? state : pollState },
+      error: null,
+    }));
     const onReconnectQr = vi.fn();
     render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} onReconnectQr={onReconnectQr} />);
 
@@ -90,6 +94,19 @@ describe("WhatsAppQrScanner expiry", () => {
     });
     expect(refreshCalls()).toBe(5);
     expect(screen.getByRole("button", { name: "Refresh QR code" })).toBeEnabled();
+
+    pollState = null;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    pollState = "connecting";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(refreshCalls()).toBe(5);
   });
 
   it("replaces an unscanned code by itself when it expires", async () => {

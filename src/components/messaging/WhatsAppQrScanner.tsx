@@ -296,6 +296,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   const skippedRetryCount = useRef(0);
   // An expired stored code must never be mistaken for a first code.
   const hasReceivedCode = useRef(false);
+  const firstRenewalUsed = useRef(false);
   const firstCodeRefreshTimer = useRef<number | null>(null);
   // The code the server last reported as the stored one. An ordinary poll always answers
   // with it, and a renewal that stored its code answers with the new stored one.
@@ -780,6 +781,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     completionReported.current = false;
     const resetStatus: QrStatus = { qr: null, state: null, expectedLast4: null };
     hasReceivedCode.current = false;
+    firstRenewalUsed.current = false;
     statusRef.current = resetStatus;
     setStatus(resetStatus);
     setError(null);
@@ -915,7 +917,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     && status.qr === null
     && (status.state === "connecting" || status.state === "close");
   useEffect(() => {
-    if (!awaitingFirstCode) {
+    if (!awaitingFirstCode || firstRenewalUsed.current) {
       clearFirstCodeRefresh();
       return;
     }
@@ -937,7 +939,8 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       const state = statusRef.current.state;
       const stillWaiting = statusRef.current.qr === null
         && (state === null || state === "connecting" || state === "close");
-      if (!stillWaiting) return;
+      if (!stillWaiting || firstRenewalUsed.current) return;
+      firstRenewalUsed.current = true;
       void refreshQrRef.current?.();
     }, FIRST_CODE_REFRESH_MS);
     return clearFirstCodeRefresh;
@@ -1021,6 +1024,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       mismatchSeen.current = false;
       const nextStatus: QrStatus = { qr: data.qr || null, state: data.state || null, expectedLast4: null };
       hasReceivedCode.current = !!nextStatus.qr;
+      firstRenewalUsed.current = false;
       statusRef.current = nextStatus;
       setStatus(nextStatus);
       setError(null);
