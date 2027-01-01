@@ -265,7 +265,7 @@
     "connectedHint": "جلسة Direct QR شغالة دلوقتي.",
     "continue": "كمّل لماسح QR",
     "description": "وضع Direct QR بيستخدم جلسة WhatsApp مستضافة ذاتياً مش Cloud API بتاع Meta. ممكن WhatsApp يفصله أو يقيّده، وإنت مسؤول تتبع شروط WhatsApp وسياسات الرسائل.",
-    "expired": "كود QR انتهى",
+    "expired": "انتهت صلاحية الكود. لو مظهرش كود جديد، اضغط «حدّث كود QR».",
     "instanceNotFound": "جلسة إعداد WhatsApp دي ما بقتش متاحة. اقفل النافذة وابدأ الإعداد من جديد.",
     "mismatch": "إنت مسحت بهاتف مختلف. الاتصال ده تابع للرقم اللي بينتهي بـ {{last4}}.",
     "mismatchConnectNew": "اربطه كحساب جديد",
@@ -275,11 +275,11 @@
     "refreshFailedFallback": "مقدرناش نحدّث كود QR",
     "remaining": "{{count}}ث متبقية",
     "scanTitle": "امسح كود QR بتاع WhatsApp",
-    "scanHint": "افتح WhatsApp على موبايلك، اختار Linked devices، وبعدين امسح الكود.",
+    "scanHint": "افتح واتساب على موبايلك، اختار «الأجهزة المرتبطة» ثم «ربط جهاز»، وامسح الكود لما يظهر.",
     "statusFallback": "مقدرناش نقرأ حالة QR",
     "title": "قبل ما تربط بـ Direct QR",
-    "waitingCode": "مستنيين كود QR",
-    "waitingScan": "مستنيين مسح الموبايل"
+    "waitingCode": "بنجهّز كود الربط…",
+    "waitingScan": "امسح الكود من الأجهزة المرتبطة في واتساب"
   },
   "setup": {
     "approvalInProgress": "اتصالات WhatsApp — الموافقة قيد التنفيذ",
