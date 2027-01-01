@@ -249,6 +249,42 @@ describe("History deletion boundaries", () => {
     expect(screen.getByRole("checkbox", { name: "Select post b" })).toBeInTheDocument();
   });
 
+  it("keeps the filtered-out selection without marking the visible post selected", async () => {
+    const user = userEvent;
+    renderHistory();
+    await user.click(await screen.findByRole("checkbox", { name: "Select post a" }));
+    await user.type(screen.getByPlaceholderText("Search posts..."), "Fixture b");
+    await waitFor(() => expect(screen.queryByRole("checkbox", { name: "Select post a" })).not.toBeInTheDocument());
+
+    expect.soft(screen.queryByRole("button", { name: "Select All (1)" })).toBeVisible();
+    expect.soft(screen.getByRole("checkbox", { name: /^Select all$/ })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("checkbox", { name: "Select post b" })).not.toBeChecked();
+    await user.click(screen.getByTestId("bulk-delete-btn"));
+    expect.soft(modal().queryByText("Fixture a", { exact: true })).toBeVisible();
+    expect.soft(modal().queryByText("a", { exact: true })).toBeVisible();
+    expect(modal().queryByText("Fixture b", { exact: true })).not.toBeInTheDocument();
+    expect(modal().queryByText("b", { exact: true })).not.toBeInTheDocument();
+    await user.click(modal().getByRole("button", { name: "Cancel" }));
+
+    expect(deletions).toEqual([]);
+    expect(boundary.invoke).not.toHaveBeenCalled();
+    expect(boundary.storage).not.toHaveBeenCalled();
+  });
+
+  it("preserves checked rows across History pages", async () => {
+    const user = userEvent;
+    posts.splice(1, 0, ...Array.from({ length: 9 }, (_, index) => post(`filler-${index}`)));
+    renderHistory();
+    await user.click(await screen.findByRole("checkbox", { name: "Select post a" }));
+    await user.click(screen.getByLabelText("Go to next page"));
+    expect(screen.queryByRole("checkbox", { name: "Select post a" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Select post b" }));
+    await user.click(screen.getByLabelText("Go to previous page"));
+    expect(screen.getByRole("checkbox", { name: "Select post a" })).toBeChecked();
+    await user.click(screen.getByLabelText("Go to next page"));
+    expect(screen.getByRole("checkbox", { name: "Select post b" })).toBeChecked();
+  });
+
   it("bulk local deletion counts only returned IDs when a selected post starts processing", async () => {
     const user = userEvent;
     posts[0] = post("a", { status: "scheduled", scheduled_at: "2027-06-01T10:00:00Z" });
@@ -295,6 +331,30 @@ describe("History deletion boundaries", () => {
     expect(deletions).toEqual([]);
     expect(boundary.storage).not.toHaveBeenCalled();
     expect(window.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { scenario: "an ambiguous reply", reply: { data: {}, error: null }, failed: 0, unconfirmed: 1 },
+    { scenario: "a mismatched thread_id", reply: successfulDelete("thread-b"), failed: 0, unconfirmed: 1 },
+    { scenario: "a permission refusal", reply: { data: { ok: false, reason: "missing_scope" }, error: null }, failed: 1, unconfirmed: 0 },
+  ])("reports $scenario without retrying or falling back to local deletion", async ({ reply, failed, unconfirmed }) => {
+    const user = userEvent;
+    boundary.invoke.mockResolvedValue(reply);
+    renderHistory();
+    await openRowAction(user, "a", "delete");
+    const confirm = await openThreadsConfirmation(user);
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(confirm); });
+    await tick(8_000);
+
+    expect(boundary.invoke).toHaveBeenCalledTimes(1);
+    expectThreadsCall(1, expectedTarget("a"));
+    expect(boundary.toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: `Threads: 0 deleted, ${failed} failed, ${unconfirmed} unconfirmed, 0 not started.`,
+    }));
+    expect(deletions).toEqual([]);
+    expect(boundary.storage).not.toHaveBeenCalled();
+    expect(screen.getByRole("checkbox", { name: "Select post a" })).toBeVisible();
   });
 
   it("bulk Threads deletion deduplicates targets and retries only the throttled target at 2s and 4s", async () => {

@@ -7,8 +7,12 @@ import type { PlatformPost } from "../usePosts";
 import type { HistoryAccountsCache } from "./useHistoryAccounts";
 import { removeThreads, targetsFor, type HistoryPost, type Progress } from "./historyDeletion";
 
+function recordLabel({ id, caption }: HistoryPost) {
+  return { id, caption: caption?.trim().slice(0, 100) };
+}
+
 type Confirmation = {
-  ids: string[];
+  records: ReturnType<typeof recordLabel>[];
   bulk: boolean;
   remote: boolean;
   row?: string;
@@ -47,29 +51,35 @@ export function usePostDelete(owner?: string, posts: HistoryPost[] = [], account
     });
   }, []);
 
-  const selectAllPosts = useCallback((postIds: string[]) => setSelectedPosts(new Set(postIds)), []);
+  const selectAllPosts = useCallback((postIds: string[]) => setSelectedPosts(prev => new Set([...prev, ...postIds])), []);
   const deselectAllPosts = useCallback(() => setSelectedPosts(new Set()), []);
 
   const setDeletePost = useCallback((post: HistoryPost) => {
     if (!owner || post.user_id !== owner) return;
-    setIntent({ ids: [post.id], bulk: false, remote: false, targets: targetsFor([post], accounts) });
+    setIntent({ records: [recordLabel(post)], bulk: false, remote: false, targets: targetsFor([post], accounts) });
   }, [accounts, owner]);
 
   function openBulkDelete() {
     if (!owner || !selectedPosts.size) return;
     const selected = posts.filter(post => selectedPosts.has(post.id) && post.user_id === owner);
-    setIntent({ ids: [...selectedPosts], bulk: true, remote: false, targets: targetsFor(selected, accounts) });
+    if (selected.length !== selectedPosts.size) {
+      toast({ title: t("deletion.changed", "Selection changed. Review the posts and try again."), variant: "destructive" });
+      deselectAllPosts();
+      return;
+    }
+    setIntent({ records: selected.map(recordLabel), bulk: true, remote: false, targets: targetsFor(selected, accounts) });
   }
 
   function openThreadsDelete(post: HistoryPost, row: PlatformPost) {
     if (!owner || post.user_id !== owner) return;
     const targets = targetsFor([post], accounts, row.id);
-    if (targets.length) setIntent({ ids: [post.id], bulk: false, remote: true, row: row.id, targets });
+    if (targets.length) setIntent({ records: [recordLabel(post)], bulk: false, remote: true, row: row.id, targets });
   }
 
   async function confirm() {
     if (!intent || !owner || active.current) return;
-    const { ids, bulk, remote, targets, row } = intent;
+    const { records, bulk, remote, targets, row } = intent;
+    const ids = records.map(record => record.id);
     const current = posts.filter(post => post.user_id === owner && ids.includes(post.id));
     if (current.length !== ids.length || (bulk && (selectedPosts.size !== ids.length || ids.some(id => !selectedPosts.has(id)))) ||
         (remote && JSON.stringify(targetsFor(current, accounts, row)) !== JSON.stringify(targets))) {
@@ -118,7 +128,7 @@ export function usePostDelete(owner?: string, posts: HistoryPost[] = [], account
     selectedPosts, togglePostSelection, selectAllPosts, deselectAllPosts,
     setDeletePost, openBulkDelete, openThreadsDelete,
     deletion: intent && {
-      remote: intent.remote, count: intent.ids.length, targets: intent.targets,
+      remote: intent.remote, records: intent.records, targets: intent.targets,
       busy, progress, onConfirm: confirm,
       onClose: () => { if (!active.current) setIntent(null); },
       onThreads: () => setIntent({ ...intent, remote: true }),

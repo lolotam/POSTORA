@@ -2,7 +2,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { PlatformPost, Post } from "../usePosts";
 import type { HistoryAccountsCache } from "./useHistoryAccounts";
 
-export type HistoryPost = Pick<Post, "id" | "user_id"> & { platformResults: PlatformPost[] };
+export type HistoryPost = Pick<Post, "id" | "user_id" | "caption"> & { platformResults: PlatformPost[] };
 type Target = { post_id: string; platform_post_row_id: string; thread_id: string; social_account_id: string };
 export type Progress = { deleted: number; failed: number; unconfirmed: number; waiting: number };
 

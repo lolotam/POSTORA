@@ -344,7 +344,7 @@ export default function History() {
               paginatedCount={paginatedHistory.length}
               selectedCount={actions.selectedPosts.size}
               failedCount={failedPosts.length}
-              isAllSelected={actions.selectedPosts.size === paginatedHistory.length && paginatedHistory.length > 0}
+              isAllSelected={paginatedHistory.length > 0 && paginatedHistory.every(post => actions.selectedPosts.has(post.id))}
               bulkRetrying={actions.bulkRetrying}
               bulkRetryProgress={actions.bulkRetryProgress}
               onSelectAll={handleSelectAll}
