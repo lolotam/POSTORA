@@ -66,7 +66,8 @@ const LEGACY_ROW = {
   quota_reset_date: "2026-12-01T00:00:00.000Z",
   media_uploads_today: 0,
   max_media_uploads_per_day: null,
-  media_daily_reset_date: "2027-01-01T00:00:00.000Z",
+  // Keep this read-only fixture out of the unrelated media reset write path.
+  media_daily_reset_date: new Date(Date.now() + 86_400_000).toISOString(),
   created_at: "2026-01-01T00:00:00.000Z",
   updated_at: "2026-01-01T00:00:00.000Z",
 };
