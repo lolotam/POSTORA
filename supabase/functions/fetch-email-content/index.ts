@@ -23,10 +23,10 @@ async function fetchEmailContent(
 }> {
   // Refused before any request: `.`/`..` would collapse into another Resend API path.
   if (!isValidResendEmailId(emailId)) throw new Error("Invalid Resend email id");
-  console.log(`Fetching inbound email content for email_id: ${emailId}`);
 
   const response = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`, {
     method: "GET",
+    signal: AbortSignal.timeout(15_000),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
@@ -34,18 +34,16 @@ async function fetchEmailContent(
   });
 
   if (!response.ok) {
-    console.error(`Failed to fetch inbound email content: ${response.status} ${response.statusText}`);
-    const errorText = await response.text();
-    console.error("Error response:", errorText);
-    throw new Error(`Failed to fetch inbound email: ${response.status}`);
+    await response.body?.cancel();
+    throw new Error("Email fetch failed");
   }
 
   const json = await response.json();
   const email = (json?.data ?? json) as { text?: string; html?: string | null };
 
   return {
-    text: email?.text || "",
-    html: email?.html || null,
+    text: typeof email?.text === "string" ? email.text : "",
+    html: typeof email?.html === "string" ? email.html : null,
   };
 }
 
@@ -75,24 +73,21 @@ async function fetchAndStoreAttachments(
   apiKey: string,
   supabase: Parameters<typeof logToDatabase>[0]
 ): Promise<{ stored: StoredInboundAttachment[]; failed: number }> {
-  console.log(`Fetching inbound attachments for email_id: ${emailId}`);
 
   const list = await readResendAttachmentList(emailId, apiKey);
   if (!list.ok) {
     // Not "no attachments": the list itself could not be read, so count it as a failure.
-    console.error(`Failed to read attachments list: ${list.status ?? "no response"} ${list.detail}`);
     await logToDatabase(supabase, {
       level: "error",
       category: "system",
       source: "fetch-email-content",
       message: "Inbound email attachment list could not be read",
-      metadata: { code: "list_failed", status: list.status, detail: list.detail },
+      metadata: { code: "list_failed", status: list.status },
     });
     return { stored: [], failed: 1 };
   }
 
   if (list.attachments.length === 0) {
-    console.log("No attachments found");
     return { stored: [], failed: 0 };
   }
 
@@ -141,16 +136,14 @@ async function fetchAndStoreAttachments(
         publicId: result.publicId,
       });
 
-      console.log(`Successfully stored attachment: ${filename}`);
     } catch (attError) {
       failed++;
-      console.error(`Error processing attachment ${filename}:`, attError);
       await logToDatabase(supabase, {
         level: "error",
         category: "system",
         source: "fetch-email-content",
         message: "Inbound email attachment could not be stored",
-        metadata: attachmentFailureLogMetadata(filename, attError),
+        metadata: { code: attachmentFailureLogMetadata(filename, attError).code },
       });
     }
   }
@@ -158,184 +151,95 @@ async function fetchAndStoreAttachments(
   return { stored: storedAttachments, failed };
 }
 
-serve(async (req) => {
-  // Handle CORS preflight
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
+
+export function mergeAttachments(existing: unknown, stored: StoredInboundAttachment[]) {
+  const merged: unknown[] = Array.isArray(existing) ? [...existing] : [];
+  const positions = new Map(merged.map((item, index) => [(item as { publicId?: string } | null)?.publicId, index]));
+  for (const attachment of stored) {
+    const index = positions.get(attachment.publicId);
+    if (index === undefined) {
+      positions.set(attachment.publicId, merged.length);
+      merged.push(attachment);
+    } else {
+      const previous = merged[index] as { url?: string };
+      if (!previous.url) merged[index] = { ...previous, url: attachment.url };
+    }
   }
+  return merged;
+}
+
+export async function handleRequest(req: Request): Promise<Response> {
+  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const url = Deno.env.get("SUPABASE_URL")!;
+  const supabase = createClient(url, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { db: { retry: false } });
+  const headers = { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" };
+  const log = (reason: string) => logToDatabase(supabase, {
+    category: "edge", level: "warn", source: "fetch-email-content",
+    message: "Inbox content recovery incomplete", metadata: { reason },
+  });
+  const refuse = async (status: number, reason: string) => {
+    await log(reason);
+    return Response.json({ error: reason }, { status, headers });
+  };
 
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const resendApiKey = Deno.env.get("RESEND_API_KEY");
-
-    if (!resendApiKey) {
-      console.error("RESEND_API_KEY not configured");
-      return new Response(
-        JSON.stringify({ error: "RESEND_API_KEY not configured" }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    // Verify authorization
+    if (req.method !== "POST") return refuse(405, "method_not_allowed");
     const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(
-        JSON.stringify({ error: "Missing authorization header" }),
-        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+    if (!authHeader) return refuse(401, "unauthorized");
+    const { data: { user }, error: authError } = await createClient(url, Deno.env.get("SUPABASE_ANON_KEY")!, {
+      global: { headers: { Authorization: authHeader } },
+    }).auth.getUser();
+    if (authError || !user?.id) return refuse(401, "unauthorized");
+    const { data: admin, error: roleError } = await supabase.from("user_roles").select("role")
+      .eq("user_id", user.id).eq("role", "admin").maybeSingle();
+    if (roleError) return refuse(503, "role_check_failed");
+    if (admin?.role !== "admin") return refuse(403, "admin_required");
+
+    const input = await req.json().catch(() => null);
+    const messageId = input?.messageId;
+    if (typeof messageId !== "string" || Object.keys(input).length !== 1 ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(messageId)) {
+      return refuse(400, "invalid_message");
     }
+    const scope = { id: messageId, direction: "inbound", message_type: "email" };
+    const { data: message, error: readError } = await supabase.from("admin_inbox_messages")
+      .select("resend_id,metadata,attachments").match(scope).maybeSingle();
+    if (readError) return refuse(503, "message_read_failed");
+    if (!message) return refuse(404, "message_unavailable");
+    const resendId = message.resend_id || message.metadata?.raw_event?.data?.email_id;
+    if (!isValidResendEmailId(resendId)) return refuse(400, "invalid_email_reference");
+    const apiKey = Deno.env.get("RESEND_API_KEY");
+    if (!apiKey) return refuse(503, "provider_unavailable");
 
-    const supabase = createClient(supabaseUrl, supabaseServiceKey);
-    
-    // Verify the user is authenticated
-    const { data: { user }, error: authError } = await createClient(
-      supabaseUrl,
-      Deno.env.get("SUPABASE_ANON_KEY")!,
-      { global: { headers: { Authorization: authHeader } } }
-    ).auth.getUser();
-
-    if (authError || !user) {
-      return new Response(
-        JSON.stringify({ error: "Unauthorized" }),
-        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+    const content = await fetchEmailContent(resendId, apiKey).catch(() => null);
+    if (!content) await log("body_fetch_failed");
+    const { stored, failed } = await fetchAndStoreAttachments(resendId, apiKey, supabase).catch(async () => {
+      await log("attachment_fetch_failed");
+      return { stored: [], failed: 1 };
+    });
+    const updates: Record<string, unknown> = {};
+    if (content?.text.trim()) updates.body = content.text;
+    if (content?.html?.trim()) updates.html_body = content.html;
+    if (stored.length) updates.attachments = mergeAttachments(message.attachments, stored);
+    if (Object.keys(updates).length) {
+      if (!message.resend_id) updates.resend_id = resendId;
+      const { data: saved, error: writeError } = await supabase.from("admin_inbox_messages")
+        .update(updates).match(scope).select("id").maybeSingle();
+      if (writeError) return refuse(503, "message_update_failed");
+      if (!saved) return refuse(404, "message_unavailable");
+    } else if (!content) {
+      return refuse(502, "recovery_failed");
     }
-
-    const { messageId } = await req.json();
-
-    if (!messageId) {
-      return new Response(
-        JSON.stringify({ error: "Missing messageId" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    console.log(`Fetching content for message: ${messageId}`);
-
-    // Get the message from database
-    const { data: message, error: fetchError } = await supabase
-      .from("admin_inbox_messages")
-      .select("*")
-      .eq("id", messageId)
-      .single();
-
-    if (fetchError || !message) {
-      console.error("Message not found:", fetchError);
-      return new Response(
-        JSON.stringify({ error: "Message not found" }),
-        { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    // Try to get resend_id from message, or extract from metadata
-    let resendId = message.resend_id;
-    
-    // If resend_id is not directly stored, try to extract from metadata
-    if (!resendId && message.metadata) {
-      const metadata = message.metadata as { raw_event?: { data?: { email_id?: string } } };
-      resendId = metadata.raw_event?.data?.email_id || null;
-      
-      // If we found it in metadata, update the message record for future use
-      if (resendId) {
-        console.log(`Found email_id in metadata: ${resendId}, updating message record`);
-        await supabase
-          .from("admin_inbox_messages")
-          .update({ resend_id: resendId })
-          .eq("id", messageId);
-      }
-    }
-    
-    if (!resendId) {
-      return new Response(
-        JSON.stringify({ error: "No Resend ID found in message or metadata" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    console.log(`Fetching content from Resend for email_id: ${resendId}`);
-
-    // Fetch email content
-    let textBody = "";
-    let htmlBody: string | null = null;
-    let fetchedContent = false;
-
-    try {
-      const emailContent = await fetchEmailContent(resendId, resendApiKey);
-      textBody = emailContent.text;
-      htmlBody = emailContent.html;
-      fetchedContent = true;
-      console.log(`Fetched body - text: ${textBody.length} chars, html: ${htmlBody ? "yes" : "no"}`);
-    } catch (error) {
-      console.error("Failed to fetch email content:", error);
-    }
-
-    // Fetch and store attachments
-    let storedAttachments: StoredInboundAttachment[] = [];
-    let attachmentsFailed = 0;
-
-    try {
-      const outcome = await fetchAndStoreAttachments(resendId, resendApiKey, supabase);
-      storedAttachments = outcome.stored;
-      attachmentsFailed = outcome.failed;
-      console.log(`Stored ${storedAttachments.length} attachments, ${attachmentsFailed} failed`);
-    } catch (error) {
-      console.error("Failed to fetch attachments:", error);
-    }
-
-    // Update the message in database
-    const updateData: Record<string, unknown> = {};
-    
-    if (textBody) {
-      updateData.body = textBody;
-    }
-    if (htmlBody) {
-      updateData.html_body = htmlBody;
-    }
-    if (storedAttachments.length > 0) {
-      // Merge with existing attachments that might have URLs
-      const existingAttachments = Array.isArray(message.attachments) ? message.attachments : [];
-      const existingWithUrls = existingAttachments.filter((a: { url?: string }) => a.url);
-      // A re-fetch stores to the same path (stable Resend attachment id), so an
-      // attachment already on the message is not added a second time.
-      const known = new Set(existingWithUrls.map((a: { publicId?: string }) => a.publicId).filter(Boolean));
-      updateData.attachments = [...existingWithUrls, ...storedAttachments.filter((a) => !known.has(a.publicId))];
-    }
-
-    if (Object.keys(updateData).length > 0) {
-      const { error: updateError } = await supabase
-        .from("admin_inbox_messages")
-        .update(updateData)
-        .eq("id", messageId);
-
-      if (updateError) {
-        console.error("Failed to update message:", updateError);
-        return new Response(
-          JSON.stringify({ error: "Failed to update message" }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
-    }
-
-    return new Response(
-      JSON.stringify({ 
-        success: true, 
-        fetched: {
-          body: fetchedContent,
-          bodyLength: textBody.length,
-          hasHtml: !!htmlBody,
-          attachments: storedAttachments.length,
-          attachments_failed: attachmentsFailed,
-        }
-      }),
-      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
-  } catch (error: unknown) {
-    console.error("Error:", error);
-    const errorMessage = error instanceof Error ? error.message : "Unknown error";
-    return new Response(
-      JSON.stringify({ error: errorMessage }),
-      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    return Response.json({
+      success: true,
+      fetched: {
+        body: Boolean(updates.body || updates.html_body), bodyLength: content?.text.length ?? 0,
+        hasHtml: Boolean(updates.html_body), attachments: stored.length, attachments_failed: failed,
+      },
+    }, { headers });
+  } catch {
+    return refuse(500, "recovery_failed");
   }
-});
+}
+
+if (import.meta.main) serve(handleRequest);
