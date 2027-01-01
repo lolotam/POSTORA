@@ -154,11 +154,16 @@ async function fetchAndStoreAttachments(
 
 export function mergeAttachments(existing: unknown, stored: StoredInboundAttachment[]) {
   const merged: unknown[] = Array.isArray(existing) ? [...existing] : [];
-  const known = new Set(merged.map(item => (item as { publicId?: string } | null)?.publicId));
+  const positions = new Map(merged.map((item, index) => [(item as { publicId?: string } | null)?.publicId, index]));
   for (const attachment of stored) {
-    if (known.has(attachment.publicId)) continue;
-    merged.push(attachment);
-    known.add(attachment.publicId);
+    const index = positions.get(attachment.publicId);
+    if (index === undefined) {
+      positions.set(attachment.publicId, merged.length);
+      merged.push(attachment);
+    } else {
+      const previous = merged[index] as { url?: string };
+      if (!previous.url) merged[index] = { ...previous, url: attachment.url };
+    }
   }
   return merged;
 }

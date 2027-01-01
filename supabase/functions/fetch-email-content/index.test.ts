@@ -240,4 +240,8 @@ Deno.test("Inbox attachment merge keeps existing records and adds each new publi
   const fresh = { ...stored, id: "new-id", publicId: "new-public-id" };
   assertEquals(mergeAttachments(existing, [stored, fresh, { ...fresh, id: "duplicate-id" }]), [...existing, fresh]);
   assertEquals(mergeAttachments(null, [fresh]), [fresh]);
+
+  const { url, ...withoutUrl } = stored;
+  const legacy = { ...withoutUrl, id: "legacy-id", filename: "legacy-name.txt", size: 24 };
+  assertEquals(mergeAttachments([legacy], [stored]), [{ ...legacy, url }]);
 });
