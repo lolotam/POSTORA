@@ -1,3 +1,5 @@
+import { canFetchContent, emailPreview } from "./emailContent";
+import { useTranslation } from "react-i18next";
 import { useState } from "react";
 import { InboxMessage } from "@/hooks/useAdminInbox";
 import { sanitizeEmailHtml } from "@/lib/sanitizeHtml";
@@ -61,14 +63,21 @@ function formatFileSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-interface SingleMessageProps {
+interface RecoveryProps {
+  onRecover: (messageId: string) => void;
+  recoveringId?: string;
+}
+
+interface SingleMessageProps extends RecoveryProps {
   message: InboxMessage;
   isExpanded: boolean;
   onToggle: () => void;
   isLatest: boolean;
 }
 
-function SingleMessage({ message, isExpanded, onToggle, isLatest }: SingleMessageProps) {
+function SingleMessage({ message, isExpanded, onToggle, isLatest, onRecover, recoveringId }: SingleMessageProps) {
+  const { t } = useTranslation("inbox");
+  const html = isExpanded && message.html_body?.trim() ? sanitizeEmailHtml(message.html_body).trim() : "";
   const isInbound = message.direction === "inbound";
 
   return (
@@ -108,7 +117,7 @@ function SingleMessage({ message, isExpanded, onToggle, isLatest }: SingleMessag
               </div>
               {!isExpanded && (
                 <p className="text-xs text-muted-foreground truncate mt-0.5">
-                  {message.body?.substring(0, 100) || "No content"}
+                  {emailPreview(message, 100) || t("recovery.noPreview", "No text preview available")}
                 </p>
               )}
             </div>
@@ -181,15 +190,22 @@ function SingleMessage({ message, isExpanded, onToggle, isLatest }: SingleMessag
             )}
 
             {/* Body */}
-            {message.html_body ? (
+            {html ? (
               <div
                 className="prose prose-sm dark:prose-invert max-w-none max-md:overflow-x-auto max-md:break-words"
-                dangerouslySetInnerHTML={{ __html: sanitizeEmailHtml(message.html_body) }}
+                dangerouslySetInnerHTML={{ __html: html }}
               />
+            ) : message.body?.trim() ? (
+              <pre className="text-sm whitespace-pre-wrap font-sans max-md:break-words">{message.body}</pre>
             ) : (
-              <pre className="text-sm whitespace-pre-wrap font-sans max-md:break-words">
-                {message.body || "No content"}
-              </pre>
+              <div className="space-y-2">
+                <p className="text-sm text-muted-foreground">{t("recovery.missing", "No message body is available in this inbox.")}</p>
+                {isExpanded && canFetchContent(message) && (
+                  <Button size="sm" variant="outline" disabled={!!recoveringId} onClick={() => onRecover(message.id)}>
+                    {recoveringId === message.id ? t("recovery.busy", "Fetching…") : t("recovery.fetch", "Fetch content")}
+                  </Button>
+                )}
+              </div>
             )}
           </div>
         </CollapsibleContent>
@@ -198,7 +214,7 @@ function SingleMessage({ message, isExpanded, onToggle, isLatest }: SingleMessag
   );
 }
 
-interface ThreadDetailProps {
+interface ThreadDetailProps extends RecoveryProps {
   thread: MessageThread | null;
   onDelete: (id: string) => void;
   onReply?: (data: ReplyData) => void;
@@ -212,6 +228,8 @@ export function ThreadDetail({
   onReply,
   onForward,
   onMarkAsRead,
+  onRecover,
+  recoveringId,
 }: ThreadDetailProps) {
   // Track which messages are expanded - latest is expanded by default
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -330,6 +348,8 @@ export function ThreadDetail({
             <SingleMessage
               key={message.id}
               message={message}
+              onRecover={onRecover}
+              recoveringId={recoveringId}
               isExpanded={isMessageExpanded(message.id)}
               onToggle={() => toggleExpanded(message.id)}
               isLatest={message.id === latestMessage.id}

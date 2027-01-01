@@ -1,6 +1,7 @@
 import { useState, useMemo, useRef, useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useAdminInbox, InboxMessage } from "@/hooks/useAdminInbox";
+import { useContentRecovery } from "./useContentRecovery";
+import { useAdminInbox } from "@/hooks/useAdminInbox";
 import { supabase } from "@/integrations/supabase/client";
 import { ThreadedMessageList, groupMessagesIntoThreads, type MessageThread } from "./ThreadedMessageList";
 import { ThreadDetail } from "./ThreadDetail";
@@ -52,7 +53,8 @@ export function AdminInbox() {
   } = useAdminInbox();
 
   const composeRef = useRef<ComposeEmailRef>(null);
-  const [selectedThread, setSelectedThread] = useState<MessageThread | null>(null);
+  const recovery = useContentRecovery(refetch);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("inbox");
   const [messageFilter, setMessageFilter] = useState<MessageFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -97,7 +99,7 @@ export function AdminInbox() {
   }, [messages, messageFilter, searchQuery]);
 
   const handleSelectThread = (thread: MessageThread) => {
-    setSelectedThread(thread);
+    setSelectedThreadId(thread.id);
     // Mark all unread inbound messages in thread as read
     thread.messages.forEach((message) => {
       if (!message.is_read && message.direction === "inbound") {
@@ -107,17 +109,12 @@ export function AdminInbox() {
   };
 
   const handleThreadDeleted = () => {
-    setSelectedThread(null);
+    setSelectedThreadId(null);
   };
 
-  // Map thread id -> all message ids in that thread (from full message set, so
-  // selected threads that get filtered out of view still resolve on delete).
-  const threadMessageMap = useMemo(() => {
-    const allThreads = groupMessagesIntoThreads(messages);
-    const map = new Map<string, string[]>();
-    allThreads.forEach((t) => map.set(t.id, t.messages.map((m) => m.id)));
-    return map;
-  }, [messages]);
+  // The list can be filtered, but open and selected conversations use fresh, complete threads.
+  const threadsById = useMemo(() => new Map(groupMessagesIntoThreads(messages).map(thread => [thread.id, thread])), [messages]);
+  const selectedThread = selectedThreadId ? threadsById.get(selectedThreadId) ?? null : null;
 
   const handleToggleThread = useCallback((threadId: string) => {
     setSelectedThreadIds((prev) => {
@@ -140,7 +137,7 @@ export function AdminInbox() {
   const handleBulkDelete = () => {
     const ids: string[] = [];
     selectedThreadIds.forEach((tid) => {
-      const msgIds = threadMessageMap.get(tid);
+      const msgIds = threadsById.get(tid)?.messages.map(message => message.id);
       if (msgIds) ids.push(...msgIds);
     });
     const wasSelectedThreadDeleted = selectedThread
@@ -365,7 +362,7 @@ export function AdminInbox() {
           >
             {selectedThread && (
               <div className="md:hidden shrink-0 border-b p-2">
-                <Button variant="ghost" size="sm" onClick={() => setSelectedThread(null)}>
+                <Button variant="ghost" size="sm" onClick={() => setSelectedThreadId(null)}>
                   <ArrowLeft className="w-4 h-4 me-2 rtl-flip" />
                   Back
                 </Button>
@@ -373,7 +370,10 @@ export function AdminInbox() {
             )}
             <div className="h-full max-md:h-auto max-md:flex-1 max-md:min-h-0">
               <ThreadDetail
+                key={selectedThread?.id}
                 thread={selectedThread}
+                onRecover={recovery.mutate}
+                recoveringId={recovery.isPending ? recovery.variables : undefined}
                 onDelete={(id) => {
                   deleteMessage(id);
                   // Check if this was the last message in the thread

@@ -1,3 +1,5 @@
+import { emailPreview } from "./emailContent";
+import { useTranslation } from "react-i18next";
 import { useMemo, useState } from "react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -70,7 +72,8 @@ function groupMessagesIntoThreads(messages: InboxMessage[]): MessageThread[] {
   // Add standalone messages as single-message threads
   standaloneMessages.forEach((message) => {
     threads.push({
-      id: message.id,
+      // A sent reply can have thread_id equal to this standalone message ID.
+      id: `standalone-${message.id}`,
       subject: message.subject || "(No subject)",
       messages: [message],
       latestMessage: message,
@@ -106,6 +109,7 @@ export function ThreadedMessageList({
   onToggleThread,
   onToggleAll,
 }: ThreadedMessageListProps) {
+  const { t } = useTranslation("inbox");
   const threads = useMemo(() => groupMessagesIntoThreads(messages), [messages]);
 
   const visibleSelectedCount = threads.filter((t) => selectedThreadIds?.has(t.id)).length;
@@ -243,8 +247,7 @@ export function ThreadedMessageList({
                     {/* Preview and Meta */}
                     <div className="flex items-center justify-between mt-1 gap-2">
                       <p className="text-xs text-muted-foreground truncate flex-1">
-                        {latest.body?.substring(0, 60) || "No content"}
-                        {(latest.body?.length || 0) > 60 && "..."}
+                        {emailPreview(latest, 60) || t("recovery.noPreview", "No text preview available")}
                       </p>
                       <div className="flex items-center gap-2 flex-shrink-0">
                         {Array.isArray(latest.attachments) &&
