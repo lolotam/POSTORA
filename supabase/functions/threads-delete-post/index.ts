@@ -52,8 +52,8 @@ Deno.serve(async (req) => {
 
     const body = await req.json();
     if (body && Object.hasOwn(body, "history_target")) {
-      const refuse = async (reason: string) => {
-        await logger.warn("History Threads deletion refused", { reason }, userId);
+      const refuse = async (reason: string, stage?: string) => {
+        await logger.warn("History Threads deletion refused", { reason, stage }, userId);
         return structured({ reason });
       };
       const target = body.history_target;
@@ -68,19 +68,22 @@ Deno.serve(async (req) => {
 
       try {
         const signal = AbortSignal.any([req.signal, AbortSignal.timeout(12_000)]);
-        const { data: parent } = await supabase.from("posts").select("id")
+        const { data: parent, error: parentError } = await supabase.from("posts").select("id")
           .eq("id", target.post_id).eq("user_id", userId).abortSignal(signal).maybeSingle();
+        if (parentError) return refuse("lookup_failed", "parent");
         if (!parent) return refuse("unavailable");
-        const { data: row } = await supabase.from("platform_posts").select("id")
+        const { data: row, error: rowError } = await supabase.from("platform_posts").select("id")
           .eq("id", target.platform_post_row_id).eq("post_id", target.post_id)
           .eq("platform", "threads").eq("status", "success")
           .eq("platform_post_id", target.thread_id).eq("social_account_id", target.social_account_id)
           .abortSignal(signal).maybeSingle();
+        if (rowError) return refuse("lookup_failed", "result");
         if (!row) return refuse("unavailable");
-        const { data: account } = await supabase.from("social_accounts")
+        const { data: account, error: accountError } = await supabase.from("social_accounts")
           .select("platform_user_id,access_token,account_metadata")
           .eq("id", target.social_account_id).eq("user_id", userId)
           .eq("platform", "threads").eq("is_active", true).abortSignal(signal).maybeSingle();
+        if (accountError) return refuse("lookup_failed", "account");
         if (!account?.access_token || !account.platform_user_id ||
             account.account_metadata?.capabilities?.canDeleteThreadsPosts === false) {
           return refuse("unavailable");

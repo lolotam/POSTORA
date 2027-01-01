@@ -63,10 +63,12 @@ const newerAccount = {
 };
 
 const acknowledgment = () => Response.json({ success: true, deleted_id: THREAD });
+const DB_ERROR_DETAIL = `Fixture database detail: SELECT id FROM posts; access_token=${TOKEN}`;
 type DbRow = Record<string, unknown>;
 type Scenario = {
   body?: unknown;
   row?: DbRow | null;
+  failPostsRead?: boolean;
   owner?: string;
   selectedAccount?: DbRow | null;
   reply?: () => Response;
@@ -81,6 +83,7 @@ async function run(scenario: Scenario = {}) {
   const prevEnv = Object.keys(env).map((key) => [key, Deno.env.get(key)] as const);
   const providerCalls: Array<{ method: string; path: string; token: string | null }> = [];
   const writes: string[] = [];
+  const logs: Array<{ metadata?: Record<string, unknown> }> = [];
   const unexpected: string[] = [];
   const tables: Record<string, DbRow[]> = {
     platform_posts: [
@@ -114,12 +117,17 @@ async function run(scenario: Scenario = {}) {
       if (url.origin === DB && url.pathname.startsWith("/rest/v1/")) {
         const table = url.pathname.slice("/rest/v1/".length);
         if (table === "system_logs" && method === "POST") {
-          await request.json();
+          logs.push(await request.json());
           return new Response(null, { status: 201 });
         }
         if (method !== "GET") {
           writes.push(`${method} ${table}`);
           return new Response(null, { status: 204 });
+        }
+        if (table === "posts" && scenario.failPostsRead) {
+          return Response.json({ code: "PGRST000", message: "Database unavailable", details: DB_ERROR_DETAIL }, {
+            status: 503,
+          });
         }
         if (Object.hasOwn(tables, table)) {
           const filters = [...url.searchParams].filter(([key]) => !["select", "order", "limit"].includes(key));
@@ -173,7 +181,7 @@ async function run(scenario: Scenario = {}) {
     }));
     const body = await response.json();
     assertEquals(unexpected, [], "Fixture must account for every outbound request");
-    return { response, body, providerCalls, writes };
+    return { response, body, providerCalls, writes, logs };
   } finally {
     globalThis.fetch = prevFetch;
     Deno.serve = prevServe;
@@ -230,6 +238,24 @@ for (const [name, scenario] of refusals) {
     assertEquals(writes, []);
   });
 }
+
+Deno.test("History distinguishes a failed parent lookup from a missing parent without leaking diagnostics", async () => {
+  const missing = await run({ owner: OTHER_OWNER });
+  assertEquals(missing.body.reason, "unavailable");
+  assertEquals(missing.providerCalls, []);
+
+  const { response, body, providerCalls, writes, logs } = await run({ failPostsRead: true });
+  assert(response.ok, "The invoke client must be able to read the structured refusal");
+  assertEquals({ ok: body.ok, reason: body.reason }, { ok: false, reason: "lookup_failed" });
+  assert(body.deleted !== true);
+  assertEquals(providerCalls, []);
+  assertEquals(writes, []);
+  assert(logs.some((log) => log.metadata?.reason === "lookup_failed"), "Record the refusal reason");
+  const diagnostics = JSON.stringify({ body, logs });
+  for (const raw of ["SELECT id FROM posts", TOKEN, SERVICE_KEY, JWT]) {
+    assert(!diagnostics.includes(raw), "Do not expose raw database details or credentials");
+  }
+});
 
 const ambiguous: Array<[string, () => Response]> = [
   ["non-2xx despite matching acknowledgment", () => Response.json({ success: true, deleted_id: THREAD }, { status: 502 })],
