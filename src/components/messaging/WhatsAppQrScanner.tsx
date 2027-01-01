@@ -851,6 +851,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     if (startedSignedOut) return;
     if (renewalInFlight.current) return;
     renewalInFlight.current = true;
+    firstRenewalUsed.current = true;
     // A status poll issued before this renewal may still carry the expired stored code;
     // moving the generation on discards its answer.
     pollGeneration.current += 1;
@@ -940,7 +941,6 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       const stillWaiting = statusRef.current.qr === null
         && (state === null || state === "connecting" || state === "close");
       if (!stillWaiting || firstRenewalUsed.current) return;
-      firstRenewalUsed.current = true;
       void refreshQrRef.current?.();
     }, FIRST_CODE_REFRESH_MS);
     return clearFirstCodeRefresh;
