@@ -23,6 +23,7 @@ import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./m
 import { type ExternalFetchSession, openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
 import { cancelStreamBestEffort, type DnsResolver, type MediaFetcher, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
 import { mergeDuplicateAssociations } from "./dedupeMerge.ts";
+import { callMediaUploadKeyLedger, type LedgerAction, type LedgerOutcome, type LedgerReceipt } from "./uploadLedger.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -41,11 +42,10 @@ interface UploadRequest {
   skipMediaFiles?: boolean; // Skip media_files DB insert (for non-media assets like avatars)
   replaceMediaFileId?: string; // Swap this owned media_files row instead of inserting one
   /**
-   * Best-effort deduplication for SEQUENTIAL retries only: within five minutes of a
-   * completed upload, repeating a request with the same key returns the stored asset
-   * instead of re-fetching a single-use or expiring source URL. It is NOT a concurrent
-   * pre-upload reservation — two isolates racing on the same key can both upload.
-   * Making that atomic needs a dedicated migration, tracked separately (0 migrations here).
+   * Durable keyed upload ledger (#621 item 4): keyed library uploads (no replace, no
+   * skipMediaFiles) are resolved through `media_upload_key_621`, which claims before any
+   * provider write and commits the media row, its providers and the receipt atomically.
+   * Unkeyed, replace and skip-library requests keep the legacy path below.
    */
   idempotencyKey?: string;
 }
@@ -86,6 +86,7 @@ interface IdempotentRowQuery {
   eq(column: string, value: unknown): IdempotentRowQuery;
   gt(column: string, value: unknown): IdempotentRowQuery;
   order(column: string, options: { ascending: boolean }): IdempotentRowQuery;
+  retry(enabled: boolean): IdempotentRowQuery;
   limit(count: number): Promise<{ data: unknown; error: unknown }>;
 }
 
@@ -111,6 +112,9 @@ async function findIdempotentMediaRow(
     .eq("metadata->>idempotency_key", idempotencyKey)
     .gt("created_at", windowStart)
     .order("created_at", { ascending: false })
+    // One bounded attempt: a rejected keyed lookup is answered as retryable 503 at
+    // once instead of being retried inside the client before the origin fetch gate.
+    .retry(false)
     .limit(5);
   if (error || !Array.isArray(data)) return { ok: false };
   let candidate: IdempotentMediaRow | null = null;
@@ -262,6 +266,61 @@ const STATELESS_AUTH_OPTIONS = {
   autoRefreshToken: false,
   detectSessionInUrl: false,
 } as const;
+
+/** Client status mapping for a non-success ledger result. Never carries raw DB details. */
+function ledgerRefusalResponse(outcome: LedgerOutcome): Response {
+  const headers = { ...corsHeaders, "Content-Type": "application/json" };
+  const body = (payload: Record<string, unknown>, status: number) =>
+    new Response(JSON.stringify(payload), { status, headers });
+  switch (outcome.kind) {
+    case "conflict":
+      return body({ success: false, error: "This idempotencyKey was already used for a different upload" }, 409);
+    case "stale":
+      return body({ success: false, error: "This idempotencyKey no longer refers to the uploaded media" }, 409);
+    case "busy":
+      return body({ success: false, error: "This upload is already in progress. Please try again.", retryable: true }, 503);
+    case "invalid_association":
+      return body({ success: false, error: "One or more social accounts do not belong to this user" }, 403);
+    case "invalid_input":
+      return body({ success: false, error: "Invalid upload request" }, 400);
+    default:
+      return body({
+        success: false,
+        code: "idempotency_lookup_unavailable",
+        error: "Uploads are temporarily unavailable. Please try again.",
+        retryable: true,
+      }, 503);
+  }
+}
+
+/** One replay response for every replay outcome: lookup, bind, claim and finish. */
+function keyedReplayResponse(receipt: LedgerReceipt, cloudName: string | undefined): Response {
+  const keyedResponse: UploadResponse = {
+    success: true,
+    url: receipt.url,
+    publicId: receipt.publicId ?? undefined,
+    cloudName,
+    mediaFileId: receipt.mediaFileId,
+    storedIn: receipt.storedIn,
+    partial: receipt.partial,
+    isDuplicate: true,
+  };
+  return new Response(JSON.stringify(keyedResponse), {
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+/** Fixed refusal labels for transport or malformed ledger unavailability only. */
+const LEDGER_UNAVAILABLE_REASONS: Record<LedgerAction, string> = {
+  lookup: "idempotency_lookup_unavailable",
+  bind: "idempotency_bind_unavailable",
+  claim: "idempotency_claim_unavailable",
+  finish: "idempotency_finish_unavailable",
+};
+
+function logLedgerUnavailable(userId: string, action: LedgerAction): Promise<void> {
+  return logUploadRefusal(userId, "Keyed upload ledger unavailable", { reason: LEDGER_UNAVAILABLE_REASONS[action] });
+}
 
 async function logUploadRefusal(userId: string | undefined, message: string, metadata: Record<string, unknown>) {
   try {
@@ -553,6 +612,8 @@ export async function handleCloudinaryUpload(
     let incomingFileSize: number | null = null;
     let contentSha256: string | null = null;
     let idempotencyFingerprint: string | null = null;
+    let keyedLedgerCall: ((action: LedgerAction, payload: Record<string, unknown>) => Promise<LedgerOutcome>) | null = null;
+    let keyedClaimId: string | null = null;
     const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     let externalSession: ExternalFetchSession | null = null;
     let unconsumedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -629,6 +690,32 @@ export async function handleCloudinaryUpload(
             : null;
         if (fingerprintSource) {
           idempotencyFingerprint = await sha256Hex(new TextEncoder().encode(fingerprintSource));
+          // Keyed uploads refer to the durable ledger. Any non-miss outcome is final:
+          // only a miss falls through to the legacy scalar-key lookup and fresh upload.
+          const keyedAssociations = { platforms, socialAccountIds };
+          // The RPC raises the invalid-input and invalid-association refusals before
+          // its own log, so the boundary records them once here; the outcome is
+          // returned unchanged for the existing status mapping.
+          const ledgerCall = async (
+            action: LedgerAction,
+            payload: Record<string, unknown>,
+          ): Promise<LedgerOutcome> => {
+            const outcome = await callMediaUploadKeyLedger(
+              { supabaseUrl, serviceRoleKey },
+              { userId, key: idempotencyKey, fingerprint: idempotencyFingerprint!, action, payload },
+            );
+            if (outcome.kind === "invalid_input") {
+              await logUploadRefusal(userId, "Rejected invalid keyed upload request", { reason: outcome.kind, action });
+            } else if (outcome.kind === "invalid_association") {
+              await logUploadRefusal(userId, "Rejected keyed upload with an invalid association", { reason: outcome.kind, action });
+            }
+            return outcome;
+          };
+          keyedLedgerCall = ledgerCall;
+          const lookupOutcome = await ledgerCall("lookup", keyedAssociations);
+          if (lookupOutcome.kind === "replay") return keyedReplayResponse(lookupOutcome.receipt, cloudName);
+          if (lookupOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "lookup");
+          if (lookupOutcome.kind !== "miss") return ledgerRefusalResponse(lookupOutcome);
           const lookup = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart)
             .catch(() => ({ ok: false } as const));
           if (!lookup.ok) {
@@ -655,37 +742,21 @@ export async function handleCloudinaryUpload(
                 { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
               );
             }
-            const keyedMerge = await mergeDuplicateAssociations(
-              dbClient as unknown as Parameters<typeof mergeDuplicateAssociations>[0],
-              userId,
-              candidate,
-              platforms,
-              socialAccountIds,
-            );
-            if (keyedMerge.ok) {
-              const keyedResponse: UploadResponse = {
-                success: true,
-                url: candidate.file_path ?? undefined,
-                publicId: candidate.cloudinary_public_id ?? undefined,
-                cloudName: cloudName,
-                mediaFileId: candidate.id,
-                isDuplicate: true,
-              };
-              return new Response(JSON.stringify(keyedResponse), {
-                headers: { ...corsHeaders, "Content-Type": "application/json" },
-              });
+            // Bind the verified legacy row under the ledger lock; it merges associations
+            // itself, so no direct update happens here.
+            const bindOutcome = await ledgerCall("bind", {
+              mediaFileId: candidate.id,
+              objectVersion: candidate.current_object_version,
+              allowObjectChanged: true,
+              ...keyedAssociations,
+            });
+            if (bindOutcome.kind === "replay") return keyedReplayResponse(bindOutcome.receipt, cloudName);
+            if (bindOutcome.kind !== "object_changed") {
+              if (bindOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "bind");
+              return ledgerRefusalResponse(bindOutcome);
             }
-            if (keyedMerge.reason !== "object_changed") {
-              await logUploadRefusal(userId, "Failed to merge duplicate media associations", {
-                reason: "dedupe_merge_conflict",
-                status: keyedMerge.status,
-              });
-              return new Response(
-                JSON.stringify({ success: false, error: keyedMerge.error }),
-                { status: keyedMerge.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-              );
-            }
-            // The row was replaced or deleted concurrently: fall through to a fresh upload.
+            // The row was replaced or deleted concurrently on a never-bound key:
+            // fall through to a fresh upload.
           }
         }
       }
@@ -871,6 +942,27 @@ export async function handleCloudinaryUpload(
       if (existingFile) {
         console.log(`Found matching recent file (size=${incomingFileSize}), reusing: ${existingFile.id}`);
 
+        if (keyedLedgerCall) {
+          // A keyed digest hit is bound under the ledger lock; the RPC merges the
+          // associations itself, so no direct media update happens here.
+          const bindOutcome = await keyedLedgerCall("bind", {
+            mediaFileId: existingFile.id,
+            objectVersion: existingFile.current_object_version,
+            allowObjectChanged: true,
+            platforms,
+            socialAccountIds,
+          });
+          if (bindOutcome.kind === "replay") return keyedReplayResponse(bindOutcome.receipt, cloudName);
+          if (bindOutcome.kind !== "object_changed") {
+            if (bindOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "bind");
+            return ledgerRefusalResponse(bindOutcome);
+          }
+          // The row was replaced concurrently on a never-bound key: upload fresh below.
+          existingFile = null;
+        }
+      }
+
+      if (existingFile && !keyedLedgerCall) {
         const mergeOutcome = await mergeDuplicateAssociations(
           dbClient as unknown as Parameters<typeof mergeDuplicateAssociations>[0],
           userId,
@@ -958,6 +1050,19 @@ export async function handleCloudinaryUpload(
           JSON.stringify({ success: false, error: "Storage temporarily unavailable", retryable: true }),
           { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
         );
+      }
+
+      // Keyed uploads claim the ledger after every input check, provider selection
+      // and quota preflight, and before the first provider write. A non-winner
+      // never reaches a provider.
+      if (keyedLedgerCall) {
+        const claimOutcome = await keyedLedgerCall("claim", { platforms, socialAccountIds });
+        if (claimOutcome.kind === "replay") return keyedReplayResponse(claimOutcome.receipt, cloudName);
+        if (claimOutcome.kind !== "claimed") {
+          if (claimOutcome.kind === "unavailable") await logLedgerUnavailable(userId, "claim");
+          return ledgerRefusalResponse(claimOutcome);
+        }
+        keyedClaimId = claimOutcome.claimId;
       }
 
       console.log(`Uploading ${resolved.upload.entry.storedFileType}: .${objectExt} to folder: ${folder}/${uniquePublicId} via providers: [${effectiveProviders.join(", ")}]`);
@@ -1116,6 +1221,108 @@ export async function handleCloudinaryUpload(
       };
       const outcome = await commitMediaReplace(dbAdmin, replaceRow, facts);
       return new Response(JSON.stringify(outcome.body), { status: outcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    if (!skipMediaFiles && keyedLedgerCall) {
+      // Keyed upload: commit media row, final provider rows and the receipt
+      // atomically through the ledger RPC. No direct inserts and no repeated
+      // quota charge; a failed finish leaves the pending claim blocked, so the
+      // bytes are never deleted on an uncertain result.
+      const writesVideoEvidence = resolved.upload.entry.kind === "video";
+      const videoEvidence = writesVideoEvidence ? {
+        video_track_version: 1,
+        video_track_confirmed: videoTrackConfirmed,
+      } : {};
+      const finishProviders = effectiveProviders.map((provider) => {
+        const ready = storedIn.includes(provider);
+        return {
+          provider,
+          object_key: provider === "cloudinary"
+            ? (cloudinaryResult?.public_id ?? `${folder}/${uniquePublicId}`)
+            : (openinaryPath ?? openinaryFallbackKey),
+          status: ready ? "ready" : "failed",
+          delivery_url: provider === "cloudinary"
+            ? (ready ? cloudinaryResult?.secure_url ?? null : null)
+            : (ready ? openinaryUrl : null),
+          bytes: bytesOut ?? null,
+          mime_type: uploadMime,
+        };
+      });
+      const requiredSatisfiedByFinish = requiredProviders.every((provider) => storedIn.includes(provider));
+      const partialByFinish = !requiredSatisfiedByFinish || errors.length > 0;
+      const finishOutcome = await keyedLedgerCall("finish", {
+        claimId: keyedClaimId,
+        media: {
+          file_path: primaryUrl,
+          file_type: resolved.upload.entry.storedFileType,
+          file_size: bytesOut ?? null,
+          mime_type: uploadMime,
+          storage_bucket: cloudinaryResult ? "cloudinary" : "openinary",
+          cloudinary_public_id: primaryPublicId ?? null,
+          upload_date: todayDate,
+          metadata: {
+            width: cloudinaryResult?.width || null,
+            height: cloudinaryResult?.height || null,
+            format: cloudinaryResult?.format || objectExt,
+            duration: cloudinaryResult?.duration || null,
+            original_filename: originalFilename,
+            kind: resolved.upload.entry.kind,
+            ...videoEvidence,
+            ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
+            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+            ...(idempotencyKey && idempotencyFingerprint ? { idempotency_fingerprint: idempotencyFingerprint } : {}),
+          },
+        },
+        providers: finishProviders,
+        partial: partialByFinish,
+        platforms,
+        socialAccountIds,
+      });
+      if (finishOutcome.kind === "completed") {
+        const response: UploadResponse = {
+          success: true,
+          url: finishOutcome.receipt.url,
+          publicId: finishOutcome.receipt.publicId ?? undefined,
+          cloudName: cloudName,
+          mediaFileId: finishOutcome.receipt.mediaFileId,
+          width: cloudinaryResult?.width,
+          height: cloudinaryResult?.height,
+          format: cloudinaryResult?.format || objectExt,
+          bytes: bytesOut,
+          duration: cloudinaryResult?.duration,
+          isDuplicate: false,
+          storedIn: finishOutcome.receipt.storedIn,
+          partial: finishOutcome.receipt.partial,
+          errors: errors.length ? errors : undefined,
+        };
+        return new Response(JSON.stringify(response), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      if (finishOutcome.kind === "replay") return keyedReplayResponse(finishOutcome.receipt, cloudName);
+      const headerObject = { ...corsHeaders, "Content-Type": "application/json" };
+      if (finishOutcome.kind === "quota") {
+        // Only an explicit 23514 quota refusal from finish reaches here. The RPC rolled
+        // back, so remove the bytes this request stored with the original cleanup guard
+        // (an adopted Openinary object is never removed).
+        const quotaRefusal = await quotaInsertRefusal(finishOutcome.message, () => deleteJustUploaded({
+          storedIn,
+          openinaryPath: openinaryAdopted ? null : openinaryPath,
+          cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
+          kind: resolved.upload.entry.kind,
+        }));
+        if (quotaRefusal) {
+          await logUploadRefusal(userId, "Daily upload limit reached", { reason: "media_quota" });
+          return new Response(JSON.stringify(quotaRefusal.body), { status: quotaRefusal.status, headers: headerObject });
+        }
+      }
+      if (finishOutcome.kind === "unavailable") {
+        await logLedgerUnavailable(userId, "finish");
+        return new Response(
+          JSON.stringify({ success: false, code: "idempotency_lookup_unavailable", error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
+          { status: 503, headers: headerObject },
+        );
+      }
+      return ledgerRefusalResponse(finishOutcome);
     }
     if (!skipMediaFiles) {
       const writesVideoEvidence = resolved.upload.entry.kind === "video";
