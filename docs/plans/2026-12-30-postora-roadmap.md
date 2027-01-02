@@ -13,7 +13,7 @@ Owner decision, 2026-12-30. This is the index for the project-wide delivery plan
 | 7 | [WhatsApp, analytics and AI providers](../specs/2026-12-30-phase7-integrations.md) | Permitted scope delivered, #826, #828, #829 |
 | 8 | [Release reliability and integrations](../specs/2026-12-30-phase8-release-integrations.md) | Permitted scope delivered, #830–#832, #834, #835 and [local coverage](../specs/2026-12-30-phase8-local-coverage.md) #836. Production rollback controls #791 and #792 remain held for Phase 10. |
 | 9 | [Operational deferrals](../specs/2026-12-31-phase9-operational-deferrals.md) | Started by explicit owner decision after #836. Release actions require their own gates. |
-| 10 | Commercial launch | **Not started. All items on HOLD.** Separate decisions and approvals from Walid for each item. |
+| 10 | Commercial launch | **Launch on HOLD.** #697 isolated development only; all other items held. |
 
 ## Execution and closure
 
@@ -59,13 +59,15 @@ Owner decision, 2027-01-01: 9.3 and 9.4 remain open independently of engineering
 
 **Phase End Goal:** Deliver the separately approved payment, entitlement and release-safety items through final merge and verified production release, with a tested recovery path for each change.
 
+**Exception (2027-01-02):** Walid authorized #697 only for isolated development, synthetic tests, independent review and a draft PR. No merge, production migration, deployment or paid provider calls. Definite pre-execution refusal releases both the hourly unit and the concurrent slot; success releases only the concurrent slot. Do not automatically refund an ambiguous submission. No other hold changes.
+
 **Development order, subject to the gates above:**
 
 1. AI: #697 covers own-account generation capacity, not scheduled post quota. #698 is independent of #697 but needs an explicit `past_due` policy before eligibility changes. Neither requires live PR 3a.
 2. Stripe: agree on the customer ownership and entitlement rules shared by #574 and #571. Checkout and webhook work can proceed separately against those rules. Verify their combined behavior before commercial launch; neither issue is a blanket prerequisite for the other.
 3. Release controls: sequence #791 then #792 because both edit `forward-migration-release.sh` and its fixtures. This is a coordination choice, not a technical prerequisite for T242. Review applicability before PR 3a cutover; do not introduce a held helper into the approved qualification path.
 
-**Start gate:** No automatic start after Phase 9. Walid must separately authorize each item below before work starts or that hold changes. Approval for one item does not authorize another or a production action. Every row starts **HOLD**. Require the pre-release evidence above and separate production authorization before applying or deploying each item. No live charge is authorized here.
+**Start gate:** No automatic start after Phase 9. Walid must separately authorize each item below before work starts or that hold changes. Approval for one item does not authorize another or a production action. All production activations remain **HOLD**. Require the pre-release evidence above and separate production authorization before applying or deploying each item. No live charge is authorized here.
 
 | Item | Binary acceptance after authorization |
 | --- | --- |
