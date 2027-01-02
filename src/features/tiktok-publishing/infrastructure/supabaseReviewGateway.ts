@@ -56,6 +56,25 @@ function asFileType(value: string): MediaPreview["fileType"] {
   throw new ReviewGatewayError("INTERNAL", "That library file is not a supported video.", 500);
 }
 
+const CREATE_ONCE_KEY_PREFIX = "tiktok-review:create-once:";
+const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function pendingCreateRequestId(accountId: string): Promise<{ storageKey: string; requestId: string }> {
+  const { data } = await supabase.auth.getSession();
+  const ownerId = data?.session?.user?.id;
+  if (!ownerId) {
+    throw new ReviewGatewayError("UNAUTHORIZED", "Sign in to continue.", 401);
+  }
+  const storageKey = `${CREATE_ONCE_KEY_PREFIX}${ownerId}:${accountId}`;
+  const stored = sessionStorage.getItem(storageKey);
+  if (stored && REQUEST_ID_RE.test(stored)) {
+    return { storageKey, requestId: stored };
+  }
+  const requestId = crypto.randomUUID();
+  sessionStorage.setItem(storageKey, requestId);
+  return { storageKey, requestId };
+}
+
 
 export function createSupabaseReviewGateway(): TikTokReviewGateway {
   let cdnConfig: CdnStorageConfig | null = null;
@@ -95,7 +114,17 @@ export function createSupabaseReviewGateway(): TikTokReviewGateway {
     },
 
     async create(accountId) {
-      return parseDraft(await invoke({ action: "create", accountId }));
+      const { storageKey, requestId } = await pendingCreateRequestId(accountId);
+      // The key stays until a valid draft for this account arrives, so a lost
+      // or unreadable response replays the same creation instead of adding one.
+      const draft = parseDraft(await invoke({ action: "create_once", accountId, requestId }));
+      if (draft.accountId !== accountId) {
+        throw new ReviewGatewayError("INTERNAL", "TikTok review returned a draft for another account.", 500);
+      }
+      if (sessionStorage.getItem(storageKey) === requestId) {
+        sessionStorage.removeItem(storageKey);
+      }
+      return draft;
     },
 
     async save(draftId, expectedRevision, patch) {
