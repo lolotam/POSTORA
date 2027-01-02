@@ -1,3 +1,4 @@
+import { reserveByo } from "../_shared/higgsfield-rate-limit.ts";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { defaultImageRunDeps, runImageGeneration } from "../generate-image/runImageGeneration.ts";
 import { resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
@@ -27,7 +28,15 @@ export function createAiImageWorkerPorts(admin: SupabaseClient, workerStartedAtM
         .select("id");
       return !error && (data?.length ?? 0) === 1;
     },
-    run: (job, onDispatch) => runImageGeneration(defaultImageRunDeps(admin, { onDispatch, recordHiggsfieldSuccess: async () => {} }), job),
+    run: (job, onDispatch, claim) => runImageGeneration(defaultImageRunDeps(admin, {
+      onDispatch, recordHiggsfieldSuccess: async () => {},
+      checkByoLimits: async (userId, modelId) => {
+        const grant = await reserveByo(admin, { userId, modelId, kind: "worker", params: {},
+          jobId: claim.id, claimToken: claim.claim_token });
+        return grant.outcome === "reserved" ? { allowed: true } : { allowed: false,
+          error: grant.outcome === "limited" ? grant.error : "Reservation unavailable" };
+      },
+    }), job),
     async resolveByoModel(userId, modelId) {
       // The own-account credential only: an own-account model must never be
       // looked up with the platform's token.

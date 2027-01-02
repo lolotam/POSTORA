@@ -256,6 +256,7 @@ SUITES=(
   tiktok_receipt_revalidation.sql
   tiktok_publish_attempts_races.sql
   tiktok_draft_request_245.sql
+  byo_generation_admission_697.sql
   media_upload_keys_621.sql
 )
 # These fixtures build their own focused schema and apply the migration under

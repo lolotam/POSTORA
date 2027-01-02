@@ -10,7 +10,7 @@ import {
   resolveAspectRatio,
   resolveDuration,
 } from "../_shared/higgsfield-model-spec.ts";
-import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
+import { submitByoVideo } from "./byo.ts";
 import { resolveVercelKey, vercelStartVideo } from "../_shared/vercelGateway.ts";
 import { pickVideoProvider, VercelVideoInput, videoModelFromLadder, type VideoModelRow } from "./videoProvider.ts";
 import { fetchCategoryAiSettings } from "../_shared/ai-fallback.ts";
@@ -106,10 +106,6 @@ serve(async (req) => {
     }
     const model = picked.row;
     const cred = await resolveHiggsfieldCredential(supabase, user.id);
-    if (cred.source === "byo") {
-      const byoLimit = await checkByoGenerationLimits(supabase, user.id);
-      if (!byoLimit.allowed) return json({ error: byoLimit.error }, 429);
-    }
     if (cred.source === "platform") {
       const { data } = await supabase.rpc("reserve_ai_generation_quota", { p_user_id: user.id });
       const quota = Array.isArray(data) ? data[0] : data;
@@ -132,10 +128,20 @@ serve(async (req) => {
     // that keeps a mid-session 401 on the SAME account. Stripping it would make a
     // BYO retry fall back to the platform token and bill the admin.
     const mcp = HiggsfieldMcpClient.fromCredential(cred, supabase);
-    const submission = await mcp.callTool("generate_video", {
+    const submit = async () => findJobId(await mcp.callTool("generate_video", {
       params: { model: modelId, prompt, ...params },
-    });
-    const providerJobId = findJobId(submission);
+    }));
+    if (cred.source === "byo") {
+      const result = await submitByoVideo(supabase, user.id, modelId, { prompt, ...params }, submit);
+      if ("error" in result) {
+        await createLogger(supabase, "generate-video").warn("Own-account video submission stopped", {
+          status: result.status, reason: result.error,
+        }, user.id);
+        return json({ error: result.error }, result.status);
+      }
+      return json({ success: true, jobId: result.jobId, status: "running", pollAfterSeconds: 10 });
+    }
+    const providerJobId = await submit();
     if (!providerJobId) throw new Error("Higgsfield returned no job id");
     const { data: job, error: insertError } = await supabase
       .from("ai_generation_jobs")

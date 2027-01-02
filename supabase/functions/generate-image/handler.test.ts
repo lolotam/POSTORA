@@ -30,29 +30,22 @@ interface FakeOptions {
   admissionError?: string | null;
   byoConnected?: boolean;
   byoModels?: unknown[];
-  byoJobCount?: number;
+  byoAdmission?: { data: unknown; error: { message: string } | null };
+  forceNewLookup?: boolean;
+  onGenerate?: (calls: Calls) => void;
   googleOk?: boolean;
   higgsfieldUnknown?: boolean;
   /** The Higgsfield tool call answers with a finished image instead of timing out. */
   higgsfieldSucceed?: boolean;
-  /**
-   * The jobs the fake queue created, by request id.
-   *
-   * It stands in for the partial unique index of Migration E: the first
-   * request id gets a job, a replay of the same one gets that job back.
-   */
-  byoJobs?: Map<string, string>;
-  /**
-   * The request ids that are already reserved, by request id.
-   *
-   * It stands in for the partial unique index the reservation relies on: the
-   * first request id reserves a job, a second attempt with the same id gets
-   * that job back and must not reach the provider.
-   */
+  /** Image request IDs share a single reservation map across sync and async. */
   byoReservations?: Map<string, string>;
 }
 
+const BYO_RPC = "reserve_byo_generation_697";
+
 function fakeClient(opts: FakeOptions) {
+  const byoReservations = opts.byoReservations ?? new Map<string, string>();
+  let nextByoJob = 0;
   const tableData: Record<string, unknown> = {
     user_roles: { role: "admin" },
     // The chain only runs models the administrator kept active.
@@ -100,7 +93,7 @@ function fakeClient(opts: FakeOptions) {
     const result = {
       data: tableData[table] ?? null,
       error: null,
-      count: table === "ai_generation_jobs" ? (opts.byoJobCount ?? 0) : 0,
+      count: 0,
     };
     const b = new Proxy({}, {
       get(_t, prop) {
@@ -135,30 +128,31 @@ function fakeClient(opts: FakeOptions) {
       }
       if (name === "settle_ai_image_admission") return Promise.resolve({ data: true, error: null });
       if (name === "enqueue_ai_image_job") return Promise.resolve({ data: "job-1", error: null });
-      if (name === "reserve_ai_image_byo_request") {
-        const rpcArgs = args as { p_request_id?: string | null } | undefined;
-        const requestId = rpcArgs?.p_request_id ?? null;
-        if (!requestId) return Promise.resolve({ data: null, error: { message: "bad request id" } });
-        // The reservation is ONE insert, and the unique index decides the
-        // race: the map is written before the answer is returned, so a
-        // concurrent attempt finds the request id already taken.
-        const reservations = opts.byoReservations ?? new Map<string, string>();
-        const existing = reservations.get(requestId);
+      if (name === BYO_RPC) {
+        const { p_kind, p_request_id, p_job_id } = args as {
+          p_kind: string;
+          p_request_id?: string | null;
+          p_job_id?: string;
+        };
+        const existing = p_request_id ? byoReservations.get(p_request_id) : undefined;
+        if (p_kind === "lookup" && (!existing || opts.forceNewLookup)) {
+          return Promise.resolve({ data: { outcome: "new" }, error: null });
+        }
         if (existing) return Promise.resolve({ data: { outcome: "replayed", job_id: existing }, error: null });
-        const jobId = `job-${reservations.size + 1}`;
-        reservations.set(requestId, jobId);
-        return Promise.resolve({ data: { outcome: "reserved", job_id: jobId }, error: null });
-      }
-      if (name === "enqueue_ai_image_job_by_request") {
-        const rpcArgs = args as { p_request_id?: string | null } | undefined;
-        const requestId = rpcArgs?.p_request_id ?? null;
-        if (!requestId) return Promise.resolve({ data: { outcome: "queued", job_id: "job-1" }, error: null });
-        const jobs = opts.byoJobs ?? new Map<string, string>();
-        const existing = jobs.get(requestId);
-        if (existing) return Promise.resolve({ data: { outcome: "replayed", job_id: existing }, error: null });
-        const jobId = `job-${jobs.size + 1}`;
-        jobs.set(requestId, jobId);
-        return Promise.resolve({ data: { outcome: "queued", job_id: jobId }, error: null });
+        if (opts.byoAdmission) return Promise.resolve(opts.byoAdmission);
+        if (p_kind === "worker") {
+          return Promise.resolve({ data: { outcome: "reserved", job_id: p_job_id }, error: null });
+        }
+        if (p_kind !== "image_async" && p_kind !== "image_sync") {
+          throw new Error(`unexpected BYO kind ${p_kind}`);
+        }
+        // Record the reservation before answering, so a competing admission replays it.
+        const jobId = `job-${++nextByoJob}`;
+        if (p_request_id) byoReservations.set(p_request_id, jobId);
+        return Promise.resolve({
+          data: { outcome: p_kind === "image_async" ? "queued" : "reserved", job_id: jobId },
+          error: null,
+        });
       }
       return Promise.resolve({ data: null, error: null });
     },
@@ -190,6 +184,7 @@ function harness(body: unknown, opts: Partial<FakeOptions>, calls: Calls) {
         // The provider tool that was called, by name: one generation is one
         // "generate_image" call.
         calls.tools.push(String(rpc.params?.name ?? ""));
+        opts.onGenerate?.(calls);
         if (!opts.higgsfieldSucceed) throw new DOMException("generation timed out", "TimeoutError");
         return Response.json({
           jsonrpc: "2.0",
@@ -267,6 +262,9 @@ function runConcurrent(body: unknown, times: number, opts: Partial<FakeOptions> 
 const rpcArgs = (calls: Calls, name: string) => calls.rpcs.find(([n]) => n === name)?.[1] as
   Record<string, unknown> | undefined;
 
+const byoCalls = (calls: Calls) =>
+  calls.rpcs.filter(([name]) => name === BYO_RPC).map(([, args]) => args as Record<string, unknown>);
+
 /** The refusal rows the handler writes, newest last. */
 const refusalLogs = (calls: Calls) =>
   calls.inserts
@@ -317,6 +315,9 @@ Deno.test("an untagged request paid by the user's own account refunds the trial 
   assertEquals(res.status, 200);
   assertEquals(json.imageUrl, "https://cdn.higgsfield.ai/generated.png");
   assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: true });
+  assertEquals(byoCalls(calls).map(({ p_kind }) => p_kind), ["image_sync"]);
+  assertEquals(calls.inserts.filter(([table]) => table === "ai_generation_jobs"), []);
+  assertEquals(calls.updates.filter(([table]) => table === "ai_generation_jobs").length, 1);
 });
 
 Deno.test("an untagged request paid by the user's own account with an unknown outcome refunds the trial unit", async () => {
@@ -340,6 +341,7 @@ Deno.test("an explicit platform request that succeeds does not refund the trial 
   assertEquals(res.status, 200);
   assertEquals(json.imageUrl, "https://cdn.higgsfield.ai/generated.png");
   assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: false });
+  assertEquals(byoCalls(calls), []);
 });
 
 Deno.test("async: the admission queues the job, the handler only kicks the worker", async () => {
@@ -439,7 +441,8 @@ Deno.test("an own-account request skips the admission and the plan windows", asy
   assertEquals(calls.rpcs.filter(([name]) => name === "admit_ai_image_request").length, 0);
   assertEquals(calls.rpcs.filter(([name]) => name === "settle_ai_image_admission").length, 0);
   assertEquals(calls.inserts.filter(([table]) => table === "api_logs").length, 0);
-  const enqueue = rpcArgs(calls, "enqueue_ai_image_job_by_request");
+  assertEquals(byoCalls(calls).map((args) => args.p_kind), ["lookup", "image_async"]);
+  const enqueue = byoCalls(calls)[1];
   assertEquals((enqueue?.p_params as Record<string, unknown>).image_source, "byo");
   assertEquals(enqueue?.p_request_id, "req-abcdefgh");
 });
@@ -449,11 +452,11 @@ Deno.test("an own-account request skips the admission and the plan windows", asy
 // and the reservation is what refuses the second attempt.
 
 Deno.test("an own-account request replayed answers the same job and queues nothing new", async () => {
-  const byoJobs = new Map<string, string>();
+  const byoReservations = new Map<string, string>();
   const options = {
     byoConnected: true,
     byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
-    byoJobs,
+    byoReservations,
   };
   const body = { prompt: "a cat", source: "byo", model: "my-model", async: true, request_id: "req-abcdefgh" };
 
@@ -463,12 +466,18 @@ Deno.test("an own-account request replayed answers the same job and queues nothi
   const jobId = first.json.jobId;
   assert(jobId, "the first attempt queues a job");
 
-  const replay = await run(body, options);
+  const replay = await run(body, { byoReservations, byoConnected: false });
   assertEquals(replay.res.status, 202);
   assertEquals(replay.json.jobId, jobId);
   assertEquals(replay.json.replayed, true);
-  // The replay created no second job.
-  assertEquals(byoJobs.size, 1);
+  assertEquals(byoCalls(replay.calls).map((args) => args.p_kind), ["lookup"]);
+  assertEquals(replay.calls.fetches, []);
+  const syncReplay = await run({ ...body, async: false }, { byoReservations, byoConnected: false });
+  assertEquals(syncReplay.res.status, 409);
+  assertEquals(syncReplay.json.error_code, "ai_duplicate_request");
+  assertEquals(syncReplay.calls.fetches, []);
+  // Neither replay created a second job.
+  assertEquals(byoReservations.size, 1);
 });
 
 Deno.test("a replayed own-account request id is a duplicate and never reaches the provider", async () => {
@@ -502,9 +511,11 @@ Deno.test("two concurrent own-account attempts with the same request id pay once
     byoConnected: true,
     byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
     byoReservations,
+    forceNewLookup: true,
     higgsfieldSucceed: true,
   });
 
+  assertEquals(byoCalls(calls).filter(({ p_kind }) => p_kind === "image_sync").length, 2);
   // ONE paid generation, not two.
   assertEquals(calls.tools.filter((tool) => tool === "generate_image").length, 1);
   // The other attempt was refused with the duplicate request.
@@ -526,7 +537,7 @@ Deno.test("a synchronous own-account success settles the reserved row and insert
   assertEquals(res.status, 200);
 
   // The id was reserved before the provider was called.
-  const reservation = rpcArgs(calls, "reserve_ai_image_byo_request");
+  const reservation = byoCalls(calls).find(({ p_kind }) => p_kind === "image_sync");
   assertEquals(reservation?.p_request_id, "req-abcdefgh");
   assertEquals(byoReservations.size, 1);
 
@@ -538,6 +549,37 @@ Deno.test("a synchronous own-account success settles the reserved row and insert
   assertEquals(settled?.status, "succeeded");
   assertEquals(settled?.result_url, "https://cdn.higgsfield.ai/generated.png");
 });
+
+Deno.test("a synchronous own-account request without an id reserves before dispatch", async () => {
+  let atDispatch: ReturnType<typeof byoCalls> | undefined;
+  const { res, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model" }, {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+    higgsfieldSucceed: true,
+    onGenerate: (calls) => { atDispatch = byoCalls(calls); },
+  });
+  assertEquals(res.status, 200);
+  assertEquals(atDispatch?.map(({ p_kind }) => p_kind), ["image_sync"]);
+  assertEquals(atDispatch?.[0]?.p_request_id ?? null, null);
+  assertEquals(calls.inserts.filter(([table]) => table === "ai_generation_jobs"), []);
+  assertEquals(calls.updates.filter(([table]) => table === "ai_generation_jobs").length, 1);
+});
+
+for (const [label, byoAdmission] of [
+  ["RPC error", { data: null, error: { message: "connection reset" } }],
+  ["malformed grant", { data: { outcome: "reserved" }, error: null }],
+] as const) {
+  Deno.test(`own-account admission ${label} fails closed`, async () => {
+    const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model" }, {
+      byoConnected: true,
+      byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+      byoAdmission,
+    });
+    assertEquals(res.status, 503);
+    assertEquals(json.error_code, "ai_reservation_unavailable");
+    assertEquals(calls.tools, []);
+  });
+}
 
 Deno.test("a failed own-account attempt settles the reserved row with the error code", async () => {
   const byoReservations = new Map<string, string>();
@@ -552,9 +594,10 @@ Deno.test("a failed own-account attempt settles the reserved row with the error 
   assertEquals(json.error_code, "ai_outcome_unknown");
 
   const settled = calls.updates.find(([table]) => table === "ai_generation_jobs")?.[1] as
-    { status?: string; params?: { error_code?: string } } | undefined;
+    { status?: string; params?: { error_code?: string; failure_class?: string } } | undefined;
   assertEquals(settled?.status, "failed");
   assertEquals(settled?.params?.error_code, "ai_outcome_unknown");
+  assertEquals(settled?.params?.failure_class, undefined);
   assertEquals(calls.inserts.filter(([table]) => table === "ai_generation_jobs").length, 0);
 });
 
@@ -564,7 +607,7 @@ Deno.test("an own-account request without a connection answers 409 and queues no
   });
   assertEquals(res.status, 409);
   assertEquals(json.error_code, "ai_byo_not_connected");
-  assertEquals(calls.rpcs.filter(([name]) => name === "enqueue_ai_image_job").length, 0);
+  assertEquals(byoCalls(calls), []);
 });
 
 Deno.test("an own-account request for an unknown model answers 400", async () => {
@@ -574,7 +617,7 @@ Deno.test("an own-account request for an unknown model answers 400", async () =>
   });
   assertEquals(res.status, 400);
   assertEquals(json.error_code, "ai_model_not_available");
-  assertEquals(calls.rpcs.filter(([name]) => name === "enqueue_ai_image_job").length, 0);
+  assertEquals(byoCalls(calls), []);
 });
 
 Deno.test("an own-account request without a model answers 400", async () => {
@@ -587,11 +630,12 @@ Deno.test("an own-account request over the cap answers 429", async () => {
   const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model" }, {
     byoConnected: true,
     byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
-    byoJobCount: 50,
+    byoAdmission: { data: { outcome: "limited", reason: "concurrent" }, error: null },
   });
   assertEquals(res.status, 429);
   assertEquals(json.error_code, "ai_rate_limited");
-  assertEquals(calls.rpcs.filter(([name]) => name === "enqueue_ai_image_job").length, 0);
+  assertEquals(byoCalls(calls).map(({ p_kind }) => p_kind), ["image_sync"]);
+  assertEquals(calls.tools, []);
 });
 
 // AGENTS.md rule 4: every early return that refuses work writes a log row.
