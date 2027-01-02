@@ -10,7 +10,7 @@ import { validateRequestBody, validationErrorResponse } from "../_shared/validat
 import { z } from "npm:zod@3.23.8";
 import { collectReferences } from "../_shared/image-references.ts";
 import type { ReferenceInput } from "../_shared/image-references.ts";
-import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
+import { reserveByo } from "../_shared/higgsfield-rate-limit.ts";
 import { HiggsfieldAuthError, resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
 import { findOwnHiggsfieldImageModel } from "../_shared/higgsfieldImageModels.ts";
 import { routeFor, type ImageRoute } from "./imageSource.ts";
@@ -128,51 +128,6 @@ async function logRefusal(
   }
 }
 
-/** What the reservation decided about a request id. */
-interface ByoReservation {
-  outcome: "reserved" | "replayed";
-  jobId: string;
-}
-
-/**
- * The reservation of a request id for an own-account attempt.
- *
- * The row is written BEFORE the provider is called, so two concurrent
- * attempts with the same id cannot both pay: the first one reserves the id,
- * the second one is told the attempt already exists. The reservation is one
- * insert, and the partial unique index on (user_id, request_id) decides the
- * race.
- *
- * A null answer means the database could not decide. The caller then runs
- * nothing: a request that runs without a reservation is exactly the request
- * that pays twice.
- */
-async function reserveRequestId(
-  supabaseAdmin: SupabaseClient,
-  userId: string,
-  requestId: string,
-  modelId: string,
-  params: Record<string, unknown>,
-): Promise<ByoReservation | null> {
-  const { data, error } = await supabaseAdmin.rpc("reserve_ai_image_byo_request", {
-    p_user_id: userId,
-    p_model_id: modelId,
-    p_params: params,
-    p_request_id: requestId,
-  });
-  if (error || !data) {
-    console.error("event: ai_image_byo_reservation_failed", error?.message ?? "no answer");
-    return null;
-  }
-  const answer = data as { outcome?: string; job_id?: unknown };
-  const jobId = typeof answer.job_id === "string" ? answer.job_id : null;
-  if (!jobId || (answer.outcome !== "reserved" && answer.outcome !== "replayed")) {
-    console.error("event: ai_image_byo_reservation_unreadable");
-    return null;
-  }
-  return { outcome: answer.outcome, jobId };
-}
-
 /**
  * Settle a reserved job row.
  *
@@ -230,6 +185,24 @@ async function handleOwnAccount(
 ): Promise<Response> {
   const supabaseAdmin = deps.admin;
 
+  const replay = async (jobId: string) => {
+    if (request.wantsAsync) return jsonResponse({ success: true, jobId, status: "queued", replayed: true }, 202);
+    await logRefusal(supabaseAdmin, { userId, reason: "own_account_request_replayed",
+      errorCode: "ai_duplicate_request", source: "byo" });
+    return duplicateRequestResponse();
+  };
+  const unavailable = async () => {
+    await logRefusal(supabaseAdmin, { userId, reason: "own_account_reservation_unavailable",
+      errorCode: "ai_reservation_unavailable", source: "byo", level: "error" });
+    return byoReservationUnavailableResponse();
+  };
+  if (requestId) {
+    const previous = await reserveByo(supabaseAdmin, { userId, requestId, kind: "lookup",
+      modelId: request.requestedModel ?? "auto", params: {} });
+    if (previous.outcome === "replayed") return replay(previous.jobId);
+    if (previous.outcome !== "new") return unavailable();
+  }
+
   let credential;
   try {
     credential = await resolveHiggsfieldCredential(supabaseAdmin, userId, { require: "byo" });
@@ -266,88 +239,31 @@ async function handleOwnAccount(
     return modelNotAvailableResponse();
   }
 
-  const limits = await checkByoGenerationLimits(supabaseAdmin, userId);
-  if (!limits.allowed) {
-    await logRefusal(supabaseAdmin, {
-      userId,
-      reason: "own_account_rate_limited",
-      errorCode: "ai_rate_limited",
-      source: "byo",
-    });
-    return byoRateLimitedResponse(limits.error ?? "Rate limit exceeded");
-  }
-
-  if (request.wantsAsync) {
-    const args = buildEnqueueArgs(userId, {
-      prompt: request.prompt,
-      requestedModel: request.requestedModel,
-      aspectRatio: request.aspectRatio,
-      quality: request.quality,
-      imageSource: "byo",
-    }, request.references);
-    // The queueing path carries the request id, so a replay of the same
-    // request returns the job of the first attempt instead of queueing a
-    // second one.
-    const { data, error: queueError } = await supabaseAdmin.rpc("enqueue_ai_image_job_by_request", {
-      p_user_id: userId,
-      p_model_id: args.p_model_id,
-      p_params: args.p_params,
-      p_references: args.p_references,
-      p_request_id: requestId ?? null,
-    });
-    if (queueError || !data) {
-      throw queueError ?? new Error("could not queue the image job");
-    }
-    const queued = data as { outcome?: string; job_id?: string | null };
-    if (queued.outcome === "replayed") {
-      // The attempt was already queued: the same job, never a second one.
-      return jsonResponse({ success: true, jobId: queued.job_id ?? null, status: "queued", replayed: true }, 202);
-    }
-    await kickWorker();
-    return jsonResponse({ success: true, jobId: queued.job_id ?? null, status: "queued", source: "byo" }, 202);
-  }
-
-  // A synchronous own-account attempt RESERVES its request id before the
-  // provider is called. The reservation is what makes the attempt
-  // idempotent: a replay of the same id is answered with a duplicate
-  // request, and two concurrent attempts with the same id produce ONE paid
-  // call, because the second one never reaches the provider.
   const reservationParams: Record<string, unknown> = {
-    prompt: request.prompt,
-    image_source: "byo",
+    prompt: request.prompt, image_source: "byo",
     ...(request.aspectRatio ? { aspect_ratio: request.aspectRatio } : {}),
     ...(request.quality ? { quality: request.quality } : {}),
   };
-  let reservedJobId: string | null = null;
-  if (requestId) {
-    const reservation = await reserveRequestId(
-      supabaseAdmin,
-      userId,
-      requestId,
-      ownModel.id,
-      reservationParams,
-    );
-    if (!reservation) {
-      await logRefusal(supabaseAdmin, {
-        userId,
-        reason: "own_account_reservation_unavailable",
-        errorCode: "ai_reservation_unavailable",
-        source: "byo",
-        level: "error",
-      });
-      return byoReservationUnavailableResponse();
-    }
-    if (reservation.outcome === "replayed") {
-      await logRefusal(supabaseAdmin, {
-        userId,
-        reason: "own_account_request_replayed",
-        errorCode: "ai_duplicate_request",
-        source: "byo",
-      });
-      return duplicateRequestResponse();
-    }
-    reservedJobId = reservation.jobId;
+  const queue = request.wantsAsync ? buildEnqueueArgs(userId, {
+    prompt: request.prompt, requestedModel: request.requestedModel, aspectRatio: request.aspectRatio,
+    quality: request.quality, imageSource: "byo",
+  }, request.references) : null;
+  const grant = await reserveByo(supabaseAdmin, {
+    userId, kind: queue ? "image_async" : "image_sync", modelId: ownModel.id, requestId,
+    params: queue?.p_params ?? reservationParams, references: queue?.p_references,
+  });
+  if (grant.outcome === "replayed") return replay(grant.jobId);
+  if (grant.outcome === "limited") {
+    await logRefusal(supabaseAdmin, { userId, reason: "own_account_rate_limited",
+      errorCode: "ai_rate_limited", source: "byo" });
+    return byoRateLimitedResponse(grant.error);
   }
+  if (grant.outcome === "queued") {
+    await kickWorker();
+    return jsonResponse({ success: true, jobId: grant.jobId, status: "queued", source: "byo" }, 202);
+  }
+  if (grant.outcome !== "reserved") return unavailable();
+  const reservedJobId = grant.jobId;
 
   let run: ImageRunResult;
   try {
@@ -355,25 +271,10 @@ async function handleOwnAccount(
       defaultImageRunDeps(supabaseAdmin, {
         onDispatch: async () => true,
         recordHiggsfieldSuccess: async (row) => {
-          if (reservedJobId) {
-            // The reservation IS the job row: it is settled, never replaced.
-            // A second insert could hit the unique index after the provider
-            // already billed the user.
-            await settleReservedJob(supabaseAdmin, reservedJobId, {
-              status: "succeeded",
-              resultUrl: row.url,
-              params: { ...reservationParams, prompt: row.rawPrompt, ...row.params },
-            });
-            return;
-          }
-          // No request id: there is nothing to reserve, so the row is
-          // written when the image exists.
-          const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
-            user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
-            credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
-            params: { prompt: row.rawPrompt, ...row.params },
+          await settleReservedJob(supabaseAdmin, reservedJobId, {
+            status: "succeeded", resultUrl: row.url,
+            params: { ...reservationParams, prompt: row.rawPrompt, ...row.params },
           });
-          if (jobError) throw jobError;
         },
       }),
       {
@@ -561,6 +462,7 @@ async function handlePlatform(
     );
   }
 
+  let legacyByoId: string | null = null;
   let dispatched = false;
   let kind: GenerationKind = "threw";
   let run: ImageRunResult | null = null;
@@ -571,7 +473,20 @@ async function handlePlatform(
           dispatched = true;
           return true;
         },
+        checkByoLimits: async (owner, modelId) => {
+          const grant = await reserveByo(supabaseAdmin, { userId: owner, kind: "image_sync", modelId,
+            params: { prompt: request.prompt } });
+          if (grant.outcome !== "reserved") return { allowed: false,
+            error: grant.outcome === "limited" ? grant.error : "Reservation unavailable" };
+          legacyByoId = grant.jobId;
+          return { allowed: true };
+        },
         recordHiggsfieldSuccess: async (row) => {
+          if (row.credentialSource === "byo") {
+            await settleReservedJob(supabaseAdmin, legacyByoId, { status: "succeeded", resultUrl: row.url,
+              params: { prompt: row.rawPrompt, ...row.params } });
+            return;
+          }
           const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
             user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
             credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
@@ -640,6 +555,12 @@ async function handlePlatform(
       run.credentialSource === "byo" &&
       route !== "platform";
     await settleAdmission(supabaseAdmin, admission.admissionId, refundsTrial(kind, dispatched) || ownAccountPaid);
+    if (legacyByoId && !(ownAccountPaid && kind === "succeeded")) {
+      const uncertain = ownAccountPaid || !run;
+      await settleReservedJob(supabaseAdmin, legacyByoId, { status: "failed",
+        error: uncertain ? AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE : "Own-account request rejected",
+        params: uncertain ? { error_code: "ai_outcome_unknown" } : { failure_class: "definite" } });
+    }
   }
 }
 

@@ -25,7 +25,7 @@ export interface AiImageWorkerPorts {
   claim(limit: number, lease: string, maxPerUser: number): Promise<ClaimedImageJob[]>;
   loadReferences(jobId: string): Promise<ReferenceInput[]>;          // throws if the payload row is missing
   markDispatched(jobId: string, claimToken: string): Promise<boolean>;
-  run(job: ImageJobInput, onDispatch: () => Promise<boolean>): Promise<ImageRunResult>;
+  run(job: ImageJobInput, onDispatch: () => Promise<boolean>, claim: ClaimedImageJob): Promise<ImageRunResult>;
   /**
    * Re-read an own-account model from the user's live catalogue.
    *
@@ -143,7 +143,7 @@ export async function runAiImageWorker(ports: AiImageWorkerPorts): Promise<AiIma
           }
         }
       }
-      result = await ports.run(input, () => ports.markDispatched(job.id, job.claim_token));
+      result = await ports.run(input, () => ports.markDispatched(job.id, job.claim_token), job);
     } catch (error) {
       result = { kind: "threw", message: error instanceof Error ? error.message : String(error) };
     }

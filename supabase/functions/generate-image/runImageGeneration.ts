@@ -2,7 +2,6 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1"
 import { encode as base64Encode, decode as base64Decode } from "https://deno.land/std@0.168.0/encoding/base64.ts";
 import { HiggsfieldAuthError, resolveHiggsfieldCredential, HIGGSFIELD_MCP_RESOURCE } from "../_shared/higgsfield-oauth.ts";
 import { HiggsfieldMcpClient, McpError, findJobId, findOutputUrl } from "../_shared/higgsfield-mcp.ts";
-import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
 import { mergeModelSpec, sanitizeParams, missingRequiredParams, resolveAspectRatio, defaultParamsFor } from "../_shared/higgsfield-model-spec.ts";
 import type { ReferenceInput } from "../_shared/image-references.ts";
 import { vercelGenerateImage } from "../_shared/vercelGateway.ts";
@@ -47,7 +46,7 @@ export interface ImageRunDeps {
    * the user's own account, "byo" never the platform's.
    */
   resolveHiggsfieldCredential(userId: string, opts?: { require?: "platform" | "byo" }): Promise<{ source: "platform" | "byo" }>;
-  checkByoLimits(userId: string): Promise<{ allowed: boolean; error?: string }>;
+  checkByoLimits(userId: string, modelId: string): Promise<{ allowed: boolean; error?: string }>;
   /** Throws ProviderOutcomeUnknownError when generate_image was sent and the outcome is not a definitive rejection. */
   generateWithHiggsfield(input: { m: ResolvedModel; cred: unknown; prompt: string; rawPrompt: string; aspectRatio?: string;
     references: ReferenceInput[]; userId: string; budget: CallBudget; byoMetadata?: unknown }): Promise<{ url: string; params: Record<string, unknown> }>;
@@ -814,6 +813,7 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
   const fullPrompt = buildImagePrompt(job.prompt, job.references, job.aspectRatio, job.quality);
   const attemptErrors: string[] = [];
   let dispatched = false;
+  let byoReserved = job.byoLimitsChecked === true;
   const dispatchOnce = async () => (dispatched ||= await deps.onDispatch());
   const record = (m: ResolvedModel, err: unknown) => {
     const msg = `[${m.source}] ${m.provider_code}/${m.model_id}: ${err instanceof Error ? err.message : String(err)}`;
@@ -856,8 +856,9 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
         record(m, new Error("the platform credential was required but another one was resolved"));
         continue;
       }
-      if (cred.source === "byo" && !job.byoLimitsChecked) {
-        const byo = await deps.checkByoLimits(job.userId);
+      if (cred.source === "byo" && !byoReserved) {
+        const byo = await deps.checkByoLimits(job.userId, m.model_id);
+        byoReserved = byo.allowed;
         if (!byo.allowed) return { kind: "refused", status: 429, message: byo.error ?? "Rate limit exceeded", errorCode: "ai_rate_limited" };
       }
       if (!(await dispatchOnce())) return { kind: "lease_lost" };
@@ -954,7 +955,7 @@ function noActiveModelMessage(job: ImageJobInput): string {
     : "No image model is active. An administrator must activate an image model in Admin › AI Configuration.";
 }
 
-export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<ImageRunDeps, "onDispatch" | "recordHiggsfieldSuccess">): ImageRunDeps {
+export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<ImageRunDeps, "onDispatch" | "recordHiggsfieldSuccess"> & Partial<Pick<ImageRunDeps, "checkByoLimits">>): ImageRunDeps {
   return {
     ...overrides,
     resolveChain: (requested) => resolveModelChain(admin, requested),
@@ -1010,7 +1011,7 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
       }
     },
     resolveHiggsfieldCredential: (userId, opts) => resolveHiggsfieldCredential(admin, userId, opts),
-    checkByoLimits: (userId) => checkByoGenerationLimits(admin, userId),
+    checkByoLimits: overrides.checkByoLimits ?? (async () => ({ allowed: false, error: "Reservation unavailable" })),
     async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget, byoMetadata }) {
       // Removed once the attempt is over: cleanup-media only walks media_files
       // rows, and these staging objects are deliberately not recorded there,
