@@ -12,6 +12,13 @@ BEGIN
   IF NEW.status = 'succeeded' OR (NEW.modality = 'video' AND NEW.provider_job_id IS NOT NULL
       AND NEW.status IN ('failed', 'archiving')) THEN
     NEW.byo_state := CASE WHEN NEW.credential_source = 'byo' THEN 'spent' ELSE 'released' END;
+  ELSIF NEW.status = 'timeout' AND OLD.byo_state = 'held' AND NEW.dispatched_at IS NULL THEN
+    NEW.byo_state := 'released';
+  -- The worker can reach a platform fallback only after definitive BYO rejection.
+  -- Leave its platform failure classification untouched for trial accounting.
+  ELSIF NEW.status = 'failed' AND NEW.credential_source = 'platform'
+      AND NEW.params->>'worker' = 'true' AND NEW.params->>'error_code' = 'ai_outcome_unknown' THEN
+    NEW.byo_state := 'released';
   ELSIF NEW.status = 'failed' AND (NEW.byo_state = 'held' OR NEW.params->>'failure_class' = 'definite'
       OR (NEW.params->>'worker' = 'true' AND NEW.dispatched_at IS NULL)) THEN
     NEW.byo_state := 'released';

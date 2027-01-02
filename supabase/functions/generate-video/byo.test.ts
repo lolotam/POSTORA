@@ -48,6 +48,7 @@ function fakeDatabase(admission: unknown = grant, writeError: unknown = null) {
 for (const [label, admission, status] of [
   ["limited", { outcome: "limited", reason: "concurrent" }, 429],
   ["malformed", { outcome: "reserved" }, 503],
+  ["non-UUID job id", { outcome: "reserved", job_id: "not-a-uuid" }, 503],
 ] as const) {
   Deno.test(`${label} BYO video admission never dispatches`, async () => {
     const { db, events } = fakeDatabase(admission);

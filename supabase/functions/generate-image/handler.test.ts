@@ -147,7 +147,7 @@ function fakeClient(opts: FakeOptions) {
           throw new Error(`unexpected BYO kind ${p_kind}`);
         }
         // Record the reservation before answering, so a competing admission replays it.
-        const jobId = `job-${++nextByoJob}`;
+        const jobId = `22222222-2222-4222-8222-${String(++nextByoJob).padStart(12, "0")}`;
         if (p_request_id) byoReservations.set(p_request_id, jobId);
         return Promise.resolve({
           data: { outcome: p_kind === "image_async" ? "queued" : "reserved", job_id: jobId },
@@ -482,7 +482,7 @@ Deno.test("an own-account request replayed answers the same job and queues nothi
 
 Deno.test("a replayed own-account request id is a duplicate and never reaches the provider", async () => {
   // The id was already reserved by an earlier attempt.
-  const byoReservations = new Map([["req-abcdefgh", "job-existing"]]);
+  const byoReservations = new Map([["req-abcdefgh", "33333333-3333-4333-8333-333333333333"]]);
   const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", request_id: "req-abcdefgh" }, {
     byoConnected: true,
     byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
@@ -568,6 +568,7 @@ Deno.test("a synchronous own-account request without an id reserves before dispa
 for (const [label, byoAdmission] of [
   ["RPC error", { data: null, error: { message: "connection reset" } }],
   ["malformed grant", { data: { outcome: "reserved" }, error: null }],
+  ["non-UUID job id", { data: { outcome: "reserved", job_id: "not-a-uuid" }, error: null }],
 ] as const) {
   Deno.test(`own-account admission ${label} fails closed`, async () => {
     const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model" }, {
@@ -578,8 +579,21 @@ for (const [label, byoAdmission] of [
     assertEquals(res.status, 503);
     assertEquals(json.error_code, "ai_reservation_unavailable");
     assertEquals(calls.tools, []);
+    assertEquals(calls.fetches, []);
   });
 }
+
+Deno.test("an own-account queue grant with a non-UUID job id never wakes the worker", async () => {
+  const { res, json, calls } = await run({ prompt: "a cat", source: "byo", model: "my-model", async: true }, {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+    byoAdmission: { data: { outcome: "queued", job_id: "not-a-uuid" }, error: null },
+  });
+  assertEquals(byoCalls(calls).map(({ p_kind }) => p_kind), ["image_async"]);
+  assertEquals(res.status, 503);
+  assertEquals(json.error_code, "ai_reservation_unavailable");
+  assertEquals(calls.fetches, []);
+});
 
 Deno.test("a failed own-account attempt settles the reserved row with the error code", async () => {
   const byoReservations = new Map<string, string>();

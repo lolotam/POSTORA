@@ -117,6 +117,22 @@ BEGIN
     ELSE
       UPDATE public.ai_generation_jobs SET status = 'succeeded' WHERE id = job;
       ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = job) = 'spent';
+      answer := public.reserve_byo_generation_697(f.owner, 'image_async', 'fixture-model', '{}', 'queue-timeout-697', refs);
+      ASSERT answer->>'outcome' = 'queued';
+      queued_job := (answer->>'job_id')::uuid;
+      ASSERT (SELECT status = 'queued' AND byo_state = 'held' AND dispatched_at IS NULL
+        FROM public.ai_generation_jobs WHERE id = queued_job);
+      UPDATE public.ai_generation_jobs SET status = 'timeout', params = params || '{"error_code":"ai_queue_timeout"}'
+      WHERE id = queued_job;
+      ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = queued_job) = 'released',
+        'A queue timeout before dispatch releases the BYO reservation';
+      ASSERT public.reserve_byo_generation_697(f.owner, 'lookup', 'fixture-model', '{}', 'queue-timeout-697')
+        = jsonb_build_object('outcome', 'replayed', 'job_id', queued_job), 'Queue timeout preserves lookup replay';
+      ASSERT public.reserve_byo_generation_697(f.owner, 'image_async', 'fixture-model', '{}', 'queue-timeout-697', refs)
+        = jsonb_build_object('outcome', 'replayed', 'job_id', queued_job), 'Queue timeout preserves admission replay';
+      ASSERT (SELECT status = 'timeout' AND byo_state = 'released' FROM public.ai_generation_jobs WHERE id = queued_job),
+        'Replay must not requeue the timed-out job or reacquire capacity';
+
       answer := public.reserve_byo_generation_697(f.owner, 'image_async', 'fixture-model', '{}', NULL, refs);
       ASSERT answer->>'outcome' = 'queued', 'Success frees concurrency and a null key is valid';
       queued_job := (answer->>'job_id')::uuid;
@@ -128,6 +144,8 @@ BEGIN
       ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = queued_job) = 'dispatched';
       UPDATE public.ai_generation_jobs SET status = 'failed', params = params || '{"error_code":"ai_outcome_unknown"}',
         byo_reserved_at = now() - interval '61 minutes' WHERE id = queued_job;
+      ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = queued_job) = 'dispatched',
+        'A dispatched BYO attempt with an unknown outcome still holds its slot';
       ASSERT public.reserve_byo_generation_697(f.owner, 'video', 'fixture-model', '{}')
         = '{"outcome":"limited","reason":"concurrent"}', 'Unknown dispatch remains active even after an hour';
     END IF;
@@ -149,6 +167,27 @@ BEGIN
     'The existing row must not count against its own admission at both limits';
   ASSERT (SELECT count(*) FROM public.ai_generation_jobs WHERE user_id = worker_owner) = 10;
   ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = worker_job) = 'dispatched';
+  UPDATE public.ai_generation_jobs SET dispatched_at = now() WHERE id = worker_job;
+  UPDATE public.ai_generation_jobs SET status = 'failed', claim_token = NULL,
+    params = params || '{"failure_class":"definite"}' WHERE id = worker_job;
+  ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = worker_job) = 'released',
+    'Definite BYO rejection releases a claimed worker reservation even after dispatch';
+
+  INSERT INTO public.ai_generation_jobs
+    (user_id, provider, model_id, modality, credential_source, status, params, claim_token)
+  VALUES (worker_owner, 'postora', 'fixture-model', 'image', 'byo', 'running', '{"worker":true}', token)
+  RETURNING id INTO worker_job;
+  ASSERT public.reserve_byo_generation_697(worker_owner, 'worker', 'fixture-model', '{}',
+    p_job_id => worker_job, p_claim_token => token) = jsonb_build_object('outcome', 'reserved', 'job_id', worker_job),
+    'Definite BYO rejection frees both limits for another claimed worker';
+  UPDATE public.ai_generation_jobs SET dispatched_at = now() WHERE id = worker_job;
+  UPDATE public.ai_generation_jobs SET status = 'failed', credential_source = 'platform', claim_token = NULL,
+    params = params || '{"error_code":"ai_outcome_unknown"}' WHERE id = worker_job;
+  ASSERT (SELECT byo_state FROM public.ai_generation_jobs WHERE id = worker_job) = 'released',
+    'An ambiguous platform fallback does not retain the rejected BYO reservation';
+  ASSERT (SELECT params->>'error_code' = 'ai_outcome_unknown' AND NOT (params ? 'failure_class')
+    FROM public.ai_generation_jobs WHERE id = worker_job),
+    'Releasing BYO capacity must not mark the ambiguous platform completion as definite';
 
   DELETE FROM auth.users WHERE id IN (SELECT owner FROM byo_697_fixture);
 END $$;
